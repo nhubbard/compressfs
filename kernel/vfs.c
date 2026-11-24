@@ -1703,7 +1703,7 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 						&logical, &allocated, &failure_stage);
 		} else {
 			logical = punch_end ? old_size : offset;
-			ret = cfs_resize_indexed(inode->i_sb, s->metadata, inode->i_ino, offset,
+			ret = cfs_resize_indexed(&s->read, s->metadata, inode->i_ino, offset,
 						   punch_end,
 						   now_ns, &s->info.free_blocks, &allocated, &failure_stage);
 		}
@@ -1806,13 +1806,7 @@ static long cfs_fallocate(struct file *file, int mode, loff_t offset, loff_t len
 	if (offset < i_size_read(inode)) {
 		ret = file_remove_privs(file);
 		if (!ret && s->commit.version == CFS_INDEXED_VERSION) {
-			u64 end = offset + length;
-
-			if (offset % s->info.chunk_size ||
-			    (end < i_size_read(inode) && end % s->info.chunk_size))
-				ret = -EOPNOTSUPP;
-			else
-				ret = cfs_paged_update(inode, offset, NULL, 0, end);
+			ret = cfs_paged_update(inode, offset, NULL, 0, offset + length);
 		} else if (!ret) {
 			ret = cfs_update_inode(inode, offset, NULL, 0, offset + length, false);
 		}

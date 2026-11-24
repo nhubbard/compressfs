@@ -959,12 +959,14 @@ pub(crate) fn prune_inode<E: From<Invalid>>(
         boundary,
         remove,
         end,
+        walk_end: end,
         visible,
+        replacements: [None; 2],
     };
     cut_inode(root, cut, scratch, read, relocate)
 }
 
-/// Remove whole logical chunks belonging to one inode.
+/// Remove covered chunks and install up to two staged boundary replacements.
 #[allow(dead_code, reason = "used by the indexed kernel writer")]
 pub(crate) fn punch_inode<E: From<Invalid>>(
     root: u64,
@@ -972,36 +974,34 @@ pub(crate) fn punch_inode<E: From<Invalid>>(
     inode: u64,
     start: u64,
     end: u64,
+    eof: bool,
+    replacements: [Option<(Key, Extent)>; 2],
     scratch: &mut [Page],
     read: impl FnMut(u64, &mut Page) -> Result<(), E>,
     relocate: impl FnMut(&mut Page) -> Result<u64, E>,
 ) -> Result<u64, E> {
-    let chunk = CHUNK as u64;
-    if start >= end || !start.is_multiple_of(chunk) {
-        return Err(Invalid("invalid aligned inode punch").into());
+    if start >= end {
+        return Err(Invalid("invalid inode punch").into());
     }
-    let boundary = (
-        inode,
-        u32::try_from(start / chunk)
-            .map_err(|_| Invalid("inode punch offset exceeds extent keys"))?,
+    let next_inode = (
+        inode
+            .checked_add(1)
+            .ok_or(Invalid("invalid inode for punch"))?,
+        0,
     );
-    let end = match u32::try_from(end.div_ceil(chunk)) {
-        Ok(index) => (inode, index),
-        Err(_) => (
-            inode
-                .checked_add(1)
-                .ok_or(Invalid("invalid inode for punch"))?,
-            0,
-        ),
-    };
+    let key_for = |chunk| u32::try_from(chunk).map_or(next_inode, |index| (inode, index));
+    let chunk = CHUNK as u64;
+    let walk_end = key_for(end.div_ceil(chunk));
     cut_inode(
         root,
         Cut {
             geometry,
-            boundary,
-            remove: boundary,
-            end,
+            boundary: key_for(start / chunk),
+            remove: key_for(start.div_ceil(chunk)),
+            end: if eof { walk_end } else { key_for(end / chunk) },
+            walk_end,
             visible: 0,
+            replacements,
         },
         scratch,
         read,
@@ -1014,7 +1014,9 @@ struct Cut {
     boundary: Key,
     remove: Key,
     end: Key,
+    walk_end: Key,
     visible: u32,
+    replacements: [Option<(Key, Extent)>; 2],
 }
 
 fn cut_inode<E: From<Invalid>>(
@@ -1054,7 +1056,16 @@ fn cut_inode<E: From<Invalid>>(
                 }
                 page.copy_within(offset..offset + width, kept_offset);
                 let row = &mut page[kept_offset..kept_offset + width];
-                if cut.visible != 0 && first == cut.boundary && u32_at(row, 36) > cut.visible {
+                if let Some((_, extent)) = cut
+                    .replacements
+                    .iter()
+                    .flatten()
+                    .find(|(key, _)| *key == first)
+                {
+                    put_extent(row, first, *extent);
+                    changed = true;
+                } else if cut.visible != 0 && first == cut.boundary && u32_at(row, 36) > cut.visible
+                {
                     put32(row, 36, cut.visible);
                     changed = true;
                 }
@@ -1070,7 +1081,7 @@ fn cut_inode<E: From<Invalid>>(
                 }
                 let address = u64_at(page, offset + 16);
                 let (new_address, new_first) =
-                    if first < cut.end && upper.is_none_or(|bound| bound > cut.boundary) {
+                    if first < cut.walk_end && upper.is_none_or(|bound| bound > cut.boundary) {
                         let Some(updated) = descend(
                             NodeRef {
                                 offset: address,

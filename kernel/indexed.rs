@@ -865,7 +865,7 @@ unsafe fn stage_indexed_extent(
 
 #[no_mangle]
 unsafe extern "C" fn cfs_resize_indexed(
-    sb: *mut c_void,
+    state: *mut ReadState,
     metadata: *mut u8,
     number: u64,
     offset: u64,
@@ -880,7 +880,8 @@ unsafe extern "C" fn cfs_resize_indexed(
             return Err(EFBIG);
         }
         // SAFETY: C pins the device and holds the snapshot lock exclusively.
-        let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
+        let (mount, state) = unsafe { (&mut *metadata.cast::<IndexedMount>(), &mut *state) };
+        let sb = state.sb;
         let current = mount.checkpoint;
         let inode = mount.inode(number)?;
         if directory(inode) {
@@ -889,7 +890,7 @@ unsafe extern "C" fn cfs_resize_indexed(
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
         let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
         let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
-        let mut free = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
+
         let mut scratch = Buffer::new(PAGE * (usize::from(extent_wire::MAX_LEVEL) + 1))?;
         let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
         let read = |offset, page: &mut extent_wire::Page| {
@@ -900,6 +901,36 @@ unsafe extern "C" fn cfs_resize_indexed(
             // SAFETY: All replacement pages are reserved outside the retained roots.
             unsafe { super::write_blocks(sb, offset, page) }
         };
+        let punch_end = punch_end.min(inode.size);
+        let mut replacements = [None; 2];
+        if punch_end != 0 {
+            // SAFETY: C pins the mount and device, and lends an exclusive decode workspace.
+            replacements = unsafe {
+                stage_punch_boundaries(
+                    state,
+                    &mut mount.encoder,
+                    current,
+                    geometry,
+                    gaps,
+                    number,
+                    offset,
+                    punch_end,
+                    inode.size,
+                    sequence,
+                )?
+            };
+        }
+        let mut free = gaps
+            .iter()
+            .cloned()
+            .flat_map(|range| range.step_by(PAGE))
+            .filter(|address| {
+                !replacements.iter().flatten().any(|(_, extent)| {
+                    (extent.offset
+                        ..extent.offset + super::disk_v2::blocks(u64::from(extent.stored)))
+                        .contains(address)
+                })
+            });
         let mut extent_root = current.extent_root;
         let mut total = inode.allocated;
         let size = if punch_end == 0 { offset } else { inode.size };
@@ -917,7 +948,9 @@ unsafe extern "C" fn cfs_resize_indexed(
                     geometry,
                     number,
                     offset,
-                    punch_end.min(inode.size),
+                    punch_end,
+                    punch_end == inode.size,
+                    replacements,
                     pages,
                     read,
                     relocate,
@@ -935,7 +968,9 @@ unsafe extern "C" fn cfs_resize_indexed(
             };
             if extent_root != current.extent_root {
                 total = 0;
-                extent_wire::walk_items(extent_root, geometry, pages, read, |item| {
+                let updated_geometry =
+                    extent_wire::Geometry::new(START, current.capacity, sequence)?;
+                extent_wire::walk_items(extent_root, updated_geometry, pages, read, |item| {
                     if let extent_wire::Item::Payload(key, extent) = item {
                         if key.0 == number {
                             total = total
@@ -981,6 +1016,131 @@ unsafe extern "C" fn cfs_resize_indexed(
         Ok(())
     })();
     result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+// SAFETY: The caller pins the device and serializes allocations, and owns state.
+unsafe fn stage_punch_boundaries(
+    state: &mut ReadState,
+    encoder: &mut super::zstd::Encoder,
+    current: IndexedCheckpoint,
+    geometry: extent_wire::Geometry,
+    gaps: &PagedGaps,
+    number: u64,
+    start: u64,
+    end: u64,
+    size: u64,
+    sequence: u64,
+) -> Result<[Option<(extent_wire::Key, extent_wire::Extent)>; 2]> {
+    use super::disk_v2;
+    let chunk_size = format::CHUNK as u64;
+    let first = start / chunk_size;
+    let last = (end - 1) / chunk_size;
+    let mut replacements: [Option<(extent_wire::Key, extent_wire::Extent)>; 2] = [None; 2];
+    let mut page = Buffer::new(PAGE)?;
+    for (slot, chunk) in [first, last].into_iter().enumerate() {
+        if slot == 1 && last == first {
+            break;
+        }
+        let base = chunk * chunk_size;
+        let lo = start.saturating_sub(base) as usize;
+        let hi = (end - base).min(chunk_size) as usize;
+        if lo == 0 && (hi == format::CHUNK || end == size) {
+            continue;
+        }
+        let key = (number, chunk as u32);
+        let Some(old) = extent_wire::lookup(
+            current.extent_root,
+            geometry.start,
+            geometry.capacity,
+            geometry.sequence,
+            key,
+            page.bytes_mut().try_into().map_err(|_| EUCLEAN)?,
+            |at, page| {
+                // SAFETY: C pins the device and the walker lends exclusive scratch.
+                kernel::error::to_result(unsafe {
+                    cfs_read_bytes(state.sb, at, page.as_mut_ptr(), PAGE)
+                })
+            },
+        )?
+        else {
+            continue;
+        };
+        let visible = old.visible as usize;
+        if lo >= visible {
+            continue;
+        }
+        // SAFETY: The verified extent fits the caller's exclusive decode workspace.
+        unsafe { fill_paged_chunk(state, old)? };
+        let mut raw = Buffer::new(visible)?;
+        // SAFETY: The successful read initialized all visible bytes.
+        raw.bytes_mut()
+            .copy_from_slice(unsafe { slice::from_raw_parts(state.decoded, visible) });
+        raw.bytes_mut()[lo..hi.min(visible)].fill(0);
+        let mut payload = Buffer::new(disk_v2::blocks(format::MAX_STORED as u64) as usize)?;
+        let raw_blocks = disk_v2::blocks(visible as u64);
+        let compressed = if raw_blocks > PAGE as u64 {
+            // SAFETY: The sized workspace and pinned device remain valid for accounting.
+            let started = unsafe { super::cfs_measure_start() };
+            let workspace = encoder.workspace_bytes();
+            let result = encoder.encode_chunk(raw.bytes(), payload.bytes_mut());
+            // SAFETY: The caller pins the device across encoding.
+            unsafe {
+                super::cfs_account_encode(
+                    state.sb,
+                    visible,
+                    workspace,
+                    encoder.workspace_bytes(),
+                    started,
+                );
+            }
+            result?
+        } else {
+            0
+        };
+        let (stored, blocks, codec) =
+            if compressed != 0 && disk_v2::blocks(compressed as u64) < raw_blocks {
+                (
+                    compressed,
+                    disk_v2::blocks(compressed as u64),
+                    disk_v2::ZSTD,
+                )
+            } else {
+                payload.bytes_mut()[..visible].copy_from_slice(raw.bytes());
+                (visible, raw_blocks, disk_v2::RAW)
+            };
+        let prior_end = replacements[0].map_or(0, |(_, extent)| {
+            extent.offset + disk_v2::blocks(u64::from(extent.stored))
+        });
+        // The second replacement uses space after the first or a disjoint earlier gap.
+        let offset = gaps
+            .iter()
+            .find_map(|gap| {
+                let mut start = gap.start;
+                if let Some((_, prior)) = replacements[0] {
+                    if start < prior_end && start.checked_add(blocks)? > prior.offset {
+                        start = prior_end;
+                    }
+                }
+                (start.checked_add(blocks)? <= gap.end).then_some(start)
+            })
+            .ok_or(ENOSPC)?;
+        payload.bytes_mut()[stored..blocks as usize].fill(0);
+        // SAFETY: The reservation excludes both retained roots and any earlier staged payload.
+        unsafe { super::write_blocks(state.sb, offset, &payload.bytes()[..blocks as usize])? };
+        replacements[slot] = Some((
+            key,
+            extent_wire::Extent {
+                offset,
+                generation: sequence,
+                stored: stored as u32,
+                logical: old.visible,
+                visible: old.visible,
+                codec,
+                crc: super::kernel_crc32(&payload.bytes()[..stored]),
+            },
+        ));
+    }
+    Ok(replacements)
 }
 
 fn edit_inode_tree(

@@ -4055,7 +4055,7 @@ static void verify_indexed_punched_file(void)
 	check(fstat(fd, &info) == 0 && info.st_size == 2 * CHUNK + 4 &&
 	      info.st_blocks == 8 && lseek(fd, 0, SEEK_HOLE) == CHUNK &&
 	      lseek(fd, CHUNK, SEEK_DATA) < 0 && errno == ENXIO &&
-	      pread(fd, bytes, sizeof(bytes), CHUNK - 4) == sizeof(bytes) &&
+	      pread(fd, bytes, sizeof(bytes), CHUNK - 8) == sizeof(bytes) &&
 	      !memcmp(bytes, "AAAA\0\0\0\0", sizeof(bytes)),
 	      "indexed hole punch keeps the prefix and zero-fills the punched range");
 	close(fd);
@@ -4064,6 +4064,7 @@ static void verify_indexed_punched_file(void)
 static void punch_indexed_fixture(void)
 {
 	unsigned char *data = malloc(CHUNK);
+	unsigned char edge[8];
 	int fd = open(ROOT "/work/punched", O_CREAT | O_EXCL | O_RDWR, 0644);
 
 	check(data && fd >= 0, "create indexed hole-punch fixture");
@@ -4072,9 +4073,18 @@ static void punch_indexed_fixture(void)
 	memset(data, 'B', CHUNK);
 	check(write(fd, data, CHUNK) == CHUNK && write(fd, "last", 4) == 4,
 	      "write indexed punch range and short tail");
-	check(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, CHUNK, CHUNK) == 0 &&
-	      lseek(fd, CHUNK, SEEK_DATA) == 2 * CHUNK,
-	      "indexed aligned punch preserves the later extent");
+	check(pread(fd, edge, sizeof(edge), CHUNK - 8) == sizeof(edge),
+	      "cache the indexed punch boundary before replacement");
+	check(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, CHUNK - 4, CHUNK + 6) == 0 &&
+	      lseek(fd, CHUNK, SEEK_DATA) == 2 * CHUNK &&
+	      pread(fd, edge, sizeof(edge), CHUNK - 8) == sizeof(edge) &&
+	      !memcmp(edge, "AAAA\0\0\0\0", sizeof(edge)) &&
+	      pread(fd, edge, 4, 2 * CHUNK) == 4 && !memcmp(edge, "\0\0st", 4),
+	      "indexed byte-range punch preserves bytes beyond both boundaries");
+	check(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 4, 4) == 0 &&
+	      pread(fd, edge, sizeof(edge), 0) == sizeof(edge) &&
+	      !memcmp(edge, "AAAA\0\0\0\0", sizeof(edge)),
+	      "indexed punch within one chunk zeros only the requested bytes");
 	check(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 2 * CHUNK, 4) == 0 &&
 	      fsync(fd) == 0, "indexed aligned punch can remove a short extent at EOF");
 	close(fd);
