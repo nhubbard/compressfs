@@ -175,14 +175,20 @@ impl<'a> Node<'a> {
     }
 
     pub(crate) fn children(&self, upper: Option<Key>) -> impl Iterator<Item = NodeRef> + '_ {
-        self.rows()
-            .zip(self.rows().skip(1).map(|row| Some(key(row))).chain([upper]))
-            .map(|(row, upper)| NodeRef {
+        let count = self.rows.len() / self.width;
+        (0..count).map(move |slot| {
+            let row = &self.rows[slot * self.width..];
+            NodeRef {
                 offset: u64_at(row, 16),
                 lower: Some(key(row)),
-                upper,
+                upper: if slot + 1 < count {
+                    Some(key(&row[self.width..]))
+                } else {
+                    upper
+                },
                 level: Some(self.level - 1),
-            })
+            }
+        })
     }
 }
 
@@ -375,7 +381,8 @@ pub(crate) enum ReplaceError {
     NoSpace,
 }
 
-/// Copy an existing extent path into reserved pages using caller-owned scratch.
+/// Copy an extent path into reserved pages using caller-owned scratch.
+/// Insertion can create a root or add a key to a leaf with a free row.
 /// The caller owns allocation and checkpoint publication.
 #[allow(dead_code, reason = "used by the offline writer")]
 pub(crate) fn replace<E: From<Invalid> + From<ReplaceError>>(
@@ -383,6 +390,7 @@ pub(crate) fn replace<E: From<Invalid> + From<ReplaceError>>(
     geometry: Geometry,
     target: Key,
     replacement: Extent,
+    insert: bool,
     metadata: &[u64],
     page: &mut Page,
     mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
@@ -412,7 +420,16 @@ pub(crate) fn replace<E: From<Invalid> + From<ReplaceError>>(
         }
     }
     if root == 0 {
-        return Err(ReplaceError::Missing.into());
+        if !insert {
+            return Err(ReplaceError::Missing.into());
+        }
+        let address = *metadata.first().ok_or(ReplaceError::NoSpace)?;
+        page.fill(0);
+        page[..8].copy_from_slice(MAGIC);
+        put32(page, 20, 1);
+        page[HEADER..HEADER + LEAF_ROW].copy_from_slice(&row);
+        write_relocated_page(page, address, &mut write)?;
+        return Ok(address);
     }
 
     // Keep only node references and row offsets on descent. Each page is
@@ -429,20 +446,35 @@ pub(crate) fn replace<E: From<Invalid> + From<ReplaceError>>(
         }
         let node = read_node(page, reference, geometry, &mut read)?;
         if node.level == 0 {
-            let slot = node
-                .rows()
-                .position(|row| key(row) == target)
-                .ok_or(ReplaceError::Missing)?;
+            let count = node.rows.len() / LEAF_ROW;
+            let slot = node.rows().take_while(|row| key(row) < target).count();
+            let found = node.rows().nth(slot).is_some_and(|row| key(row) == target);
             let start = HEADER + slot * LEAF_ROW;
+            if !found {
+                if !insert {
+                    return Err(ReplaceError::Missing.into());
+                }
+                let end = HEADER + count * LEAF_ROW;
+                if end + LEAF_ROW > CRC_OFFSET {
+                    return Err(ReplaceError::NoSpace.into());
+                }
+                for index in (start..end).rev() {
+                    page[index + LEAF_ROW] = page[index];
+                }
+                put32(page, 20, count as u32 + 1);
+            }
             page[start..start + LEAF_ROW].copy_from_slice(&row);
             break;
         }
-        let (slot, child) = node
-            .children(reference.upper)
-            .enumerate()
+        let mut children = node.children(reference.upper).enumerate();
+        let first = children.next().ok_or(Invalid("missing extent child"))?;
+        if !insert && first.1.lower > Some(target) {
+            return Err(ReplaceError::Missing.into());
+        }
+        let (slot, child) = children
             .take_while(|(_, child)| child.lower <= Some(target))
             .last()
-            .ok_or(ReplaceError::Missing)?;
+            .unwrap_or(first);
         *path.get_mut(depth).ok_or(Invalid("extent path too deep"))? = (reference, slot);
         depth += 1;
         reference = child;
@@ -452,6 +484,7 @@ pub(crate) fn replace<E: From<Invalid> + From<ReplaceError>>(
     }
 
     let mut address = metadata[0];
+    let mut first_key = key(&page[HEADER..]);
     write_relocated_page(page, address, &mut write)?;
     for ((parent, slot), &next) in path[..depth].iter().copied().rev().zip(&metadata[1..]) {
         let node = read_node(page, parent, geometry, &mut read)?;
@@ -462,7 +495,10 @@ pub(crate) fn replace<E: From<Invalid> + From<ReplaceError>>(
         {
             return Err(Invalid("extent parent changed during replacement").into());
         }
-        put64(page, HEADER + slot * BRANCH_ROW + 16, address);
+        let row = HEADER + slot * BRANCH_ROW;
+        put_key(&mut page[row..], first_key);
+        put64(page, row + 16, address);
+        first_key = key(&page[HEADER..]);
         address = next;
         write_relocated_page(page, address, &mut write)?;
         reference = parent;

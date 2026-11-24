@@ -468,6 +468,7 @@ pub fn replace_extent(
         geometry,
         target,
         replacement,
+        false,
         metadata,
         &mut [0; PAGE_SIZE],
         read,

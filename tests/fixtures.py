@@ -428,6 +428,10 @@ subprocess.run([mkfs, "--paged", "format", out / "paged", "524288",
 paged_source.unlink()
 subprocess.run([mkfs, "--paged", "format", out / "paged-empty", "12288",
                 paged_uuid], check=True)
+paged_source.touch()
+subprocess.run([mkfs, "--paged", "format", out / "paged-empty-file", "65536",
+                paged_uuid, paged_source], check=True)
+paged_source.unlink()
 paged = bytearray((out / "paged").read_bytes())
 paged[5 * 4096] ^= 1  # Two leaves and one branch follow the checkpoint slots.
 save("paged-bad-payload", paged)

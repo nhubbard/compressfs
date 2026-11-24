@@ -2268,23 +2268,45 @@ static void verify_paged(void)
 	      pread(fd, cross, sizeof(cross), 84 * CHUNK) == 12 &&
 	      !memcmp(cross, "niv-end\0\0\0go", 12),
 	      "extend the paged tail and zero-fill the gap");
+	check(pwrite(fd, "far", 3, 86 * CHUNK + 5) == 3 && fsync(fd) == 0 &&
+	      lseek(fd, 85 * CHUNK, SEEK_DATA) == 86 * CHUNK,
+	      "insert a paged chunk beyond an unmapped gap");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount paged writer");
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "remount after native paged overwrites");
 	fd = open_file(ROOT "/sample");
-	check(report_metric(fd, STATS_XATTR, "sequence") == 5 &&
+	check(report_metric(fd, STATS_XATTR, "sequence") == 6 &&
 	      pread(fd, cross, 1, 0) == 1 && cross[0] == 'Z' &&
 	      pread(fd, cross, 5, CHUNK - 4) == 5 && !memcmp(cross, "ZXYZB", 5) &&
-	      fstat(fd, &st) == 0 && st.st_size == 84 * CHUNK + 12 &&
-	      pread(fd, cross, sizeof(cross), 84 * CHUNK) == 12 &&
-	      !memcmp(cross, "niv-end\0\0\0go", 12), "paged writes and growth survive remount");
+	      fstat(fd, &st) == 0 && st.st_size == 86 * CHUNK + 8 &&
+	      pread(fd, cross, 12, 84 * CHUNK) == 12 &&
+	      !memcmp(cross, "niv-end\0\0\0go", 12) &&
+	      pread(fd, cross, sizeof(cross), 86 * CHUNK - 2) == 10 &&
+	      !memcmp(cross, "\0\0\0\0\0\0\0far", 10), "paged writes and growth survive remount");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount paged overwrite readback");
 	if (getenv("compressfs_fsck"))
 		expect_fsck_status("-n", 0);
 	detach(loop);
 	puts("VM: native paged overwrite and durable remount verified");
+
+	loop = attach("paged-empty-file", 1);
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount paged image with an empty extent tree");
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0 && pwrite(fd, "first", 5, CHUNK) == 5 && fsync(fd) == 0 &&
+	      lseek(fd, 0, SEEK_DATA) == CHUNK,
+	      "create the first paged extent");
+	check(pwrite(fd, "left", 4, 0) == 4 && fsync(fd) == 0 &&
+	      pread(fd, cross, 4, 0) == 4 && !memcmp(cross, "left", 4) &&
+	      pread(fd, cross, 5, CHUNK) == 5 && !memcmp(cross, "first", 5),
+	      "insert before the first paged extent");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount paged tree initialized by writes");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 0);
+	detach(loop);
 
 	loop = attach("paged-overlapping-payloads", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") < 0 &&

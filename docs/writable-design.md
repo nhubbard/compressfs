@@ -410,8 +410,9 @@ pages on the kernel stack. The visitor remains responsible for detecting
 repeated references and conflicting allocations.
 
 A paged mount with `-o rw,verify_allocations` accepts writes within
-an existing mapped chunk, including extensions of its visible length
-and the file size. Partial writes decode the old chunk, preserve bytes
+mapped chunks and into holes where the target leaf has room. It can
+create the first extent of an existing empty file and extend file size
+across unmapped gaps. Partial writes decode the old chunk, preserve bytes
 outside the patched range, and zero-fill any gap between the old
 visible end and the write. A write spanning chunks may return a short
 count at the first boundary.
@@ -421,8 +422,9 @@ compression saves a block, updates the in-memory checkpoint after
 the final flush, and freezes further writes if slot durability is
 uncertain. Free-space accounting comes from full tree scans before
 and after replacement. That cost makes this an initial paged writer
-for controlled use. Writing to unmapped chunks, resizing via
-`truncate`, namespace changes, background writeback and recompression,
+for controlled use. Inserting into a full leaf returns `ENOSPC`.
+Tree splits, resizing via `truncate`, namespace changes, background
+writeback and recompression,
 and a persistent allocation index remain pending for the paged
 format.
 The guest regression mounts a multileaf image after an offline

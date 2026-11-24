@@ -588,8 +588,8 @@ unsafe extern "C" fn cfs_overwrite_paged(
             // here are aligned reservations or validated checkpoint slots.
             unsafe { write_blocks(sb, offset, bytes) }
         };
-        let old = current.lookup_with_page(key, page, read)?.ok_or(ENXIO)?;
-        let visible = old.visible as usize;
+        let old = current.lookup_with_page(key, page, read)?;
+        let visible = old.map_or(0, |extent| extent.visible as usize);
         let within = (offset % CHUNK as u64) as usize;
         let write_end = within + length;
         if write_end > CHUNK {
@@ -601,13 +601,13 @@ unsafe extern "C" fn cfs_overwrite_paged(
             input
         } else {
             merged = Buffer::new(new_visible)?;
-            // SAFETY: The write workspace is exclusive under the snapshot
-            // lock, and the validated extent fits its buffers.
-            unsafe { fill_paged_chunk(read_state, old)? };
-            // SAFETY: The successful read initialized at least the visible
-            // prefix, which is no longer than the decoded extent.
-            let decoded = unsafe { slice::from_raw_parts(read_state.decoded, visible) };
-            merged.bytes_mut()[..visible].copy_from_slice(decoded);
+            if let Some(old) = old {
+                // SAFETY: The workspace is exclusive and the extent validated.
+                unsafe { fill_paged_chunk(read_state, old)? };
+                // SAFETY: The successful read initialized the visible prefix.
+                let decoded = unsafe { slice::from_raw_parts(read_state.decoded, visible) };
+                merged.bytes_mut()[..visible].copy_from_slice(decoded);
+            }
             merged.bytes_mut()[within..write_end].copy_from_slice(input);
             merged.bytes()
         };
@@ -615,7 +615,11 @@ unsafe extern "C" fn cfs_overwrite_paged(
             paged_wire::DATA_START, current.capacity, current.sequence,
         )?;
         let reference = extent_wire::NodeRef { offset: current.extent_root, ..Default::default() };
-        let depth = usize::from(extent_wire::read_node(page, reference, geometry, &mut read)?.level) + 1;
+        let depth = if current.extent_root == 0 {
+            1
+        } else {
+            usize::from(extent_wire::read_node(page, reference, geometry, &mut read)?.level) + 1
+        };
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
         let mut packed = Buffer::new(disk_v2::blocks(format::MAX_STORED as u64) as usize)?;
         let stored = zstd::Encoder::encode_chunk(input, packed.bytes_mut())?;
@@ -637,18 +641,19 @@ unsafe extern "C" fn cfs_overwrite_paged(
             stored: stored as u32, logical: new_visible as u32, visible: new_visible as u32,
             codec, crc: kernel_crc32(&payload[..stored]),
         };
-        write(plan.payload, payload)?;
         let extent_root = extent_wire::replace(
-            current.extent_root, geometry, key, replacement, plan.metadata(),
-            page, read, |offset, page| write(offset, page),
+            current.extent_root, geometry, key, replacement, old.is_none(),
+            plan.metadata(), page, read, |offset, page| write(offset, page),
         )?;
+        write(plan.payload, payload)?;
         let mut updated = current;
         updated.extent_root = extent_root;
         updated.sequence = sequence;
         updated.extent_pages = None;
         inode.size = inode.size.max(end);
         if let Some(bytes) = &mut inode.allocated_bytes {
-            *bytes = *bytes - disk_v2::blocks(u64::from(old.stored)) + payload_bytes;
+            *bytes = *bytes - old.map_or(0, |extent| disk_v2::blocks(u64::from(extent.stored)))
+                + payload_bytes;
         }
         updated.inode = Some(inode);
         let next = paged_wire::Retained { current: updated, previous: Some(current), degraded: false };
