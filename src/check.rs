@@ -71,10 +71,13 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         Err(error) if repair.can_read_degraded() && error.raw_os_error() == Some(libc::EIO) => {
             if let Repair::Copy(output) = repair {
                 let mut magic = [0; 8];
-                if file.read_exact_at(&mut magic, PAGE_SIZE as u64).is_ok()
-                    && &magic == paged_checkpoint::MAGIC
-                {
-                    return repair_paged_copy(&file, capacity, output);
+                if file.read_exact_at(&mut magic, PAGE_SIZE as u64).is_ok() {
+                    if &magic == paged_checkpoint::MAGIC {
+                        return repair_paged_copy(&file, capacity, output);
+                    }
+                    if &magic == crate::indexed_checkpoint::MAGIC {
+                        return crate::indexed_check::repair_copy(&file, capacity, output);
+                    }
                 }
             }
             return writable::check_image(&file, capacity, repair);
@@ -106,7 +109,8 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     {
         return match repair {
             Repair::Check => crate::indexed_check::check(&file, capacity),
-            _ => Err(invalid("indexed images currently support read-only checks")),
+            Repair::Copy(output) => crate::indexed_check::repair_copy(&file, capacity, output),
+            _ => Err(invalid("indexed images support only copy repair")),
         };
     }
     if header.starts_with(paged_checkpoint::MAGIC) || &alternate == paged_checkpoint::MAGIC {

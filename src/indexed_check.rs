@@ -240,3 +240,105 @@ pub(crate) fn check(file: &File, capacity: u64) -> io::Result<u8> {
         Ok(0)
     }
 }
+
+pub(crate) fn repair_copy(file: &File, capacity: u64, output: &std::path::Path) -> io::Result<u8> {
+    let recoverable = |error: &io::Error| {
+        matches!(
+            error.kind(),
+            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+        ) || error.raw_os_error() == Some(libc::EIO)
+    };
+    let mut unreadable = None;
+    let selected =
+        IndexedCheckpoints::load(capacity, &mut [0; PAGE_SIZE], |offset, page| {
+            match file.read_exact_at(page, offset) {
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => {
+                    eprintln!(
+                        "fsck.compressfs: indexed checkpoint at byte {offset} could not be read"
+                    );
+                    unreadable = Some(error);
+                    page.fill(0);
+                    Ok(())
+                }
+                result => result,
+            }
+        });
+    let retained = selected.map_err(|error| unreadable.take().unwrap_or(error))?;
+    if !retained.degraded && unreadable.is_none() {
+        match verify(file, &retained) {
+            Ok(_) => {
+                return Err(crate::invalid(
+                    "indexed checkpoints and payloads are healthy",
+                ))
+            }
+            Err(error) if recoverable(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let single = |current| IndexedCheckpoints {
+        current,
+        previous: None,
+        degraded: true,
+    };
+    let (checkpoint, usage) = match verify(file, &single(retained.current)) {
+        Ok((_, usage)) => (retained.current, usage),
+        Err(error) if recoverable(&error) => {
+            let older = retained.previous.ok_or(error)?;
+            let (_, usage) = verify(file, &single(older))?;
+            (older, usage)
+        }
+        Err(error) => return Err(error),
+    };
+    let current = IndexedCheckpoint {
+        sequence: checkpoint
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| crate::invalid("indexed checkpoint sequence exhausted"))?,
+        ..checkpoint
+    };
+    let expected = IndexedCheckpoints {
+        current,
+        previous: Some(checkpoint),
+        degraded: false,
+    };
+    crate::publish(output, |destination| {
+        destination.set_len(checkpoint.capacity)?;
+        let mut buffer = vec![0; CHUNK];
+        for range in usage.copy_ranges() {
+            let mut offset = range.start;
+            while offset < range.end {
+                let len = (range.end - offset).min(buffer.len() as u64) as usize;
+                file.read_exact_at(&mut buffer[..len], offset)?;
+                destination.write_all_at(&buffer[..len], offset)?;
+                offset += len as u64;
+            }
+        }
+        verify(destination, &expected)?;
+        let mut page = [0; PAGE_SIZE];
+        checkpoint.encode(&mut page)?;
+        crate::paged_wire::publish_slot(
+            checkpoint.slot_offset(),
+            &page,
+            |offset, page| destination.write_all_at(page, offset),
+            || destination.sync_all(),
+        )
+        .map_err(crate::paged_wire::PublishFailure::into_error)?;
+        current
+            .publish_successor(
+                checkpoint,
+                &mut page,
+                |offset, page| destination.write_all_at(page, offset),
+                || destination.sync_all(),
+            )
+            .map_err(crate::paged_wire::PublishFailure::into_error)?;
+        if load(destination, checkpoint.capacity)? != expected {
+            return Err(malformed("indexed repair readback mismatch"));
+        }
+        Ok(())
+    })?;
+    println!(
+        "Published a repaired indexed copy from sequence {}",
+        checkpoint.sequence
+    );
+    Ok(1)
+}

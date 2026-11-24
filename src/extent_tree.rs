@@ -148,6 +148,15 @@ pub(crate) struct AllocationUsage {
 }
 
 impl AllocationUsage {
+    pub(crate) fn copy_ranges(&self) -> impl Iterator<Item = core::ops::Range<u64>> + '_ {
+        self.occupied.iter().map(|(&offset, allocation)| {
+            let end = allocation.payload.map_or(allocation.end, |(_, extent)| {
+                offset + u64::from(extent.stored)
+            });
+            offset..end
+        })
+    }
+
     pub(crate) fn claim_namespace_page(&mut self, offset: u64) -> io::Result<()> {
         let end = offset + PAGE_SIZE as u64;
         if self

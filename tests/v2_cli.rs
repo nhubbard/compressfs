@@ -1736,3 +1736,56 @@ fn indexed_formatter_preserves_imported_hard_links() {
     assert_eq!(checked.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&checked.stdout).contains("3 inode(s), 1 unique payload(s)"));
 }
+
+#[test]
+fn fsck_repairs_indexed_copies_from_either_surviving_checkpoint() {
+    use compressfs::indexed_checkpoint::IndexedCheckpoint;
+    use std::os::unix::fs::FileExt;
+
+    let scratch = Scratch::create();
+    let tree = scratch.0.join("tree");
+    fs::create_dir(&tree).unwrap();
+    fs::write(tree.join("sample"), vec![b'Z'; 131073]).unwrap();
+    let run = |args: &[&str]| scratch.run_version("--indexed", args);
+    assert!(run(&[
+        "format",
+        "healthy",
+        "65536",
+        "1bfb0449885b9ae2ce530fa87a304326",
+        "tree",
+    ])
+    .status
+    .success());
+    assert!(run(&["chmod", "healthy", "2", "600"]).status.success());
+    let original = scratch.0.join("healthy");
+    let refused = scratch.fsck(&["--repair-copy", "unneeded", "healthy"]);
+    assert_eq!(refused.status.code(), Some(16));
+    assert!(!scratch.0.join("unneeded").exists());
+
+    for damaged_sequence in [0u64, 1] {
+        let source = scratch.0.join("damaged");
+        fs::copy(&original, &source).unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&source)
+            .unwrap();
+        let mut page = [0; 4096];
+        file.read_exact_at(&mut page, damaged_sequence * 4096)
+            .unwrap();
+        let checkpoint = IndexedCheckpoint::decode(&page, damaged_sequence * 4096, 65536).unwrap();
+        file.write_all_at(b"bad root", checkpoint.inode_root)
+            .unwrap();
+        let before = fs::read(&source).unwrap();
+        assert_eq!(scratch.fsck(&["-n", "damaged"]).status.code(), Some(4));
+
+        let output = format!("repaired-{damaged_sequence}");
+        let repaired = scratch.fsck(&["--repair-copy", &output, "damaged"]);
+        assert_eq!(repaired.status.code(), Some(1), "{:?}", repaired.stderr);
+        let surviving_sequence = 1 - damaged_sequence;
+        assert!(String::from_utf8_lossy(&repaired.stdout)
+            .contains(&format!("from sequence {surviving_sequence}")));
+        assert_eq!(scratch.fsck(&["-n", &output]).status.code(), Some(0));
+        assert_eq!(fs::read(&source).unwrap(), before);
+    }
+}

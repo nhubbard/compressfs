@@ -368,6 +368,14 @@ The formatter verifies the unpublished image with the same indexed
 checker used by fsck. It packs inode and directory records across
 leaves and builds as many branch levels as needed within the
 format's depth limit.
+
+For a damaged indexed volume, `fsck.compressfs --repair-copy OUTPUT SOURCE`
+verifies the newest checkpoint independently
+and falls back to the older checkpoint if its trees or payloads are damaged.
+It copies only reachable metadata and stored payload bytes. It verifies
+the destination before writing two checkpoints and publishing the new
+image. The source stays unmodified.
+
 `mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY`
 uses the same formatter on an exclusively claimed, unmounted block
 device. It requires both checkpoint slots to be zero, verifies the

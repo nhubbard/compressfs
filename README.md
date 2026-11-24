@@ -333,7 +333,8 @@ between samples that share both `mount_id_hi` and `mount_id_lo` in
 supports staging with `DESTDIR`. Run the checker on a detached regular
 image or an unmounted block device. Use `-n` for a read-only check, or
 `--repair-copy OUTPUT SOURCE`
-to restore redundancy from a verified surviving v2 through v4 checkpoint.
+to restore redundancy from a verified surviving checkpoint on v2 through v4,
+paged, or indexed volumes. Indexed recovery currently uses copy repair.
 `--repair-in-place SOURCE` rebuilds redundancy directly on an unmounted
 block device or detached image.
 `--salvage-copy OUTPUT SOURCE` can preserve readable data and replace
