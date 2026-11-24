@@ -3630,20 +3630,30 @@ static void verify_v4_extent_limit(void)
 	      report_metric(root, STATS_XATTR, "extent_limit") == (unsigned long long)extent_count &&
 	      !report_metric(root, STATS_XATTR, "free_extent_slots"),
 	      "v4 fixture has free payload blocks and no free extent slots");
-	close(root);
 	check(pwrite(fd, "X", 1, extent_count * CHUNK) < 0 && errno == ENOSPC &&
 	      fstat(fd, &st) == 0 && st.st_size == last + 1 &&
 	      space_stats(fd).sequence == 1, "extent exhaustion leaves the old checkpoint intact");
 	check(pwrite(fd, "Y", 1, last) == 1 && fsync(fd) == 0,
 	      "overwrite an existing extent at the v4 limit");
+	check(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, CHUNK) == 0 &&
+	      lseek(fd, 0, SEEK_DATA) == CHUNK &&
+	      report_metric(root, STATS_XATTR, "free_extent_slots") == 1,
+	      "whole-chunk punch frees one extent slot");
+	check(pwrite(fd, "X", 1, extent_count * CHUNK) == 1 && fsync(fd) == 0 &&
+	      !report_metric(root, STATS_XATTR, "free_extent_slots"),
+	      "write reuses the freed extent slot");
+	close(root);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount v4 extent limit");
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "remount v4 extent limit");
 	fd = open_file(ROOT "/sample");
 	stats = space_stats(fd);
-	check(stats.sequence == 2 && stats.raw == extent_count && stats.logical == last + 1 &&
-	      pread(fd, &byte, 1, last) == 1 && byte == 'Y',
-	      "overwrite persists without increasing the extent count");
+	check(stats.sequence == 4 && stats.raw == extent_count &&
+	      stats.logical == extent_count * CHUNK + 1 &&
+	      lseek(fd, 0, SEEK_DATA) == CHUNK &&
+	      pread(fd, &byte, 1, last) == 1 && byte == 'Y' &&
+	      pread(fd, &byte, 1, extent_count * CHUNK) == 1 && byte == 'X',
+	      "overwrite, punched hole and new extent persist at the table limit");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount verified extent-limit overwrite");
 	puts("COMPRESSFS_V4_LIMIT_PASS");
