@@ -2679,6 +2679,24 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			return ret;
 	}
 
+	if (s->mounted_writable && s->commit.version == CFS_PAGED_VERSION) {
+		unsigned int nofs = memalloc_nofs_save();
+		u32 failure_stage = 0;
+
+		down_write(&s->snapshot_lock);
+		ret = cfs_retire_paged_orphan(sb, s->metadata, &s->paged_space, &failure_stage);
+		if (ret > 0) {
+			s->commit.sequence++;
+			s->info.free_blocks = s->paged_space.free_bytes / CFS_BLOCK;
+		} else if (ret < 0 && failure_stage) {
+			cfs_checkpoint_failed(s, ret, failure_stage);
+		}
+		up_write(&s->snapshot_lock);
+		memalloc_nofs_restore(nofs);
+		if (ret < 0)
+			return ret;
+	}
+
 	if (s->mounted_writable && s->v2 && s->commit.version >= 3) {
 		unsigned int nofs = memalloc_nofs_save();
 

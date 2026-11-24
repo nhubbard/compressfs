@@ -10,7 +10,7 @@ use core::{
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox, KVVec, KVec},
     error::code::{
-        EAGAIN, EEXIST, EFBIG, EINVAL, EIO, ENOMEM, ENOSPC, ENOTEMPTY, ENXIO, EOPNOTSUPP, EUCLEAN,
+        EAGAIN, EEXIST, EFBIG, EINVAL, EIO, ENOMEM, ENOSPC, ENOTEMPTY, ENXIO, EUCLEAN,
     },
     prelude::*,
 };
@@ -943,6 +943,39 @@ unsafe extern "C" fn cfs_reclaim_paged(
 }
 
 #[no_mangle]
+unsafe extern "C" fn cfs_retire_paged_orphan(
+    sb: *mut c_void,
+    state: *mut u8,
+    verified_space: *mut PagedSpace,
+    failure_stage: *mut u32,
+) -> i32 {
+    let result = (|| -> Result<i32> {
+        // SAFETY: C pins the mount and holds the snapshot lock exclusively.
+        let mount = unsafe { &mut *state.cast::<PagedMount>() };
+        let current = mount.index.retained.current;
+        if !current.inode.is_some_and(|inode| inode.orphan) {
+            return Ok(0);
+        }
+        let updated = paged_wire::Checkpoint {
+            sequence: current.sequence.checked_add(1).ok_or(ENOSPC)?,
+            inode: None, extent_root: 0, extent_pages: None, ..current
+        };
+        let mut scratch = Buffer::new(extent_wire::PAGE_SIZE)?;
+        let page = scratch.bytes_mut().try_into().map_err(|_| EUCLEAN)?;
+        // SAFETY: C pins the device and serializes publication. The old
+        // orphan root remains protected by the retained checkpoint.
+        let space = unsafe {
+            finish_paged(sb, &mut mount.index, updated, Some(PagedClaims::default()), page,
+                         failure_stage)?
+        };
+        // SAFETY: The caller lends the separate accounting slot exclusively.
+        unsafe { verified_space.write(space) };
+        Ok(1)
+    })();
+    result.unwrap_or_else(|error| error.to_errno())
+}
+
+#[no_mangle]
 unsafe extern "C" fn cfs_name_paged(
     sb: *mut c_void,
     state: *mut u8,
@@ -1170,9 +1203,6 @@ unsafe extern "C" fn cfs_load_paged(
         };
         let checkpoint = retained.current;
         let degraded_mount = retained.degraded;
-        if writable && checkpoint.inode.is_some_and(|inode| inode.orphan) {
-            return Err(EOPNOTSUPP);
-        }
         let entries = u32::from(checkpoint.linked_inode().is_some());
         let mut gaps = PagedGaps::new();
         let mut current_claims = PagedClaims::default();

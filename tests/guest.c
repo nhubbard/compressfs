@@ -2351,18 +2351,26 @@ static void verify_paged(void)
 	      "a retained orphan is hidden from the mounted namespace");
 	close(root);
 	check(umount(ROOT) == 0, "unmount verified orphan checkpoint");
-	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") < 0 && errno == EOPNOTSUPP,
-	      "require detached orphan retirement before writable mount");
-	if (getenv("compressfs_fsck")) {
+	if (getenv("compressfs_fsck"))
 		expect_fsck_status("-n", 0);
-		expect_device_maintenance_format(LOOP, "reclaim", "--paged", NULL, 0);
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "writable mount recovers a persisted paged orphan");
+	root = open_file(ROOT);
+	check(report_metric(root, STATS_XATTR, "sequence") == 2 &&
+	      report_metric(root, STATS_XATTR, "retained_only_bytes") > 0 &&
+	      access(ROOT "/sample", F_OK) < 0 && errno == ENOENT,
+	      "orphan retirement preserves the empty namespace and prior root allocations");
+	close(root);
+	check(umount(ROOT) == 0, "unmount retired orphan checkpoint");
+	if (getenv("compressfs_fsck"))
 		expect_fsck_status("-n", 0);
-		check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
-		      "mount writable after offline orphan retirement");
-		check(access(ROOT "/sample", F_OK) < 0 && errno == ENOENT,
-		      "orphan retirement preserves the empty namespace");
-		check(umount(ROOT) == 0, "unmount retired orphan checkpoint");
-	}
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "remount recovered orphan checkpoint");
+	root = open_file(ROOT);
+	check(report_metric(root, STATS_XATTR, "sequence") == 2,
+	      "subsequent mounts do not retire the orphan twice");
+	close(root);
+	check(umount(ROOT) == 0, "unmount after checking orphan recovery idempotence");
 	detach(loop);
 
 	const off_t far = 20LL * 1024 * 1024 * 1024;

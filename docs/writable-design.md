@@ -404,9 +404,10 @@ a detached volume. The previous checkpoint retains the file and its
 allocations until checkpoint rotation. Mounted unlink needs orphan
 tracking so open file descriptors can continue to use the removed inode
 without aliasing a newly created file.
-Read-only mounts hide a checkpointed orphan. For now, an active orphan
-requires offline `reclaim` before writable mount. The first reclaim
-publishes an empty checkpoint and a later rotation can release the
+Read-only mounts hide a checkpointed orphan. Verified writable mounts
+retire it before exposing the root directory. Offline `reclaim` can
+perform the same operation. Retirement publishes an empty checkpoint
+and a later rotation can release the
 retained blocks. Older readers treat an orphan checkpoint as invalid
 and may select its prior generation.
 
