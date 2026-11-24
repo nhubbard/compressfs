@@ -14,6 +14,7 @@ case "$mode" in
   --nvme-trim) nvme=1; mode=--trim ;;
   --nvme-write) nvme=1; mode=--write-io-trace ;;
   --nvme-power-cut) nvme=1; mode=--power-cut ;;
+  --nvme-flush-fault) nvme=1; mode=--flush-fault ;;
   --nvme-final-flush-fault) nvme=1; mode=--final-flush-fault ;;
 esac
 case "$mode" in
@@ -277,7 +278,7 @@ RULE
 event = "flush_to_disk"
 errno = "5"
 RULE
-    # NVMe can retry a failed command. Keep failing the final flush on
+    # NVMe can retry a failed command. Keep failing the selected flush on
     # that transport so a successful retry cannot mask the guest test.
     if (( !nvme )); then
       printf 'once = "on"\n' >> "$work/blkdebug.conf"
