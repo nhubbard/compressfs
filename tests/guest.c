@@ -2289,7 +2289,7 @@ static void concurrent_nvme_probe(int writable)
 {
 	const char *device;
 	const size_t samples = NVME_FILES * NVME_SAMPLES_PER_FILE;
-	const size_t bytes = samples * sizeof(uint64_t);
+	const size_t bytes = (samples + 1) * sizeof(uint64_t);
 	uint64_t *latencies = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
 				  MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 
@@ -2300,15 +2300,24 @@ static void concurrent_nvme_probe(int writable)
 	device = probe_device();
 	check(mount("sysfs", "/sys", "sysfs", 0, NULL) == 0, "mount sysfs for NVMe stats");
 
-	for (int concurrent = 0; concurrent <= 1; concurrent++) {
+	for (int pass = 0; pass < (writable ? 3 : 2); pass++) {
+		int concurrent = pass != 0;
+		int mixed = pass == 2;
+		pid_t writer = 0;
+		unsigned long long sequence;
 		pid_t readers[NVME_FILES];
 		int gate[2], root;
 		uint64_t start, elapsed;
 		unsigned long long contentions, wait, decode, sectors;
 
+		int block = open_file(device);
+
+		check(ioctl(block, BLKFLSBUF, 0) == 0, "drop detached NVMe device cache");
+		close(block);
 		check(mount(device, ROOT, "compressfs", writable ? 0 : MS_RDONLY, NULL) == 0,
 		      "mount NVMe image");
 		root = open_file(ROOT);
+		sequence = space_stats(root).sequence;
 		sectors = nvme_sectors_read();
 		start = monotonic_ns();
 		if (concurrent) {
@@ -2324,6 +2333,29 @@ static void concurrent_nvme_probe(int writable)
 					close(gate[0]);
 					sample_nvme_file(i, NVME_SAMPLES_PER_FILE,
 							 latencies + i * NVME_SAMPLES_PER_FILE);
+					_exit(0);
+				}
+			}
+			if (mixed) {
+				writer = fork();
+				check(writer >= 0, "fork checkpoint writer");
+				if (!writer) {
+					unsigned char payload[4096];
+					char token;
+					int fd = open(ROOT "/writer", O_WRONLY | O_SYNC);
+
+					check(fd >= 0, "open mixed workload writer");
+					close(gate[1]);
+					check(read(gate[0], &token, 1) == 0, "wait for writer start");
+					close(gate[0]);
+					for (int i = 0; i < 32; i++) {
+						memset(payload, i, sizeof(payload));
+						check(pwrite(fd, payload, sizeof(payload), 0) == sizeof(payload),
+						      "publish mixed workload checkpoint");
+						if (!i)
+							latencies[samples] = monotonic_ns();
+					}
+					close(fd);
 					_exit(0);
 				}
 			}
@@ -2349,15 +2381,37 @@ static void concurrent_nvme_probe(int writable)
 		check(io_metric(root, "decode_attempts") == samples &&
 		      !io_metric(root, "decode_errors"), "one decode per sampled chunk");
 		check(concurrent || (!contentions && !wait), "serial reads have uncontended mount lock");
-		printf("VM: %s mount, %d NVMe reader(s), %zu cold pages, %llu ns elapsed, "
+		printf("VM: %s mount, %d NVMe reader(s)%s, %zu cold pages, %llu ns elapsed, "
 		       "p50 %llu ns, p99 %llu ns, %llu device bytes read, "
 		       "%llu lock contentions, %llu ns waiting, %llu ns decoding\n",
-		       writable ? "writable" : "read-only", concurrent ? NVME_FILES : 1, samples,
+		       writable ? "writable" : "read-only", concurrent ? NVME_FILES : 1,
+		       mixed ? " with checkpoint writer" : "", samples,
 		       (unsigned long long)elapsed,
 		       (unsigned long long)latencies[(samples + 1) / 2 - 1],
 		       (unsigned long long)latencies[(99 * samples + 99) / 100 - 1],
 		       sectors * 512, contentions, wait, decode);
-		close(root);
+		if (mixed) {
+			int status;
+			unsigned char expected[4096];
+			int fd;
+
+			check(waitpid(writer, &status, 0) == writer &&
+			      WIFEXITED(status) && !WEXITSTATUS(status), "join checkpoint writer");
+			check(latencies[samples] >= start && latencies[samples] <= start + elapsed,
+			      "first checkpoint completed during the read workload");
+			check(space_stats(root).sequence == sequence + 32,
+			      "mixed workload published 32 checkpoints");
+			close(root);
+			check(umount(ROOT) == 0, "unmount mixed NVMe image");
+			check(mount(device, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+			      "reopen mixed NVMe image read-only");
+			fd = open_file(ROOT "/writer");
+			memset(expected, 31, sizeof(expected));
+			check_window(fd, expected, sizeof(expected), 0, sizeof(expected));
+			close(fd);
+		} else {
+			close(root);
+		}
 		check(umount(ROOT) == 0, "unmount NVMe image");
 	}
 	check(umount("/sys") == 0, "unmount NVMe stats sysfs");

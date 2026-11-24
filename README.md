@@ -126,7 +126,8 @@ readers sampling separate Zstd chunks. It verifies the contents and prints
 elapsed time, p50 and p99 read latency, device bytes read, Zstd decode time,
 and lock wait totals.
 `make vm-nvme-concurrent-rw` runs the same read workload on a writable
-checkpointed image.
+checkpointed image, then repeats the four-reader pass with a synchronous
+checkpoint writer on a separate file.
 
 ## Compression accounting
 

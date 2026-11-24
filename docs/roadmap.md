@@ -60,6 +60,16 @@ Four readers finished sooner in this sample, while p99 latency rose on
 both fixtures. The v1 numbers reflect packed frames and block-cache
 reuse. The v2 fixture fetched one aligned 4 KiB block per 4 KiB read.
 
+The writable probe also runs four readers alongside 32 synchronous
+4 KiB overwrites of a separate file. It drops the detached guest
+device's block cache before each pass and uses the same read offsets in
+both four-reader passes. The first checkpoint must complete during the
+timed read workload, and the last write is verified after remount. In
+one QEMU run, the four-reader pass took 35.4 ms with 1.50 ms p99.
+With the writer active, it took 94.6 ms with 3.45 ms p99. Cumulative
+read-lock wait rose from 25.9 ms to 263.3 ms, with the same device
+read volume and nearly the same time spent decoding.
+
 - The current VFS readahead groups locked folios by logical chunk and
   decodes each requested span once with a synchronous demand fallback.
   Measure cold-cache misses and contention before adding asynchronous
