@@ -376,6 +376,15 @@ read the same versioned report from the `system.compressfs.stats`
 extended attribute. Reports describe the committed image, so they
 remain available after remount. [Accounting fields](docs/architecture.md#compression-accounting)
 
+Run `cfsstat --summary PATH` for JSON with payload and allocation
+savings. Both compare against mapped bytes, so sparse holes count
+toward neither figure. Allocation savings include payload block
+rounding and exclude filesystem metadata. Savings can be negative
+when stored or allocated bytes exceed visible mapped bytes. A hundred
+basis points equal one percentage point. Rates are omitted when no
+bytes are mapped. New SQLite samples include these calculations when
+the module supplies the necessary counters.
+
 Run `cfsstat --io /path/to/mount` for mount-lifetime I/O and compression
 counters. [Counter definitions](docs/architecture.md#mount-lifetime-performance-counters)
 Both attributes are discoverable through `listxattr(2)` at the mount

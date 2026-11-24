@@ -4377,6 +4377,8 @@ static void verify_indexed_cold_write(const char *device)
 	FILE *history = fopen("/cold.jsonl", "r");
 
 	check(history && getline(&line, &line_capacity, history) > 0 &&
+	      strstr(line, "\"savings\":{\"payload_bytes\":\"") &&
+	      strstr(line, "\"allocated_bps\":\"") &&
 	      strstr(line, "\"indexed_raw_deferrals\":\"1\"") &&
 	      strstr(line, "\"indexed_raw_deferred_bytes\":\"131072\"") &&
 	      strstr(line, "\"recompress_foreground_deferrals\":\"") &&

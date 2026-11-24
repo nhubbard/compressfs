@@ -13,7 +13,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const USAGE: &str = "Usage: cfsstat PATH | cfsstat --io MOUNT-ROOT | \
+const USAGE: &str = "Usage: cfsstat PATH | cfsstat --summary PATH | cfsstat --io MOUNT-ROOT | \
                      cfsstat --record DATABASE MOUNT-ROOT | \
                      cfsstat --record-file DATABASE FILE | \
                      cfsstat --history DATABASE [--after-id ID] [--limit COUNT]";
@@ -130,11 +130,12 @@ fn report(file: &File, name: &CStr) -> io::Result<Vec<u8>> {
     Ok(value)
 }
 
-fn report_json(report: &[u8]) -> io::Result<String> {
+fn report_json(report: &[u8], with_savings: bool) -> io::Result<String> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid statistics field");
     let report = std::str::from_utf8(report).map_err(|_| invalid())?;
     let mut object = String::from("{");
     let mut keys = std::collections::BTreeSet::new();
+    let (mut mapped, mut stored, mut allocated) = (None, None, None);
     for line in report.lines() {
         let (key, value) = line.split_once('=').ok_or_else(invalid)?;
         if key.is_empty()
@@ -146,11 +147,36 @@ fn report_json(report: &[u8]) -> io::Result<String> {
             return Err(invalid());
         }
         let number = value.parse::<u64>().map_err(|_| invalid())?;
+        match key {
+            "mapped_bytes" => mapped = Some(i128::from(number)),
+            "stored_bytes" => stored = Some(i128::from(number)),
+            "allocated_bytes" => allocated = Some(i128::from(number)),
+            _ => {}
+        }
         if object.len() > 1 {
             object.push(',');
         }
         // Store the full unsigned range exactly, including values above i64::MAX.
         write!(object, "\"{key}\":\"{number}\"").unwrap();
+    }
+    if with_savings && !keys.contains("savings") {
+        if let Some((mapped, stored)) = mapped.zip(stored) {
+            let payload = mapped - stored;
+            write!(object, ",\"savings\":{{\"payload_bytes\":\"{payload}\"").unwrap();
+            if mapped != 0 {
+                let bps = payload * 10_000 / mapped;
+                write!(object, ",\"payload_bps\":\"{bps}\"").unwrap();
+            }
+            if let Some(allocated) = allocated {
+                let blocks = mapped - allocated;
+                write!(object, ",\"allocated_bytes\":\"{blocks}\"").unwrap();
+                if mapped != 0 {
+                    let bps = blocks * 10_000 / mapped;
+                    write!(object, ",\"allocated_bps\":\"{bps}\"").unwrap();
+                }
+            }
+            object.push('}');
+        }
     }
     object.push('}');
     Ok(object)
@@ -204,8 +230,10 @@ fn save_sample(
     let captured_ns = i64::try_from(captured_ns)
         .map_err(|_| io::Error::other("sample timestamp exceeds SQLite integer range"))?;
     let path = sql_blob(path.as_os_str().as_bytes());
-    let space = sql_blob(report_json(space)?.as_bytes());
-    let io_json = io_stats.map(report_json).transpose()?;
+    let space = sql_blob(report_json(space, true)?.as_bytes());
+    let io_json = io_stats
+        .map(|report| report_json(report, false))
+        .transpose()?;
     let counters = sql_blob(io_json.as_deref().unwrap_or("{}").as_bytes());
     let sql = format!(
         "PRAGMA busy_timeout=5000;
@@ -354,8 +382,13 @@ fn run() -> io::Result<()> {
         [flag, mount] if flag == "--io" => io::stdout()
             .lock()
             .write_all(&report(&open_target(mount)?, IO)?),
+        [flag, path] if flag == "--summary" => {
+            let space = report(&open_target(path)?, SPACE)?;
+            writeln!(io::stdout().lock(), "{}", report_json(&space, true)?)
+        }
         [path]
             if path != "--io"
+                && path != "--summary"
                 && path != "--record"
                 && path != "--record-file"
                 && path != "--history" =>
@@ -412,7 +445,8 @@ mod tests {
         let scratch = scratch();
         let db = scratch.0.join("history.sqlite");
         let label = Path::new(std::ffi::OsStr::from_bytes(b"/mount/quote'\xff"));
-        let space = b"version=1\nlogical_bytes=4096\ngrowable_bytes=1048576\n\
+        let space = b"version=1\nlogical_bytes=4096\nmapped_bytes=4096\nstored_bytes=512\n\
+                      allocated_bytes=4096\ngrowable_bytes=1048576\n\
                       volume_uuid_hi=1\nvolume_uuid_lo=18446744073709551615\n";
         let io = b"version=1\nmount_id_hi=18446744073709551614\nmount_id_lo=2\n\
                    read_bytes=18446744073709551615\n";
@@ -432,6 +466,9 @@ mod tests {
              INSERT INTO valid SELECT count(*) FROM compressfs_samples_v1
              WHERE captured_ns IN (123,456) AND mount_path={}
              AND json_extract(space_json, '$.logical_bytes')='4096'
+             AND json_extract(space_json, '$.savings.payload_bytes')='3584'
+             AND json_extract(space_json, '$.savings.payload_bps')='8750'
+             AND json_extract(space_json, '$.savings.allocated_bytes')='0'
              AND json_extract(space_json, '$.growable_bytes')='1048576'
              AND json_extract(space_json, '$.volume_uuid_hi')='1'
              AND json_extract(space_json, '$.volume_uuid_lo')='18446744073709551615'
@@ -470,6 +507,23 @@ mod tests {
         let missing = scratch.0.join("missing.sqlite");
         assert!(write_history(&missing, 0, None, &mut Vec::new()).is_err());
         assert!(!missing.exists());
+    }
+
+    #[test]
+    fn savings_preserve_negative_overhead_and_full_unsigned_input() {
+        let summary = report_json(
+            b"mapped_bytes=1\nstored_bytes=1\nallocated_bytes=4096\n",
+            true,
+        )
+        .unwrap();
+        assert!(summary.contains(r#""allocated_bytes":"-4095","allocated_bps":"-40950000""#));
+        let summary =
+            report_json(b"mapped_bytes=18446744073709551615\nstored_bytes=1\n", true).unwrap();
+        assert!(summary.contains(r#""payload_bytes":"18446744073709551614","payload_bps":"9999""#));
+        let empty = report_json(b"mapped_bytes=0\nstored_bytes=0\n", true).unwrap();
+        assert!(empty.contains(r#""savings":{"payload_bytes":"0"}"#));
+        let unverified = report_json(b"logical_bytes=4096\n", true).unwrap();
+        assert!(!unverified.contains("savings"));
     }
 
     #[test]
