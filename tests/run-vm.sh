@@ -68,8 +68,8 @@ case "$concurrent_format:$mode" in
 esac
 nvme_sector=${VM_NVME_LOGICAL_SECTOR:-512}
 case "$nvme_sector:$mode" in
-  512:*|4096:--indexed-format|4096:--indexed-power-cut|4096:--paged-power-cut) ;;
-  *) printf 'VM_NVME_LOGICAL_SECTOR=4096 requires the indexed partition test or an NVMe raw-write power-cut test\n' >&2; exit 2 ;;
+  512:*|4096:--indexed-format|4096:--indexed-mkfs|4096:--indexed-power-cut|4096:--paged-power-cut) ;;
+  *) printf 'VM_NVME_LOGICAL_SECTOR=4096 requires an indexed format test or an NVMe raw-write power-cut test\n' >&2; exit 2 ;;
 esac
 nvme_cache=${VM_NVME_CACHE:-writeback}
 case "$nvme_cache" in

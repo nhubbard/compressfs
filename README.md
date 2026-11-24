@@ -160,6 +160,8 @@ UUID in hyphenated or 32-digit hexadecimal form.
 `mkfs -t compressfs --force "$DEVICE"` dispatches to the same helper.
 `make vm-nvme-indexed-mkfs` tests formatting on emulated NVMe,
 including refusal to reformat a mounted or already initialized volume.
+Use `make vm-nvme-indexed-mkfs-4kn` for the same test with 4 KiB logical
+sectors. `make check-full` runs both.
 
 An `/etc/fstab` entry can identify a partition by its partition-table
 ID. Obtain it with `lsblk -no PARTUUID "$DEVICE"`, create the mountpoint,
