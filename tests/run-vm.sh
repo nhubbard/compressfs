@@ -451,6 +451,9 @@ if [[ "$mode" == --indexed-unlink-power-cut ]]; then
     -append "$cmdline compressfs_powercut=indexed-unlink" 2>&1 | tee "$log"
   if rg -n "$faults" "$log"; then exit 1; fi
   "$fsck" -n "$drive" | tee -a "$log"
+  report=$("$mkfs" --indexed inspect "$drive")
+  rg -qx 'orphan_inodes=1' <<< "$report"
+  rg -qx 'orphan_allocated_bytes=4096' <<< "$report"
   # The fixture has a single extent leaf, with one raw chunk per file.
   python3 - "$drive" <<'PYTHON'
 import struct

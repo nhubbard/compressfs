@@ -209,8 +209,13 @@ cuts VM power and verifies the previous checkpoint offline.
 Indexed volume reports include `inodes` and `orphan_inodes`, matching
 the offline inspector. The inode total includes the root and unlinked
 inodes awaiting retirement. An unlinked file remains in both counts
-until its inode is reclaimed after the final reference closes. These
-fields are also captured by `cfsstat --record`.
+until its inode is reclaimed after the final reference closes. With
+allocation verification, `orphan_allocated_bytes` reports the payload
+blocks charged to those inodes in the current checkpoint. Allocations
+held solely by an older checkpoint count separately under
+`retained_only_bytes`. The offline inspector verifies and reports the
+orphan allocation total, and `cfsstat --record` captures it on verified
+mounts.
 
 The root directory exposes a volume report through
 `system.compressfs.stats`. A regular file exposes its own extent counts and byte totals. One query

@@ -178,6 +178,7 @@ fn load_readable(file: &File, capacity: u64) -> io::Result<IndexedCheckpoints> {
 pub(crate) struct NamespaceTotals {
     pub inodes: usize,
     pub orphan_inodes: usize,
+    pub orphan_allocated_bytes: u64,
     pub logical_bytes: Option<u64>,
     pub retained_only_bytes: u64,
 }
@@ -268,13 +269,12 @@ pub(crate) fn verify_layout(
     let current = namespaces
         .last()
         .ok_or_else(|| malformed("missing indexed namespace"))?;
+    let orphans = current.values().filter(|inode| inode.record.links == 0);
     let totals = NamespaceTotals {
         inodes: current.len(),
         retained_only_bytes,
-        orphan_inodes: current
-            .values()
-            .filter(|inode| inode.record.links == 0)
-            .count(),
+        orphan_inodes: orphans.clone().count(),
+        orphan_allocated_bytes: orphans.map(|inode| inode.allocated).sum(),
         logical_bytes: current
             .values()
             .try_fold(0u64, |sum, inode| sum.checked_add(inode.record.size)),

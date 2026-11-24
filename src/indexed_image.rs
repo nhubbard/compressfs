@@ -772,9 +772,9 @@ fn inspect(source: &Path) -> io::Result<()> {
     };
 
     println!(
-        "volume_uuid={uuid}\nsequence={}\ncheckpoint_roots={}\ncheckpoint_degraded={}\nfilesystem_bytes={}\nbacking_device_bytes={capacity}\ngrowable_bytes={growable}\ninodes={}\norphan_inodes={}",
+        "volume_uuid={uuid}\nsequence={}\ncheckpoint_roots={}\ncheckpoint_degraded={}\nfilesystem_bytes={}\nbacking_device_bytes={capacity}\ngrowable_bytes={growable}\ninodes={}\norphan_inodes={}\norphan_allocated_bytes={}",
         current.sequence, 1 + previous, u8::from(retained.degraded), current.capacity,
-        totals.inodes, totals.orphan_inodes,
+        totals.inodes, totals.orphan_inodes, totals.orphan_allocated_bytes,
     );
     if let Some(logical) = totals.logical_bytes {
         println!("logical_bytes={logical}");

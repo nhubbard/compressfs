@@ -270,8 +270,13 @@ int cfs_truncate_paged(struct super_block *sb, u8 *state, u64 size,
 		       struct cfs_paged_space *verified_space, u32 *failure_stage);
 u32 cfs_paged_totals(const u8 *state, u64 *logical, u64 *allocated);
 bool cfs_indexed_is_compressed(const u8 *state, u64 number);
+struct cfs_indexed_orphans {
+	u64 inodes;
+	u64 allocated_bytes;
+};
+
 int cfs_indexed_totals(const u8 *state, u64 number, u64 *logical, u64 *allocated,
-		       struct cfs_paged_space *space, u64 *orphan_inodes);
+		       struct cfs_paged_space *space, struct cfs_indexed_orphans *orphans);
 s64 cfs_seek_paged(struct super_block *sb, const u8 *state, u64 offset, bool data);
 int cfs_retired_slots(u32 version, const u8 *metadata, size_t length, size_t *first);
 int cfs_prepare_name(const struct cfs_commit_state *commit, u64 capacity,

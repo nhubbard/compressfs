@@ -2609,8 +2609,11 @@ static void verify_indexed(void)
 	check(statfs(ROOT, &space) == 0, "count indexed inodes before orphan eviction");
 	uint64_t before_close = space.f_files;
 	root = open_file(ROOT);
-	check(report_metric(root, STATS_XATTR, "inodes") == before_close &&
-	      report_metric(root, STATS_XATTR, "orphan_inodes") == 1,
+	check(fstat(fd, &left) == 0 && left.st_blocks > 0 &&
+	      report_metric(root, STATS_XATTR, "inodes") == before_close &&
+	      report_metric(root, STATS_XATTR, "orphan_inodes") == 1 &&
+	      report_metric(root, STATS_XATTR, "orphan_allocated_bytes") ==
+	      (uint64_t)left.st_blocks * 512,
 	      "mounted accounting includes the open indexed orphan");
 	close(fd);
 	for (int attempt = 0; attempt < 100; attempt++) {
@@ -2621,7 +2624,8 @@ static void verify_indexed(void)
 	}
 	check(space.f_files + 1 == before_close, "indexed last close retires the orphan inode");
 	check(report_metric(root, STATS_XATTR, "inodes") == before_close - 1 &&
-	      report_metric(root, STATS_XATTR, "orphan_inodes") == 0,
+	      report_metric(root, STATS_XATTR, "orphan_inodes") == 0 &&
+	      report_metric(root, STATS_XATTR, "orphan_allocated_bytes") == 0,
 	      "mounted accounting drops the retired indexed orphan");
 	close(root);
 	check(stat(ROOT "/moved", &right) == 0 && S_ISDIR(right.st_mode) &&
