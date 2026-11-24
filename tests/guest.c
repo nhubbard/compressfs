@@ -4324,6 +4324,8 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 		verify_partition_archive_file();
 		verify_partition_sparse_file();
 		verify_partition_sticky_directory(false);
+		check(stat(ROOT "/inside", &tree) == 0 && (tree.st_mode & 07777) == 01777,
+		      "recovery preserves the imported sticky directory");
 		verify_indexed_punched_file();
 		int cold = open_file(ROOT "/work/cold");
 		unsigned char expected[8192];
@@ -4343,8 +4345,9 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 		return;
 	}
 
-	check(link("/tree/sample", "/tree/inside/alias") == 0,
-	      "create a source hard link in the guest");
+	check(chmod("/tree/inside", 01777) == 0 &&
+	      link("/tree/sample", "/tree/inside/alias") == 0,
+	      "prepare an imported sticky directory with a hard link");
 	expect_format_device_at(device, "--indexed", "/tree", 0);
 	expect_format_device_at(device, "--indexed", "/tree", 1);
 	check(mkdir("/trace", 0700) == 0 && mount("tracefs", "/trace", "tracefs", 0, NULL) == 0,
@@ -4362,7 +4365,9 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	      "indexed direct formatter uses the partition capacity");
 	int fd = open_file(ROOT "/sample");
 	unsigned char data[8];
-	struct stat source, alias;
+	struct stat source, alias, imported;
+	check(stat(ROOT "/inside", &imported) == 0 && (imported.st_mode & 07777) == 01777,
+	      "indexed direct formatter preserves the source directory sticky bit");
 	check(fstat(fd, &source) == 0 && stat(ROOT "/inside/alias", &alias) == 0 &&
 	      source.st_ino == alias.st_ino && source.st_nlink == 2,
 	      "indexed direct formatter preserves imported hard links");

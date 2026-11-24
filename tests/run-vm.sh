@@ -410,7 +410,8 @@ if [[ "$mode" == --indexed-format ]]; then
   cmp <(head -c 5 /dev/zero) <(dd if="$work/partition.cfs" bs=4096 skip=255 count=1 status=none | head -c 5)
   # Publish a mode change after the last unmount, when orphan retirement
   # can no longer race with the checkpoint we intend to damage.
-  "$mkfs" --indexed chmod "$work/partition.cfs" 1 700
+  "$mkfs" --indexed chmod "$work/partition.cfs" 1 1700
+  "$fsck" -n "$work/partition.cfs" | tee -a "$log"
   # Damage the last inode root, so the preceding checkpoint must supply the file.
   python3 - "$work/partition.cfs" <<'DAMAGE'
 import struct
