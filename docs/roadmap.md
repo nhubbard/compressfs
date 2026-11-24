@@ -77,8 +77,8 @@ snapshot-lock wait. These results point to checkpoint serialization as
 the main contributor to lock wait in the mixed guest workload.
 
 Deferred writeback, synchronous file updates, cold recompression, and
-namespace and attribute updates release the snapshot lock during
-checkpoint I/O. Other publishers wait
+namespace and attribute updates, and orphan cleanup release the snapshot
+lock during checkpoint I/O. Other publishers wait
 or defer while retained checkpoint roots remain pinned. Preparation and
 installation still take the exclusive lock.
 

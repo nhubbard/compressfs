@@ -630,6 +630,30 @@ static void cfs_lock_checkpoint(struct cfs_sb *s)
 	}
 }
 
+/*
+ * Keep the lock between the two publications so retired keys cannot be reused
+ * before we decide whether the older root still pins their blocks.
+ */
+static int cfs_reap_orphans(struct cfs_sb *s, const u8 *ready, size_t count_ready)
+{
+	struct cfs_prepared *prepared = NULL;
+	int ret;
+
+	ret = cfs_prepare_orphans(&s->commit, s->info.image_len, s->metadata,
+				  s->length, ready, count_ready, &prepared);
+	if (!ret && prepared)
+		ret = cfs_publish_checkpoint(s, prepared);
+	if (ret)
+		return ret;
+
+	prepared = NULL;
+	ret = cfs_prepare_orphan_rotation(&s->commit, s->info.image_len, s->metadata,
+					  s->length, &prepared);
+	if (!ret && prepared)
+		ret = cfs_publish_checkpoint(s, prepared);
+	return ret;
+}
+
 static void cfs_orphan_work(struct work_struct *work)
 {
 	struct cfs_sb *s = container_of(to_delayed_work(work), struct cfs_sb, orphan_work);
@@ -655,8 +679,7 @@ static void cfs_orphan_work(struct work_struct *work)
 	memcpy(ready, s->orphan_ready, sizeof(ready));
 	memset(s->orphan_ready, 0, sizeof(s->orphan_ready));
 	spin_unlock(&s->orphan_lock);
-	ret = cfs_reap_orphans(&s->read, &s->commit, s->info.image_len, &s->metadata,
-			       &s->length, &s->info.free_blocks, ready, ARRAY_SIZE(ready));
+	ret = cfs_reap_orphans(s, ready, ARRAY_SIZE(ready));
 	if (ret == -ENOMEM && !s->commit.frozen) {
 		unsigned int i;
 
@@ -1787,8 +1810,9 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (s->mounted_writable && s->commit.version >= 3) {
 		unsigned int nofs = memalloc_nofs_save();
 
-		ret = cfs_reap_orphans(&s->read, &s->commit, s->info.image_len,
-				      &s->metadata, &s->length, &s->info.free_blocks, NULL, 0);
+		down_write(&s->snapshot_lock);
+		ret = cfs_reap_orphans(s, NULL, 0);
+		up_write(&s->snapshot_lock);
 		memalloc_nofs_restore(nofs);
 		if (ret)
 			return ret;

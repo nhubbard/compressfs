@@ -381,7 +381,10 @@ They replace physical allocations while preserving logical bytes, so
 resident folios stay valid. Create, rename, unlink, and inode attribute
 updates also use the gate. VFS directory and inode locks protect the
 affected objects until the durable snapshot and in-memory state agree.
-Orphan cleanup still holds the snapshot lock through its checkpoint writes.
+Last-close orphan cleanup and writable mount recovery use the same gate.
+When the previous root still pins a retired orphan’s blocks, cleanup
+prepares a second checkpoint under the exclusive lock before any other
+publisher can reuse the retired inode slot.
 
 ## Bounded asynchronous v2 commits
 

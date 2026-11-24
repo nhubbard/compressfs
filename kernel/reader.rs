@@ -1132,25 +1132,6 @@ unsafe fn write_prepared(sb: *mut c_void, commit: &CommitState, prepared: &Prepa
     Ok(())
 }
 
-// SAFETY: The exclusive snapshot lock protects live state and metadata slots.
-unsafe fn publish_prepared(
-    state: &mut ReadState,
-    commit: &mut CommitState,
-    metadata: *mut *mut u8,
-    length: *mut usize,
-    prepared: &mut Prepared,
-) -> Result {
-    if commit.frozen || commit.sequence.checked_add(1) != Some(prepared.checkpoint.sequence) {
-        return Err(EIO);
-    }
-    // Failed submissions can leave device state uncertain.
-    commit.frozen = true;
-    // SAFETY: The exclusive snapshot lock pins the roots and reservations.
-    unsafe { write_prepared(state.sb, commit, prepared)? };
-    // SAFETY: The caller grants exclusive ownership of the metadata slots.
-    unsafe { install_prepared(commit, metadata, length, prepared) }
-}
-
 // SAFETY: The replacement is durable and the snapshot lock is exclusive.
 unsafe fn install_prepared(
     commit: &mut CommitState,
@@ -1424,24 +1405,17 @@ unsafe extern "C" fn cfs_prepare_name(
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_reap_orphans(
-    state: *mut ReadState,
-    commit: *mut CommitState,
+unsafe extern "C" fn cfs_prepare_orphans(
+    commit: *const CommitState,
     capacity: u64,
-    metadata: *mut *mut u8,
-    length: *mut usize,
-    free_blocks: *mut u64,
+    metadata: *const u8,
+    length: usize,
     ready: *const u8,
     count_ready: usize,
+    output: *mut *mut Prepared,
 ) -> i32 {
-    // SAFETY: The mount is private or locked. C lends the metadata slots exclusively.
-    let (state, commit, bytes) = unsafe {
-        (
-            &mut *state,
-            &mut *commit,
-            slice::from_raw_parts(*metadata, *length),
-        )
-    };
+    // SAFETY: C holds the snapshot lock and pins the committed root.
+    let (commit, bytes) = unsafe { (&*commit, slice::from_raw_parts(metadata, length)) };
     let result = (|| -> Result {
         let view =
             View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| EUCLEAN)?;
@@ -1490,88 +1464,73 @@ unsafe extern "C" fn cfs_reap_orphans(
             accepted: 0,
             payloads: Payloads::new(),
         };
-        let mut prepared = prepare_snapshot(commit, capacity, usize::MAX, change)?;
-        // SAFETY: The caller serializes publication against all metadata updates.
-        unsafe {
-            publish_prepared(state, commit, metadata, length, &mut prepared)?;
-            free_blocks.write(prepared.written.free_blocks);
-        }
+        let prepared = prepare_snapshot(commit, capacity, usize::MAX, change)?;
+        let boxed = KBox::new(prepared, GFP_KERNEL)?;
+        // SAFETY: C owns the result slot and takes ownership of the prepared job.
+        unsafe { output.write(KBox::into_raw(boxed)) };
         Ok(())
     })();
-    result
-        .and_then(|()| {
-            // SAFETY: The call still owns the mount state and metadata slots.
-            unsafe {
-                release_retired_orphan_blocks(
-                    state,
-                    commit,
-                    capacity,
-                    metadata,
-                    length,
-                    free_blocks,
-                )
-            }
-        })
-        .map_or_else(|e| e.to_errno(), |()| 0)
+    result.map_or_else(|e| e.to_errno(), |()| 0)
 }
 
-// SAFETY: The caller serializes all access to the mount and checkpoint slots.
-unsafe fn release_retired_orphan_blocks(
-    state: &mut ReadState,
-    commit: &mut CommitState,
+#[no_mangle]
+unsafe extern "C" fn cfs_prepare_orphan_rotation(
+    commit: *const CommitState,
     capacity: u64,
-    metadata: *mut *mut u8,
-    length: *mut usize,
-    free_blocks: *mut u64,
-) -> Result {
-    if commit.previous.is_null() {
-        return Ok(());
-    }
-    // SAFETY: Both snapshots belong to the locked mount and stay live until
-    // publish_prepared. The candidate contains its own copy.
-    let (bytes, previous) = unsafe {
-        (
-            slice::from_raw_parts(*metadata, *length),
-            slice::from_raw_parts(commit.previous, commit.previous_len),
-        )
-    };
-    let current =
-        View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| EUCLEAN)?;
-    let previous = View::tables(previous, capacity, commit.sequence - 1, commit.version)
-        .map_err(|_| EUCLEAN)?;
-    let mut pinned = false;
-    for slot in 0..previous.extents {
-        let key = previous.extent(slot).map_err(|_| EUCLEAN)?.key.0 as usize;
-        if previous.inode_state(key) == disk_v2::ORPHAN
-            && current.inode_state(key) == disk_v2::RETIRED
-        {
-            pinned = true;
-            break;
+    metadata: *const u8,
+    length: usize,
+    output: *mut *mut Prepared,
+) -> i32 {
+    // SAFETY: C holds the snapshot lock and pins both committed roots.
+    let commit = unsafe { &*commit };
+    let result = (|| -> Result {
+        if commit.previous.is_null() {
+            return Ok(());
         }
-    }
-    if !pinned {
-        return Ok(());
-    }
+        // SAFETY: Both committed roots live through preparation.
+        let (bytes, previous) = unsafe {
+            (
+                slice::from_raw_parts(metadata, length),
+                slice::from_raw_parts(commit.previous, commit.previous_len),
+            )
+        };
+        let current =
+            View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| EUCLEAN)?;
+        let previous = View::tables(previous, capacity, commit.sequence - 1, commit.version)
+            .map_err(|_| EUCLEAN)?;
+        let mut pinned = false;
+        for slot in 0..previous.extents {
+            let key = previous.extent(slot).map_err(|_| EUCLEAN)?.key.0 as usize;
+            if previous.inode_state(key) == disk_v2::ORPHAN
+                && current.inode_state(key) == disk_v2::RETIRED
+            {
+                pinned = true;
+                break;
+            }
+        }
+        if !pinned {
+            return Ok(());
+        }
 
-    // Republish the current namespace in a new bank. Until that commit
-    // succeeds, the older root still owns the retired orphan's blocks.
-    let len = bytes.len();
-    let mut snapshot = Buffer::new(disk_v2::blocks(len as u64) as usize)?;
-    snapshot.bytes_mut()[..len].copy_from_slice(bytes);
-    let change = Change {
-        snapshot,
-        len,
-        size: 0,
-        accepted: 0,
-        payloads: Payloads::new(),
-    };
-    let mut prepared = prepare_snapshot(commit, capacity, usize::MAX, change)?;
-    // SAFETY: The mount lock protects the slots and free-space result.
-    unsafe {
-        publish_prepared(state, commit, metadata, length, &mut prepared)?;
-        free_blocks.write(prepared.written.free_blocks);
-    }
-    Ok(())
+        // Republish the current namespace in a new bank. Until that commit
+        // succeeds, the older root still owns the retired orphan's blocks.
+        let len = bytes.len();
+        let mut snapshot = Buffer::new(disk_v2::blocks(len as u64) as usize)?;
+        snapshot.bytes_mut()[..len].copy_from_slice(bytes);
+        let change = Change {
+            snapshot,
+            len,
+            size: 0,
+            accepted: 0,
+            payloads: Payloads::new(),
+        };
+        let prepared = prepare_snapshot(commit, capacity, usize::MAX, change)?;
+        let boxed = KBox::new(prepared, GFP_KERNEL)?;
+        // SAFETY: C owns the result slot and takes ownership of the prepared job.
+        unsafe { output.write(KBox::into_raw(boxed)) };
+        Ok(())
+    })();
+    result.map_or_else(|e| e.to_errno(), |()| 0)
 }
 
 #[no_mangle]

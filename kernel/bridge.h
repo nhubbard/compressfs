@@ -161,9 +161,11 @@ int cfs_retired_slots(u32 version, const u8 *metadata, size_t length, size_t *fi
 int cfs_prepare_name(const struct cfs_commit_state *commit, u64 capacity,
 		     const u8 *metadata, size_t length, const struct cfs_entry *entry,
 		     size_t other, bool exchange, struct cfs_prepared **output);
-int cfs_reap_orphans(struct cfs_read_state *state, struct cfs_commit_state *commit,
-		     u64 capacity, u8 **metadata, size_t *length, u64 *free_blocks,
-		     const u8 *ready, size_t count_ready);
+int cfs_prepare_orphans(const struct cfs_commit_state *commit, u64 capacity,
+			const u8 *metadata, size_t length, const u8 *ready,
+			size_t count_ready, struct cfs_prepared **output);
+int cfs_prepare_orphan_rotation(const struct cfs_commit_state *commit, u64 capacity,
+				const u8 *metadata, size_t length, struct cfs_prepared **output);
 int cfs_prepare_attrs(const struct cfs_commit_state *commit, u64 capacity,
 		      const u8 *metadata, size_t length, const struct cfs_entry *entry,
 		      struct cfs_prepared **output);
