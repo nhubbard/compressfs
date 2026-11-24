@@ -76,13 +76,26 @@ pub(super) fn number(value: &OsString) -> io::Result<u64> {
 
 pub fn uuid(value: &OsStr) -> io::Result<[u8; 16]> {
     let bytes = value.as_bytes();
-    if bytes.len() != 32 || !bytes.iter().all(u8::is_ascii_hexdigit) {
-        return Err(invalid("UUID must contain 32 hexadecimal digits"));
-    }
+    let bad_uuid = || invalid("UUID must be 32 hex digits or use the 8-4-4-4-12 form");
+    let hyphenated = match bytes.len() {
+        32 => false,
+        36 if [8, 13, 18, 23].iter().all(|&index| bytes[index] == b'-') => true,
+        _ => return Err(bad_uuid()),
+    };
     let mut result = [0; 16];
-    for (i, byte) in result.iter_mut().enumerate() {
-        let pair = std::str::from_utf8(&bytes[2 * i..2 * i + 2]).unwrap();
-        *byte = u8::from_str_radix(pair, 16).unwrap();
+    let mut digits = bytes.iter().enumerate().filter_map(|(index, &byte)| {
+        (!hyphenated || !matches!(index, 8 | 13 | 18 | 23)).then_some(char::from(byte))
+    });
+    for byte in &mut result {
+        let high = digits
+            .next()
+            .and_then(|digit| digit.to_digit(16))
+            .ok_or_else(bad_uuid)?;
+        let low = digits
+            .next()
+            .and_then(|digit| digit.to_digit(16))
+            .ok_or_else(bad_uuid)?;
+        *byte = ((high << 4) | low) as u8;
     }
     Ok(result)
 }

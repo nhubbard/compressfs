@@ -7336,7 +7336,8 @@ static void verify_indexed_mkfs(void)
 	const char *device = probe_device();
 	expect_native_mkfs(device, false, NULL, 1);
 	expect_native_mkfs(device, true, "00000000000000000000000000000000", 1);
-	expect_native_mkfs(device, true, "829e2b2fcbcd49d7a1dfbd492dfb4320", 0);
+	expect_native_mkfs(device, true, "829e2b2f-cbcd-49d7-a1df-bd492dfb432-", 1);
+	expect_native_mkfs(device, true, "829e2b2f-cbcd-49d7-a1df-bd492dfb4320", 0);
 	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0 &&
 	      stat(ROOT, &info) == 0 && (info.st_mode & 0777) == 0755 &&
 	      info.st_uid == 0 && info.st_gid == 0 &&
