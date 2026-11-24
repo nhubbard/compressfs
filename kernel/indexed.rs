@@ -1334,6 +1334,21 @@ unsafe fn finish_indexed(
     scratch: &mut Buffer,
     failure_stage: *mut u32,
 ) -> Result {
+    // SAFETY: C pins the device and serializes validation and publication.
+    let updated = unsafe { validate_indexed_update(sb, mount, next, extent_edit, scratch)? };
+    unsafe { publish_indexed_checkpoint(sb, mount.checkpoint, next, scratch, failure_stage)? };
+    apply_indexed_update(mount, updated);
+    Ok(())
+}
+
+// SAFETY: The device and current snapshot stay pinned through validation.
+unsafe fn validate_indexed_update(
+    sb: *mut c_void,
+    mount: &IndexedMount,
+    next: IndexedCheckpoint,
+    extent_edit: Option<&IndexedExtentEdit>,
+    scratch: &mut Buffer,
+) -> Result<IndexedMount> {
     let current = mount.checkpoint;
     let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
     // SAFETY: The measurement helper takes no pointers.
@@ -1361,9 +1376,10 @@ unsafe fn finish_indexed(
     })();
     // SAFETY: C keeps the device pinned across validation and accounting.
     unsafe { super::cfs_account_indexed_checkpoint(sb, started, true) };
-    let mut updated = checked?;
-    // SAFETY: C pins the device and serializes publication.
-    unsafe { publish_indexed_checkpoint(sb, current, next, scratch, failure_stage)? };
+    checked
+}
+
+fn apply_indexed_update(mount: &mut IndexedMount, mut updated: IndexedMount) {
     updated.encoder = core::mem::take(&mut mount.encoder);
     updated.encode_output = mount.encode_output.take();
     updated.write_scratch = mount.write_scratch.take();
@@ -1371,7 +1387,6 @@ unsafe fn finish_indexed(
         updated.recompressible_offsets = mount.recompressible_offsets.take();
     }
     *mount = updated;
-    Ok(())
 }
 
 // SAFETY: The caller pins the device, owns the failure output, and serializes publication.
@@ -1425,8 +1440,15 @@ unsafe fn publish_indexed_checkpoint(
     Ok(())
 }
 
+struct IndexedWrite {
+    current: IndexedCheckpoint,
+    updated: IndexedMount,
+    slot: Buffer,
+    deferred_bytes: usize,
+}
+
 #[no_mangle]
-unsafe extern "C" fn cfs_write_indexed(
+unsafe extern "C" fn cfs_prepare_write_indexed(
     read_state: *mut ReadState,
     metadata: *mut u8,
     number: u64,
@@ -1435,10 +1457,9 @@ unsafe extern "C" fn cfs_write_indexed(
     length: usize,
     now_ns: i64,
     raw_budget: u64,
-    free_blocks: *mut u64,
     logical: *mut u64,
     allocated: *mut u64,
-    failure_stage: *mut u32,
+    prepared: *mut *mut IndexedWrite,
 ) -> i32 {
     use super::{disk_v2, kernel_crc32};
     const CHUNK: usize = format::CHUNK;
@@ -1606,22 +1627,61 @@ unsafe extern "C" fn cfs_write_indexed(
             ..current
         };
         // SAFETY: C pins the device and serializes the live transaction.
-        unsafe {
-            finish_indexed(sb, mount, next, Some(&edit), scratch, failure_stage)?;
-        }
-        if defer {
-            // SAFETY: C pins sb. Account only durable publications.
-            unsafe { super::cfs_account_indexed_raw_deferral(sb, visible) };
-        }
-        // SAFETY: C lends distinct writable accounting outputs.
+        let updated = unsafe { validate_indexed_update(sb, mount, next, Some(&edit), scratch)? };
+        let staged = KBox::new(IndexedWrite {
+            current,
+            updated,
+            slot: Buffer::new(PAGE)?,
+            deferred_bytes: if defer { visible } else { 0 },
+        }, GFP_KERNEL)?;
+        // SAFETY: C lends distinct writable outputs and takes ownership of staged.
         unsafe {
             logical.write(size);
             allocated.write(total);
-            free_blocks.write(mount.space.free_bytes / PAGE as u64);
+            prepared.write(KBox::into_raw(staged));
         }
         Ok(())
     });
     result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_publish_write_indexed(
+    sb: *mut c_void,
+    prepared: *mut IndexedWrite,
+    failure_stage: *mut u32,
+) -> i32 {
+    // SAFETY: C owns the detached job and has reserved the publication slot.
+    let staged = unsafe { &mut *prepared };
+    // No reference to the live mount crosses the unlocked I/O phase.
+    unsafe { publish_indexed_checkpoint(
+        sb, staged.current, staged.updated.checkpoint, &mut staged.slot, failure_stage,
+    ) }.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_apply_write_indexed(
+    sb: *mut c_void,
+    metadata: *mut u8,
+    prepared: *mut IndexedWrite,
+    free_blocks: *mut u64,
+    published: bool,
+) {
+    // SAFETY: C transfers its owned job back exactly once.
+    let staged = unsafe { KBox::from_raw(prepared) };
+    if published {
+        let IndexedWrite { updated, deferred_bytes, .. } = KBox::into_inner(staged);
+        // SAFETY: The exclusive lock has been reacquired and pins the live mount.
+        let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
+        apply_indexed_update(mount, updated);
+        // SAFETY: C lends an exclusive result and keeps the device live.
+        unsafe {
+            free_blocks.write(mount.space.free_bytes / PAGE as u64);
+            if deferred_bytes != 0 {
+                super::cfs_account_indexed_raw_deferral(sb, deferred_bytes);
+            }
+        }
+    }
 }
 
 // SAFETY: The caller pins sb for accounting and exclusively owns the workspace.

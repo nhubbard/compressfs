@@ -403,6 +403,16 @@ recorded 103 contended acquisitions and 36.6 ms of cumulative wait.
 This probe runs without concurrent writes. The v2 fixture uses aligned
 allocations, while the v1 fixture packs compressed payloads.
 
+Ordinary indexed writes reserve the publisher slot and release the
+snapshot lock after staging data and validating the detached checkpoint.
+Readers can use the old roots while the publisher flushes, writes the
+slot, and flushes again. The in-memory roots change under the exclusive
+lock only after successful publication. Payload writes and staged
+validation still hold the exclusive lock. A four-workspace mixed QEMU
+run verified 64 publications, remount data, and both checkpoints
+offline. It recorded 59 publisher-slot waits and 101 snapshot read
+contentions. These counts describe this guest run.
+
 The probes now time individual `pread` calls and sample device sectors
 read between workload start and finish. Each pass returns 1 MiB to
 applications. The counters exclude mount-time reads. One run produced

@@ -1970,13 +1970,25 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 		now = current_time(inode);
 		now_ns = timespec64_to_ns(&now);
 		if (input) {
+			struct cfs_indexed_write *prepared;
 			u64 reserve = s->info.chunk_size / CFS_BLOCK + 1;
 			u64 raw_budget = s->cold_seconds && s->info.free_blocks > reserve ?
 					 s->info.free_blocks - reserve : 0;
 
-			ret = cfs_write_indexed(&s->read, s->metadata, inode->i_ino, offset,
-						input, len, now_ns, raw_budget, &s->info.free_blocks,
-						&logical, &allocated, &failure_stage);
+			ret = cfs_prepare_write_indexed(&s->read, s->metadata, inode->i_ino, offset,
+						input, len, now_ns, raw_budget, &logical, &allocated,
+						&prepared);
+			if (!ret) {
+				/* Readers can keep using the old roots during slot publication. */
+				WRITE_ONCE(s->private_checkpoint, true);
+				up_write(&s->snapshot_lock);
+				ret = cfs_publish_write_indexed(inode->i_sb, prepared, &failure_stage);
+				down_write(&s->snapshot_lock);
+				cfs_apply_write_indexed(inode->i_sb, s->metadata, prepared,
+							&s->info.free_blocks, !ret);
+				WRITE_ONCE(s->private_checkpoint, false);
+				cfs_checkpoint_slot_released(s);
+			}
 		} else {
 			logical = punch_end ? old_size : offset;
 			ret = cfs_resize_indexed(&s->read, s->metadata, inode->i_ino, offset,
