@@ -4492,6 +4492,8 @@ static void paged_fitrim_probe(void)
 	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
 	      "mount NVMe paged trim fixture");
 	expect_device_maintenance_format(device, "trim-device", "--paged", 1);
+	expect_device_maintenance_format(device, "reclaim", "--paged", 1);
+	expect_device_maintenance_format(device, "grow", "--paged", 1);
 	root = open_file(ROOT);
 	fd = open(ROOT "/sample", O_RDWR);
 	check(fd >= 0 && ioctl(root, FITRIM, &live) == 0 && !live.len,
@@ -4514,9 +4516,28 @@ static void paged_fitrim_probe(void)
 
 	memset(expected, 'a' + TRIM_RACE_SAMPLES - 1, sizeof(expected));
 	check_window(fd, expected, sizeof(expected), 0, sizeof(expected));
+	uint64_t sequence = report_metric(root, STATS_XATTR, "sequence");
+	check(report_metric(root, STATS_XATTR, "retained_only_bytes") > 0,
+	      "older paged checkpoint pins payload blocks before offline reclaim");
 	close(fd);
 	close(root);
 	check(umount(ROOT) == 0, "unmount paged trim fixture");
+	expect_device_maintenance_format(device, "reclaim", "--paged", 0);
+	expect_device_maintenance_format(device, "grow", "--paged", 0);
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "mount grown NVMe paged filesystem");
+	struct statfs space;
+	check(statfs(ROOT, &space) == 0 && space.f_blocks == 76 * 1024 * 1024 / 4096,
+	      "paged filesystem adopted the full NVMe namespace capacity");
+	root = open_file(ROOT);
+	fd = open_file(ROOT "/sample");
+	check(report_metric(root, STATS_XATTR, "sequence") == sequence + 2 &&
+	      !report_metric(root, STATS_XATTR, "retained_only_bytes"),
+	      "offline reclaim and grow published two checkpoints without retained-only payloads");
+	check_window(fd, expected, sizeof(expected), 0, sizeof(expected));
+	close(fd);
+	close(root);
+	check(umount(ROOT) == 0, "unmount grown NVMe paged filesystem");
 	puts("COMPRESSFS_NVME_TRIM_PASS");
 }
 

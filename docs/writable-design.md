@@ -365,10 +365,11 @@ Paged mounts support `SEEK_DATA` and `SEEK_HOLE`. The search uses
 extent keys to skip unmapped chunks and checks visible lengths for
 partial chunks. Finding the end of a dense run can visit multiple leaves.
 
-`mkcompressfs --paged grow IMAGE` adopts the length of an already
-enlarged, detached regular image. It verifies the retained checkpoints,
-flushes the backing image, then publishes the new capacity in the
-alternate slot. The preceding checkpoint retains its original capacity.
+`mkcompressfs --paged grow SOURCE` adopts the length of an already
+enlarged, detached regular image or unmounted block device. It verifies
+the retained checkpoints, flushes the backing storage, and publishes the
+new capacity in the alternate slot. The preceding checkpoint retains its
+original capacity.
 
 `mkcompressfs --paged trim-image IMAGE` verifies the checkpoint pair
 of a detached regular image and punches holes in ranges unused by
@@ -378,10 +379,11 @@ Reclaim can release older-checkpoint blocks before a subsequent trim.
 allocations on an exclusively claimed, unmounted block device and
 issues block discard for free ranges.
 
-`mkcompressfs --paged reclaim IMAGE` verifies both retained generations
+`mkcompressfs --paged reclaim SOURCE` verifies both retained generations
 and rotates the older checkpoint if it owns blocks absent from the
 current tree. The current file and extent root remain intact. The command
 reports reusable filesystem bytes, including obsolete tree pages.
+Both commands hold an exclusive claim while operating on a block device.
 
 `mkcompressfs --paged grow-copy IMAGE OUTPUT CAPACITY` creates a larger
 detached image without modifying the source. It copies the reachable

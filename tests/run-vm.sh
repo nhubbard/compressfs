@@ -180,7 +180,7 @@ elif [[ "$mode" == --paged-fitrim ]]; then
   python3 -c 'import sys; sys.stdout.buffer.write(b"p" * 4096)' > "$work/expected"
   "$mkfs" --paged format "$work/powercut.cfs" "$((72 * 1024 * 1024))" 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/sample"
   "$mkfs" --paged overwrite-chunk "$work/powercut.cfs" sample 0 "$work/updated"
-  fallocate -l "$((72 * 1024 * 1024))" "$work/powercut.cfs"
+  fallocate -l "$((76 * 1024 * 1024))" "$work/powercut.cfs"
   printf 'stale' | dd of="$work/powercut.cfs" bs=4096 seek=6 conv=notrunc status=none
   before_trim=$(stat -c %b "$work/powercut.cfs")
 elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then

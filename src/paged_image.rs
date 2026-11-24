@@ -23,7 +23,7 @@ use std::{
     path::Path,
 };
 
-const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged inspect IMAGE\n       mkcompressfs --paged grow IMAGE\n       mkcompressfs --paged reclaim IMAGE\n       mkcompressfs --paged trim-image IMAGE\n       mkcompressfs --paged trim-device DEVICE --force\n       mkcompressfs --paged grow-copy IMAGE OUTPUT CAPACITY\n       mkcompressfs --paged read IMAGE NAME OFFSET LENGTH\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK\n       mkcompressfs --paged overwrite-chunk IMAGE NAME CHUNK SOURCE\n       mkcompressfs --paged recompress IMAGE NAME CHUNK LEVEL";
+const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged inspect IMAGE\n       mkcompressfs --paged grow SOURCE\n       mkcompressfs --paged reclaim SOURCE\n       mkcompressfs --paged trim-image IMAGE\n       mkcompressfs --paged trim-device DEVICE --force\n       mkcompressfs --paged grow-copy IMAGE OUTPUT CAPACITY\n       mkcompressfs --paged read IMAGE NAME OFFSET LENGTH\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK\n       mkcompressfs --paged overwrite-chunk IMAGE NAME CHUNK SOURCE\n       mkcompressfs --paged recompress IMAGE NAME CHUNK LEVEL";
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
@@ -133,10 +133,10 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     })
 }
 
-fn grow(image: &Path) -> io::Result<()> {
-    let (file, capacity) = crate::writable::open_image(image, true)?;
+fn grow(path: &Path) -> io::Result<()> {
+    let (file, capacity) = crate::check::open_source(path, true)?;
     if !capacity.is_multiple_of(PAGE_SIZE as u64) {
-        return Err(invalid("backing image size must be aligned to 4096 bytes"));
+        return Err(invalid("backing storage size must be aligned to 4096 bytes"));
     }
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
     let checkpoints = CheckpointSet::open(capacity, read)?;
@@ -154,8 +154,8 @@ fn grow(image: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn reclaim(image: &Path) -> io::Result<()> {
-    let (file, capacity) = crate::writable::open_image(image, true)?;
+fn reclaim(path: &Path) -> io::Result<()> {
+    let (file, capacity) = crate::check::open_source(path, true)?;
     let checkpoints =
         CheckpointSet::open(capacity, |offset, page| file.read_exact_at(page, offset))?;
     if checkpoints.degraded() {
