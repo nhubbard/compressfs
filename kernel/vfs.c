@@ -999,6 +999,27 @@ static int cfs_read_folio(struct file *file, struct folio *folio)
 	return len < 0 ? len : 0;
 }
 
+static void cfs_submit_readahead_pair(struct super_block *sb, u64 offset, size_t len)
+{
+	struct buffer_head *buffers[CFS_READ_BATCH_BLOCKS];
+	u64 block = offset / CFS_BLOCK;
+	unsigned int remaining = DIV_ROUND_UP(offset % CFS_BLOCK + len, CFS_BLOCK);
+	struct blk_plug plug;
+
+	blk_start_plug(&plug);
+	while (remaining) {
+		unsigned int count = min_t(unsigned int, remaining, ARRAY_SIZE(buffers));
+
+		if (cfs_pin_buffers(sb, block, buffers, count, GFP_NOFS | __GFP_MOVABLE))
+			break;
+		bh_readahead_batch(count, buffers, REQ_RAHEAD);
+		cfs_put_buffers(buffers, count);
+		block += count;
+		remaining -= count;
+	}
+	blk_finish_plug(&plug);
+}
+
 static void cfs_readahead(struct readahead_control *ractl)
 {
 	struct inode *inode = ractl->mapping->host;
@@ -1023,21 +1044,14 @@ static void cfs_readahead(struct readahead_control *ractl)
 			return;
 		}
 		if (prefetch_pair && end - start > span) {
-			struct super_block *sb = inode->i_sb;
-			struct blk_plug plug;
 			u64 physical;
 			size_t bytes = cfs_prefetch_pair(s->commit.version, s->metadata, s->length,
 						inode->i_ino - CFS_FIRST_INO, start, &physical);
 
 			if (bytes) {
-				u64 first = physical / CFS_BLOCK;
-				u64 last = (physical + bytes - 1) / CFS_BLOCK;
 				u64 submit_start = ktime_get_ns();
 
-				blk_start_plug(&plug);
-				for (u64 block = first; block <= last; block++)
-					sb_breadahead(sb, block);
-				blk_finish_plug(&plug);
+				cfs_submit_readahead_pair(inode->i_sb, physical, bytes);
 				atomic64_inc(&s->metrics[CFS_READAHEAD_PAIRS]);
 				atomic64_add(bytes, &s->metrics[CFS_READAHEAD_PAIR_BYTES]);
 				atomic64_add(ktime_get_ns() - submit_start,

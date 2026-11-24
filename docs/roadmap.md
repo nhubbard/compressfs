@@ -169,6 +169,10 @@ different allocation and metadata costs.
   178 ms with paired submission enabled and 127 and 132 ms with it
   disabled. All passes fetched 8,396,800 bytes. This sample shows no
   repeatable advantage for paired submission on this emulated fixture.
+  Switching speculative submission to the buffer cache's batch helper
+  preserved merged requests and demand fallback after an injected error.
+  In the follow-up order-two comparison, paired passes took 139–142 ms
+  and unpaired passes took 126–127 ms, with identical device traffic.
 - Evaluate direct multi-page bios and bounded in-flight chunks against the
   existing plugged read batches. Preserve buffer-cache coherence and use
   multiple bios for parallelism when the underlying queue can use them. Keep sleeping decode
