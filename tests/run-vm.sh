@@ -757,6 +757,8 @@ if [[ "$mode" == --indexed-punch-power-cut ]]; then
   if [[ "$operation" == write ]]; then
     cmdline+=" compressfs_indexed_fault_write=1"
   fi
+  clean_qemu_args=("${qemu_args[@]}")
+  clean_cmdline=$cmdline
   probe=indexed-punch
   case "$stage" in
     '') attach_nvme "$drive" ;;
@@ -791,13 +793,14 @@ RULE
   if rg -qx 'sequence=0' "$work/inspect"; then
     [[ -n "$stage" ]]
     cmp "$work/current" "$work/tree/sample"
-    exit
-  fi
-  [[ "$stage" != preflush ]]
-  rg -qx 'sequence=1' "$work/inspect"
-  "$mkfs" --indexed read "$drive" 2 0 393216 --previous > "$work/previous"
-  cmp "$work/previous" "$work/tree/sample"
-  python3 - "$work/current" "$operation" <<'PYTHON'
+    recovered_sequence=0
+  else
+    [[ "$stage" != preflush ]]
+    rg -qx 'sequence=1' "$work/inspect"
+    recovered_sequence=1
+    "$mkfs" --indexed read "$drive" 2 0 393216 --previous > "$work/previous"
+    cmp "$work/previous" "$work/tree/sample"
+    python3 - "$work/current" "$operation" <<'PYTHON'
 import pathlib
 import sys
 
@@ -808,6 +811,16 @@ else:
     expected = b"A" * (chunk - 4) + bytes(chunk + 8) + b"C" * (chunk - 4)
 assert pathlib.Path(sys.argv[1]).read_bytes() == expected
 PYTHON
+  fi
+  if [[ "$operation" == write ]]; then
+    qemu_args=("${clean_qemu_args[@]}")
+    cmdline=$clean_cmdline
+    attach_nvme "$drive"
+    timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
+      -append "$cmdline compressfs_io_probe=indexed-overwrite-recovered compressfs_recovered_sequence=$recovered_sequence" 2>&1 | tee -a "$log"
+    rg -q '^COMPRESSFS_INDEXED_OVERWRITE_RECOVERED[[:space:]]*$' "$log"
+    if rg -n "$faults" "$log"; then exit 1; fi
+  fi
   exit
 fi
 if [[ "$mode" == --paged-power-cut || "$mode" == --indexed-power-cut ]]; then

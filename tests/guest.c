@@ -5714,6 +5714,37 @@ static void unlink_powercut(bool recovered, bool indexed)
 	check(umount(ROOT) == 0, "unmount paged replacement after recovery");
 }
 
+static void verify_recovered_indexed_overwrite(void)
+{
+	const char *sequence = getenv("compressfs_recovered_sequence");
+	unsigned char *expected = malloc(3 * CHUNK);
+
+	check(expected && sequence && (!strcmp(sequence, "0") || !strcmp(sequence, "1")),
+	      "prepare the expected recovered indexed overwrite");
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "overwrite recovery devtmpfs");
+	load("/compressfs.ko", "");
+	check(mount(probe_device(), ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "mount the recovered indexed overwrite checkpoint");
+	int root = open_file(ROOT);
+	int fd = open_file(ROOT "/sample");
+	struct stat st;
+
+	check(report_metric(root, STATS_XATTR, "sequence") == (unsigned int)(sequence[0] - '0') &&
+	      fstat(fd, &st) == 0 && st.st_size == 3 * CHUNK,
+	      "mounted overwrite recovery selects the same checkpoint as fsck");
+	for (unsigned int chunk = 0; chunk < 3; chunk++)
+		memset(expected + chunk * CHUNK, 'A' + chunk, CHUNK);
+	if (sequence[0] == '1')
+		memcpy(expected + 2 * CHUNK, "new-data", 8);
+	for (size_t offset = 0; offset < 3 * CHUNK; offset += 4096)
+		check_window(fd, expected, 3 * CHUNK, offset, 4096);
+	close(fd);
+	close(root);
+	free(expected);
+	check(umount(ROOT) == 0, "unmount the recovered indexed overwrite checkpoint");
+	puts("COMPRESSFS_INDEXED_OVERWRITE_RECOVERED");
+}
+
 static void indexed_punch_powercut(bool fault, bool final)
 {
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed punch devtmpfs");
@@ -7923,6 +7954,8 @@ int main(void)
 			indexed_checkpoint_read_fault(false);
 		else if (probe && !strcmp(probe, "indexed-checkpoint-error-1"))
 			indexed_checkpoint_read_fault(true);
+		else if (probe && !strcmp(probe, "indexed-overwrite-recovered"))
+			verify_recovered_indexed_overwrite();
 		else if (probe && !strcmp(probe, "checkpoint-error"))
 			checkpoint_read_fault();
 		else if (probe && (!strcmp(probe, "paged-checkpoint-error") ||
