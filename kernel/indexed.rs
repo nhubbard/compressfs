@@ -448,7 +448,7 @@ impl IndexedExtentEdit {
         &self,
         previous: &PagedClaims,
         namespace: &[PagedClaim],
-        mut record: impl FnMut(PagedClaim) -> Result,
+        mut record: impl FnMut(&[PagedClaim]) -> Result,
     ) -> Result {
         let mut added = [self.payload; extent_wire::MAX_UPDATE_PAGES + 1];
         let metadata = self.reservation.metadata();
@@ -460,18 +460,36 @@ impl IndexedExtentEdit {
 
         let obsolete = &self.obsolete[..self.obsolete_count];
         let mut removed = 0;
-        let surviving = previous.sorted.iter().filter(|claim| {
-            if claim.kind != 0 {
-                return false;
+        let mut pending = merge_indexed_claims(namespace.iter(), added.iter()).peekable();
+        let mut prior: &[PagedClaim] = &previous.sorted;
+        // Each old namespace claim or superseded extent ends a reusable run.
+        // Insertions split those runs further without copying claims one by one.
+        while !prior.is_empty() {
+            let end = prior.iter().position(|claim| {
+                if claim.kind != 0 {
+                    return true;
+                }
+                let replaced = self.replaced.as_ref() == Some(claim)
+                    || (claim.payload.is_none() && obsolete.contains(&claim.offset));
+                removed += usize::from(replaced);
+                replaced
+            }).unwrap_or(prior.len());
+            let (mut run, rest) = prior.split_at(end);
+            while let Some(claim) = pending.peek() {
+                let split = run.partition_point(|old| old.offset < claim.offset);
+                if split == run.len() {
+                    break;
+                }
+                record(&run[..split])?;
+                record(core::slice::from_ref(*claim))?;
+                pending.next();
+                run = &run[split..];
             }
-            let replaced = self.replaced.as_ref() == Some(*claim)
-                || (claim.payload.is_none() && obsolete.contains(&claim.offset));
-            removed += usize::from(replaced);
-            !replaced
-        });
-        let extents = merge_indexed_claims(surviving, added.iter());
-        for claim in merge_indexed_claims(namespace.iter(), extents) {
-            record(*claim)?;
+            record(run)?;
+            prior = rest.get(1..).unwrap_or_default();
+        }
+        for claim in pending {
+            record(core::slice::from_ref(claim))?;
         }
         if removed != obsolete.len() + usize::from(self.replaced.is_some()) {
             return Err(EUCLEAN);
@@ -668,8 +686,13 @@ fn load_namespace(
             }
             claims.payload.add(inode.account_extent(key, extent)?)?;
         }
-        let mut record_claim = |claim: PagedClaim| -> Result {
-            if let Some((key, extent)) = claim.payload {
+        let mut record_claims = |batch: &[PagedClaim]| -> Result {
+            if verified_mount.is_some() && mount.recompressible_offsets.is_none() {
+                claims.sorted.extend_from_slice(batch, GFP_KERNEL)?;
+                return Ok(());
+            }
+            for claim in batch {
+                let Some((key, extent)) = claim.payload else { continue };
                 let candidate = mount.recompressible_offsets.is_some()
                     && extent.stored as usize > PAGE;
                 if verified_mount.is_none() || candidate {
@@ -685,19 +708,19 @@ fn load_namespace(
                     }
                 }
             }
-            claims.sorted.push(claim, GFP_KERNEL)?;
+            claims.sorted.extend_from_slice(batch, GFP_KERNEL)?;
             Ok(())
         };
         if let Some(edit) = extent_edit {
             edit.merge_claims(
                 verified_extents.ok_or(EUCLEAN)?,
                 namespace.as_deref().ok_or(EUCLEAN)?,
-                record_claim,
+                record_claims,
             )?;
         } else if let Some((verified, namespace)) = verified_extents.zip(namespace) {
             let extents = verified.sorted.iter().filter(|claim| claim.kind == 0);
             for claim in merge_indexed_claims(namespace.iter(), extents) {
-                record_claim(*claim)?;
+                record_claims(core::slice::from_ref(claim))?;
             }
         } else {
             extent_wire::walk_items(checkpoint.extent_root, geometry, pages, read, |item| {
@@ -705,7 +728,7 @@ fn load_namespace(
                     extent_wire::Item::Node(address) => PagedClaim::node(address),
                     extent_wire::Item::Payload(key, extent) => PagedClaim::payload(key, extent),
                 };
-                record_claim(claim)
+                record_claims(core::slice::from_ref(&claim))
             })?;
             sort_paged_claims(&mut claims.sorted);
         }

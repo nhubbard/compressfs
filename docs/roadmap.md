@@ -84,6 +84,14 @@ Merging and comparing claims by reference reduces intermediate copies.
 At 1,048,577 extents, a baseline run spent 332 ms in staged validation
 and a run with borrowed claims spent 360 ms. Earlier runs at this size
 varied up to 419 ms. These QEMU timings leave the latency effect uncertain.
+Extent edits now stage runs of unchanged allocation claims in batches.
+When the recompression candidate list can be reused, staging copies the
+whole run without per-claim accounting. In one million-extent run,
+validation took 199 ms and the retained merge took 48 ms. The staged
+map still passes the same overlap and free-space validation before
+checkpoint publication. A subsequent 5,340,577-extent run measured
+2.51 s of validation, including 319 ms for the retained merge, with
+seven backing read windows.
 The sparse fixture has one visible byte in each mapped 128 KiB chunk.
 Set `VM_INDEXED_WIDE_PAYLOAD=compressed` to use full RLE chunks. In that
 mode, a 32 MiB sequential read reports successful Rust decodes and
