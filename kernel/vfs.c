@@ -1760,6 +1760,9 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 	if (input)
 		ret = invalidate_inode_pages2_range(inode->i_mapping, offset >> PAGE_SHIFT,
 						    (offset + len - 1) >> PAGE_SHIFT);
+	else if (indexed && !punch_end && offset > old_size)
+		/* Read folios already zero the portion beyond the previous EOF. */
+		ret = 0;
 	else
 		ret = invalidate_inode_pages2(inode->i_mapping);
 	if (ret)

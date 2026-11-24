@@ -2551,10 +2551,22 @@ static void verify_indexed(void)
 	check(ftruncate(fd, CHUNK + 2) == 0 && fstat(fd, &left) == 0 &&
 	      left.st_size == CHUNK + 2 && left.st_blocks == 16,
 	      "indexed truncate drops later extents");
+	int tail_fd = open_file(path);
+	unsigned char *tail = mmap(NULL, 4096, PROT_READ, MAP_SHARED, tail_fd, CHUNK);
+	unsigned char resident = 0;
+
+	check(tail != MAP_FAILED && close(tail_fd) == 0, "map the indexed EOF page read-only");
+	check(tail[0] == 'l' &&
+	      mincore(tail, 4096, &resident) == 0 && (resident & 1),
+	      "cache the indexed partial EOF page before sparse growth");
 	root = open_file(ROOT);
 	uint64_t sparse_reads = io_metric(root, "read_windows");
 
-	check(ftruncate(fd, 4 * CHUNK) == 0, "regrow the indexed file sparsely");
+	check(ftruncate(fd, 4 * CHUNK) == 0 &&
+	      mincore(tail, 4096, &resident) == 0 && (resident & 1) &&
+	      tail[1] == 'a' && tail[2] == 0 && tail[4095] == 0 &&
+	      munmap(tail, 4096) == 0,
+	      "sparse growth preserves the resident partial page and its zero tail");
 	uint64_t before_shrink = io_metric(root, "read_windows");
 
 	check(ftruncate(fd, 3 * CHUNK + 1) == 0 && fsync(fd) == 0 &&
