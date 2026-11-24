@@ -24,6 +24,13 @@ shape and their decoded bytes. Test this with cp and tar on the direct
 NVMe partition, including checkpoint recovery and a full-volume
 creation failure.
 
+Before enabling links, define the compatibility transition for both
+checkpoint slots. Current readers reject a checksum-valid indexed
+header with nonzero reserved bytes. Earlier offline tools could treat
+that header as damaged and repair from a recognized peer. A rollout
+must account for older tools at every intermediate state, including
+after interrupted conversion.
+
 ## NVMe and multiqueue I/O
 
 The filesystem is a client of the Linux block layer. Backing reads

@@ -31,6 +31,16 @@ fn u64_at(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
 }
 
+fn checksum_valid(page: &[u8; PAGE_SIZE]) -> bool {
+    u32::from_le_bytes(page[CRC..].try_into().unwrap()) == crc32(&page[..CRC])
+}
+
+fn has_unknown_fields(page: &[u8; PAGE_SIZE]) -> bool {
+    &page[..8] == MAGIC
+        && page[FIELDS_END..CRC].iter().any(|&byte| byte != 0)
+        && checksum_valid(page)
+}
+
 impl IndexedCheckpoint {
     pub fn slot_offset(&self) -> u64 {
         (self.sequence % 2) * PAGE_SIZE as u64
@@ -110,7 +120,7 @@ impl IndexedCheckpoint {
     ) -> Result<Self, InvalidIndexedCheckpoint> {
         if &page[..8] != MAGIC
             || page[FIELDS_END..CRC].iter().any(|&byte| byte != 0)
-            || u32::from_le_bytes(page[CRC..].try_into().unwrap()) != crc32(&page[..CRC])
+            || !checksum_valid(page)
         {
             return Err(InvalidIndexedCheckpoint);
         }
@@ -146,9 +156,17 @@ impl IndexedCheckpoints {
         mut read: impl FnMut(u64, &mut [u8; PAGE_SIZE]) -> Result<(), E>,
     ) -> Result<Self, E> {
         read(0, scratch)?;
+        if has_unknown_fields(scratch) {
+            return Err(InvalidIndexedCheckpoint.into());
+        }
         let left = IndexedCheckpoint::decode(scratch, 0, device_capacity).ok();
         let right_offset = PAGE_SIZE as u64;
         read(right_offset, scratch)?;
+        // A recognizable, intact checkpoint may require a newer implementation.
+        // Recovery from its peer would discard metadata that we cannot interpret.
+        if has_unknown_fields(scratch) {
+            return Err(InvalidIndexedCheckpoint.into());
+        }
         let right_blank = scratch.iter().all(|&byte| byte == 0);
         let right = IndexedCheckpoint::decode(scratch, right_offset, device_capacity).ok();
         match (left, right) {
@@ -196,6 +214,29 @@ mod tests {
             *page = pages[(offset / PAGE_SIZE as u64) as usize];
             Ok(())
         })
+    }
+
+    #[test]
+    fn refuses_to_fall_back_past_an_intact_checkpoint_with_unknown_fields() {
+        let next = IndexedCheckpoint {
+            sequence: 1,
+            ..FIRST
+        };
+        for unsupported_slot in 0..2 {
+            let mut pages = [[0; PAGE_SIZE]; 2];
+            FIRST.encode(&mut pages[0]).unwrap();
+            next.encode(&mut pages[1]).unwrap();
+            let unsupported = &mut pages[unsupported_slot];
+            unsupported[FIELDS_END] = 1;
+            let checksum = crc32(&unsupported[..CRC]);
+            unsupported[CRC..].copy_from_slice(&checksum.to_le_bytes());
+            assert!(load(&pages).is_err());
+
+            pages[unsupported_slot][CRC] ^= 1;
+            let selected = load(&pages).unwrap();
+            assert!(selected.degraded);
+            assert_eq!(selected.current, [next, FIRST][unsupported_slot]);
+        }
     }
 
     #[test]

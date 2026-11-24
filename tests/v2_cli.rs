@@ -1904,6 +1904,57 @@ fn indexed_formatter_preserves_imported_hard_links() {
 }
 
 #[test]
+fn indexed_offline_tools_preserve_intact_checkpoints_with_unknown_fields() {
+    use std::os::unix::fs::FileExt;
+
+    let scratch = Scratch::create();
+    fs::create_dir(scratch.0.join("empty")).unwrap();
+    let run = |args: &[&str]| scratch.run_version("--indexed", args);
+    assert!(run(&[
+        "format",
+        "index",
+        "65536",
+        "1bfb0449885b9ae2ce530fa87a304326",
+        "empty",
+    ])
+    .status
+    .success());
+    let path = scratch.0.join("index");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let mut slot = [0; 4096];
+    file.read_exact_at(&mut slot, 0).unwrap();
+    slot[32..40].copy_from_slice(&1u64.to_le_bytes());
+    slot[72] = 1;
+    let checksum = !slot[..4092].iter().fold(!0u32, |mut crc, &byte| {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(crc & 1));
+        }
+        crc
+    });
+    slot[4092..].copy_from_slice(&checksum.to_le_bytes());
+    file.write_all_at(&slot, 4096).unwrap();
+    let before = fs::read(&path).unwrap();
+
+    assert_eq!(scratch.fsck(&["-n", "index"]).status.code(), Some(4));
+    assert!(!scratch
+        .fsck(&["--repair-copy", "repaired", "index"])
+        .status
+        .success());
+    assert!(!scratch
+        .fsck(&["--repair-in-place", "index"])
+        .status
+        .success());
+    assert!(!run(&["trim-image", "index"]).status.success());
+    assert!(!scratch.0.join("repaired").exists());
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
 fn fsck_repairs_indexed_from_either_surviving_checkpoint() {
     use compressfs::indexed_checkpoint::IndexedCheckpoint;
     use std::os::unix::fs::FileExt;
