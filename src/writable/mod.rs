@@ -65,9 +65,9 @@ fn now() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-const USAGE: &str = "Usage: mkcompressfs --v2 <command>\n  format IMAGE CAPACITY UUID [NAME ...]\n  write IMAGE NAME OFFSET SOURCE\n  truncate IMAGE NAME SIZE\n  read IMAGE NAME [OFFSET LENGTH]\n  verify IMAGE\n  recompress IMAGE NAME CHUNK LEVEL";
+const USAGE: &str = "Usage: mkcompressfs <--v2|--v3> <command>\n  format IMAGE CAPACITY UUID [NAME ...]\n  create IMAGE NAME (v3)\n  write IMAGE NAME OFFSET SOURCE\n  truncate IMAGE NAME SIZE\n  read IMAGE NAME [OFFSET LENGTH]\n  verify IMAGE\n  recompress IMAGE NAME CHUNK LEVEL";
 
-pub(crate) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
+pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
     if args.as_slice() == ["--help"] {
         println!("{USAGE}");
@@ -85,18 +85,21 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         let names = names.iter().cloned().map(OsStringExt::into_vec).collect();
         return publish(&PathBuf::from(path), |file| {
             file.set_len(capacity)?;
-            Volume::format(ImageFile(file), capacity, uuid, names)?;
+            Volume::format(ImageFile(file), capacity, version, uuid, names)?;
             Ok(())
         });
     }
 
     let writable = match command.to_str() {
         Some("read" | "verify") => false,
-        Some("write" | "truncate" | "recompress") => true,
+        Some("create" | "write" | "truncate" | "recompress") => true,
         _ => return Err(invalid(USAGE)),
     };
     let (file, capacity) = open_image(Path::new(path), writable)?;
     let mut volume = Volume::open(ImageFile(&file), capacity)?;
+    if volume.current.version != version {
+        return Err(invalid("image format does not match the selected version"));
+    }
     if command == "verify" && params.is_empty() {
         let (sequence, roots, payloads) = volume.verify()?;
         println!("Verified sequence {sequence}, {roots} valid checkpoint(s), {payloads} unique payload(s)");
@@ -105,6 +108,9 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let [name, arguments @ ..] = params else {
         return Err(invalid(USAGE));
     };
+    if command == "create" && arguments.is_empty() {
+        return volume.create(name.as_os_str().as_bytes(), now());
+    }
     let inode = volume.inode(name.as_os_str().as_bytes())?;
 
     match (command.to_str(), arguments) {
@@ -168,7 +174,7 @@ pub(super) fn open_image(path: &Path, writable: bool) -> io::Result<(File, u64)>
 pub(super) fn check_image(file: &File, capacity: u64, output: Option<&Path>) -> io::Result<u8> {
     let volume = Volume::open(ImageFile(file), capacity)?;
     let (sequence, roots, payloads) = volume.verify()?;
-    println!("Verified v2 sequence {sequence}, {roots} valid checkpoint(s), {payloads} unique payload(s)");
+    println!("Verified v{} sequence {sequence}, {roots} valid checkpoint(s), {payloads} unique payload(s)", volume.current.version);
     if let Some(output) = output {
         if roots != 1 {
             return Err(invalid("repair requires exactly one valid checkpoint"));
@@ -188,7 +194,7 @@ pub(super) fn check_image(file: &File, capacity: u64, output: Option<&Path>) -> 
             (1 - volume.current.slot()) * crate::disk_v2::BLOCK,
         )?;
         if sequence != 0 || alternate.iter().any(|&byte| byte != 0) {
-            eprintln!("fsck.compressfs: v2 checkpoint redundancy is degraded");
+            eprintln!("fsck.compressfs: checkpoint redundancy is degraded");
             return Ok(4);
         }
     }

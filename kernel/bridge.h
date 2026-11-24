@@ -37,6 +37,7 @@ struct cfs_commit_state {
 	u8 *previous;
 	size_t previous_len;
 	bool frozen;
+	u32 version;
 };
 
 struct cfs_space_stats {

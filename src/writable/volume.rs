@@ -87,11 +87,13 @@ impl<D: Device> Volume<D> {
     pub fn format(
         mut device: D,
         capacity: u64,
+        version: u32,
         uuid: [u8; 16],
         mut names: Vec<Vec<u8>>,
     ) -> io::Result<Self> {
         names.sort_unstable();
-        if names.len() > MAX_FILES
+        if !matches!(version, 2 | 3)
+            || names.len() > MAX_FILES
             || names.windows(2).any(|pair| pair[0] == pair[1])
             || names.iter().any(|name| !valid_name(name))
             || capacity < DATA + BLOCK
@@ -113,6 +115,7 @@ impl<D: Device> Volume<D> {
         };
         let bytes = snapshot.encode();
         let current = Checkpoint {
+            version,
             uuid,
             capacity,
             sequence: 0,
@@ -146,21 +149,27 @@ impl<D: Device> Volume<D> {
         let b = read(1)?;
         let ((current, snapshot), previous) = match (a, b) {
             (Some(a), Some(b)) => {
-                if a.0.uuid != b.0.uuid
-                    || a.0.sequence.abs_diff(b.0.sequence) != 1
-                    || !a.1.files.iter().map(|file| &file.name).eq(b
-                        .1
-                        .files
-                        .iter()
-                        .map(|file| &file.name))
-                {
-                    return Err(corrupt("conflicting checkpoints"));
-                }
                 let (latest, old) = if a.0.sequence > b.0.sequence {
                     (a, b)
                 } else {
                     (b, a)
                 };
+                if latest.0.uuid != old.0.uuid
+                    || latest.0.version != old.0.version
+                    || latest.0.sequence - old.0.sequence != 1
+                    || old.1.files.len() > latest.1.files.len()
+                    || (latest.0.version == 2 && old.1.files.len() != latest.1.files.len())
+                    || !old
+                        .1
+                        .files
+                        .iter()
+                        .map(|file| &file.name)
+                        .eq(latest.1.files[..old.1.files.len()]
+                            .iter()
+                            .map(|file| &file.name))
+                {
+                    return Err(corrupt("conflicting checkpoints"));
+                }
                 (latest, Some(old.1))
             }
             (Some(a), None) | (None, Some(a)) => (a, None),
@@ -179,9 +188,29 @@ impl<D: Device> Volume<D> {
     pub fn inode(&self, name: &[u8]) -> io::Result<u32> {
         self.snapshot
             .files
-            .binary_search_by(|file| file.name.as_slice().cmp(name))
+            .iter()
+            .position(|file| file.name == name)
             .map(|i| i as u32)
-            .map_err(|_| io::ErrorKind::NotFound.into())
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
+    pub fn create(&mut self, name: &[u8], mtime_ns: u64) -> io::Result<()> {
+        if self.current.version != 3 || !valid_name(name) {
+            return Err(bad_input("creation requires a v3 image and a valid name"));
+        }
+        if self.inode(name).is_ok() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        if self.snapshot.files.len() == MAX_FILES {
+            return Err(full());
+        }
+        let mut transaction = self.transaction()?;
+        transaction.snapshot.files.push(FileRecord {
+            name: name.to_vec(),
+            size: 0,
+            mtime_ns,
+        });
+        self.commit(transaction)
     }
 
     pub fn size(&self, file: u32) -> io::Result<u64> {

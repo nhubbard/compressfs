@@ -29,7 +29,7 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         match load_v1(&file, &header, capacity) {
             Ok(metadata) => {
                 if output.is_some() {
-                    return Err(invalid("repair is supported only for v2 checkpoints"));
+                    return Err(invalid("repair is supported only for checkpointed images"));
                 }
                 check_v1_payloads(&file, &metadata, capacity)?;
                 return Ok(0);

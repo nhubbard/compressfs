@@ -109,6 +109,7 @@ fn volume(blocks: u64) -> Volume<Disk> {
     Volume::format(
         Disk::new(capacity),
         capacity,
+        2,
         [0x74; 16],
         vec![b"a".to_vec(), b"z".to_vec()],
     )
@@ -313,4 +314,69 @@ fn mixed_operations_match_a_byte_model_across_checkpoint_rotations() {
             );
         }
     }
+}
+
+#[test]
+fn v3_namespace_creation_preserves_inode_keys_through_interrupted_commits() {
+    let capacity = DATA + 8 * BLOCK;
+    let mut initial = Volume::format(
+        Disk::new(capacity),
+        capacity,
+        3,
+        [1; 16],
+        vec![b"z".to_vec()],
+    )
+    .unwrap();
+    initial.write(0, 0, b"stable payload", 1).unwrap();
+    for at in 1..=4 {
+        for failure in [Failure::Before, Failure::After, Failure::Tear] {
+            let mut volume = Volume::open(initial.device.crash(), capacity).unwrap();
+            volume.device.fail = Some((at, failure));
+            assert!(volume.create(b"a", 2).is_err());
+            let recovered = Volume::open(volume.device.crash(), capacity).unwrap();
+            assert_eq!(recovered.inode(b"z").unwrap(), 0);
+            assert_eq!(bytes(&recovered, 0), b"stable payload");
+            match recovered.inode(b"a") {
+                Ok(inode) => {
+                    assert_eq!(inode, 1);
+                    assert_eq!(recovered.size(inode).unwrap(), 0);
+                }
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
+            }
+            recovered.verify().unwrap();
+        }
+    }
+    initial.create(b"a", 2).unwrap();
+    assert_eq!(initial.inode(b"a").unwrap(), 1);
+    assert_eq!(
+        initial.create(b"a", 2).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+
+    let mut invalid = initial.snapshot.clone();
+    invalid.files[1].name = b"z".to_vec();
+    let bytes = invalid.encode();
+    let checkpoint = Checkpoint {
+        snapshot_crc: crc32(&bytes),
+        ..initial.current.clone()
+    };
+    assert!(Snapshot::decode(&bytes, &checkpoint).is_err());
+
+    let mut renamed = initial.snapshot.clone();
+    renamed.files[0].name = b"y".to_vec();
+    let bytes = renamed.encode();
+    let checkpoint = Checkpoint {
+        snapshot_crc: crc32(&bytes),
+        ..initial.current
+    };
+    Snapshot::decode(&bytes, &checkpoint).unwrap();
+    initial.device.write(checkpoint.bank(), &bytes).unwrap();
+    initial
+        .device
+        .write(checkpoint.slot() * BLOCK, &checkpoint.encode())
+        .unwrap();
+    assert_eq!(
+        Volume::open(initial.device, capacity).err().unwrap().kind(),
+        io::ErrorKind::InvalidData
+    );
 }

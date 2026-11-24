@@ -108,7 +108,7 @@ failure fails the affected read.
 
 ## Offline checking and checkpoint recovery
 
-`fsck.compressfs -n SOURCE` checks v1 and v2 offline. For a regular image,
+`fsck.compressfs -n SOURCE` checks v1, v2, and v3 offline. For a regular image,
 detach it from any loop device before checking it by filename. The
 advisory lock on regular files coordinates with the image tools.
 For a block device, including an unmounted loop device, the checker
@@ -120,7 +120,7 @@ degraded checkpoint redundancy, 8 for operational errors, or 16 for
 invalid usage. A fresh v2 image with a sequence-zero checkpoint and an
 unused, zeroed second slot is clean.
 
-`fsck.compressfs --repair-copy OUTPUT SOURCE` verifies v2 storage with
+`fsck.compressfs --repair-copy OUTPUT SOURCE` verifies v2 or v3 storage with
 one readable checkpoint and publishes a new image under an unused name.
 It copies only the payloads referenced by the surviving checkpoint
 and writes two valid roots. Both roots initially describe the same

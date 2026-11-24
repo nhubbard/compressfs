@@ -111,7 +111,7 @@ remain available after remount. [Accounting fields](docs/architecture.md#compres
 supports staging with `DESTDIR`. Run the checker on a detached regular
 image or an unmounted block device. Use `-n` for a read-only check, or
 `--repair-copy OUTPUT SOURCE`
-to restore redundancy from a verified surviving v2 checkpoint.
+to restore redundancy from a verified surviving v2 or v3 checkpoint.
 [Recovery behavior and exit statuses](docs/format-v2.md#offline-checking-and-checkpoint-recovery)
 
 `make vm-fsck-block` also runs the checker inside the disposable guest.
@@ -121,4 +121,4 @@ checker binary and its libraries. Set `GUEST_FSCK_RUNTIME` to a directory
 with compatible copies of the ELF interpreter and libraries when the
 host libraries require CPU features unavailable in the guest.
 
-[On-disk format](docs/format-v1.md) · [Architecture and verified environment](docs/architecture.md) · [Writable design](docs/writable-design.md) · [I/O roadmap](docs/roadmap.md) · [GPL-2.0-only](LICENSE)
+[V1 on-disk format](docs/format-v1.md) · [V3 namespace](docs/format-v3.md) · [Architecture and verified environment](docs/architecture.md) · [Writable design](docs/writable-design.md) · [I/O roadmap](docs/roadmap.md) · [GPL-2.0-only](LICENSE)

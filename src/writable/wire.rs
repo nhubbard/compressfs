@@ -54,7 +54,8 @@ impl Snapshot {
     pub fn decode(bytes: &[u8], checkpoint: &Checkpoint) -> io::Result<Self> {
         let view = View::open(bytes, checkpoint).map_err(|e| corrupt(e.0))?;
         let mut ranges = vec![Range::default(); view.extents];
-        view.validate(&mut ranges).map_err(|e| corrupt(e.0))?;
+        view.validate(checkpoint.version, &mut ranges)
+            .map_err(|e| corrupt(e.0))?;
         let mut snapshot = Self::default();
         for i in 0..view.files {
             let (name, size, mtime_ns) = view.file(i).map_err(|e| corrupt(e.0))?;

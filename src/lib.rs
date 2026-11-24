@@ -230,7 +230,10 @@ pub fn make_image(args: impl IntoIterator<Item = OsString>) -> io::Result<()> {
     let mut args = args.into_iter().peekable();
     let output = args.next().ok_or_else(|| invalid(USAGE))?;
     if output == "--v2" {
-        return writable::run(args);
+        return writable::run(2, args);
+    }
+    if output == "--v3" {
+        return writable::run(3, args);
     }
     if output == "--help" && args.peek().is_none() {
         println!("{USAGE}");

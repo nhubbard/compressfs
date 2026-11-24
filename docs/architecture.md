@@ -143,7 +143,7 @@ The report is UTF-8 text with one decimal `key=value` field per line.
 
 | Field | Meaning |
 | --- | --- |
-| `version`, `format` | Report version (currently 1) and on-disk format (1 or 2). |
+| `version`, `format` | Report version (currently 1) and on-disk format (1, 2, or 3). |
 | `sequence` | Committed checkpoint sequence, or zero for v1. |
 | `logical_bytes` | Sum of logical file sizes, including holes. |
 | `mapped_bytes` | Bytes covered by visible extent prefixes. Subtract from logical bytes to count holes. |

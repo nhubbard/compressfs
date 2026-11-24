@@ -75,6 +75,7 @@ impl Extent {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Checkpoint {
+    pub(crate) version: u32,
     pub(crate) uuid: [u8; 16],
     pub(crate) capacity: u64,
     pub(crate) sequence: u64,
@@ -94,7 +95,7 @@ impl Checkpoint {
     pub(crate) fn encode_into(&self, out: &mut [u8; BLOCK as usize]) {
         out.fill(0);
         put(out, 0, *MAGIC);
-        put(out, 8, 2u32.to_le_bytes());
+        put(out, 8, self.version.to_le_bytes());
         put(out, 12, (self.slot() as u32).to_le_bytes());
         put(out, 16, self.uuid);
         put(out, 32, self.capacity.to_le_bytes());
@@ -109,7 +110,7 @@ impl Checkpoint {
     pub(crate) fn decode(block: &[u8; BLOCK as usize], slot: u64, device: u64) -> Result<Self> {
         let crc = n32(block, BLOCK as usize - 4);
         if &block[..8] != MAGIC
-            || n32(block, 8) != 2
+            || !matches!(n32(block, 8), 2 | 3)
             || u64::from(n32(block, 12)) != slot
             || !zero(&block[64..BLOCK as usize - 4])
             || crc32_parts(&block[..BLOCK as usize - 4], &[0; 4]) != crc
@@ -117,6 +118,7 @@ impl Checkpoint {
             return Err(Invalid("invalid checkpoint"));
         }
         let checkpoint = Self {
+            version: n32(block, 8),
             uuid: block[16..32].try_into().unwrap(),
             capacity: n64(block, 32),
             sequence: n64(block, 40),
@@ -244,17 +246,34 @@ impl<'a> View<'a> {
         Ok(Range { key, extent })
     }
 
-    pub(crate) fn validate(&self, ranges: &mut [Range]) -> Result<()> {
+    pub(crate) fn validate(&self, version: u32, ranges: &mut [Range]) -> Result<()> {
         if self.extents != ranges.len() {
             return Err(Invalid("invalid validation workspace"));
         }
-        let mut name_previous: &[u8] = &[];
+        let mut last_name: &[u8] = &[];
         for i in 0..self.files {
             let (name, _, _) = self.file(i)?;
-            if name <= name_previous {
+            if version == 2 && name <= last_name {
                 return Err(Invalid("file names out of order"));
             }
-            name_previous = name;
+            last_name = name;
+        }
+        if version == 3 {
+            // File records are validated above. Sort only their bounded indices
+            // so uniqueness checking does not allocate or reorder inode keys.
+            let mut order = [0u8; MAX_FILES];
+            let order = &mut order[..self.files];
+            for (i, slot) in order.iter_mut().enumerate() {
+                *slot = i as u8;
+            }
+            let name = |index: u8| {
+                let at = 8 + usize::from(index) * FILE;
+                &self.bytes[at + 24..at + 24 + usize::from(self.bytes[at + 16])]
+            };
+            order.sort_unstable_by(|&a, &b| name(a).cmp(name(b)));
+            if order.windows(2).any(|pair| name(pair[0]) == name(pair[1])) {
+                return Err(Invalid("duplicate file name"));
+            }
         }
         let mut previous = None;
         for (i, out) in ranges.iter_mut().enumerate() {
@@ -279,16 +298,22 @@ impl<'a> View<'a> {
 // Both slices are sorted by physical offset by View::validate().
 #[allow(dead_code, reason = "kernel mount validation")]
 pub(crate) fn validate_retained(
+    version: u32,
     a: &View<'_>,
     left: &[Range],
     b: &View<'_>,
     right: &[Range],
 ) -> Result<()> {
-    if a.files != b.files {
+    let (older, newer) = if a.sequence < b.sequence {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    if older.files > newer.files || (version == 2 && older.files != newer.files) {
         return Err(Invalid("conflicting namespaces"));
     }
-    for i in 0..a.files {
-        if a.file(i)?.0 != b.file(i)?.0 {
+    for i in 0..older.files {
+        if older.file(i)?.0 != newer.file(i)?.0 {
             return Err(Invalid("conflicting namespaces"));
         }
     }

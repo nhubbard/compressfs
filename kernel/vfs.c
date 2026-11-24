@@ -829,7 +829,7 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 				"stored_bytes=%llu\nallocated_bytes=%llu\n"
 				"raw_extents=%llu\nzstd_extents=%llu\n"
 				"pending=%u\nfrozen=%u\n",
-				s->v2 ? 2 : 1, s->commit.sequence,
+				s->v2 ? s->commit.version : 1, s->commit.sequence,
 				stats.logical, stats.mapped, stats.stored, stats.allocated,
 				stats.raw_extents, stats.zstd_extents,
 				s->pending && (root || inode == s->pending_inode), s->commit.frozen);

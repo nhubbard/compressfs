@@ -195,6 +195,17 @@ v2("format", online, 2 * 1024 * 1024,
 v2("write", online, "z-level", 0, strong_source)
 v2("recompress", online, "z-level", 0, 10)
 
+image_v3 = out / "v3-appended"
+def v3(*args):
+    subprocess.run([mkfs, "--v3", *map(str, args)], check=True)
+
+v3("format", image_v3, 2 * 1024 * 1024,
+   "f384df0ea30e48a584d13a47c6234aa0", "z")
+source.write_bytes(b"original inode")
+v3("write", image_v3, "z", 0, source)
+v3("create", image_v3, "a")
+source.unlink()
+
 v2("format", out / "v2-remount", 2 * 1024 * 1024,
    "60bcec92889041d09cc6bd79a87605f9", "sample")
 v2("format", out / "v2-batch", 4 * 1024 * 1024,

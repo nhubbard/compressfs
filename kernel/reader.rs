@@ -203,7 +203,13 @@ fn v2_entry(
 ) -> core::result::Result<Option<Entry>, disk_v2::Invalid> {
     let view = View::tables(bytes, u64::MAX, u64::MAX)?;
     let index = match query {
-        Some(name) => find_index(view.files, name, |i| Ok(view.file(i)?.0))?,
+        Some(name) => {
+            let mut index = 0;
+            while index < view.files && view.file(index)?.0 != name {
+                index += 1;
+            }
+            index
+        }
         None => selector,
     };
     if index >= view.files {
@@ -489,7 +495,7 @@ fn load_root(sb: *mut c_void, device: u64, slot: u64, header: &mut Buffer) -> Re
         return Ok(None);
     };
     let mut sorted = Buffer::new(view.extents * size_of::<Range>())?;
-    if view.validate(sorted.ranges()).is_err() {
+    if view.validate(checkpoint.version, sorted.ranges()).is_err() {
         return Ok(None);
     }
     Ok(Some(Root {
@@ -510,6 +516,7 @@ fn select_v2(sb: *mut c_void, device: u64) -> Result<(Root, Option<Root>)> {
     ) {
         (Some(mut a), Some(mut b)) => {
             if a.checkpoint.uuid != b.checkpoint.uuid
+                || a.checkpoint.version != b.checkpoint.version
                 || a.checkpoint.sequence.abs_diff(b.checkpoint.sequence) != 1
             {
                 return Err(EUCLEAN);
@@ -518,8 +525,14 @@ fn select_v2(sb: *mut c_void, device: u64) -> Result<(Root, Option<Root>)> {
                 View::tables(a.data.bytes(), device, a.checkpoint.sequence).map_err(|_| EUCLEAN)?;
             let right =
                 View::tables(b.data.bytes(), device, b.checkpoint.sequence).map_err(|_| EUCLEAN)?;
-            disk_v2::validate_retained(&left, a.sorted.ranges(), &right, b.sorted.ranges())
-                .map_err(|_| EUCLEAN)?;
+            disk_v2::validate_retained(
+                a.checkpoint.version,
+                &left,
+                a.sorted.ranges(),
+                &right,
+                b.sorted.ranges(),
+            )
+            .map_err(|_| EUCLEAN)?;
             Ok(if a.checkpoint.sequence > b.checkpoint.sequence {
                 (a, Some(b))
             } else {
@@ -567,6 +580,7 @@ unsafe extern "C" fn cfs_load_v2(
             previous: core::ptr::null_mut(),
             previous_len: 0,
             frozen: false,
+            version: root.checkpoint.version,
         };
         if let Some(previous) = previous {
             let previous = core::mem::ManuallyDrop::new(previous.data);
@@ -593,6 +607,7 @@ struct CommitState {
     previous: *mut u8,
     previous_len: usize,
     frozen: bool,
+    version: u32,
 }
 
 #[repr(C)]
@@ -779,6 +794,7 @@ fn prepare_snapshot(
     } = change;
     let sequence = commit.sequence.checked_add(1).ok_or(EFBIG)?;
     let checkpoint = Checkpoint {
+        version: commit.version,
         uuid: commit.uuid,
         capacity,
         sequence,
@@ -789,9 +805,12 @@ fn prepare_snapshot(
     checkpoint.encode_into(block.bytes_mut().try_into().map_err(|_| EIO)?);
     let candidate = View::open(&snapshot.bytes()[..len], &checkpoint).map_err(|_| EUCLEAN)?;
     let mut ranges = Buffer::new(candidate.extents * size_of::<Range>())?;
-    candidate.validate(ranges.ranges()).map_err(|_| EUCLEAN)?;
+    candidate
+        .validate(commit.version, ranges.ranges())
+        .map_err(|_| EUCLEAN)?;
     let mut retained = Buffer::new(view.extents * size_of::<Range>())?;
-    view.validate(retained.ranges()).map_err(|_| EUCLEAN)?;
+    view.validate(commit.version, retained.ranges())
+        .map_err(|_| EUCLEAN)?;
     let free_blocks = disk_v2::free_blocks(ranges.ranges(), retained.ranges(), capacity);
     let blocks = ranges
         .ranges()
@@ -1067,7 +1086,7 @@ unsafe fn allocation_roots(
     extra: usize,
 ) -> Result<(Buffer, Buffer)> {
     let mut current = Buffer::new((view.extents + extra) * size_of::<Range>())?;
-    view.validate(&mut current.ranges()[..view.extents])
+    view.validate(commit.version, &mut current.ranges()[..view.extents])
         .map_err(|_| EUCLEAN)?;
     let previous = if commit.previous.is_null() {
         Buffer::new(0)?
@@ -1077,7 +1096,8 @@ unsafe fn allocation_roots(
         let root =
             View::tables(data, capacity, commit.sequence.saturating_sub(1)).map_err(|_| EUCLEAN)?;
         let mut ranges = Buffer::new(root.extents * size_of::<Range>())?;
-        root.validate(ranges.ranges()).map_err(|_| EUCLEAN)?;
+        root.validate(commit.version, ranges.ranges())
+            .map_err(|_| EUCLEAN)?;
         ranges
     };
     Ok((current, previous))

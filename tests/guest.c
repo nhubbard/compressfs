@@ -850,6 +850,39 @@ static void verify_readonly_remount(void)
 	puts("VM: read-only remount, option reporting and durable writeback verified");
 }
 
+static void verify_v3(void)
+{
+	int loop = attach("v3-appended", 1);
+	struct stat original, appended;
+	struct space_stats stats;
+	int fd, old;
+
+	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "mount v3 appended namespace");
+	old = open_file(ROOT "/z");
+	check(fstat(old, &original) == 0 && original.st_ino == 2, "first inode keeps its key");
+	check_window(old, (const unsigned char *)"original inode", 14, 0, 14);
+	fd = open(ROOT "/a", O_RDWR);
+	check(fd >= 0 && fstat(fd, &appended) == 0 && appended.st_ino == 3,
+	      "appended file gets a new inode key");
+	check(write(fd, "new payload", 11) == 11 && fsync(fd) == 0, "commit appended file data");
+	stats = space_stats(fd);
+	check(stats.format == 3 && stats.sequence == 3 && stats.logical == 11,
+	      "v3 version survives kernel commit");
+	close(fd);
+	close(old);
+	check(umount(ROOT) == 0, "unmount v3");
+	detach(loop);
+
+	loop = attach("v3-appended", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "remount v3");
+	fd = open_file(ROOT "/a");
+	check_window(fd, (const unsigned char *)"new payload", 11, 0, 11);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount reopened v3");
+	detach(loop);
+	puts("VM: v3 append-only namespace preserves inode keys and durable file data");
+}
+
 static void run(void)
 {
 	struct stat st;
@@ -934,6 +967,7 @@ static void run(void)
 	verify_batch();
 	verify_online_recompression();
 	verify_readonly_remount();
+	verify_v3();
 	puts("VM: compression accounting verified across v1, sparse v2, repair and online recompression");
 	puts("VM: v2 native writes, append, truncate, fsync, remount and ENOSPC verified");
 	puts("VM: v2 raw, Zstd, sparse and clipped reads, checkpoint fallback, fsck repair and errors verified");
