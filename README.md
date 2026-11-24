@@ -18,13 +18,34 @@ The extent limit applies to mapped bytes before compression. The
 original 700 GB Lean workload therefore exceeds the capacity of one
 v4 volume even if the compressed payloads fit on the backing device.
 
-The same block layer serves loop-backed images and directly mounted block
-devices. Direct formatting, mounting, growth, recovery, and discard have
-been tested on disposable QEMU NVMe namespaces. General-purpose use
-requires both a scalable writable namespace and support for normal file
-lifecycle operations. The experimental paged format currently has one
-inline inode. The fixed-table v3 and v4 formats support nested
-directories within their inode and extent limits.
+CompressFS uses the same Linux block interface for loop devices, whole
+devices, and partitions. The indexed format supports a multi-file
+writable namespace with nested directories. It supports file creation,
+buffered writes, truncate, rename with replacement, hard links, unlink,
+mkdir, rmdir, and chmod. The indexed format still repacks the namespace
+indexes on create, and background recompression is pending.
+
+## Mount a partition
+
+The indexed format is ready for experiments on disposable partitions.
+The QEMU `make vm-nvme-indexed-format` test formats an actual NVMe
+partition, reads compressed data, writes and syncs a new file, renames it,
+changes its permissions, remounts, and checks it offline. The runner also
+checks the partition table and a guard after the partition.
+
+The following commands require a loaded CompressFS module. Set
+`DEVICE` to an unmounted, dedicated test partition with zeroed checkpoint
+slots, `SOURCE` to an existing input directory (empty is fine), and
+`MOUNT` to an existing empty mountpoint. Formatting overwrites data on
+the selected partition. Run the commands with the necessary privileges.
+
+```sh
+target/release/mkcompressfs --indexed format-device "$DEVICE" --force \
+  "$(tr -d '-' </proc/sys/kernel/random/uuid)" "$SOURCE"
+mount -t compressfs -o verify_allocations "$DEVICE" "$MOUNT"
+umount "$MOUNT"
+target/release/fsck-compressfs -n "$DEVICE"
+```
 
 ## Build an image
 

@@ -202,8 +202,23 @@ elif [[ "$mode" == --indexed-format ]]; then
   mkdir -p "$work/root/tree/inside"
   python3 -c 'import sys; sys.stdout.buffer.write(b"I" * 131072 + b"tail")' > "$work/root/tree/sample"
   printf 'nested' > "$work/root/tree/inside/sample"
-  truncate -s 1048576 "$work/powercut.cfs"
-  printf 'stale' | dd of="$work/powercut.cfs" bs=4096 seek=255 conv=notrunc status=none
+  # The partition occupies MiB 1 through 2. Leave guard space on both sides.
+  truncate -s 3M "$work/powercut.cfs"
+  python3 - "$work/powercut.cfs" <<'PARTITION'
+import struct
+import sys
+
+mbr = bytearray(512)
+struct.pack_into("<B3xB3xII", mbr, 446, 0, 0x83, 2048, 2048)
+mbr[510:] = b"\x55\xaa"
+with open(sys.argv[1], "r+b") as disk:
+    disk.write(mbr)
+    disk.seek(2 * 1024 * 1024 - 4096)
+    disk.write(b"stale")
+    disk.seek(2 * 1024 * 1024)
+    disk.write(b"guard")
+PARTITION
+  dd if="$work/powercut.cfs" of="$work/mbr" bs=512 count=1 status=none
 elif [[ "$mode" == --indexed-unlink-power-cut ]]; then
   mkdir "$work/tree"
   printf 'seed' > "$work/tree/sample"
@@ -347,8 +362,11 @@ if [[ "$mode" == --indexed-format ]]; then
     -append "$cmdline compressfs_io_probe=indexed-format" 2>&1 | tee "$log"
   rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"
   if rg -n "$faults" "$log"; then exit 1; fi
-  "$fsck" -n "$drive" | tee -a "$log"
-  cmp <(head -c 5 /dev/zero) <(dd if="$drive" bs=4096 skip=255 count=1 status=none | head -c 5)
+  cmp -n 512 "$work/mbr" "$drive"
+  cmp <(printf 'guard') <(dd if="$drive" bs=4096 skip=512 count=1 status=none | head -c 5)
+  dd if="$drive" of="$work/partition.cfs" bs=1M skip=1 count=1 status=none
+  "$fsck" -n "$work/partition.cfs" | tee -a "$log"
+  cmp <(head -c 5 /dev/zero) <(dd if="$work/partition.cfs" bs=4096 skip=255 count=1 status=none | head -c 5)
   exit
 fi
 if [[ "$mode" == --indexed-unlink-power-cut ]]; then

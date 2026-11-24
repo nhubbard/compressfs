@@ -3677,7 +3677,8 @@ static void indexed_format_device(void)
 {
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed format devtmpfs");
 	load("/compressfs.ko", "");
-	const char *device = probe_device();
+	probe_device();
+	const char *device = "/dev/nvme0n1p1";
 
 	check(link("/tree/sample", "/tree/inside/alias") == 0,
 	      "create a source hard link in the guest");
@@ -3687,7 +3688,7 @@ static void indexed_format_device(void)
 	      "mount an indexed volume formatted directly on NVMe");
 	struct statfs space;
 	check(statfs(ROOT, &space) == 0 && space.f_blocks == 256 && !space.f_bavail,
-	      "indexed direct formatter uses the namespace capacity");
+	      "indexed direct formatter uses the partition capacity");
 	int fd = open_file(ROOT "/sample");
 	unsigned char data[8];
 	check(pread(fd, data, sizeof(data), CHUNK - 4) == sizeof(data) &&
@@ -3704,8 +3705,28 @@ static void indexed_format_device(void)
 	close(fd);
 	expect_format_device_at(device, "--indexed", "/tree", 1);
 	expect_device_maintenance_format(device, "trim-device", "--indexed", "--force", 1);
-	check(umount(ROOT) == 0, "unmount indexed NVMe namespace");
+	check(umount(ROOT) == 0, "unmount indexed NVMe partition");
+	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount the NVMe partition writable");
+	check(mkdir(ROOT "/work", 0755) == 0, "mkdir on the NVMe partition");
+	fd = open(ROOT "/work/input", O_CREAT | O_EXCL | O_WRONLY, 0644);
+	check(fd >= 0 && write(fd, "persist", 7) == 7 && fsync(fd) == 0,
+	      "create, write and sync a file on the NVMe partition");
+	close(fd);
+	check(rename(ROOT "/work/input", ROOT "/work/output") == 0 &&
+	      link(ROOT "/work/output", ROOT "/temporary") == 0 &&
+	      unlink(ROOT "/temporary") == 0 && chmod(ROOT "/work/output", 0600) == 0,
+	      "rename, link, unlink and chmod on the NVMe partition");
+	check(umount(ROOT) == 0, "unmount the written NVMe partition");
 	expect_device_maintenance_format(device, "trim-device", "--indexed", "--force", 0);
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "remount the written NVMe partition");
+	fd = open_file(ROOT "/work/output");
+	check(fstat(fd, &source) == 0 && (source.st_mode & 0777) == 0600 &&
+	      source.st_nlink == 1 && read(fd, data, sizeof(data)) == 7 &&
+	      !memcmp(data, "persist", 7), "verify persisted file and metadata");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount the checked NVMe partition");
 }
 
 static void unlink_powercut(bool recovered, bool indexed)
