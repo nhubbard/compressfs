@@ -217,6 +217,12 @@ held solely by an older checkpoint count separately under
 orphan allocation total, and `cfsstat --record` captures it on verified
 mounts.
 
+Verified indexed reports with a complete checkpoint set also break out
+`metadata_allocated_bytes` for the current namespace and extent trees and
+`checkpoint_slot_bytes` for the two reserved slots. Adding these fields
+to `allocated_bytes`, `retained_only_bytes`, and `free_data_bytes`
+reconciles the committed filesystem capacity.
+
 The root directory exposes a volume report through
 `system.compressfs.stats`. A regular file exposes its own extent counts and byte totals. One query
 walks the validated metadata under the shared snapshot lock. It does no payload I/O and reads a single committed generation.

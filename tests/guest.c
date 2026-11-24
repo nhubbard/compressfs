@@ -4683,8 +4683,20 @@ static void unlink_powercut(bool recovered, bool indexed)
 			check(metadata > 0 && payload > 0 &&
 			      report_metric(root, STATS_XATTR, "retained_only_bytes") == metadata + payload,
 			      "mounted accounting splits nonzero recovery metadata and payload");
-			printf("retained_metadata_bytes=%llu\nretained_payload_bytes=%llu\n",
-			       metadata, payload);
+			unsigned long long current_metadata =
+				report_metric(root, STATS_XATTR, "metadata_allocated_bytes");
+			unsigned long long slots =
+				report_metric(root, STATS_XATTR, "checkpoint_slot_bytes");
+
+			check(current_metadata == 3 * 4096 && slots == 2 * 4096 &&
+			      slots + current_metadata + metadata + payload +
+			      report_metric(root, STATS_XATTR, "allocated_bytes") +
+			      report_metric(root, STATS_XATTR, "free_data_bytes") ==
+			      report_metric(root, STATS_XATTR, "filesystem_bytes"),
+			      "indexed accounting reconciles the full formatted capacity");
+			printf("retained_metadata_bytes=%llu\nretained_payload_bytes=%llu\n"
+			       "metadata_allocated_bytes=%llu\ncheckpoint_slot_bytes=%llu\n",
+			       metadata, payload, current_metadata, slots);
 			close(root);
 		}
 		puts(indexed ? "COMPRESSFS_INDEXED_UNLINK_CUT" : "COMPRESSFS_PAGED_UNLINK_CUT");

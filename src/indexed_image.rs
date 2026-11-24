@@ -796,7 +796,11 @@ fn inspect(source: &Path) -> io::Result<()> {
                 (free + length, count + 1, largest.max(length))
             },
         );
-        println!("free_data_bytes={free}\nfree_data_ranges={ranges}\nlargest_free_data_range_bytes={largest}");
+        let metadata =
+            current.capacity - DATA_START - free - payload.allocated - totals.retained_only_bytes;
+        println!(
+            "metadata_allocated_bytes={metadata}\ncheckpoint_slot_bytes={DATA_START}\nfree_data_bytes={free}\nfree_data_ranges={ranges}\nlargest_free_data_range_bytes={largest}"
+        );
     }
     Ok(())
 }

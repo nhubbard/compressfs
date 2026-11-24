@@ -2893,7 +2893,7 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 	bool root = inode->i_ino == CFS_ROOT_INO;
 	size_t index = root ? SIZE_MAX : inode->i_ino - CFS_FIRST_INO;
 	struct cfs_space_stats stats;
-	char value[1024];
+	char value[1536];
 	struct seq_buf report;
 	int ret;
 
@@ -2963,11 +2963,18 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 				       space->largest_free_range, space->retained_payload_bytes +
 				       (s->commit.version == CFS_INDEXED_VERSION ?
 					space->retained_metadata_bytes : 0));
-			if (s->commit.version == CFS_INDEXED_VERSION)
+			if (s->commit.version == CFS_INDEXED_VERSION) {
+				const unsigned int slots = 2 * CFS_BLOCK;
+				u64 metadata = s->info.image_len - slots - space->free_bytes -
+					space->payload.allocated - space->retained_metadata_bytes -
+					space->retained_payload_bytes;
+
 				seq_buf_printf(&report,
-					       "retained_metadata_bytes=%llu\nretained_payload_bytes=%llu\n",
+					       "retained_metadata_bytes=%llu\nretained_payload_bytes=%llu\n"
+					       "metadata_allocated_bytes=%llu\ncheckpoint_slot_bytes=%u\n",
 					       space->retained_metadata_bytes,
-					       space->retained_payload_bytes);
+					       space->retained_payload_bytes, metadata, slots);
+			}
 		}
 		up_read(&s->snapshot_lock);
 		goto copy_report;
