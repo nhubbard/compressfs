@@ -48,17 +48,17 @@ guest measurements. Validation still walks the staged inode tree and
 rebuilds the merged allocation ranges. An edit that expands a legacy
 inode leaf still uses full checkpoint validation.
 
-The direct NVMe partition workflow also creates 192 empty files in one
-directory, syncs the directory, unlinks them out of key order, and syncs
-again. One QEMU run took 392 ms for creation and 734 ms for deletion,
-including the directory syncs. These are guest baselines for namespace
-changes that still repack indexes. The workflow continues through
-unmount, offline verification, and checkpoint recovery on the same
-partition. Namespace staging now reuses a directory leaf when the
-entire group of entries matches the currently verified leaf. The churn
-test checks that the final creation writes at most 32 KiB of metadata, with the
-first directory leaf retained. Inode pages and directory branches still
-get repacked, and the staged checkpoint still goes through full validation.
+An earlier direct NVMe partition run created 192 files, synced the
+directory, deleted them out of key order, and synced again. The guest
+measured 392 ms for creation and 734 ms for deletion before directory
+page reuse. The current workload uses 240 maximum-length names to
+exercise two levels of directory branches. Its final creation writes
+at most 36 KiB of metadata by reusing unchanged leaves and one unchanged
+branch. Branch reuse requires matching the level and every child pointer
+and key against the current checkpoint. Inode pages still get repacked,
+and staged checkpoints still go through full validation. The workflow
+continues through unmount, offline verification, and checkpoint recovery
+on the same partition.
 
 The `vm-nvme-concurrent` probe measures 256 cold file-cache pages on two
 QEMU vCPUs. Each page comes from a different 128 KiB Zstd chunk, with

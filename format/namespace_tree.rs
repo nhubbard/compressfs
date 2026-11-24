@@ -29,7 +29,7 @@ pub struct Key<'a> {
     pub name: &'a [u8],
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Child<'a> {
     pub lower: Key<'a>,
     pub address: u64,
@@ -80,7 +80,7 @@ fn valid_child(child: Child<'_>, index: Index, geometry: Geometry, address: u64)
 }
 
 impl<'a> Branch<'a> {
-    fn decode(
+    pub(crate) fn decode(
         page: &'a Page,
         index: Index,
         geometry: Geometry,
@@ -122,7 +122,7 @@ impl<'a> Branch<'a> {
         })
     }
 
-    fn children(&self) -> impl Iterator<Item = Child<'a>> {
+    pub(crate) fn children(&self) -> impl Iterator<Item = Child<'a>> {
         let mut remaining = self.records;
         core::iter::from_fn(move || {
             let (child, next) = parse_child(remaining)?;
@@ -212,8 +212,22 @@ pub(crate) fn walk<E: From<Invalid>>(
     index: Index,
     geometry: Geometry,
     scratch: &mut [Page],
-    mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+    read: impl FnMut(u64, &mut Page) -> Result<(), E>,
     mut visit: impl FnMut(u64, Option<&Page>) -> Result<(), E>,
+) -> Result<(), E> {
+    walk_nodes(root, index, geometry, scratch, read, |address, _, leaf| {
+        visit(address, leaf)
+    })
+}
+
+/// Visit branches before their children with the verified level of each node.
+pub(crate) fn walk_nodes<E: From<Invalid>>(
+    root: u64,
+    index: Index,
+    geometry: Geometry,
+    scratch: &mut [Page],
+    mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+    mut visit: impl FnMut(u64, u8, Option<&Page>) -> Result<(), E>,
 ) -> Result<(), E> {
     fn descend<E: From<Invalid>>(
         reference: Reference<'_>,
@@ -221,7 +235,7 @@ pub(crate) fn walk<E: From<Invalid>>(
         geometry: Geometry,
         scratch: &mut [Page],
         read: &mut impl FnMut(u64, &mut Page) -> Result<(), E>,
-        visit: &mut impl FnMut(u64, Option<&Page>) -> Result<(), E>,
+        visit: &mut impl FnMut(u64, u8, Option<&Page>) -> Result<(), E>,
     ) -> Result<(), E> {
         if !geometry.contains_page(reference.address) {
             return Err(Invalid("namespace page outside volume").into());
@@ -236,7 +250,7 @@ pub(crate) fn walk<E: From<Invalid>>(
                 return Err(Invalid("namespace branch level mismatch").into());
             }
             reference.validate(branch.children().map(|child| child.lower))?;
-            visit(reference.address, None)?;
+            visit(reference.address, branch.level, None)?;
             let mut children = branch.children().peekable();
             while let Some(child) = children.next() {
                 descend(
@@ -285,7 +299,7 @@ pub(crate) fn walk<E: From<Invalid>>(
                     }))?;
                 }
             }
-            visit(reference.address, Some(page))?;
+            visit(reference.address, 0, Some(page))?;
         }
         Ok(())
     }

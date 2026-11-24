@@ -87,10 +87,16 @@ struct Name {
     len: usize,
 }
 
+struct DirectoryBranch {
+    first_entry: usize,
+    address: u64,
+}
+
 struct IndexedMount {
     checkpoint: IndexedCheckpoint,
     inodes: KVVec<MountedInode>,
     entries: KVVec<Name>,
+    directory_branches: [KVVec<DirectoryBranch>; namespace_tree::MAX_LEVEL as usize],
     names: KVVec<u8>,
     space: PagedSpace,
     totals: Option<(u64, u64)>,
@@ -337,6 +343,7 @@ fn load_namespace(
         checkpoint,
         inodes: KVVec::new(),
         entries: KVVec::new(),
+        directory_branches: core::array::from_fn(|_| KVVec::new()),
         names: KVVec::new(),
         space: PagedSpace::default(),
         totals: None,
@@ -393,13 +400,13 @@ fn load_namespace(
         },
     )?;
     mount.inode(1)?;
-    namespace_tree::walk(
+    namespace_tree::walk_nodes(
         checkpoint.directory_root,
         Index::Directory,
         geometry,
         pages,
         read,
-        |address, page| {
+        |address, level, page| {
             if verify {
                 claims.sorted.push(
                     PagedClaim {
@@ -415,6 +422,16 @@ fn load_namespace(
                 for entry in leaf.records() {
                     mount.add_entry(address, entry)?;
                 }
+            } else if verify {
+                // Preorder traversal reaches each branch before its first entry.
+                // Branches at the same level are visited in key order.
+                mount.directory_branches[usize::from(level - 1)].push(
+                    DirectoryBranch {
+                        first_entry: mount.entries.len(),
+                        address,
+                    },
+                    GFP_KERNEL,
+                )?;
             }
             Ok::<_, kernel::error::Error>(())
         },
@@ -1435,6 +1452,7 @@ fn pack_branches(
     index: Index,
     geometry: extent_wire::Geometry,
     page: &mut extent_wire::Page,
+    mut reuse: impl FnMut(u8, &[Child<'_>], &mut extent_wire::Page) -> Result<Option<u64>>,
     reserve: &mut impl FnMut() -> Result<u64>,
     put: &mut impl FnMut(u64, &extent_wire::Page) -> Result,
 ) -> Result<u64> {
@@ -1450,9 +1468,14 @@ fn pack_branches(
                 return Err(EUCLEAN);
             }
             let (group, rest) = remaining.split_at(count);
-            let address = reserve()?;
-            Branch::encode(page, index, geometry, address, level, group)?;
-            put(address, page)?;
+            let address = if let Some(address) = reuse(level, group, page)? {
+                address
+            } else {
+                let address = reserve()?;
+                Branch::encode(page, index, geometry, address, level, group)?;
+                put(address, page)?;
+                address
+            };
             next.push(
                 Child {
                     lower: group[0].lower,
@@ -1498,6 +1521,7 @@ fn pack_inodes(
         Index::Inode,
         geometry,
         page,
+        |_, _, _| Ok(None),
         &mut reserve,
         &mut put,
     )
@@ -1509,6 +1533,7 @@ fn pack_namespace(
     inodes: &[InodeRecord],
     entries: &[DirectoryRecord<'_>],
     page: &mut extent_wire::Page,
+    mut read: impl FnMut(u64, &mut extent_wire::Page) -> Result,
     mut reserve: impl FnMut() -> Result<u64>,
     mut put: impl FnMut(u64, &extent_wire::Page) -> Result,
 ) -> Result<(u64, u64)> {
@@ -1547,6 +1572,15 @@ fn pack_namespace(
         Index::Directory,
         geometry,
         page,
+        |level, group, page| {
+            let Some(address) = mount.directory_branch(level, group[0].lower) else {
+                return Ok(None);
+            };
+            read(address, page)?;
+            let branch = Branch::decode(page, Index::Directory, geometry, address)?;
+            Ok((branch.level == level && branch.children().eq(group.iter().copied()))
+                .then_some(address))
+        },
         &mut reserve,
         &mut put,
     )?;
@@ -1557,6 +1591,13 @@ impl IndexedMount {
     fn directory_slot(&self, parent: u64, name: &[u8]) -> core::result::Result<usize, usize> {
         self.entries
             .binary_search_by(|record| (record.parent, self.label(record)).cmp(&(parent, name)))
+    }
+
+    fn directory_branch(&self, level: u8, lower: Key<'_>) -> Option<u64> {
+        let first = self.directory_slot(lower.number, lower.name).ok()?;
+        let branches = &self.directory_branches[usize::from(level - 1)];
+        let index = branches.binary_search_by_key(&first, |branch| branch.first_entry).ok()?;
+        Some(branches[index].address)
     }
 
     // The staged group must cover the entire verified leaf in the current root.
@@ -1605,6 +1646,10 @@ unsafe fn stage_namespace(
         inodes,
         entries,
         scratch.bytes_mut().try_into().map_err(|_| EUCLEAN)?,
+        |offset, page| {
+            // SAFETY: The current root pins this verified directory branch.
+            kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
+        },
         || free.next().ok_or(ENOSPC),
         |offset, page| {
             // SAFETY: Every page is reserved outside the retained roots.

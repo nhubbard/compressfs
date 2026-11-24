@@ -3880,9 +3880,9 @@ static void run_partition_command(char *const argv[])
 
 static void partition_namespace_churn(void)
 {
-	enum { FILES = 192 };
+	enum { FILES = 240, NAME_BYTES = 255 };
 	struct timespec start, end;
-	char path[128];
+	char path[NAME_BYTES + 1];
 	int dir, root = open_file(ROOT);
 
 	check(mkdir(ROOT "/churn", 0755) == 0, "create NVMe churn directory");
@@ -3891,16 +3891,19 @@ static void partition_namespace_churn(void)
 	for (unsigned int i = 0; i < FILES; i++) {
 		unsigned long long written = i == FILES - 1 ? io_metric(root, "write_bytes") : 0;
 
-		snprintf(path, sizeof(path), "entry-%03u", i);
+		int length = snprintf(path, sizeof(path), "entry-%03u", i);
+
+		memset(path + length, 'x', NAME_BYTES - length);
+		path[NAME_BYTES] = 0;
 		int fd = openat(dir, path, O_CREAT | O_EXCL | O_WRONLY, 0600);
 
 		check(fd >= 0 && close(fd) == 0, "create file in expanding NVMe namespace");
 		/* Four inode leaves, an inode branch, one directory leaf,
-		 * a directory branch, and the checkpoint slot.
+		 * two directory branches, and the checkpoint slot.
 		 */
 		if (i == FILES - 1)
-			check(io_metric(root, "write_bytes") - written <= 8 * 4096,
-			      "appending a name reuses the first directory leaf");
+			check(io_metric(root, "write_bytes") - written <= 9 * 4096,
+			      "appending a name reuses unchanged directory leaves and the first branch");
 	}
 	check(fsync(dir) == 0 && clock_gettime(CLOCK_MONOTONIC, &end) == 0,
 	      "sync the expanded NVMe namespace");
@@ -3911,7 +3914,10 @@ static void partition_namespace_churn(void)
 	check(clock_gettime(CLOCK_MONOTONIC, &start) == 0, "start NVMe unlink timer");
 	/* Delete out of key order to exercise the first, middle and last leaves. */
 	for (unsigned int i = 0; i < FILES; i++) {
-		snprintf(path, sizeof(path), "entry-%03u", (i * 73) % FILES);
+		int length = snprintf(path, sizeof(path), "entry-%03u", (i * 73) % FILES);
+
+		memset(path + length, 'x', NAME_BYTES - length);
+		path[NAME_BYTES] = 0;
 		check(unlinkat(dir, path, 0) == 0, "unlink from branching NVMe namespace");
 	}
 	check(fsync(dir) == 0 && clock_gettime(CLOCK_MONOTONIC, &end) == 0,
