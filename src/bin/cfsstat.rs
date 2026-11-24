@@ -194,20 +194,33 @@ fn sequence(report: &[u8]) -> Option<&[u8]> {
 }
 
 fn sample_reports(file: &File, file_sample: bool) -> io::Result<(Vec<u8>, Option<Vec<u8>>)> {
+    if file_sample {
+        return Ok((report(file, SPACE)?, None));
+    }
+    let (space, counters) = sample_volume_reports(|name| report(file, name))?;
+    Ok((space, Some(counters)))
+}
+
+fn sample_volume_reports(
+    mut read: impl FnMut(&CStr) -> io::Result<Vec<u8>>,
+) -> io::Result<(Vec<u8>, Vec<u8>)> {
     for _ in 0..8 {
-        let space = report(file, SPACE)?;
-        if file_sample {
-            return Ok((space, None));
-        }
-        let counters = report(file, IO)?;
+        let space = read(SPACE)?;
+        let committed = sequence(&space).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "accounting has no checkpoint sequence",
+            )
+        })?;
+        let counters = read(IO)?;
         // Older modules omit the sequence in the counter report. Bracket
         // their counter read with committed accounting reads instead.
         let matches = match sequence(&counters) {
-            Some(current) => sequence(&space) == Some(current),
-            None => sequence(&space) == sequence(&report(file, SPACE)?),
+            Some(current) => committed == current,
+            None => Some(committed) == sequence(&read(SPACE)?),
         };
         if matches {
-            return Ok((space, Some(counters)));
+            return Ok((space, counters));
         }
     }
     Err(io::Error::new(
@@ -596,6 +609,65 @@ mod tests {
             })
             .unwrap();
         Scratch(dir)
+    }
+
+    #[test]
+    fn volume_collection_retries_across_checkpoint_changes() {
+        let first = b"sequence=1\n".as_slice();
+        let second = b"sequence=2\n".as_slice();
+        let legacy_io = b"version=1\n".as_slice();
+        for (reads, expected_io) in [
+            (
+                vec![(SPACE, first), (IO, second), (SPACE, second), (IO, second)],
+                second,
+            ),
+            (
+                vec![
+                    (SPACE, first),
+                    (IO, legacy_io),
+                    (SPACE, second),
+                    (SPACE, second),
+                    (IO, legacy_io),
+                    (SPACE, second),
+                ],
+                legacy_io,
+            ),
+        ] {
+            let mut reads = reads.into_iter();
+            let (space, counters) = sample_volume_reports(|name| {
+                let (expected, value) = reads.next().unwrap();
+                assert_eq!(name, expected);
+                Ok(value.to_vec())
+            })
+            .unwrap();
+            assert_eq!(space, second);
+            assert_eq!(counters, expected_io);
+            assert!(reads.next().is_none());
+        }
+    }
+
+    #[test]
+    fn volume_collection_rejects_missing_sequence_and_bounds_retries() {
+        let error = sample_volume_reports(|name| {
+            assert_eq!(name, SPACE);
+            Ok(b"version=1\n".to_vec())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        let mut reads = 0;
+        let error = sample_volume_reports(|name| {
+            reads += 1;
+            Ok(if name == SPACE {
+                b"sequence=1\n"
+            } else {
+                b"sequence=2\n"
+            }
+            .to_vec())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(reads, 16);
     }
 
     #[test]
