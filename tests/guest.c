@@ -4447,6 +4447,13 @@ static void punch_indexed_fixture(void)
 	check(write(fd, data, CHUNK) == CHUNK && write(fd, "last", 4) == 4 &&
 	      ftruncate(fd, 2 * CHUNK + 8) == 0,
 	      "write indexed punch range and short tail");
+	int read_fd = open_file(ROOT "/work/punched");
+	unsigned char *prefix = mmap(NULL, 4096, PROT_READ, MAP_SHARED, read_fd, 0);
+	unsigned char resident;
+
+	check(prefix != MAP_FAILED && close(read_fd) == 0, "map the unaffected indexed prefix");
+	check(prefix[0] == 'A' && mincore(prefix, 4096, &resident) == 0 && (resident & 1),
+	      "cache the first indexed page outside the punch range");
 	check(pread(fd, edge, sizeof(edge), CHUNK - 8) == sizeof(edge),
 	      "cache the indexed punch boundary before replacement");
 	check(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, CHUNK - 4, CHUNK + 6) == 0 &&
@@ -4456,6 +4463,9 @@ static void punch_indexed_fixture(void)
 	      !memcmp(edge, "AAAA\0\0\0\0", sizeof(edge)) &&
 	      pread(fd, edge, 4, 2 * CHUNK) == 4 && !memcmp(edge, "\0\0st", 4),
 	      "indexed byte-range punch preserves bytes beyond both boundaries");
+	check(mincore(prefix, 4096, &resident) == 0 && (resident & 1) &&
+	      prefix[0] == 'A' && munmap(prefix, 4096) == 0,
+	      "indexed hole punch retains the cached page outside the affected range");
 	check(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 4, 4) == 0 &&
 	      pread(fd, edge, sizeof(edge), 0) == sizeof(edge) &&
 	      !memcmp(edge, "AAAA\0\0\0\0", sizeof(edge)),
