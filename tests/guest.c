@@ -3987,14 +3987,31 @@ static void partition_sparse_copy(void)
 static void partition_file_commands(void)
 {
 	char *copy[] = {"/bin/cp", ROOT "/sample", ROOT "/work/copied", NULL};
-	char *move[] = {"/bin/mv", ROOT "/work/copied", ROOT "/work/moved", NULL};
+	char *move[] = {"/bin/mv", "-f", ROOT "/work/copied", ROOT "/work/moved", NULL};
 	char *archive[] = {"/bin/tar", "-cf", "/archive.tar", "-C", ROOT "/work", "moved", NULL};
 	char *remove[] = {"/bin/rm", ROOT "/work/moved", NULL};
 	char *extract[] = {"/bin/tar", "-xf", "/archive.tar",
 			   "-C", ROOT "/work", NULL};
 
+	struct stat source, destination, replaced;
+	char old_bytes[3];
+	int old_fd = open(ROOT "/work/moved", O_CREAT | O_EXCL | O_RDWR, 0600);
+
+	check(old_fd >= 0 && write(old_fd, "old", 3) == 3 && fsync(old_fd) == 0,
+	      "prepare an open destination for mv replacement");
 	run_partition_command(copy);
+	check(stat(ROOT "/work/copied", &source) == 0, "stat the source before mv");
 	run_partition_command(move);
+	check(stat(ROOT "/work/moved", &destination) == 0 &&
+	      destination.st_ino == source.st_ino &&
+	      access(ROOT "/work/copied", F_OK) < 0 && errno == ENOENT,
+	      "mv transfers the source inode to the destination name");
+	check(fstat(old_fd, &replaced) == 0 && !replaced.st_nlink &&
+	      replaced.st_ino != destination.st_ino &&
+	      pread(old_fd, old_bytes, sizeof(old_bytes), 0) == sizeof(old_bytes) &&
+	      !memcmp(old_bytes, "old", sizeof(old_bytes)),
+	      "mv leaves the old destination readable through its open descriptor");
+	check(close(old_fd) == 0, "close the replaced mv destination");
 	check(chown(ROOT "/work/moved", 1234, 2345) == 0, "set archive source ownership");
 	pid_t child = fork();
 	int status;

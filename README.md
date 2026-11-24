@@ -40,7 +40,8 @@ preceding checkpoint, and boots the guest again to verify the recovered
 file and permissions on the NVMe partition. The guest also repairs the
 damaged checkpoint directly on the unmounted partition and verifies
 that the checker refuses in-place repair once it is mounted. The guest
-runs `cp`, `mv`, `rm`, and `tar` and checks the extracted file's data,
+runs `cp`, `mv`, `rm`, and `tar`. It verifies an open destination stays
+readable after replacement by `mv` and checks the extracted file's data,
 ownership, and modification time after remount and after both repair
 paths. It also checks that sparse `cp` and cross-filesystem `mv` preserve
 a file whose logical size exceeds the partition capacity, including after
