@@ -1119,36 +1119,8 @@ unsafe extern "C" fn cfs_write_indexed(
             && raw_bytes / PAGE as u64 + metadata_pages <= raw_budget
             && mount.space.largest_free_range >= raw_bytes;
         let packed = if !defer && raw_bytes > PAGE as u64 {
-            if mount.encode_output.is_none() {
-                mount.encode_output = Some(Buffer::new(
-                    disk_v2::blocks(format::MAX_STORED as u64) as usize,
-                )?);
-            }
-            let compressed = mount.encode_output.as_mut().ok_or(EUCLEAN)?;
-            // SAFETY: The pinned device covers I/O accounting for this encode.
-            let start = unsafe { super::cfs_measure_start() };
-            let workspace = mount.encoder.workspace_bytes();
-            let result = mount
-                .encoder
-                .encode_chunk(data, compressed.bytes_mut());
-            // SAFETY: sb stays pinned for the accounting call.
-            unsafe {
-                super::cfs_account_encode(
-                    sb,
-                    visible,
-                    workspace,
-                    mount.encoder.workspace_bytes(),
-                    start,
-                )
-            };
-            let stored = result?;
-            let blocks = disk_v2::blocks(stored as u64);
-            if stored != 0 && blocks < raw_bytes {
-                compressed.bytes_mut()[stored..blocks as usize].fill(0);
-                Some((stored, blocks))
-            } else {
-                None
-            }
+            // SAFETY: The transaction pins the device and owns the encoder workspace.
+            unsafe { encode_indexed_payload(sb, &mut mount.encoder, &mut mount.encode_output, data)? }
         } else {
             None
         };
@@ -1251,6 +1223,34 @@ unsafe extern "C" fn cfs_write_indexed(
         Ok(())
     })();
     result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+// SAFETY: The caller pins sb for accounting and exclusively owns the workspace.
+unsafe fn encode_indexed_payload(
+    sb: *mut c_void,
+    encoder: &mut super::zstd::Encoder,
+    output: &mut Option<Buffer>,
+    data: &[u8],
+) -> Result<Option<(usize, u64)>> {
+    use super::disk_v2;
+
+    if output.is_none() {
+        *output = Some(Buffer::new(disk_v2::blocks(format::MAX_STORED as u64) as usize)?);
+    }
+    let buffer = output.as_mut().ok_or(EUCLEAN)?;
+    // SAFETY: The timing helper takes no pointers.
+    let started = unsafe { super::cfs_measure_start() };
+    let workspace = encoder.workspace_bytes();
+    let result = encoder.encode_chunk(data, buffer.bytes_mut());
+    // SAFETY: The caller pins sb until accounting completes.
+    unsafe { super::cfs_account_encode(sb, data.len(), workspace, encoder.workspace_bytes(), started) };
+    let stored = result?;
+    let blocks = disk_v2::blocks(stored as u64);
+    if stored == 0 || blocks >= disk_v2::blocks(data.len() as u64) {
+        return Ok(None);
+    }
+    buffer.bytes_mut()[stored..blocks as usize].fill(0);
+    Ok(Some((stored, blocks)))
 }
 
 const INDEXED_METADATA_BATCH_PAGES: usize = 8;
@@ -1412,6 +1412,7 @@ unsafe extern "C" fn cfs_resize_indexed(
                 stage_punch_boundaries(
                     state,
                     &mut mount.encoder,
+                    &mut mount.encode_output,
                     current,
                     geometry,
                     gaps,
@@ -1541,6 +1542,7 @@ unsafe extern "C" fn cfs_resize_indexed(
 unsafe fn stage_punch_boundaries(
     state: &mut ReadState,
     encoder: &mut super::zstd::Encoder,
+    encode_output: &mut Option<Buffer>,
     current: IndexedCheckpoint,
     geometry: extent_wire::Geometry,
     gaps: &PagedGaps,
@@ -1600,43 +1602,24 @@ unsafe fn stage_punch_boundaries(
         }
         // SAFETY: The verified extent fits the caller's exclusive decode workspace.
         unsafe { fill_paged_chunk(state, old)? };
-        let mut raw = Buffer::new(visible)?;
-        // SAFETY: The successful read initialized all visible bytes.
-        raw.bytes_mut()
-            .copy_from_slice(unsafe { slice::from_raw_parts(state.decoded, visible) });
-        raw.bytes_mut()[lo..hi.min(visible)].fill(0);
-        let mut payload = Buffer::new(disk_v2::blocks(format::MAX_STORED as u64) as usize)?;
         let raw_blocks = disk_v2::blocks(visible as u64);
-        let compressed = if raw_blocks > PAGE as u64 {
-            // SAFETY: The sized workspace and pinned device remain valid for accounting.
-            let started = unsafe { super::cfs_measure_start() };
-            let workspace = encoder.workspace_bytes();
-            let result = encoder.encode_chunk(raw.bytes(), payload.bytes_mut());
-            // SAFETY: The caller pins the device across encoding.
-            unsafe {
-                super::cfs_account_encode(
-                    state.sb,
-                    visible,
-                    workspace,
-                    encoder.workspace_bytes(),
-                    started,
-                );
-            }
-            result?
+        let mut raw = Buffer::new(raw_blocks as usize)?;
+        // SAFETY: The successful read initialized all visible bytes.
+        raw.bytes_mut()[..visible]
+            .copy_from_slice(unsafe { slice::from_raw_parts(state.decoded, visible) });
+        raw.bytes_mut()[lo..hi].fill(0);
+        let packed = if raw_blocks > PAGE as u64 {
+            // SAFETY: C pins the device and lends the foreground encoder exclusively.
+            unsafe { encode_indexed_payload(state.sb, encoder, encode_output, &raw.bytes()[..visible])? }
         } else {
-            0
+            None
         };
-        let (stored, blocks, codec) =
-            if compressed != 0 && disk_v2::blocks(compressed as u64) < raw_blocks {
-                (
-                    compressed,
-                    disk_v2::blocks(compressed as u64),
-                    disk_v2::ZSTD,
-                )
-            } else {
-                payload.bytes_mut()[..visible].copy_from_slice(raw.bytes());
-                (visible, raw_blocks, disk_v2::RAW)
-            };
+        let (payload, stored, blocks, codec) = if let Some((stored, blocks)) = packed {
+            let buffer = encode_output.as_ref().ok_or(EUCLEAN)?;
+            (&buffer.bytes()[..blocks as usize], stored, blocks, disk_v2::ZSTD)
+        } else {
+            (raw.bytes(), visible, raw_blocks, disk_v2::RAW)
+        };
         let prior_end = replacements[0]
             .and_then(|edit| edit.extent)
             .map_or(0, |extent| {
@@ -1655,9 +1638,8 @@ unsafe fn stage_punch_boundaries(
                 (start.checked_add(blocks)? <= gap.end).then_some(start)
             })
             .ok_or(ENOSPC)?;
-        payload.bytes_mut()[stored..blocks as usize].fill(0);
         // SAFETY: The reservation excludes both retained roots and any earlier staged payload.
-        unsafe { super::write_blocks(state.sb, offset, &payload.bytes()[..blocks as usize])? };
+        unsafe { super::write_blocks(state.sb, offset, payload)? };
         replacements[slot] = Some(extent_wire::BoundaryEdit {
             key,
             extent: Some(extent_wire::Extent {
@@ -1667,7 +1649,7 @@ unsafe fn stage_punch_boundaries(
                 logical: old.visible,
                 visible: old.visible,
                 codec,
-                crc: super::kernel_crc32(&payload.bytes()[..stored]),
+                crc: super::kernel_crc32(&payload[..stored]),
             }),
         });
     }
