@@ -295,6 +295,8 @@ v3("remove", backfill, "gap")
 v3("create", backfill, "rotate")
 source.unlink()
 
+v3("upgrade-v4", nested, out / "v4-upgraded")
+
 v3("format", out / "v3-full", 2 * 1024 * 1024,
    "6cc2f6e3dce24f6186623a9b6f71242e", *(f"file-{i}" for i in range(256)))
 

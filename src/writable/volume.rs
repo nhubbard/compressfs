@@ -453,8 +453,14 @@ impl<D: Device> Volume<D> {
                 .filter(|_| self.current.sequence.checked_sub(1) == Some(sequence))
                 .ok_or_else(|| bad_input("invalid repair checkpoint sequence"))?
         };
-        self.copy_payloads(&mut device, snapshot.extents.values())?;
-        let current = self.write_root(&mut device, snapshot, sequence, self.current.capacity)?;
+        self.copy_payloads(&mut device, snapshot.extents.values(), 0)?;
+        let current = self.write_root(
+            &mut device,
+            snapshot,
+            sequence,
+            self.current.capacity,
+            self.current.version,
+        )?;
         let mut copy = Self::open(device, current.capacity)?;
         let transaction = copy.transaction()?;
         copy.commit(transaction)?;
@@ -462,10 +468,19 @@ impl<D: Device> Volume<D> {
         Ok(())
     }
 
-    pub fn grow_copy(&self, mut device: D, capacity: u64) -> io::Result<()> {
-        if capacity <= self.current.capacity || !capacity.is_multiple_of(BLOCK) {
+    pub fn copy_retained(&self, mut device: D, capacity: u64, version: u32) -> io::Result<()> {
+        let shift = data_start(version)
+            .checked_sub(data_start(self.current.version))
+            .ok_or_else(|| bad_input("cannot shrink the reserved metadata area"))?;
+        if self
+            .current
+            .capacity
+            .checked_add(shift)
+            .is_none_or(|minimum| capacity < minimum)
+            || !capacity.is_multiple_of(BLOCK)
+        {
             return Err(bad_input(
-                "new capacity must be larger and aligned to 4096 bytes",
+                "invalid capacity for the copied checkpoint geometry",
             ));
         }
         if self.previous.is_none() {
@@ -474,7 +489,7 @@ impl<D: Device> Volume<D> {
                 .read((1 - self.current.slot()) * BLOCK, &mut alternate)?;
             if self.current.sequence != 0 || alternate.iter().any(|&byte| byte != 0) {
                 return Err(bad_input(
-                    "repair degraded checkpoints before making a grow copy",
+                    "repair degraded checkpoints before copying this image",
                 ));
             }
         }
@@ -484,11 +499,30 @@ impl<D: Device> Volume<D> {
             self.previous.as_ref(),
             data_start(self.current.version),
         )?;
-        self.copy_payloads(&mut device, ranges.values().map(|entry| &entry.payload))?;
+        self.copy_payloads(
+            &mut device,
+            ranges.values().map(|entry| &entry.payload),
+            shift,
+        )?;
+        let publish = |destination: &mut D, snapshot: &Snapshot, sequence| -> io::Result<()> {
+            if shift == 0 {
+                self.write_root(destination, snapshot, sequence, capacity, version)?;
+            } else {
+                let mut relocated = snapshot.clone();
+                for extent in relocated.extents.values_mut() {
+                    extent.offset = extent
+                        .offset
+                        .checked_add(shift)
+                        .ok_or_else(|| bad_input("relocated payload offset overflows"))?;
+                }
+                self.write_root(destination, &relocated, sequence, capacity, version)?;
+            }
+            Ok(())
+        };
         if let Some(previous) = &self.previous {
-            self.write_root(&mut device, previous, self.current.sequence - 1, capacity)?;
+            publish(&mut device, previous, self.current.sequence - 1)?;
         }
-        self.write_root(&mut device, &self.snapshot, self.current.sequence, capacity)?;
+        publish(&mut device, &self.snapshot, self.current.sequence)?;
         Self::open(device, capacity)?.verify()?;
         Ok(())
     }
@@ -497,6 +531,7 @@ impl<D: Device> Volume<D> {
         &self,
         destination: &mut D,
         extents: impl IntoIterator<Item = &'a Extent>,
+        shift: u64,
     ) -> io::Result<()> {
         let mut payload = vec![0; MAX_STORED as usize];
         for extent in extents {
@@ -505,7 +540,11 @@ impl<D: Device> Volume<D> {
             if crc32(bytes) != extent.crc {
                 return Err(corrupt("payload changed during copy"));
             }
-            destination.write(extent.offset, bytes)?;
+            let offset = extent
+                .offset
+                .checked_add(shift)
+                .ok_or_else(|| bad_input("relocated payload offset overflows"))?;
+            destination.write(offset, bytes)?;
         }
         Ok(())
     }
@@ -516,9 +555,11 @@ impl<D: Device> Volume<D> {
         snapshot: &Snapshot,
         sequence: u64,
         capacity: u64,
+        version: u32,
     ) -> io::Result<Checkpoint> {
         let metadata = snapshot.encode();
         let checkpoint = Checkpoint {
+            version,
             sequence,
             capacity,
             length: metadata.len(),

@@ -90,6 +90,7 @@ else
   "$fsck" -n "$work/root/fixtures/v3-retired" >> "$log"
   "$fsck" -n "$work/root/fixtures/v3-nested" >> "$log"
   "$fsck" -n "$work/root/fixtures/v4-wide" >> "$log"
+  "$fsck" -n "$work/root/fixtures/v4-upgraded" >> "$log"
   for damage in bad-latest-snapshot bad-slot-zero new-payload-damaged; do
     result=0
     "$fsck" --repair-copy "$work/root/fixtures/v2-repaired-$damage" \

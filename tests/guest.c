@@ -1368,6 +1368,26 @@ static void verify_grown_image(void)
 	puts("VM: grown image preserves retained checkpoints and uses added space");
 }
 
+static void verify_upgraded_image(void)
+{
+	int loop = attach("v4-upgraded", 1);
+	struct space_stats stats;
+	int fd;
+
+	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "mount migrated v4 namespace");
+	fd = open(ROOT "/outer/shared", O_RDWR);
+	check(fd >= 0, "open migrated nested file");
+	check_window(fd, (const unsigned char *)"offline child", 13, 0, 13);
+	stats = space_stats(fd);
+	check(stats.format == 4 && stats.sequence == 3, "migration preserves generation");
+	check(pwrite(fd, "v4", 2, 0) == 2 && fsync(fd) == 0, "write migrated v4 file");
+	check_window(fd, (const unsigned char *)"v4fline child", 13, 0, 13);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount migrated image");
+	detach(loop);
+	puts("VM: v3-to-v4 migration preserves and updates nested file data");
+}
+
 static void verify_large_extent_table(void)
 {
 	int loop = attach("v4-wide", 1);
@@ -1497,6 +1517,7 @@ static void run(void)
 	verify_payload_repair();
 	verify_grown_image();
 	verify_large_extent_table();
+	verify_upgraded_image();
 	if (getenv("compressfs_fsck"))
 		verify_block_fsck();
 	verify_v2_writes("v2", NULL);

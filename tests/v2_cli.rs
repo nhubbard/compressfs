@@ -283,3 +283,50 @@ fn grow_copy_preserves_checkpoints_and_refuses_invalid_destinations() {
         .success());
     assert!(!scratch.0.join("degraded").exists());
 }
+
+#[test]
+fn upgrade_v4_relocates_both_retained_generations() {
+    let scratch = Scratch::create();
+    scratch.expect(&[
+        "format",
+        "legacy",
+        "802816",
+        "a9707dedcdf5462d9006e74319bc23da",
+        "sample",
+    ]);
+    for bytes in [b"older", b"newer"] {
+        fs::write(scratch.0.join("input"), bytes).unwrap();
+        scratch.expect(&["write", "legacy", "sample", "0", "input"]);
+    }
+    let source = scratch.0.join("legacy");
+    let original = fs::read(&source).unwrap();
+    scratch.expect(&["upgrade-v4", "legacy", "replacement"]);
+    assert_eq!(fs::read(source).unwrap(), original);
+    let upgraded = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(scratch.0.join("replacement"))
+        .unwrap();
+    let mut header = [0; 64];
+    upgraded.read_exact_at(&mut header, 0).unwrap();
+    assert_eq!(&header[8..12], &4u32.to_le_bytes());
+    assert_eq!(&header[16..32], &original[16..32]);
+    let capacity = 25174016 + 2 * 4096;
+    assert_eq!(upgraded.metadata().unwrap().len(), capacity);
+    let checked = scratch.fsck(&["-n", "replacement"]);
+    assert_eq!(checked.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&checked.stdout)
+        .contains("sequence 2, 2 valid checkpoint(s), 2 unique payload(s)"));
+
+    for expected in [b"newer", b"older"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_mkcompressfs"))
+            .current_dir(&scratch.0)
+            .args(["--v4", "read", "replacement", "sample"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, expected);
+        // Damage the newest slot to force fallback to the relocated old root.
+        upgraded.write_all_at(b"X", 0).unwrap();
+    }
+}

@@ -29,3 +29,12 @@ Use `mkcompressfs --v4 format IMAGE CAPACITY UUID [NAME ...]` for a new
 image and the same `--v4` selector for subsequent offline commands.
 The checker automatically recognizes v4 checkpoints. Growth preserves
 the format and its reserved geometry.
+
+To migrate a detached v2 or v3 image, run
+`mkcompressfs --v3 upgrade-v4 IMAGE OUTPUT`, using `--v2` for a v2
+source. The tool creates a new sparse image and increases its total
+length by the size of the additional reserved metadata area. Usable
+data capacity, the UUID, inode keys, and retained checkpoint sequences
+are preserved. Payloads are relocated by the same offset in both
+checkpoints, including payloads shared by both roots. The tool verifies
+the source and the completed copy before publishing it.

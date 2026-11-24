@@ -65,7 +65,7 @@ fn now() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-const USAGE: &str = "Usage: mkcompressfs <--v2|--v3|--v4> <command>\n  format IMAGE CAPACITY UUID [NAME ...]\n  create IMAGE NAME (v3 or v4)\n  mkdir IMAGE PATH (v3 or v4)\n  rename IMAGE OLD NEW (v3 or v4)\n  remove IMAGE NAME (v3 or v4)\n  exchange IMAGE FIRST SECOND (v3 or v4)\n  write IMAGE NAME OFFSET SOURCE\n  truncate IMAGE NAME SIZE\n  read IMAGE NAME [OFFSET LENGTH]\n  verify IMAGE\n  grow-copy IMAGE OUTPUT CAPACITY\n  recompress IMAGE NAME CHUNK LEVEL";
+const USAGE: &str = "Usage: mkcompressfs <--v2|--v3|--v4> <command>\n  format IMAGE CAPACITY UUID [NAME ...]\n  create IMAGE NAME (v3 or v4)\n  mkdir IMAGE PATH (v3 or v4)\n  rename IMAGE OLD NEW (v3 or v4)\n  remove IMAGE NAME (v3 or v4)\n  exchange IMAGE FIRST SECOND (v3 or v4)\n  write IMAGE NAME OFFSET SOURCE\n  truncate IMAGE NAME SIZE\n  read IMAGE NAME [OFFSET LENGTH]\n  verify IMAGE\n  grow-copy IMAGE OUTPUT CAPACITY\n  upgrade-v4 IMAGE OUTPUT (v2 or v3)\n  recompress IMAGE NAME CHUNK LEVEL";
 
 pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
@@ -91,7 +91,7 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
     }
 
     let writable = match command.to_str() {
-        Some("read" | "verify" | "grow-copy") => false,
+        Some("read" | "verify" | "grow-copy" | "upgrade-v4") => false,
         Some(
             "create" | "exchange" | "mkdir" | "rename" | "remove" | "write" | "truncate"
             | "recompress",
@@ -120,7 +120,23 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
         }
         return publish(Path::new(output), |output| {
             output.set_len(new_capacity)?;
-            volume.grow_copy(ImageFile(output), new_capacity)
+            volume.copy_retained(ImageFile(output), new_capacity, version)
+        });
+    }
+    if command == "upgrade-v4" {
+        let [output] = params else {
+            return Err(invalid(USAGE));
+        };
+        if !matches!(version, 2 | 3) {
+            return Err(invalid("upgrade-v4 requires a v2 or v3 source"));
+        }
+        let shift = crate::disk_v2::data_start(4) - crate::disk_v2::data_start(version);
+        let new_capacity = capacity
+            .checked_add(shift)
+            .ok_or_else(|| invalid("upgraded image capacity overflows"))?;
+        return publish(Path::new(output), |output| {
+            output.set_len(new_capacity)?;
+            volume.copy_retained(ImageFile(output), new_capacity, 4)
         });
     }
     let [name, arguments @ ..] = params else {
