@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <linux/loop.h>
 #include <linux/fs.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <signal.h>
@@ -780,11 +781,43 @@ static void verify_v2_writes(const char *image, const char *options)
 		fd = open(ROOT "/sample", O_RDWR);
 		check(fd >= 0, "open buffered for freeze");
 		race_readahead(fd, expected, capacity);
+		uint64_t before_freeze = space_stats(fd).sequence;
 		check(pwrite(fd, "freeze", 6, 2 * CHUNK + 40) == 6, "buffer before freeze");
 		memcpy(expected + 2 * CHUNK + 40, "freeze", 6);
 		check_window(fd, expected, capacity, 2 * CHUNK + 35, 20);
 		check(ioctl(fd, FIFREEZE, 0) == 0, "freeze drains pending write");
+		struct space_stats frozen = space_stats(fd);
+		int ready[2], done[2], status;
+
+		check(frozen.sequence == before_freeze + 1 && !frozen.pending &&
+		      fsync(fd) == 0 && syncfs(fd) == 0,
+		      "freeze publishes the pending write and allows sync of the committed view");
+		check(pipe(ready) == 0 && pipe(done) == 0, "create frozen writer pipes");
+		pid_t writer = fork();
+
+		check(writer >= 0, "fork writer while filesystem is frozen");
+		if (!writer) {
+			close(ready[0]);
+			close(done[0]);
+			check(write(ready[1], "R", 1) == 1, "signal frozen writer start");
+			check(pwrite(fd, "thaw", 4, 2 * CHUNK + 46) == 4, "writer resumes after thaw");
+			check(write(done[1], "D", 1) == 1, "signal thawed writer completion");
+			_exit(0);
+		}
+		close(ready[1]);
+		close(done[1]);
+		check(read(ready[0], &byte, 1) == 1 && byte == 'R', "wait for frozen writer start");
+		close(ready[0]);
+		struct pollfd completion = { .fd = done[0], .events = POLLIN };
+
+		check(poll(&completion, 1, 100) == 0 &&
+		      space_stats(fd).sequence == frozen.sequence, "frozen filesystem blocks new writes");
 		check(ioctl(fd, FITHAW, 0) == 0, "thaw after writeback");
+		check(read(done[0], &byte, 1) == 1 && byte == 'D' &&
+		      waitpid(writer, &status, 0) == writer && WIFEXITED(status) && !WEXITSTATUS(status),
+		      "thaw releases the waiting writer");
+		close(done[0]);
+		memcpy(expected + 2 * CHUNK + 46, "thaw", 4);
 		check(pwrite(fd, "syncfs", 6, 2 * CHUNK + 50) == 6 && syncfs(fd) == 0,
 		      "syncfs drains pending write");
 		memcpy(expected + 2 * CHUNK + 50, "syncfs", 6);
