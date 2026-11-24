@@ -2013,6 +2013,17 @@ static void run(void)
 		      stats.raw == 0 && stats.zstd == (size + CHUNK - 1) / CHUNK &&
 		      stats.stored < size && stats.allocated == stats.stored,
 		      "v1 packed compression accounting");
+		if (i == 0) {
+			uint64_t windows = io_metric(root, "read_windows");
+
+			check(posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM) == 0,
+			      "disable speculative reads for packed frame");
+			check_window(fd, expected, size, CHUNK, 4096);
+			check(io_metric(root, "read_windows") == windows + 1,
+			      "near-incompressible packed frame uses one read window");
+			check(posix_fadvise(fd, CHUNK, CHUNK, POSIX_FADV_DONTNEED) == 0,
+			      "discard folios before the readahead test");
+		}
 		close(fd);
 		verify_readahead(expected, size);
 		concurrent_reads(expected, size, NULL);

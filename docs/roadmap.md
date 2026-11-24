@@ -8,7 +8,7 @@ for introducing each writable feature.
 ## NVMe and multiqueue I/O
 
 The filesystem is a client of the Linux block layer. Backing reads
-submit up to 32 adjacent 4 KiB buffer heads. Aligned write windows can
+submit up to 64 adjacent 4 KiB buffer heads. Aligned write windows can
 submit up to 64 blocks spanning multiple payloads.
 The VM trace targets observe the requests issued by the block layer. Evaluate changes
 using a disposable image and controlled storage rather than production paths.

@@ -29,7 +29,8 @@
 #include "bridge.h"
 
 #define CFS_BLOCK 4096
-#define CFS_IO_BATCH 32
+/* Include a full packed frame even when it crosses both block edges. */
+#define CFS_READ_BATCH_BLOCKS 64
 #define CFS_WRITE_BATCH_BLOCKS 64
 #define CFS_MAGIC 0x5a534643
 #define CFS_ROOT_INO 1
@@ -394,7 +395,7 @@ static int cfs_wait_buffers(struct buffer_head **buffers, unsigned int count, bo
 
 static int cfs_read_window(struct super_block *sb, u64 offset, u8 *dst, size_t len)
 {
-	struct buffer_head *buffers[CFS_IO_BATCH];
+	struct buffer_head *buffers[CFS_READ_BATCH_BLOCKS];
 	size_t within = offset % CFS_BLOCK;
 	unsigned int count = DIV_ROUND_UP(within + len, CFS_BLOCK);
 	unsigned int i;
@@ -432,7 +433,7 @@ int cfs_read_bytes(struct super_block *sb, u64 offset, u8 *dst, size_t len)
 	if (offset > capacity || len > capacity - offset)
 		return -EIO;
 	while (len) {
-		size_t limit = CFS_IO_BATCH * CFS_BLOCK - (offset % CFS_BLOCK);
+		size_t limit = CFS_READ_BATCH_BLOCKS * CFS_BLOCK - (offset % CFS_BLOCK);
 		size_t count = min(len, limit);
 		u64 start = ktime_get_ns();
 		int ret = cfs_read_window(sb, offset, dst, count);

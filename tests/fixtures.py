@@ -80,6 +80,8 @@ def metadata_crc(buf):
 
 tables = 64 + 3 * 88
 start, size = struct.unpack_from("<QI", good, tables)
+_, packed_size = struct.unpack_from("<QI", good, tables + 24)
+assert packed_size > chunk  # Near-incompressible frame includes Zstd overhead.
 last = tables + 2 * 24
 last_start, last_size = struct.unpack_from("<QI", good, last)
 assert start == 4096 and size < chunk and len(good) < len(sample)
