@@ -2120,6 +2120,23 @@ static void verify_paged_level19(void)
 	      after.st_blocks < before.st_blocks && after.st_size == before.st_size &&
 	      report_metric(fd, STATS_XATTR, "sequence") == 1,
 	      "cold level-19 publication shrinks the paged Zstd allocation");
+	uint64_t background_workspace = io_metric(root, "encode_workspace_bytes");
+	check(background_workspace > 0 && io_metric(root, "encode_workspace_allocs") == 1,
+	      "account for the background workspace");
+	check(mount(NULL, ROOT, "compressfs", MS_REMOUNT, "recompress=0") == 0,
+	      "pause the worker before checking foreground workspace accounting");
+	close(fd);
+	fd = open(path, O_RDWR);
+	check(fd >= 0 && pwrite(fd, expected, CHUNK, CHUNK) == CHUNK && fsync(fd) == 0,
+	      "allocate the foreground workspace alongside the retained background workspace");
+	uint64_t combined_workspace = io_metric(root, "encode_workspace_bytes");
+	check(combined_workspace > background_workspace &&
+	      io_metric(root, "encode_workspace_allocs") == 2,
+	      "account for both workspaces");
+	check(pwrite(fd, expected, CHUNK, CHUNK) == CHUNK && fsync(fd) == 0 &&
+	      io_metric(root, "encode_workspace_bytes") == combined_workspace &&
+	      io_metric(root, "encode_workspace_allocs") == 2,
+	      "reusing foreground workspace alongside the worker does not count as allocation");
 	close(root);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount paged level-19 writer");

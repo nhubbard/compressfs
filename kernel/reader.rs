@@ -77,7 +77,7 @@ unsafe extern "C" {
     fn cfs_read_bytes(sb: *mut c_void, offset: u64, dst: *mut u8, len: usize) -> i32;
     fn cfs_account_chunk_cache(sb: *mut c_void, hit: bool);
     fn cfs_measure_start() -> u64;
-    fn cfs_account_encode(sb: *mut c_void, bytes: usize, workspace: usize, start: u64);
+    fn cfs_account_encode(sb: *mut c_void, bytes: usize, old_workspace: usize, workspace: usize, start: u64);
     fn cfs_account_write_allocation(sb: *mut c_void, start: u64);
     fn cfs_account_payload_crc(sb: *mut c_void, start: u64, len: usize, failed: bool);
     fn cfs_account_decode(sb: *mut c_void, start: u64, len: usize, failed: bool);
@@ -746,9 +746,10 @@ unsafe extern "C" fn cfs_overwrite_paged(
         let stored = if raw_bytes > disk_v2::BLOCK {
             // SAFETY: The caller pins sb, and the timing helper takes no pointers.
             let start = unsafe { cfs_measure_start() };
+            let old_workspace = mount.encoder.workspace_bytes();
             let result = mount.encoder.encode_chunk(input, packed.bytes_mut());
             // SAFETY: The same caller keeps sb alive for the accounting update.
-            unsafe { cfs_account_encode(sb, input.len(), mount.encoder.workspace_bytes(), start) };
+            unsafe { cfs_account_encode(sb, input.len(), old_workspace, mount.encoder.workspace_bytes(), start) };
             result?
         } else {
             0

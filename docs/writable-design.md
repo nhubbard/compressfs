@@ -455,7 +455,9 @@ count at the first boundary.
 The writer holds the inode, mapping invalidation, and snapshot locks
 while reserving space and publishing. Each writable mount lazily
 allocates and reuses its encoder workspace and packed output buffer.
-The writer keeps Zstd level 10 when compression saves a block and
+The I/O report counts workspace bytes across the foreground encoder
+and the cold-data worker, and counts allocations when either workspace
+grows. The writer keeps Zstd level 10 when compression saves a block and
 skips encoding one-block chunks. It updates the in-memory checkpoint after
 the final flush, and freezes further writes if slot durability is
 uncertain. Writable mounts cache free ranges from the verified
