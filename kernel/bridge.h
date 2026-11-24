@@ -64,10 +64,12 @@ struct cfs_space_stats {
 	u64 allocated;
 	u64 raw_extents;
 	u64 zstd_extents;
+	u64 retained;
+	u64 committed_free;
 };
 
-int cfs_space_stats(u32 version, const u8 *metadata, size_t length, u64 capacity,
-		    u64 sequence, size_t index, struct cfs_space_stats *out);
+int cfs_space_stats(const struct cfs_commit_state *commit, const u8 *metadata,
+		    size_t length, u64 capacity, size_t index, struct cfs_space_stats *out);
 
 struct cfs_write_result {
 	u64 size;

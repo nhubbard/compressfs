@@ -1395,8 +1395,8 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 	if (!root && !S_ISREG(inode->i_mode))
 		return -ENODATA;
 	down_read(&s->snapshot_lock);
-	ret = cfs_space_stats(s->commit.version, s->metadata, s->length, s->info.image_len,
-			      s->commit.sequence, index, &stats);
+	ret = cfs_space_stats(&s->commit, s->metadata, s->length, s->info.image_len,
+			      index, &stats);
 	if (!ret)
 		ret = scnprintf(value, sizeof(value),
 				"version=1\nformat=%u\nsequence=%llu\n"
@@ -1419,6 +1419,15 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 				 "filesystem_bytes=%llu\nbacking_device_bytes=%llu\n"
 				 "growable_bytes=%llu\n",
 				 s->info.image_len, device_bytes, growable);
+	}
+	if (ret > 0 && root && s->v2) {
+		u64 available = s->info.free_blocks * CFS_BLOCK;
+
+		ret += scnprintf(value + ret, sizeof(value) - ret,
+				 "retained_only_bytes=%llu\npending_reserved_bytes=%llu\n"
+				 "free_data_bytes=%llu\n",
+				 stats.retained, stats.committed_free - min(stats.committed_free, available),
+				 available);
 	}
 	up_read(&s->snapshot_lock);
 	if (ret < 0 || !buffer)

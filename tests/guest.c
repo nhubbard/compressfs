@@ -1609,13 +1609,14 @@ static void verify_punch_hole(void)
 	unsigned char *payload = malloc(3 * CHUNK);
 	struct stat st;
 	struct statfs space;
-	int fd;
+	int fd, root;
 	const int mode = FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE;
 
 	check(payload != NULL, "allocate hole-punch test input");
 	memset(payload, 'A', 3 * CHUNK);
 	check(mount(LOOP, ROOT, "compressfs", 0, "writeback") == 0,
 	      "mount image for hole punch");
+	root = open_file(ROOT);
 	fd = open(ROOT "/sample", O_RDWR);
 	check(fd >= 0 && write(fd, payload, 3 * CHUNK) == 3 * CHUNK,
 	      "stage three chunks for hole punch");
@@ -1634,8 +1635,16 @@ static void verify_punch_hole(void)
 	      st.st_blocks == 2 * CHUNK / 512, "punch keeps size and drops allocation");
 	check(fstatfs(fd, &space) == 0 && !space.f_bavail,
 	      "older checkpoint still pins punched blocks");
+	check(report_metric(root, STATS_XATTR, "retained_only_bytes") == CHUNK &&
+	      !report_metric(root, STATS_XATTR, "free_data_bytes") &&
+	      !report_metric(root, STATS_XATTR, "pending_reserved_bytes"),
+	      "account for punched allocation pinned by recovery checkpoint");
 	check(fchmod(fd, 0600) == 0 && fstatfs(fd, &space) == 0 &&
 	      space.f_bavail == CHUNK / 4096, "checkpoint rotation releases punched blocks");
+	check(!report_metric(root, STATS_XATTR, "retained_only_bytes") &&
+	      report_metric(root, STATS_XATTR, "free_data_bytes") == CHUNK,
+	      "rotation moves retained allocation into free space");
+	close(root);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount punched image");
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "remount punched image");
@@ -1920,6 +1929,9 @@ static void powercut(int inject_error)
 		int root = open_file(ROOT);
 
 		check(io_metric(root, "write_errors") > 0, "write failure counted");
+		check(report_metric(root, STATS_XATTR, "pending_reserved_bytes") == CHUNK + 4096 &&
+		      !report_metric(root, STATS_XATTR, "retained_only_bytes"),
+		      "frozen pending payloads remain reserved");
 		close(root);
 		check(pwrite(fd, "x", 1, 0) < 0 && errno == EIO, "frozen mount rejects writes");
 		check_window(fd, (const unsigned char *)payload, size, 0, 4096);

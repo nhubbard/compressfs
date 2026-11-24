@@ -2215,6 +2215,8 @@ struct SpaceStats {
     allocated: u64,
     raw_extents: u64,
     zstd_extents: u64,
+    retained: u64,
+    committed_free: u64,
 }
 
 impl SpaceStats {
@@ -2276,27 +2278,44 @@ impl SpaceStats {
 
 #[no_mangle]
 unsafe extern "C" fn cfs_space_stats(
-    version: u32,
+    commit: *const CommitState,
     metadata: *const u8,
     length: usize,
     capacity: u64,
-    sequence: u64,
     index: usize,
     out: *mut SpaceStats,
 ) -> i32 {
     // SAFETY: The snapshot lock pins the validated metadata buffer. The C
     // caller lends a distinct result slot and a live inode index or SIZE_MAX.
-    let bytes = unsafe { slice::from_raw_parts(metadata, length) };
+    let (commit, bytes) = unsafe { (&*commit, slice::from_raw_parts(metadata, length)) };
+    let version = commit.version;
     let index = (index != usize::MAX).then_some(index);
     let result = if version >= 2 {
-        View::tables(bytes, capacity, sequence, version)
+        View::tables(bytes, capacity, commit.sequence, version)
             .map_err(|_| EUCLEAN)
             .and_then(|view| SpaceStats::v2(&view, index))
     } else {
         SpaceStats::v1(bytes, index).map_err(|_| EUCLEAN)
     };
     match result {
-        Ok(stats) => {
+        Ok(mut stats) => {
+            if version >= 2 && index.is_none() {
+                let start = disk_v2::data_start(version);
+                stats.committed_free = disk_v2::free_blocks(
+                    commit.current_ranges.ranges(),
+                    commit.previous_ranges.ranges(),
+                    capacity,
+                    start,
+                ) * disk_v2::BLOCK;
+                let Some(retained) = capacity
+                    .checked_sub(start)
+                    .and_then(|data| data.checked_sub(stats.committed_free))
+                    .and_then(|used| used.checked_sub(stats.allocated))
+                else {
+                    return EUCLEAN.to_errno();
+                };
+                stats.retained = retained;
+            }
             // SAFETY: The result slot is exclusively borrowed for this call.
             unsafe { out.write(stats) };
             0
