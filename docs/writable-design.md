@@ -515,7 +515,9 @@ mapped chunk and tries Zstd level 10 or 19. It publishes a replacement
 only when the new frame uses fewer 4 KiB blocks. It preserves the
 visible bytes and drops any hidden suffix left by truncate. The older
 checkpoint keeps its original payload until another publication
-releases it.
+releases it. The VM checks that both the new compressed extent
+and the older raw extent expose the same file bytes, including a
+zero-filled range where the raw allocation held a hidden suffix.
 
 The guest regression mounts a multileaf image after an offline
 overwrite and checks both its new data and its unchanged leaf. It

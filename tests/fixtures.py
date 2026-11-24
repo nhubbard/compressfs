@@ -432,6 +432,33 @@ paged_source.touch()
 subprocess.run([mkfs, "--paged", "format", out / "paged-empty-file", "65536",
                 paged_uuid, paged_source], check=True)
 paged_source.unlink()
+# Seed a raw extent with a nonzero suffix hidden by its visible length.
+# The paged formatter would compress this data during image creation.
+raw = b"R" * (131072 - 14) + b"X" * 14
+visible = len(raw) - 14
+paged = bytearray((out / "paged-empty-file").read_bytes())
+paged.extend(bytes(262144 - len(paged)))
+struct.pack_into("<Q", paged, 24, len(paged))
+struct.pack_into("<Q", paged, 40, 8192)
+struct.pack_into("<Q", paged, 48, len(raw) + 5)
+struct.pack_into("<Q", paged, 128, len(raw) + 1)
+struct.pack_into("<Q", paged, 136, 2)
+set32(paged, 4092, zlib.crc32(paged[:4092]))
+leaf = bytearray(4096)
+leaf[:8] = b"CFSEXT01"
+struct.pack_into("<Q", leaf, 8, 8192)
+set32(leaf, 20, 1)
+struct.pack_into("<QIQQIIIII", leaf, 64, 1, 0, 12288, 0,
+                 len(raw), len(raw), visible, 0, zlib.crc32(raw))
+set32(leaf, 4092, zlib.crc32(leaf[:4092]))
+paged[8192:12288] = leaf
+paged[12288:12288 + len(raw)] = raw
+save("paged-recompressed", paged)
+subprocess.run([mkfs, "--paged", "recompress", out / "paged-recompressed", "sample", "0", "19"],
+               check=True)
+paged = bytearray((out / "paged-recompressed").read_bytes())
+paged[4096] ^= 1
+save("paged-recompress-fallback", paged)
 paged = bytearray((out / "paged").read_bytes())
 paged[5 * 4096] ^= 1  # Two leaves and one branch follow the checkpoint slots.
 save("paged-bad-payload", paged)

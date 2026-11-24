@@ -2302,6 +2302,32 @@ static void verify_paged(void)
 		fclose(history);
 	}
 
+	const char *const recompressed[] = { "paged-recompressed", "paged-recompress-fallback" };
+	unsigned char *expected = calloc(1, CHUNK + 5);
+
+	check(expected != NULL, "allocate paged recompression readback");
+	memset(expected, 'R', CHUNK - 14);
+	for (size_t i = 0; i < sizeof(recompressed) / sizeof(recompressed[0]); i++) {
+		loop = attach(recompressed[i], 0);
+		check(mount(LOOP, ROOT, "compressfs", MS_RDONLY,
+			    i == 0 ? "verify_allocations" : NULL) == 0,
+		      "mount paged recompressed image or its retained raw generation");
+		fd = open_file(ROOT "/sample");
+		check(fstat(fd, &st) == 0 && st.st_size == CHUNK + 5 &&
+		      st.st_blocks == (i == 0 ? 8 : CHUNK / 512) &&
+		      report_metric(fd, STATS_XATTR, "sequence") == (i == 0),
+		      "paged recompression reduces blocks and preserves size");
+		for (size_t offset = 0; offset < CHUNK + 5; offset += 4096)
+			check_window(fd, expected, CHUNK + 5, offset, 4096);
+		close(fd);
+		check(umount(ROOT) == 0, "unmount paged recompression fixture");
+		if (getenv("compressfs_fsck"))
+			expect_fsck_status("-n", i == 0 ? 0 : 4);
+		detach(loop);
+	}
+	free(expected);
+	puts("VM: native paged reads verify level-19 recompression and retained raw fallback");
+
 	loop = attach("paged-reclaimed", 1);
 	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
 	      "mount the reclaimed paged image");
