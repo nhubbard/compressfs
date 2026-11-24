@@ -1122,14 +1122,31 @@ static void expect_fsck_status(const char *option, int expected)
 	      "block-device checker exit status");
 }
 
-static void verify_stats_recorder(void)
+struct recorded_buffers {
+	uint64_t hits;
+	uint64_t misses;
+};
+
+static void verify_stats_recorder(struct recorded_buffers buffers[2])
 {
 	static const char magic[] = "SQLite format 3";
 	char header[sizeof(magic)];
 	int status, fd;
 	pid_t child;
+	int root = open_file(ROOT);
 
 	for (int sample = 0; sample < 3; sample++) {
+		if (sample == 1) {
+			unsigned char byte;
+
+			fd = open_file(ROOT "/sample");
+			check(pread(fd, &byte, 1, 0) == 1, "exercise backing read between history samples");
+			close(fd);
+		}
+		if (sample < 2) {
+			buffers[sample].hits = io_metric(root, "read_buffer_hits");
+			buffers[sample].misses = io_metric(root, "read_buffer_misses");
+		}
 		child = fork();
 		check(child >= 0, "fork accounting recorder");
 		if (!child) {
@@ -1141,6 +1158,10 @@ static void verify_stats_recorder(void)
 		check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
 		      WEXITSTATUS(status) == 0, "record accounting sample from mounted volume");
 	}
+	close(root);
+	check(buffers[1].hits >= buffers[0].hits && buffers[1].misses >= buffers[0].misses &&
+	      (buffers[1].hits > buffers[0].hits || buffers[1].misses > buffers[0].misses),
+	      "backing reads changed live counters between history samples");
 	fd = open_file("/samples.sqlite");
 	check(read(fd, header, sizeof(header)) == sizeof(header) &&
 	      !memcmp(header, magic, sizeof(magic)), "accounting database is SQLite");
@@ -1148,7 +1169,7 @@ static void verify_stats_recorder(void)
 	puts("VM: cfsstat records mounted filesystem samples in SQLite");
 }
 
-static void verify_stats_history(void)
+static void verify_stats_history(const struct recorded_buffers buffers[2])
 {
 	FILE *output;
 	char *line = NULL;
@@ -1172,10 +1193,18 @@ static void verify_stats_history(void)
 	output = fopen("/samples.jsonl", "r");
 	check(output != NULL, "open exported accounting history");
 	for (int sample = 0; sample < 2; sample++) {
+		char hits[64], misses[64];
+
+		snprintf(hits, sizeof(hits), "\"read_buffer_hits\":\"%llu\"",
+			 (unsigned long long)buffers[sample].hits);
+		snprintf(misses, sizeof(misses), "\"read_buffer_misses\":\"%llu\"",
+			 (unsigned long long)buffers[sample].misses);
 		check(getline(&line, &size, output) > 0 &&
 		      strstr(line, "\"mount_path_hex\":\"2f6d6e74\"") &&
 		      strstr(line, "\"volume_uuid_hi\"") && strstr(line, "\"mount_id_hi\""),
 		      "exported sample includes mounted volume identity");
+		check(strstr(line, hits) && strstr(line, misses),
+		      "exported backing-buffer counters match the live samples");
 	}
 	check(getline(&line, &size, output) > 0 &&
 	      strstr(line, "\"file_path_hex\":\"2f6d6e742f73616d706c65\"") &&
@@ -1185,6 +1214,7 @@ static void verify_stats_history(void)
 	check(getline(&line, &size, output) < 0 && feof(output), "exactly three history samples");
 	free(line);
 	fclose(output);
+	puts("VM: SQLite history preserves live backing-buffer counters after unmount");
 }
 
 static void expect_device_maintenance(const char *device, const char *operation, int expected)
@@ -1341,6 +1371,7 @@ static void verify_block_format(void)
 
 static void verify_block_fsck(void)
 {
+	struct recorded_buffers buffers[2];
 	int loop = attach("v2", 0);
 
 	expect_fsck_status("-n", 0);
@@ -1348,9 +1379,9 @@ static void verify_block_fsck(void)
 	      "mount device for checker exclusion");
 	expect_fsck_status("-n", 8);
 	expect_fsck_status("--repair-in-place", 8);
-	verify_stats_recorder();
+	verify_stats_recorder(buffers);
 	check(umount(ROOT) == 0, "unmount device for checker");
-	verify_stats_history();
+	verify_stats_history(buffers);
 	expect_fsck_status("-n", 0);
 	detach(loop);
 	loop = attach("v2-bad-latest-snapshot", 1);
