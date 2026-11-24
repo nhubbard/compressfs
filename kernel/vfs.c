@@ -32,6 +32,9 @@
 #define CFS_ROOT_INO 1
 #define CFS_FIRST_INO 2
 #define CFS_RECOMPRESS_MAX_DELAY 86400
+#define CFS_RECOMPRESS_BATCH 8
+#define CFS_RECOMPRESS_BUDGET_NS (20 * NSEC_PER_MSEC)
+#define CFS_RECOMPRESS_ACTIVE_MS 100
 #define CFS_WRITEBACK_DELAY_MS 25
 #define CFS_ORPHAN_DELAY_MS 100
 #define CFS_ORPHAN_SLOTS 256
@@ -129,9 +132,8 @@ bool cfs_recompress_cold(struct super_block *sb, u32 index, u32 level)
 }
 
 #if IS_REACHABLE(CONFIG_ZSTD_COMPRESS)
-static void cfs_recompress_work(struct work_struct *work)
+static bool cfs_recompress_one(struct cfs_sb *s)
 {
-	struct cfs_sb *s = container_of(to_delayed_work(work), struct cfs_sb, recompress);
 	struct super_block *sb = s->read.sb;
 	struct cfs_recompress_candidate candidate;
 	unsigned int nofs;
@@ -141,7 +143,7 @@ static void cfs_recompress_work(struct work_struct *work)
 
 	/* Foreground operations win both snapshot lock acquisitions. */
 	if (!(READ_ONCE(sb->s_flags) & SB_ACTIVE) || !sb_start_write_trylock(sb))
-		goto reschedule;
+		return false;
 	nofs = memalloc_nofs_save();
 	if (!down_write_trylock(&s->snapshot_lock))
 		goto release;
@@ -154,7 +156,7 @@ static void cfs_recompress_work(struct work_struct *work)
 	memalloc_nofs_restore(nofs);
 	sb_end_write(sb);
 	if (picked <= 0)
-		goto reschedule;
+		return false;
 
 	/* No device extent or filesystem lock is pinned during CPU work. */
 	start = ktime_get_ns();
@@ -164,10 +166,10 @@ static void cfs_recompress_work(struct work_struct *work)
 	atomic64_add(candidate.visible, &s->metrics[CFS_ENCODE_INPUT_BYTES]);
 	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_ENCODE_NS]);
 	if (!stored)
-		goto reschedule;
+		return true;
 	if (!sb_start_write_trylock(sb)) {
 		cfs_recompress_retry(s->info.max_extents, s->attempts, &candidate);
-		goto reschedule;
+		return false;
 	}
 	nofs = memalloc_nofs_save();
 	picked = -EAGAIN;
@@ -185,11 +187,32 @@ static void cfs_recompress_work(struct work_struct *work)
 	}
 	if (picked == -EAGAIN || picked == -ENOSPC)
 		cfs_recompress_retry(s->info.max_extents, s->attempts, &candidate);
+	memalloc_nofs_restore(nofs);
+	sb_end_write(sb);
+	return picked >= 0;
 release:
 	memalloc_nofs_restore(nofs);
 	sb_end_write(sb);
-reschedule:
-	queue_delayed_work(system_freezable_wq, &s->recompress, HZ);
+	return false;
+}
+
+static void cfs_recompress_work(struct work_struct *work)
+{
+	struct cfs_sb *s = container_of(to_delayed_work(work), struct cfs_sb, recompress);
+	unsigned long delay = HZ;
+	u64 start = ktime_get_ns();
+
+	for (unsigned int i = 0; i < CFS_RECOMPRESS_BATCH; i++) {
+		if (!cfs_recompress_one(s)) {
+			delay = HZ;
+			break;
+		}
+		delay = msecs_to_jiffies(CFS_RECOMPRESS_ACTIVE_MS);
+		if (ktime_get_ns() - start >= CFS_RECOMPRESS_BUDGET_NS)
+			break;
+		cond_resched();
+	}
+	queue_delayed_work(system_freezable_wq, &s->recompress, delay);
 }
 
 static int cfs_start_recompress(struct cfs_sb *s, u32 delay)

@@ -248,8 +248,12 @@ file's idle timer. The first Zstd level-10 pass waits for the shorter of five
 seconds and the configured interval. Level 19 is eligible after the full
 interval. Configuration is fixed for the lifetime of the superblock.
 
-The worker stages one candidate per tick, releases the mount mutex while
-encoding it, and checks the current extent identity, visible length, file
+The worker handles up to eight candidates per run. It stops starting new
+candidates after 20 ms, yields between attempts, and polls again after
+100 ms if the batch limit or time budget was reached. A run with no
+ready work or a contended snapshot lock backs off for one second.
+The worker releases the snapshot lock while encoding and checks the
+current extent identity, visible length, file
 size, and cold eligibility before committing. It keeps a replacement only
 if it saves allocated blocks and leaves space for at least one raw chunk.
 An encoding-only commit preserves file bytes, size, and modification time.

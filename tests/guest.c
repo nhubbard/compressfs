@@ -632,13 +632,14 @@ static void verify_v2_space(const char *image, const char *options)
 static void verify_online_recompression(void)
 {
 	int loop = attach("v2-online", 1);
-	unsigned char *expected = calloc(CHUNK, 1);
+	const size_t size = 8 * CHUNK;
+	unsigned char *expected = malloc(size);
 	struct stat raw, compressed, level10, level19;
 	int fd, stronger, root;
 	struct space_stats stats;
 
 	check(expected != NULL, "online fixture allocation");
-	memset(expected, 0xcd, CHUNK);
+	memset(expected, 0xcd, size);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "recompress=2") < 0 &&
 	      errno == EROFS, "read-only worker rejection");
 	check(mount(LOOP, ROOT, "compressfs", 0, "recompress=86401") < 0 &&
@@ -649,33 +650,33 @@ static void verify_online_recompression(void)
 	      level10.st_blocks < CHUNK / 512, "initial level-10 allocation");
 	fd = open(ROOT "/sample", O_RDWR);
 	check(fd >= 0, "online fixture open");
-	check(write(fd, expected, CHUNK) == CHUNK, "write raw extent");
-	check(fstat(fd, &raw) == 0 && raw.st_blocks == CHUNK / 512, "raw allocation");
+	check(write(fd, expected, size) == (ssize_t)size, "write raw extent");
+	check(fstat(fd, &raw) == 0 && raw.st_blocks == (off_t)size / 512, "raw allocation");
 	stats = space_stats(fd);
-	check(stats.logical == CHUNK && stats.stored == CHUNK && stats.raw == 1 &&
+	check(stats.logical == size && stats.stored == size && stats.raw == 8 &&
 	      stats.zstd == 0, "account raw extent before recompression");
 	for (int i = 0; i < 24; i++) {
-		check_window(fd, expected, CHUNK, i, 61);
+		check_window(fd, expected, size, i, 61);
 		check(fstat(fd, &compressed) == 0 && compressed.st_blocks == raw.st_blocks,
 		      "hot data stays raw");
 		usleep(100000);
 	}
 
-	for (int i = 0; i < 80; i++) {
+	for (int i = 0; i < 75; i++) {
 		check(fstat(fd, &compressed) == 0, "poll compression stats");
-		if (compressed.st_blocks < raw.st_blocks)
+		if (compressed.st_blocks == 8 * 8)
 			break;
 		usleep(100000);
 	}
-	check(compressed.st_blocks == 8 && compressed.st_size == raw.st_size &&
+	check(compressed.st_blocks == 8 * 8 && compressed.st_size == raw.st_size &&
 	      compressed.st_mtim.tv_sec == raw.st_mtim.tv_sec &&
 	      compressed.st_mtim.tv_nsec == raw.st_mtim.tv_nsec, "cold compression and unchanged metadata");
 	stats = space_stats(fd);
-	check(stats.logical == CHUNK && stats.mapped == CHUNK && stats.stored < 4096 &&
-	      stats.allocated == 4096 && stats.raw == 0 && stats.zstd == 1,
+	check(stats.logical == size && stats.mapped == size && stats.stored < 8 * 4096 &&
+	      stats.allocated == 8 * 4096 && stats.raw == 0 && stats.zstd == 8,
 	      "account recompressed extent");
-	for (size_t offset = 0; offset < CHUNK; offset += 4093)
-		check_window(fd, expected, CHUNK, offset, 4099);
+	for (size_t offset = 0; offset < size; offset += 4093)
+		check_window(fd, expected, size, offset, 4099);
 	close(fd);
 	for (int i = 0; i < 80; i++) {
 		check(fstat(stronger, &level19) == 0, "poll level-19 allocation");
@@ -690,7 +691,7 @@ static void verify_online_recompression(void)
 	check(io_metric(root, "encode_attempts") >= 2 &&
 	      io_metric(root, "encode_input_bytes") >= 2 * CHUNK &&
 	      io_metric(root, "encode_ns") > 0 &&
-	      io_metric(root, "level10_commits") >= 1 &&
+	      io_metric(root, "level10_commits") >= 8 &&
 	      io_metric(root, "level19_commits") >= 1, "background compression counters");
 	close(root);
 	close(stronger);
@@ -700,9 +701,9 @@ static void verify_online_recompression(void)
 	loop = attach("v2-online", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "compressed remount");
 	fd = open_file(ROOT "/sample");
-	check(fstat(fd, &compressed) == 0 && compressed.st_blocks == 8, "durable compressed allocation");
-	for (size_t offset = 0; offset < CHUNK; offset += 4093)
-		check_window(fd, expected, CHUNK, offset, 4099);
+	check(fstat(fd, &compressed) == 0 && compressed.st_blocks == 8 * 8, "durable compressed allocation");
+	for (size_t offset = 0; offset < size; offset += 4093)
+		check_window(fd, expected, size, offset, 4099);
 	close(fd);
 	int level_source = open_file("/fixtures/v2-level19");
 	check(read(level_source, expected, CHUNK) == CHUNK, "level-19 fixture data");
@@ -716,7 +717,7 @@ static void verify_online_recompression(void)
 	check(umount(ROOT) == 0, "compressed unmount");
 	detach(loop);
 	free(expected);
-	puts("VM: hot access delayed online compression, and cold level-10 and level-19 Zstd data persisted");
+	puts("VM: hot access kept eight chunks raw, then cold level-10 and level-19 compression persisted");
 }
 
 static uint64_t checkpoint_sequence(int fd)
