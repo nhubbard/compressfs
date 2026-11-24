@@ -5286,6 +5286,10 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	expect_format_device_at(device, "--indexed", "/tree", NULL, NULL, 1);
 	expect_device_maintenance_format(device, "trim-device", "--indexed", "--force", 1);
 	expect_device_maintenance_format(device, "reclaim", "--indexed", NULL, 1);
+	check(mount(NULL, ROOT, "compressfs", MS_REMOUNT, NULL) < 0 && errno == EROFS &&
+	      open(ROOT "/sample", O_WRONLY) < 0 && errno == EROFS &&
+	      statfs(ROOT, &space) == 0 && !space.f_bavail,
+	      "an initially read-only mount stays read-only after a rejected upgrade");
 	check(umount(ROOT) == 0, "unmount indexed NVMe partition");
 	check(mount(device, ROOT, "compressfs", 0, "verify_allocations,pair_readahead") == 0,
 	      "mount the NVMe partition writable with paired readahead");
