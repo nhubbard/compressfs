@@ -147,6 +147,15 @@ rotation and can use dirty-block publication. This fixture checks the
 work done by each phase under emulation. The two operations have
 different allocation and metadata costs.
 
+The v4 extent-limit probe also times preparation for a one-byte
+overwrite on a 131,072-extent checkpoint. Six QEMU TCG runs compared
+the allocator before and after it began skipping the occupied physical
+prefix. Baseline samples were 108, 607, and 95 ms. Samples with the
+change were 112, 124, and 113 ms. All six runs passed remount and
+offline verification. The timer includes extent-table validation and
+snapshot construction. These samples do not establish an improvement
+in total preparation time.
+
 - The current VFS readahead groups locked folios by logical chunk and
   decodes each requested span once with a synchronous demand fallback.
   Measure cold-cache misses and contention before adding asynchronous
