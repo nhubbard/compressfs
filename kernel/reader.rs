@@ -679,7 +679,16 @@ unsafe extern "C" fn cfs_overwrite_paged(
             // here are aligned reservations or validated checkpoint slots.
             unsafe { write_blocks(sb, offset, bytes) }
         };
-        let old = current.lookup_with_page(key, page, read)?;
+        let geometry = extent_wire::Geometry::new(
+            paged_wire::DATA_START, current.capacity, current.sequence,
+        )?;
+        let path = extent_wire::update_path(
+            current.extent_root, geometry, key, true, page, read,
+        )?;
+        let old = path.old();
+        if let Some(extent) = old {
+            current.validate_extent(key, extent)?;
+        }
         let visible = old.map_or(0, |extent| extent.visible as usize);
         let within = (offset % CHUNK as u64) as usize;
         let write_end = within + length;
@@ -702,12 +711,6 @@ unsafe extern "C" fn cfs_overwrite_paged(
             merged.bytes_mut()[within..write_end].copy_from_slice(input);
             merged.bytes()
         };
-        let geometry = extent_wire::Geometry::new(
-            paged_wire::DATA_START, current.capacity, current.sequence,
-        )?;
-        let page_count = extent_wire::update_pages(
-            current.extent_root, geometry, key, old.is_none(), page, read,
-        )?;
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
         let mut packed = Buffer::new(disk_v2::blocks(format::MAX_STORED as u64) as usize)?;
         let stored = zstd::Encoder::encode_chunk(input, packed.bytes_mut())?;
@@ -719,7 +722,7 @@ unsafe extern "C" fn cfs_overwrite_paged(
             (new_visible, raw_bytes, disk_v2::RAW)
         };
         packed.bytes_mut()[stored..payload_bytes as usize].fill(0);
-        let plan = extent_wire::Reservation::plan(mount.gaps.iter().cloned(), payload_bytes, page_count)
+        let plan = extent_wire::Reservation::plan(mount.gaps.iter().cloned(), payload_bytes, path.required())
             .ok_or(ENOSPC)?;
         let payload = &packed.bytes()[..payload_bytes as usize];
         let replacement = extent_wire::Extent {
@@ -729,9 +732,8 @@ unsafe extern "C" fn cfs_overwrite_paged(
         };
         let mut obsolete = [0; extent_wire::MAX_LEVEL as usize + 1];
         let mut obsolete_count = 0;
-        let extent_root = extent_wire::replace(
-            current.extent_root, geometry, key, replacement, old.is_none(),
-            plan.metadata(), page, sibling, read, |offset, page| write(offset, page),
+        let extent_root = path.replace(
+            replacement, plan.metadata(), sibling, read, |offset, page| write(offset, page),
             |offset| {
                 obsolete[obsolete_count] = offset;
                 obsolete_count += 1;

@@ -2263,8 +2263,8 @@ static void verify_paged(void)
 
 	check(pwrite(fd, chunk, CHUNK, 0) == CHUNK && fsync(fd) == 0,
 	      "durably overwrite a paged chunk with compressible bytes");
-	check(io_metric(root, "read_windows") - path_reads <= 7,
-	      "paged overwrite reads only its two-level path and does not scan the new tree");
+	check(io_metric(root, "read_windows") - path_reads == 3,
+	      "paged overwrite reads its leaf once and parent twice");
 	close(root);
 	free(chunk);
 	check(pwrite(fd, "XY", 2, CHUNK - 3) == 2 && fsync(fd) == 0,

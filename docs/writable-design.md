@@ -426,7 +426,9 @@ uncertain. Writable mounts cache free ranges from the verified
 checkpoint pair and retain the current tree's sorted allocation claims.
 An overwrite or insertion updates those claims from the replaced path,
 the new metadata pages, and the payload change, without walking the
-proposed tree. Shrinking truncate still scans the proposed tree when
+proposed tree. The initial descent supplies both the old extent and
+the required page count. It keeps the leaf in scratch and rereads each
+ancestor once when writing the replacement path. Shrinking truncate still scans the proposed tree when
 it changes the root. Sparse growth reuses the claims without reading
 tree pages. The cache changes only after the final flush. Truncate prunes mappings past EOF and clips the
 boundary extent's visible length. Growing by truncate changes the inode

@@ -455,7 +455,7 @@ pub fn replace_extent(
     target: Key,
     replacement: Extent,
     metadata: &[u64],
-    read: impl FnMut(u64, &mut Page) -> io::Result<()>,
+    mut read: impl FnMut(u64, &mut Page) -> io::Result<()>,
     write: impl FnMut(u64, &Page) -> io::Result<()>,
 ) -> io::Result<u64> {
     use crate::paged_checkpoint::DATA_START;
@@ -463,14 +463,18 @@ pub fn replace_extent(
     checkpoint.validate(checkpoint.capacity)?;
     let geometry = Geometry::new(DATA_START, checkpoint.capacity, checkpoint.sequence)?;
     checkpoint.validate_extent(target, replacement)?;
-    crate::extent_wire::replace(
+    let mut page = [0; PAGE_SIZE];
+    crate::extent_wire::update_path(
         checkpoint.extent_root,
         geometry,
         target,
-        replacement,
         false,
+        &mut page,
+        &mut read,
+    )?
+    .replace(
+        replacement,
         metadata,
-        &mut [0; PAGE_SIZE],
         &mut [0; PAGE_SIZE],
         read,
         write,
@@ -828,11 +832,10 @@ mod tests {
         };
         let mut scratch = [0; PAGE_SIZE];
         let mut sibling = [0; PAGE_SIZE];
-        assert_eq!(
-            crate::extent_wire::update_pages(root, geometry, target, true, &mut scratch, read)
-                .unwrap(),
-            5
-        );
+        let path =
+            crate::extent_wire::update_path(root, geometry, target, true, &mut scratch, read)
+                .unwrap();
+        assert_eq!(path.required(), 5);
         let metadata = [490, 492, 494, 496, 498].map(|index| index * block);
         let replacement = Extent {
             offset: 489 * block,
@@ -844,23 +847,19 @@ mod tests {
             crc: 0,
         };
         let mut output = BTreeMap::new();
-        let new = crate::extent_wire::replace(
-            root,
-            geometry,
-            target,
-            replacement,
-            true,
-            &metadata,
-            &mut scratch,
-            &mut sibling,
-            read,
-            |offset, bytes| {
-                output.insert(offset, *bytes);
-                Ok(())
-            },
-            |_| {},
-        )
-        .unwrap();
+        let new = path
+            .replace(
+                replacement,
+                &metadata,
+                &mut sibling,
+                read,
+                |offset, bytes| {
+                    output.insert(offset, *bytes);
+                    Ok(())
+                },
+                |_| {},
+            )
+            .unwrap();
         assert_eq!(new, metadata[4]);
         assert_eq!(output[&new][16], 2);
         assert_eq!(
