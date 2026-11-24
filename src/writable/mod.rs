@@ -148,6 +148,14 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
             .sum();
         let allocated = volume.allocated_bytes();
         println!("logical_bytes={logical}\nmapped_bytes={mapped}\nstored_bytes={stored}\nallocated_bytes={allocated}");
+        let raw = volume
+            .snapshot
+            .extents
+            .values()
+            .filter(|extent| extent.codec == crate::disk_v2::RAW)
+            .count();
+        let zstd = volume.snapshot.extents.len() - raw;
+        println!("raw_extents={raw}\nzstd_extents={zstd}");
         let complete = unreadable.is_none() && volume.has_complete_root_set()?;
         println!("checkpoint_degraded={}", u8::from(!complete));
         if complete {

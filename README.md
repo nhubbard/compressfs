@@ -47,6 +47,8 @@ is 1 for a degraded set and 0 for a valid pair or a fresh volume with
 an empty alternate slot.
 The `growable_bytes` field matches the mounted report and is zero when
 the backing size is unaligned or already fully incorporated.
+The `raw_extents` and `zstd_extents` fields count extents in the
+selected checkpoint.
 The command checks metadata. Use `fsck.compressfs -n` to verify payloads.
 
 After enlarging the backing storage, use `mkcompressfs --v4 grow DEVICE`

@@ -1282,7 +1282,7 @@ static void verify_block_format(void)
 		"sequence", "checkpoint_roots", "checkpoint_degraded", "filesystem_bytes", "backing_device_bytes",
 		"growable_bytes",
 		"logical_bytes", "mapped_bytes", "stored_bytes", "allocated_bytes",
-		"retained_only_bytes", "free_data_bytes",
+		"raw_extents", "zstd_extents", "retained_only_bytes", "free_data_bytes",
 	};
 	unsigned long long mounted[sizeof(fields) / sizeof(fields[0])];
 	char offline[1024];
