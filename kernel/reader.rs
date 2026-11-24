@@ -900,6 +900,7 @@ unsafe extern "C" fn cfs_update_file(
     offset: u64,
     input: *const u8,
     len: usize,
+    hole_end: u64,
     mtime_ns: u64,
     output: *mut WriteResult,
     pending: *mut *mut Prepared,
@@ -925,11 +926,13 @@ unsafe extern "C" fn cfs_update_file(
             if offset > disk_v2::MAX_SIZE {
                 return Err(EFBIG);
             }
-            let (snapshot, len) = build_resize(bytes, &view, index, offset, mtime_ns)?;
+            let punch = (hole_end != 0).then_some(offset..hole_end);
+            let size = if punch.is_some() { old_size } else { offset };
+            let (snapshot, len) = build_resize(bytes, &view, index, size, mtime_ns, punch)?;
             Change {
                 snapshot,
                 len,
-                size: offset,
+                size,
                 accepted: 0,
                 payloads: Payloads::new(),
             }
@@ -1798,6 +1801,7 @@ fn build_resize(
     index: usize,
     size: u64,
     stamp: u64,
+    punch: Option<core::ops::Range<u64>>,
 ) -> Result<(Buffer, usize)> {
     let table = view.file_offset(view.files);
     let mut snapshot = Buffer::new(disk_v2::blocks(bytes.len() as u64) as usize)?;
@@ -1817,7 +1821,7 @@ fn build_resize(
         let mut record = view.extent(i).map_err(|_| EUCLEAN)?;
         if record.key.0 == index as u32 {
             let base = u64::from(record.key.1) * CHUNK as u64;
-            if base >= size {
+            if base >= size || punch.as_ref().is_some_and(|range| range.contains(&base)) {
                 continue;
             }
             record.extent.visible = (size - base).min(u64::from(record.extent.visible)) as u32;

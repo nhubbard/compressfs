@@ -1455,6 +1455,50 @@ static void verify_large_extent_table(void)
 	puts("VM: v4 validates, writes and reopens a table beyond 4096 extents");
 }
 
+static void verify_punch_hole(void)
+{
+	int loop = attach("v3-punch", 1);
+	unsigned char *payload = malloc(3 * CHUNK);
+	struct stat st;
+	struct statfs space;
+	int fd;
+	const int mode = FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE;
+
+	check(payload != NULL, "allocate hole-punch test input");
+	memset(payload, 'A', 3 * CHUNK);
+	check(mount(LOOP, ROOT, "compressfs", 0, "writeback") == 0,
+	      "mount image for hole punch");
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0 && write(fd, payload, 3 * CHUNK) == 3 * CHUNK,
+	      "stage three chunks for hole punch");
+	check_window(fd, payload, 3 * CHUNK, CHUNK, 4096);
+	check(fallocate(fd, mode, CHUNK + 1, CHUNK) < 0 && errno == EOPNOTSUPP,
+	      "unaligned hole punch fails before mutation");
+	check(fallocate(fd, mode, CHUNK, CHUNK) == 0, "punch a complete chunk on a full device");
+	memset(payload + CHUNK, 0, CHUNK);
+	check_window(fd, payload, 3 * CHUNK, CHUNK - 16, 32);
+	check_window(fd, payload, 3 * CHUNK, 2 * CHUNK - 16, 32);
+	check(lseek(fd, 0, SEEK_HOLE) == CHUNK &&
+	      lseek(fd, CHUNK, SEEK_DATA) == 2 * CHUNK, "find punched logical hole");
+	check(fstat(fd, &st) == 0 && st.st_size == 3 * CHUNK &&
+	      st.st_blocks == 2 * CHUNK / 512, "punch keeps size and drops allocation");
+	check(fstatfs(fd, &space) == 0 && !space.f_bavail,
+	      "older checkpoint still pins punched blocks");
+	check(fchmod(fd, 0600) == 0 && fstatfs(fd, &space) == 0 &&
+	      space.f_bavail == CHUNK / 4096, "checkpoint rotation releases punched blocks");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount punched image");
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "remount punched image");
+	fd = open_file(ROOT "/sample");
+	check_window(fd, payload, 3 * CHUNK, CHUNK - 16, 32);
+	check_window(fd, payload, 3 * CHUNK, 2 * CHUNK - 16, 32);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount reopened punched image");
+	detach(loop);
+	free(payload);
+	puts("VM: aligned hole punch preserves size and neighboring data across remount");
+}
+
 static void run(void)
 {
 	struct stat st;
@@ -1548,6 +1592,7 @@ static void run(void)
 	verify_live_unlink();
 	verify_orphan_space_reuse();
 	verify_tail_backfill();
+	verify_punch_hole();
 	verify_nested_directories();
 	puts("VM: compression accounting verified across v1, sparse v2, repair and online recompression");
 	puts("VM: v2 native writes, append, truncate, fsync, remount and ENOSPC verified");

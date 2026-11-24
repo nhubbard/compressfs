@@ -297,6 +297,9 @@ source.unlink()
 
 v3("upgrade-v4", nested, out / "v4-upgraded")
 
+v3("format", out / "v3-punch", 794624 + 3 * chunk,
+   "f502cb2e6cd0440fbb20bd3feb355cef", "sample")
+
 v3("format", out / "v3-full", 2 * 1024 * 1024,
    "6cc2f6e3dce24f6186623a9b6f71242e", *(f"file-{i}" for i in range(256)))
 

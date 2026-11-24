@@ -5,6 +5,7 @@
 #include <linux/blk_plug.h>
 #include <linux/buffer_head.h>
 #include <linux/fs_context.h>
+#include <linux/falloc.h>
 #include <linux/fs_parser.h>
 #include <linux/highmem.h>
 #include <linux/jiffies.h>
@@ -619,9 +620,9 @@ static ssize_t cfs_rw_read(struct kiocb *iocb, struct iov_iter *to)
 	return ret;
 }
 
-/* i_rwsem is held exclusively by write_iter or the VFS setattr path. */
+/* i_rwsem is held exclusively by write_iter, fallocate or the VFS setattr path. */
 static ssize_t cfs_update_inode(struct inode *inode, u64 offset, const u8 *input,
-			    size_t len, bool allow_async)
+			    size_t len, u64 hole_end, bool allow_async)
 {
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	struct cfs_write_result written;
@@ -638,10 +639,10 @@ static ssize_t cfs_update_inode(struct inode *inode, u64 offset, const u8 *input
 	cfs_note_access(inode);
 	atomic_inc(&s->foreground);
 	filemap_invalidate_lock(inode->i_mapping);
-	if (input)
+	if (input || hole_end)
 		ret = invalidate_inode_pages2_range(inode->i_mapping,
 						  offset >> PAGE_SHIFT,
-						  (offset + len - 1) >> PAGE_SHIFT);
+						  ((hole_end ?: offset + len) - 1) >> PAGE_SHIFT);
 	else
 		ret = invalidate_inode_pages2(inode->i_mapping);
 	if (ret)
@@ -661,7 +662,7 @@ static ssize_t cfs_update_inode(struct inode *inode, u64 offset, const u8 *input
 	}
 	ret = cfs_update_file(&s->read, &s->commit, s->info.image_len,
 			      &s->metadata, &s->length, inode->i_ino - CFS_FIRST_INO,
-			      offset, input, len, timespec64_to_ns(&stamp), &written,
+			      offset, input, len, hole_end, timespec64_to_ns(&stamp), &written,
 			      s->writeback && allow_async ? &s->pending : NULL);
 	if (!ret) {
 		i_size_write(inode, written.size);
@@ -784,7 +785,7 @@ static int cfs_rw_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct
 		return ret;
 	if (attr->ia_size == i_size_read(inode))
 		return 0;
-	return cfs_update_inode(inode, attr->ia_size, NULL, 0, false);
+	return cfs_update_inode(inode, attr->ia_size, NULL, 0, 0, false);
 }
 
 static int cfs_rw_getattr(struct mnt_idmap *idmap, const struct path *path, struct kstat *stat,
@@ -842,7 +843,7 @@ static ssize_t cfs_rw_write(struct kiocb *iocb, struct iov_iter *from)
 
 	ret = file_remove_privs(iocb->ki_filp);
 	if (!ret)
-		ret = cfs_update_inode(inode, iocb->ki_pos, input, copied,
+		ret = cfs_update_inode(inode, iocb->ki_pos, input, copied, 0,
 				       !(iocb->ki_flags & IOCB_DSYNC));
 	if (ret < 0) {
 		iov_iter_revert(from, copied);
@@ -853,6 +854,26 @@ static ssize_t cfs_rw_write(struct kiocb *iocb, struct iov_iter *from)
 free:
 	kvfree(input);
 unlock:
+	inode_unlock(inode);
+	return ret;
+}
+
+static long cfs_fallocate(struct file *file, int mode, loff_t offset, loff_t length)
+{
+	struct inode *inode = file_inode(file);
+	struct cfs_sb *s = inode->i_sb->s_fs_info;
+	int ret = 0;
+
+	if (mode != (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE) ||
+	    offset % s->info.chunk_size || length % s->info.chunk_size)
+		return -EOPNOTSUPP;
+
+	inode_lock(inode);
+	if (offset < i_size_read(inode)) {
+		ret = file_remove_privs(file);
+		if (!ret)
+			ret = cfs_update_inode(inode, offset, NULL, 0, offset + length, false);
+	}
 	inode_unlock(inode);
 	return ret;
 }
@@ -901,6 +922,7 @@ static const struct file_operations cfs_rw_fops = {
 	.llseek = cfs_file_llseek,
 	.read_iter = cfs_rw_read,
 	.write_iter = cfs_rw_write,
+	.fallocate = cfs_fallocate,
 	.fsync = cfs_rw_fsync,
 };
 
