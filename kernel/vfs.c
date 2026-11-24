@@ -88,7 +88,7 @@ struct cfs_sb {
 	struct cfs_read_workspace *parallel_reads;
 	struct rw_semaphore snapshot_lock;
 	wait_queue_head_t checkpoint_wait;
-	bool sync_checkpoint;
+	bool private_checkpoint;
 	u8 *metadata;
 	size_t length;
 	struct cfs_mount_info info;
@@ -144,11 +144,32 @@ bool cfs_recompress_cold(struct super_block *sb, u32 index, u32 level)
 	return time_after_eq64(get_jiffies_64(), touched + (u64)seconds * HZ);
 }
 
+/* Keep the prepared update private until both flushes have completed. */
+static int cfs_publish_checkpoint(struct cfs_sb *s, struct cfs_prepared *prepared)
+{
+	int ret;
+
+	WRITE_ONCE(s->private_checkpoint, true);
+	up_write(&s->snapshot_lock);
+	ret = cfs_write_pending(s->read.sb, &s->commit, prepared);
+	down_write(&s->snapshot_lock);
+	if (!ret)
+		ret = cfs_apply_pending(&s->commit, &s->metadata, &s->length, prepared,
+					&s->info.free_blocks);
+	if (ret)
+		s->commit.frozen = true;
+	WRITE_ONCE(s->private_checkpoint, false);
+	wake_up_all(&s->checkpoint_wait);
+	cfs_drop_pending(prepared);
+	return ret;
+}
+
 #if IS_REACHABLE(CONFIG_ZSTD_COMPRESS)
 static bool cfs_recompress_one(struct cfs_sb *s)
 {
 	struct super_block *sb = s->read.sb;
 	struct cfs_recompress_candidate candidate;
+	struct cfs_prepared *prepared;
 	unsigned int nofs;
 	ssize_t stored;
 	size_t workspace_bytes;
@@ -166,7 +187,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	if (!down_write_trylock(&s->snapshot_lock))
 		goto release;
 	picked = 0;
-	if (s->pending || atomic_read(&s->foreground)) {
+	if (s->private_checkpoint || s->pending || atomic_read(&s->foreground)) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
 	} else if (!s->commit.frozen && s->info.free_blocks <= 1) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_NO_SPACE]);
@@ -176,11 +197,14 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 					     &s->scan_cursor, s->compress_input, &candidate);
 	}
 	if (!picked && s->recompress_sequence &&
-	    s->recompress_sequence == s->commit.sequence && !s->pending &&
+	    s->recompress_sequence == s->commit.sequence &&
+	    !s->private_checkpoint && !s->pending &&
 	    !atomic_read(&s->foreground)) {
-		int reclaimed = cfs_recompress_reclaim(&s->read, &s->commit, s->info.image_len,
-						       &s->metadata, &s->length, &s->info.free_blocks);
+		int reclaimed = cfs_prepare_reclaim(&s->commit, s->info.image_len, s->metadata,
+						    s->length, s->info.free_blocks, &prepared);
 
+		if (reclaimed > 0)
+			reclaimed = cfs_publish_checkpoint(s, prepared) ?: reclaimed;
 		if (reclaimed > 0)
 			atomic64_inc(&s->metrics[CFS_RECOMPRESS_RECLAIMS]);
 		else if (reclaimed < 0)
@@ -227,14 +251,16 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		u64 reserve = s->info.free_blocks > chunk_blocks ? chunk_blocks : 1;
 
 		/* Below one raw chunk, allow reclamation while leaving a data block. */
-		if (s->sync_checkpoint || s->pending)
+		if (s->private_checkpoint || s->pending)
 			picked = -EAGAIN;
 		else if (s->info.free_blocks < reserve + blocks)
 			picked = -ENOSPC;
 		else
-			picked = cfs_recompress_commit(&s->read, &s->commit, s->info.image_len,
-						       &s->metadata, &s->length, &candidate,
-						       s->compress_output, stored, &s->info.free_blocks, s->attempts);
+			picked = cfs_prepare_recompress(sb, &s->commit, s->info.image_len,
+							s->metadata, s->length, &candidate,
+							s->compress_output, stored, &prepared, s->attempts);
+		if (picked > 0)
+			picked = cfs_publish_checkpoint(s, prepared) ?: picked;
 		if (picked > 0) {
 			s->recompress_sequence = s->commit.sequence;
 			atomic64_inc(&s->metrics[candidate.level == 10 ?
@@ -592,12 +618,12 @@ static void cfs_drain_writeback(struct cfs_sb *s)
 static void cfs_lock_checkpoint(struct cfs_sb *s)
 {
 	down_write(&s->snapshot_lock);
-	while (s->sync_checkpoint || (s->pending && !s->commit.frozen)) {
-		bool sync = s->sync_checkpoint;
+	while (s->private_checkpoint || (s->pending && !s->commit.frozen)) {
+		bool sync = s->private_checkpoint;
 
 		up_write(&s->snapshot_lock);
 		if (sync)
-			wait_event(s->checkpoint_wait, !READ_ONCE(s->sync_checkpoint));
+			wait_event(s->checkpoint_wait, !READ_ONCE(s->private_checkpoint));
 		else
 			cfs_drain_writeback(s);
 		down_write(&s->snapshot_lock);
@@ -621,7 +647,7 @@ static void cfs_orphan_work(struct work_struct *work)
 	ret = 0;
 	if (s->remounting_ro || s->commit.frozen)
 		goto unlock;
-	if (s->pending || s->sync_checkpoint) {
+	if (s->pending || s->private_checkpoint) {
 		ret = -EAGAIN;
 		goto unlock;
 	}
@@ -827,26 +853,6 @@ static ssize_t cfs_rw_read(struct kiocb *iocb, struct iov_iter *to)
 	return ret;
 }
 
-/* Keep the prepared update private until both flushes have completed. */
-static int cfs_commit_file(struct cfs_sb *s, struct cfs_prepared *prepared)
-{
-	int ret;
-
-	WRITE_ONCE(s->sync_checkpoint, true);
-	up_write(&s->snapshot_lock);
-	ret = cfs_write_pending(s->read.sb, &s->commit, prepared);
-	down_write(&s->snapshot_lock);
-	if (!ret)
-		ret = cfs_apply_pending(&s->commit, &s->metadata, &s->length, prepared,
-					&s->info.free_blocks);
-	if (ret)
-		s->commit.frozen = true;
-	WRITE_ONCE(s->sync_checkpoint, false);
-	wake_up_all(&s->checkpoint_wait);
-	cfs_drop_pending(prepared);
-	return ret;
-}
-
 /* i_rwsem is held exclusively by write_iter, fallocate or the VFS setattr path. */
 static ssize_t cfs_update_inode(struct inode *inode, u64 offset, const u8 *input,
 			    size_t len, u64 hole_end, bool allow_async)
@@ -889,7 +895,7 @@ static ssize_t cfs_update_inode(struct inode *inode, u64 offset, const u8 *input
 			       offset, input, len, hole_end, timespec64_to_ns(&stamp), &written,
 			       &prepared);
 	if (!ret && !deferred)
-		ret = cfs_commit_file(s, prepared);
+		ret = cfs_publish_checkpoint(s, prepared);
 	if (!ret) {
 		i_size_write(inode, written.size);
 		inode->i_blocks = written.blocks;
@@ -1512,7 +1518,7 @@ static int cfs_freeze_fs(struct super_block *sb)
 
 	/* sync_fs has already drained accepted work before this freeze level. */
 	down_read(&s->snapshot_lock);
-	ret = s->sync_checkpoint || s->pending || s->commit.frozen ? -EIO : 0;
+	ret = s->private_checkpoint || s->pending || s->commit.frozen ? -EIO : 0;
 	up_read(&s->snapshot_lock);
 	return ret;
 }

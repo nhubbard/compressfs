@@ -2143,25 +2143,24 @@ unsafe extern "C" fn cfs_recompress_retry(
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_recompress_commit(
-    state: *mut ReadState,
-    commit: *mut CommitState,
+unsafe extern "C" fn cfs_prepare_recompress(
+    sb: *mut c_void,
+    commit: *const CommitState,
     capacity: u64,
-    metadata: *mut *mut u8,
-    length: *mut usize,
+    metadata: *const u8,
+    length: usize,
     candidate: *const RecompressCandidate,
     encoded: *const u8,
     stored: usize,
-    free_blocks: *mut u64,
+    output: *mut *mut Prepared,
     attempts: *mut RecompressAttempt,
 ) -> i32 {
     // SAFETY: The snapshot lock protects the metadata and state. The caller
     // lends initialized encoded bytes, candidate, and a result slot.
-    let (state, commit, bytes, candidate, encoded) = unsafe {
+    let (commit, bytes, candidate, encoded) = unsafe {
         (
-            &mut *state,
-            &mut *commit,
-            slice::from_raw_parts(*metadata, *length),
+            &*commit,
+            slice::from_raw_parts(metadata, length),
             &*candidate,
             slice::from_raw_parts(encoded, stored),
         )
@@ -2171,7 +2170,7 @@ unsafe extern "C" fn cfs_recompress_commit(
             return Ok(false);
         }
         // SAFETY: The mutex pins the superblock and candidate file index.
-        if !unsafe { cfs_recompress_cold(state.sb, candidate.index, candidate.level) } {
+        if !unsafe { cfs_recompress_cold(sb, candidate.index, candidate.level) } {
             return Err(EAGAIN);
         }
         let view =
@@ -2234,14 +2233,12 @@ unsafe extern "C" fn cfs_recompress_commit(
             accepted: 0,
             payloads,
         };
-        let mut prepared = prepare_snapshot(commit, capacity, index, change)?;
-        // SAFETY: The same checkpoint protocol publishes this encoding-only
-        // replacement. Resident page-cache bytes remain valid.
-        unsafe { publish_prepared(state, commit, metadata, length, &mut prepared)? };
-        let written = prepared.written;
-        // SAFETY: C lends the counter exclusively under the snapshot lock.
+        let prepared = prepare_snapshot(commit, capacity, index, change)?;
+        let boxed = KBox::new(prepared, GFP_KERNEL)?;
+        // SAFETY: C owns the result slot and attempt table. A failed device
+        // commit freezes the mount, so no later scan can use that attempt.
         unsafe {
-            free_blocks.write(written.free_blocks);
+            output.write(KBox::into_raw(boxed));
             // The destination slot is validated by the current snapshot.
             attempts.add(slot).write(RecompressAttempt {
                 id: sequence,
@@ -2256,21 +2253,19 @@ unsafe extern "C" fn cfs_recompress_commit(
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_recompress_reclaim(
-    state: *mut ReadState,
-    commit: *mut CommitState,
+unsafe extern "C" fn cfs_prepare_reclaim(
+    commit: *const CommitState,
     capacity: u64,
-    metadata: *mut *mut u8,
-    length: *mut usize,
-    free_blocks: *mut u64,
+    metadata: *const u8,
+    length: usize,
+    available: u64,
+    output: *mut *mut Prepared,
 ) -> i32 {
     // SAFETY: C holds the exclusive snapshot lock and supplies live slots.
-    let (state, commit, bytes, available) = unsafe {
+    let (commit, bytes) = unsafe {
         (
-            &mut *state,
-            &mut *commit,
-            slice::from_raw_parts(*metadata, *length),
-            &mut *free_blocks,
+            &*commit,
+            slice::from_raw_parts(metadata, length),
         )
     };
     let result = (|| -> Result<bool> {
@@ -2280,7 +2275,7 @@ unsafe extern "C" fn cfs_recompress_reclaim(
             capacity,
             disk_v2::data_start(commit.version),
         );
-        if commit.frozen || free <= *available {
+        if commit.frozen || free <= available {
             return Ok(false);
         }
         let mut snapshot = Buffer::new(disk_v2::blocks(bytes.len() as u64) as usize)?;
@@ -2292,10 +2287,10 @@ unsafe extern "C" fn cfs_recompress_reclaim(
             accepted: 0,
             payloads: Payloads::new(),
         };
-        let mut prepared = prepare_snapshot(commit, capacity, usize::MAX, change)?;
-        // SAFETY: This publishes an identical snapshot using the normal checkpoint protocol.
-        unsafe { publish_prepared(state, commit, metadata, length, &mut prepared)? };
-        *available = prepared.written.free_blocks;
+        let prepared = prepare_snapshot(commit, capacity, usize::MAX, change)?;
+        let boxed = KBox::new(prepared, GFP_KERNEL)?;
+        // SAFETY: C owns the result slot and takes ownership of the prepared job.
+        unsafe { output.write(KBox::into_raw(boxed)) };
         Ok(true)
     })();
     result.map_or_else(|e| e.to_errno(), i32::from)

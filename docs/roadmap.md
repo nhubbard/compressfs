@@ -76,12 +76,17 @@ wait (92%). The four-reader pass without a writer recorded no
 snapshot-lock wait. These results point to checkpoint serialization as
 the main contributor to lock wait in the mixed guest workload.
 
-Deferred writeback can now perform device I/O with the old snapshot and
-the installed job pinned. The mixed probe also runs 32 deferred writes
-with `fsync` after each write. In one run, the synchronous and deferred
-passes recorded 508 ms and 96 ms of cumulative snapshot-lock wait,
-respectively. Direct synchronous writes still hold the snapshot lock
-through I/O.
+Deferred writeback, synchronous file updates, and cold recompression
+release the snapshot lock during checkpoint I/O. Other publishers wait
+or defer while retained checkpoint roots remain pinned. Preparation and
+installation still take the exclusive lock.
+
+The mixed NVMe probe now uses two writers for 64 checkpoint updates in
+each pass and verifies both files after remount. In one QEMU run after
+the synchronous change, the four readers recorded 115 ms of cumulative
+snapshot-lock wait with synchronous writes and 89 ms with deferred
+writes followed by `fsync`. These samples use a different workload
+from the earlier single-writer measurements.
 
 - The current VFS readahead groups locked folios by logical chunk and
   decodes each requested span once with a synchronous demand fallback.

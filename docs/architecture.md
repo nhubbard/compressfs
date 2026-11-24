@@ -376,6 +376,9 @@ Readers of unrelated files can continue using the committed snapshot.
 The modified inode stays locked against reads and cache fills until both
 device flushes complete and the new snapshot is installed. An I/O failure
 freezes further commits and leaves the current in-memory snapshot intact.
+Cold recompression and its follow-up reclamation use the same gate.
+They replace physical allocations while preserving logical bytes, so
+resident folios stay valid.
 
 ## Bounded asynchronous v2 commits
 

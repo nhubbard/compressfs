@@ -107,8 +107,9 @@ struct cfs_read_state {
 	u32 version;
 };
 
-int cfs_recompress_reclaim(struct cfs_read_state *state, struct cfs_commit_state *commit,
-			   u64 capacity, u8 **metadata, size_t *length, u64 *free_blocks);
+int cfs_prepare_reclaim(const struct cfs_commit_state *commit, u64 capacity,
+			const u8 *metadata, size_t length, u64 available,
+			struct cfs_prepared **output);
 bool cfs_recompress_cold(struct super_block *sb, u32 index, u32 level);
 int cfs_recompress_pick(struct cfs_read_state *state, const struct cfs_commit_state *commit,
 			u64 capacity, const u8 *metadata, size_t length,
@@ -116,10 +117,10 @@ int cfs_recompress_pick(struct cfs_read_state *state, const struct cfs_commit_st
 			u8 *decoded, struct cfs_recompress_candidate *candidate);
 void cfs_recompress_retry(size_t count, struct cfs_recompress_attempt *attempts,
 			  const struct cfs_recompress_candidate *candidate);
-int cfs_recompress_commit(struct cfs_read_state *state, struct cfs_commit_state *commit,
-			   u64 capacity, u8 **metadata, size_t *length,
+int cfs_prepare_recompress(struct super_block *sb, const struct cfs_commit_state *commit,
+			   u64 capacity, const u8 *metadata, size_t length,
 			   const struct cfs_recompress_candidate *candidate,
-			   const u8 *encoded, size_t stored, u64 *free_blocks,
+			   const u8 *encoded, size_t stored, struct cfs_prepared **output,
 			   struct cfs_recompress_attempt *attempts);
 int cfs_register(void);
 void cfs_unregister(void);
