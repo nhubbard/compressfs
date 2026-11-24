@@ -938,6 +938,7 @@ static int cfs_set_file_attrs(struct mnt_idmap *idmap, struct dentry *dentry,
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	struct timespec64 now = current_time(inode);
 	struct timespec64 mtime, atime;
+	struct cfs_prepared *prepared;
 	struct cfs_entry entry = {
 		.index = inode->i_ino - CFS_FIRST_INO,
 		.ctime_ns = timespec64_to_ns(&now),
@@ -978,8 +979,10 @@ static int cfs_set_file_attrs(struct mnt_idmap *idmap, struct dentry *dentry,
 	if (s->remounting_ro)
 		ret = -EROFS;
 	else
-		ret = cfs_commit_attrs(&s->read, &s->commit, s->info.image_len, &s->metadata,
-				       &s->length, &entry, &s->info.free_blocks);
+		ret = cfs_prepare_attrs(&s->commit, s->info.image_len, s->metadata,
+					s->length, &entry, &prepared);
+	if (!ret)
+		ret = cfs_publish_checkpoint(s, prepared);
 	if (!ret) {
 		i_uid_write(inode, entry.uid);
 		i_gid_write(inode, entry.gid);
@@ -1271,6 +1274,20 @@ static int cfs_dir_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struc
 	return -EOPNOTSUPP;
 }
 
+/* Directory locks keep the VFS namespace stable until publication completes. */
+static int cfs_publish_name(struct cfs_sb *s, const struct cfs_entry *entry,
+			    size_t other, bool exchange)
+{
+	struct cfs_prepared *prepared;
+	int ret;
+
+	ret = cfs_prepare_name(&s->commit, s->info.image_len, s->metadata,
+			       s->length, entry, other, exchange, &prepared);
+	if (!ret)
+		ret = cfs_publish_checkpoint(s, prepared);
+	return ret;
+}
+
 static int cfs_create_node(struct mnt_idmap *idmap, struct inode *dir,
 			   struct dentry *dentry, umode_t mode, bool directory)
 {
@@ -1319,8 +1336,7 @@ static int cfs_create_node(struct mnt_idmap *idmap, struct inode *dir,
 	entry.mode = inode->i_mode & S_IALLUGO;
 	entry.uid = i_uid_read(inode);
 	entry.gid = i_gid_read(inode);
-	ret = cfs_commit_name(&s->read, &s->commit, s->info.image_len,
-			      &s->metadata, &s->length, &entry, SIZE_MAX, false, &s->info.free_blocks);
+	ret = cfs_publish_name(s, &entry, SIZE_MAX, false);
 	if (!ret) {
 		if (entry.index == s->info.entries)
 			s->info.entries++;
@@ -1396,9 +1412,7 @@ static int cfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 	if (s->remounting_ro)
 		ret = -EROFS;
 	else
-		ret = cfs_commit_name(&s->read, &s->commit, s->info.image_len,
-				      &s->metadata, &s->length, &entry, other,
-				      exchange, &s->info.free_blocks);
+		ret = cfs_publish_name(s, &entry, other, exchange);
 	if (!ret) {
 		if (other != SIZE_MAX && !exchange) {
 			if (new_is_dir) {
@@ -1440,9 +1454,7 @@ static int cfs_remove_name(struct inode *dir, struct dentry *dentry)
 	if (s->remounting_ro)
 		ret = -EROFS;
 	else
-		ret = cfs_commit_name(&s->read, &s->commit, s->info.image_len,
-				      &s->metadata, &s->length, &entry, SIZE_MAX, false,
-				      &s->info.free_blocks);
+		ret = cfs_publish_name(s, &entry, SIZE_MAX, false);
 	if (!ret) {
 		if (S_ISDIR(inode->i_mode)) {
 			clear_nlink(inode);

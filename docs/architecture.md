@@ -367,7 +367,7 @@ by the accepted byte count. The VFS also uses this splice path for
 allocations. Mount mode is fixed for the life of the superblock.
 [Linux splice implementation](https://github.com/torvalds/linux/blob/master/fs/splice.c)
 
-## File data checkpoint publication
+## Checkpoint publication
 
 Synchronous writes, truncation, and hole punching prepare a private update
 under the exclusive snapshot lock. During device I/O, a mount-wide
@@ -378,7 +378,10 @@ device flushes complete and the new snapshot is installed. An I/O failure
 freezes further commits and leaves the current in-memory snapshot intact.
 Cold recompression and its follow-up reclamation use the same gate.
 They replace physical allocations while preserving logical bytes, so
-resident folios stay valid.
+resident folios stay valid. Create, rename, unlink, and inode attribute
+updates also use the gate. VFS directory and inode locks protect the
+affected objects until the durable snapshot and in-memory state agree.
+Orphan cleanup still holds the snapshot lock through its checkpoint writes.
 
 ## Bounded asynchronous v2 commits
 

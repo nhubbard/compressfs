@@ -158,16 +158,15 @@ int cfs_load_v2(struct super_block *sb, u64 device, bool readonly, u8 **metadata
 		size_t *length, struct cfs_mount_info *info,
 		struct cfs_commit_state *commit);
 int cfs_retired_slots(u32 version, const u8 *metadata, size_t length, size_t *first);
-int cfs_commit_name(struct cfs_read_state *state, struct cfs_commit_state *commit,
-		    u64 capacity, u8 **metadata, size_t *length, const struct cfs_entry *entry,
-		    size_t other, bool exchange,
-		    u64 *free_blocks);
+int cfs_prepare_name(const struct cfs_commit_state *commit, u64 capacity,
+		     const u8 *metadata, size_t length, const struct cfs_entry *entry,
+		     size_t other, bool exchange, struct cfs_prepared **output);
 int cfs_reap_orphans(struct cfs_read_state *state, struct cfs_commit_state *commit,
 		     u64 capacity, u8 **metadata, size_t *length, u64 *free_blocks,
 		     const u8 *ready, size_t count_ready);
-int cfs_commit_attrs(struct cfs_read_state *state, struct cfs_commit_state *commit,
-		     u64 capacity, u8 **metadata, size_t *length, const struct cfs_entry *entry,
-		     u64 *free_blocks);
+int cfs_prepare_attrs(const struct cfs_commit_state *commit, u64 capacity,
+		      const u8 *metadata, size_t length, const struct cfs_entry *entry,
+		      struct cfs_prepared **output);
 int cfs_prepare_file(struct cfs_read_state *state, const struct cfs_commit_state *commit,
 		     u64 capacity, const u8 *metadata, size_t length, size_t index,
 		    u64 offset, const u8 *input, size_t len, u64 hole_end, u64 mtime_ns,

@@ -1357,27 +1357,19 @@ unsafe extern "C" fn cfs_retired_slots(
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_commit_name(
-    state: *mut ReadState,
-    commit: *mut CommitState,
+unsafe extern "C" fn cfs_prepare_name(
+    commit: *const CommitState,
     capacity: u64,
-    metadata: *mut *mut u8,
-    length: *mut usize,
+    metadata: *const u8,
+    length: usize,
     entry: *const Entry,
     other: usize,
     exchange: bool,
-    free_blocks: *mut u64,
+    output: *mut *mut Prepared,
 ) -> i32 {
-    // SAFETY: The snapshot lock pins the existing snapshot and protects the
-    // mutable slots. The VFS lends the new name and inode attributes.
-    let (state, commit, bytes, entry) = unsafe {
-        (
-            &mut *state,
-            &mut *commit,
-            slice::from_raw_parts(*metadata, *length),
-            &*entry,
-        )
-    };
+    // SAFETY: C keeps the committed roots pinned and lends the VFS entry.
+    let (commit, bytes, entry) =
+        unsafe { (&*commit, slice::from_raw_parts(metadata, length), &*entry) };
     let result = (|| -> Result {
         if commit.frozen {
             return Err(EIO);
@@ -1422,12 +1414,10 @@ unsafe extern "C" fn cfs_commit_name(
                 exchange,
             )?
         };
-        let mut prepared = prepare_snapshot(commit, capacity, entry.index, change)?;
-        // SAFETY: The snapshot lock protects all slots and the result counter.
-        unsafe {
-            publish_prepared(state, commit, metadata, length, &mut prepared)?;
-            free_blocks.write(prepared.written.free_blocks);
-        }
+        let prepared = prepare_snapshot(commit, capacity, entry.index, change)?;
+        let boxed = KBox::new(prepared, GFP_KERNEL)?;
+        // SAFETY: C owns the result slot and takes ownership of the prepared job.
+        unsafe { output.write(KBox::into_raw(boxed)) };
         Ok(())
     })();
     result.map_or_else(|e| e.to_errno(), |()| 0)
@@ -1585,24 +1575,17 @@ unsafe fn release_retired_orphan_blocks(
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_commit_attrs(
-    state: *mut ReadState,
-    commit: *mut CommitState,
+unsafe extern "C" fn cfs_prepare_attrs(
+    commit: *const CommitState,
     capacity: u64,
-    metadata: *mut *mut u8,
-    length: *mut usize,
+    metadata: *const u8,
+    length: usize,
     entry: *const Entry,
-    free_blocks: *mut u64,
+    output: *mut *mut Prepared,
 ) -> i32 {
-    // SAFETY: The snapshot lock pins the snapshot and protects the mutable slots.
-    let (state, commit, bytes, entry) = unsafe {
-        (
-            &mut *state,
-            &mut *commit,
-            slice::from_raw_parts(*metadata, *length),
-            &*entry,
-        )
-    };
+    // SAFETY: C keeps the committed roots pinned and lends the VFS entry.
+    let (commit, bytes, entry) =
+        unsafe { (&*commit, slice::from_raw_parts(metadata, length), &*entry) };
     let result = (|| -> Result {
         if commit.frozen {
             return Err(EIO);
@@ -1652,12 +1635,10 @@ unsafe extern "C" fn cfs_commit_attrs(
             accepted: 0,
             payloads: Payloads::new(),
         };
-        let mut prepared = prepare_snapshot(commit, capacity, entry.index, change)?;
-        // SAFETY: The snapshot lock protects the output and both checkpoint slots.
-        unsafe {
-            publish_prepared(state, commit, metadata, length, &mut prepared)?;
-            free_blocks.write(prepared.written.free_blocks);
-        }
+        let prepared = prepare_snapshot(commit, capacity, entry.index, change)?;
+        let boxed = KBox::new(prepared, GFP_KERNEL)?;
+        // SAFETY: C owns the result slot and takes ownership of the prepared job.
+        unsafe { output.write(KBox::into_raw(boxed)) };
         Ok(())
     })();
     result.map_or_else(|e| e.to_errno(), |()| 0)
