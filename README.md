@@ -86,6 +86,10 @@ The optional `make vm-write-io-trace` target counts requests for a raw
 publication.
 `make vm-payload-write-fault` injects a write error inside the batched
 payload and verifies offline recovery of the preceding checkpoint.
+`make vm-punch-fault` fails checkpoint publication during a cross-chunk
+hole punch. It checks that guest reads and sparse seeks still see the old
+mappings, then stops the guest and verifies the original file and image
+offline.
 
 The optional `make vm-nvme` target runs the read, write, and abrupt-exit
 probes against a QEMU NVMe namespace backed by a disposable image. It

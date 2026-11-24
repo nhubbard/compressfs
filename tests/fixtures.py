@@ -302,6 +302,10 @@ v3("format", out / "v3-punch", 794624 + 3 * chunk,
 
 v3("format", out / "v3-punch-edges", 794624 + 6 * chunk,
    "663bb1160ef44d168fe56745fa1d5280", "sample")
+source.write_bytes(b"P" * (3 * chunk))
+v3("write", out / "v3-punch-edges", "sample", 0, source)
+v3("recompress", out / "v3-punch-edges", "sample", 2, 10)
+source.unlink()
 
 v3("format", out / "v3-full", 2 * 1024 * 1024,
    "6cc2f6e3dce24f6186623a9b6f71242e", *(f"file-{i}" for i in range(256)))

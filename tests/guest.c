@@ -1515,8 +1515,7 @@ static void verify_unaligned_punch(void)
 	memset(payload, 'P', 3 * CHUNK);
 	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "mount unaligned punch image");
 	fd = open(ROOT "/sample", O_RDWR);
-	check(fd >= 0 && write(fd, payload, 3 * CHUNK) == 3 * CHUNK,
-	      "populate edge chunks");
+	check(fd >= 0 && space_stats(fd).zstd == 1, "open seeded compressed edge");
 	check_window(fd, payload, 3 * CHUNK, end - 25, 50);
 	check(fallocate(fd, mode, start, end - start) == 0, "punch across partial edges");
 	memset(payload + start, 0, end - start);
@@ -1704,6 +1703,39 @@ static void namespace_fault(int renaming)
 	check(fsync(dir) < 0 && errno == EIO, "directory fsync reports failed transaction");
 	close(dir);
 	puts("COMPRESSFS_CUT_AFTER_NAMESPACE_ERROR");
+	for (;;)
+		pause();
+}
+
+static void punch_fault(void)
+{
+	unsigned char *payload = malloc(3 * CHUNK);
+	struct space_stats before, after;
+	struct stat st;
+	int fd;
+
+	check(payload != NULL, "allocate punch-fault expected data");
+	memset(payload, 'P', 3 * CHUNK);
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "punch-fault devtmpfs");
+	load("/compressfs.ko", "");
+	check(mount(probe_device(), ROOT, "compressfs", 0, NULL) == 0, "punch-fault mount");
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0, "open punch-fault file");
+	before = space_stats(fd);
+	check(before.sequence == 1 && before.raw == 3, "seeded punch-fault checkpoint");
+	check_window(fd, payload, 3 * CHUNK, CHUNK - 32, 64);
+	check(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+			CHUNK - 17, CHUNK + 36) < 0 && errno == EIO,
+	      "publication fault reports punch EIO");
+	after = space_stats(fd);
+	check(after.sequence == before.sequence && after.raw == before.raw &&
+	      after.frozen && !after.pending, "failed punch keeps committed mappings");
+	check(fstat(fd, &st) == 0 && st.st_size == 3 * CHUNK &&
+	      lseek(fd, 0, SEEK_HOLE) == 3 * CHUNK, "failed punch keeps size and sparse view");
+	for (size_t offset = 0; offset < 3 * CHUNK; offset += 4096)
+		check_window(fd, payload, 3 * CHUNK, offset, 4096);
+	check(fsync(fd) < 0 && errno == EIO, "failed punch reported by fsync");
+	puts("COMPRESSFS_CUT_AFTER_PUNCH_ERROR");
 	for (;;)
 		pause();
 }
@@ -1907,6 +1939,8 @@ int main(void)
 
 		if (mode && (!strcmp(mode, "create-error") || !strcmp(mode, "rename-error")))
 			namespace_fault(!strcmp(mode, "rename-error"));
+		if (mode && !strcmp(mode, "punch-error"))
+			punch_fault();
 		if (mode)
 			powercut(strcmp(mode, "error") == 0);
 		if (probe)

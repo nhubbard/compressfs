@@ -12,7 +12,7 @@ case "$mode" in
   --nvme-power-cut) nvme=1; mode=--power-cut ;;
 esac
 case "$mode" in
-  ''|--power-cut|--writeback-fault|--payload-write-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault) ;;
+  ''|--power-cut|--writeback-fault|--payload-write-fault|--punch-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
 if [[ -z "$mode" ]]; then
@@ -75,6 +75,10 @@ if [[ -n "$mode" ]]; then
   format=--v2
   if [[ "$mode" == --create-fault || "$mode" == --rename-fault ]]; then format=--v3; fi
   "$mkfs" "$format" format "$work/powercut.cfs" 2097152 829e2b2fcbcd49d7a1dfbd492dfb4320 sample
+  if [[ "$mode" == --punch-fault ]]; then
+    python3 -c 'import sys; sys.stdout.buffer.write(b"P" * (3 * 131072))' > "$work/before-punch"
+    "$mkfs" "$format" write "$work/powercut.cfs" sample 0 "$work/before-punch"
+  fi
   if [[ "$mode" == --io-trace || "$mode" == --read-fault ]]; then
     python3 -c 'import sys; sys.stdout.buffer.write(b"Z" * 131072 + b"y" * 131072)' > "$work/input"
     "$mkfs" --v2 write "$work/powercut.cfs" sample 0 "$work/input"
@@ -121,7 +125,7 @@ if [[ -z "$mode" && "${GUEST_FSCK:-0}" == 1 ]]; then
   cmdline+=" compressfs_fsck=1"
 fi
 faults='COMPRESSFS_VM_FAIL|BUG:|Oops:|WARNING:|Kernel panic|general protection fault|KASAN:|UBSAN:'
-if [[ "$mode" == --power-cut || "$mode" == --writeback-fault || "$mode" == --payload-write-fault || "$mode" == --create-fault || "$mode" == --rename-fault ]]; then
+if [[ "$mode" == --power-cut || "$mode" == --writeback-fault || "$mode" == --payload-write-fault || "$mode" == --punch-fault || "$mode" == --create-fault || "$mode" == --rename-fault ]]; then
   drive=$work/powercut.cfs
   marker=COMPRESSFS_CUT_AFTER_FSYNC
   guest_mode=1
@@ -134,6 +138,11 @@ if [[ "$mode" == --power-cut || "$mode" == --writeback-fault || "$mode" == --pay
       # Fail the first block of the second allocation in the same window.
       sector=1808
       pass=COMPRESSFS_PAYLOAD_WRITE_FAULT_PASS
+    fi
+    if [[ "$mode" == --punch-fault ]]; then
+      # The seed write published slot 1. Fail slot 0 after the edge payload.
+      sector=0
+      pass=COMPRESSFS_PUNCH_FAULT_PASS
     fi
     cat > "$work/blkdebug.conf" <<RULE
 [inject-error]
@@ -155,6 +164,11 @@ RULE
       fi
     fi
     : > "$work/expected"
+    if [[ "$mode" == --punch-fault ]]; then
+      marker=COMPRESSFS_CUT_AFTER_PUNCH_ERROR
+      guest_mode=punch-error
+      cp "$work/before-punch" "$work/expected"
+    fi
   fi
   if (( !nvme )); then
     qemu_args+=(-drive "if=virtio,format=raw,cache=writeback,werror=report,file=$drive")

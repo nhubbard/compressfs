@@ -29,7 +29,7 @@ module! {
     type: CompressFs,
     name: "compressfs",
     authors: ["CompressFS contributors"],
-    description: "Read-only Zstandard chunk filesystem",
+    description: "Copy-on-write Zstandard chunk filesystem",
     license: "GPL",
 }
 
