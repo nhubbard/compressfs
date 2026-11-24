@@ -1696,7 +1696,11 @@ static int cfs_fileattr_get(struct dentry *dentry, struct file_kattr *fa)
 	return ret;
 }
 
+static int cfs_tree_fiemap(struct inode *inode, struct fiemap_extent_info *info,
+			   u64 start, u64 length);
+
 static const struct inode_operations cfs_rw_iops = {
+	.fiemap = cfs_tree_fiemap,
 	.getattr = cfs_getattr,
 	.fileattr_get = cfs_fileattr_get,
 	.setattr = cfs_rw_setattr,
@@ -1704,6 +1708,7 @@ static const struct inode_operations cfs_rw_iops = {
 };
 
 static const struct inode_operations cfs_ro_iops = {
+	.fiemap = cfs_tree_fiemap,
 	.getattr = cfs_getattr,
 	.fileattr_get = cfs_fileattr_get,
 	.listxattr = generic_listxattr,
@@ -1811,15 +1816,19 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	return ret;
 }
 
-static int cfs_indexed_fiemap(struct inode *inode, struct fiemap_extent_info *info,
+static int cfs_tree_fiemap(struct inode *inode, struct fiemap_extent_info *info,
 			       u64 start, u64 length)
 {
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	struct cfs_fiemap_extent *records = NULL;
 	u32 limit = min_t(u32, info->fi_extents_max, 1024);
 	u32 count = 0;
-	int ret = fiemap_prep(inode, info, start, &length, 0);
+	bool indexed = s->commit.version == CFS_INDEXED_VERSION;
+	int ret;
 
+	if (!indexed && s->commit.version != CFS_PAGED_VERSION)
+		return -EOPNOTSUPP;
+	ret = fiemap_prep(inode, info, start, &length, 0);
 	if (ret)
 		return ret;
 	if (limit) {
@@ -1828,7 +1837,7 @@ static int cfs_indexed_fiemap(struct inode *inode, struct fiemap_extent_info *in
 			return -ENOMEM;
 	}
 	down_read(&s->snapshot_lock);
-	ret = cfs_fiemap_indexed(inode->i_sb, s->metadata, inode->i_ino, start,
+	ret = cfs_fiemap_tree(inode->i_sb, s->metadata, indexed, inode->i_ino, start,
 				 start + length, records, limit, &count);
 	up_read(&s->snapshot_lock);
 	if (ret)
@@ -1860,7 +1869,7 @@ out:
 }
 
 static const struct inode_operations cfs_indexed_file_iops = {
-	.fiemap = cfs_indexed_fiemap,
+	.fiemap = cfs_tree_fiemap,
 	.getattr = cfs_getattr,
 	.fileattr_get = cfs_fileattr_get,
 	.setattr = cfs_indexed_setattr,

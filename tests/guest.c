@@ -275,6 +275,26 @@ static void verify_extent_attribute(int fd, uint32_t extents)
 	      "filesystem attributes report the verified file extent count");
 }
 
+static void verify_paged_fiemap(int fd)
+{
+	struct fiemap *map = calloc(1, sizeof(*map) + 2 * sizeof(struct fiemap_extent));
+
+	check(map != NULL, "allocate paged FIEMAP request");
+	map->fm_length = UINT64_MAX;
+	check(ioctl(fd, FS_IOC_FIEMAP, map) == 0 && map->fm_mapped_extents == 85,
+	      "paged FIEMAP counts all mapped chunks");
+	map->fm_start = 84 * CHUNK - 1;
+	map->fm_extent_count = 2;
+	check(ioctl(fd, FS_IOC_FIEMAP, map) == 0 && map->fm_mapped_extents == 2 &&
+	      map->fm_extents[0].fe_logical == 83 * CHUNK &&
+	      (map->fm_extents[0].fe_flags & FIEMAP_EXTENT_ENCODED) &&
+	      map->fm_extents[1].fe_logical == 84 * CHUNK && map->fm_extents[1].fe_length == 7 &&
+	      (map->fm_extents[1].fe_flags & FIEMAP_EXTENT_LAST) &&
+	      !(map->fm_extents[1].fe_flags & FIEMAP_EXTENT_ENCODED),
+	      "paged FIEMAP reports a compressed chunk and the final raw tail");
+	free(map);
+}
+
 static void verify_empty(void)
 {
 	struct statfs fs;
@@ -2921,6 +2941,7 @@ static void verify_paged(void)
 	fd = open_file(ROOT "/sample");
 	verify_compression_attribute(fd, true);
 	verify_extent_attribute(fd, 85);
+	verify_paged_fiemap(fd);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount verified read-only paged image");
 	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations,pair_readahead") == 0,

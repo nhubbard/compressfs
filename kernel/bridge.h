@@ -53,7 +53,7 @@ struct cfs_fiemap_extent {
 	bool encoded;
 	bool last;
 };
-int cfs_fiemap_indexed(struct super_block *sb, const u8 *metadata, u64 number,
+int cfs_fiemap_tree(struct super_block *sb, const u8 *metadata, bool indexed, u64 number,
 			u64 start, u64 end, struct cfs_fiemap_extent *records,
 			u32 limit, u32 *count);
 s64 cfs_seek_indexed(struct super_block *sb, const u8 *metadata, u64 number,

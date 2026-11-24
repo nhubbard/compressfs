@@ -334,9 +334,10 @@ struct FiemapExtent {
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_fiemap_indexed(
+unsafe extern "C" fn cfs_fiemap_tree(
     sb: *mut c_void,
     metadata: *const u8,
+    indexed: bool,
     number: u64,
     start: u64,
     end: u64,
@@ -346,15 +347,30 @@ unsafe extern "C" fn cfs_fiemap_indexed(
 ) -> i32 {
     use kernel::error::code::EINTR;
     let result = (|| -> Result<u32> {
-        // SAFETY: The caller holds the snapshot lock and pins metadata and device.
-        let mount = unsafe { &*metadata.cast::<IndexedMount>() };
-        let inode = &mount.inodes[mount.inode_index(number)?];
-        if start >= inode.record.size || (mount.verified && start >= inode.payload_end) {
+        let (root, geometry, mapped_inode, size) = if indexed {
+            // SAFETY: C pins the indexed snapshot and selects its matching type.
+            let mount = unsafe { &*metadata.cast::<IndexedMount>() };
+            let inode = &mount.inodes[mount.inode_index(number)?];
+            if mount.verified && start >= inode.payload_end {
+                return Ok(0);
+            }
+            let checkpoint = mount.checkpoint;
+            let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
+            (checkpoint.extent_root, geometry, number, inode.record.size)
+        } else {
+            // SAFETY: C pins the paged snapshot and selects its matching type.
+            let mount = unsafe { &*metadata.cast::<super::PagedMount>() };
+            let checkpoint = mount.index.retained.current;
+            let Some(inode) = checkpoint.inode else { return Ok(0) };
+            let geometry = extent_wire::Geometry::new(
+                super::paged_wire::DATA_START, checkpoint.capacity, checkpoint.sequence,
+            )?;
+            (checkpoint.extent_root, geometry, 1, inode.size)
+        };
+        if start >= size {
             return Ok(0);
         }
-        let first = (number, (start / format::CHUNK as u64) as u32);
-        let checkpoint = mount.checkpoint;
-        let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
+        let first = (mapped_inode, (start / format::CHUNK as u64) as u32);
         let mut scratch = Buffer::new(PAGE * WALK_PAGES)?;
         let mut pending: Option<FiemapExtent> = None;
         let mut emitted = 0u32;
@@ -368,7 +384,7 @@ unsafe extern "C" fn cfs_fiemap_indexed(
         };
         let mut stopped = false;
         let walked = extent_wire::walk_inode(
-            checkpoint.extent_root,
+            root,
             geometry,
             first,
             scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
@@ -381,7 +397,7 @@ unsafe extern "C" fn cfs_fiemap_indexed(
             |(_, chunk), extent| {
                 let logical = u64::from(chunk) * format::CHUNK as u64;
                 let length = u64::from(extent.visible);
-                if logical + length > inode.record.size {
+                if logical + length > size {
                     return Err(EUCLEAN);
                 }
                 if let Some(previous) = pending.take() {
