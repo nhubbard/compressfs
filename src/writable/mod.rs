@@ -269,7 +269,7 @@ pub(super) fn check_image(file: &File, capacity: u64, repair: Repair<'_>) -> io:
         Volume::open(ImageFile(file), capacity)?
     };
     if let Repair::Copy(output) = repair {
-        let sequence = volume.repair_sequence()?;
+        let sequence = volume.repair_sequence(true)?;
         publish(output, |destination| {
             destination.set_len(capacity)?;
             volume.repair_copy(ImageFile(destination), sequence)?;
@@ -312,7 +312,7 @@ pub(super) fn check_image(file: &File, capacity: u64, repair: Repair<'_>) -> io:
         Err(error) => error.kind() == io::ErrorKind::InvalidData,
     };
     if needs_repair && matches!(repair, Repair::InPlace) {
-        let sequence = volume.repair_sequence()?;
+        let sequence = volume.repair_sequence(false)?;
         volume.repair_in_place(sequence)?;
         println!("Rebuilt checkpoint redundancy from sequence {sequence}");
         return Ok(1);

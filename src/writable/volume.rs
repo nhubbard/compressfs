@@ -4,7 +4,7 @@ use crate::{
     codec,
     format::{crc32, valid_name, CHUNK},
 };
-use std::{collections::BTreeMap, io};
+use std::{collections::BTreeMap, fmt, io};
 
 pub const MAX_WRITE: usize = 16 * CHUNK;
 
@@ -38,6 +38,37 @@ pub struct Volume<D> {
 
 fn bad_input(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
+}
+
+#[derive(Debug)]
+struct PayloadError {
+    offset: u64,
+    source: io::Error,
+}
+
+impl fmt::Display for PayloadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "payload at image offset {}: {}",
+            self.offset, self.source
+        )
+    }
+}
+
+impl std::error::Error for PayloadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+fn recoverable_payload(error: &io::Error, copy_only: bool) -> bool {
+    error.kind() == io::ErrorKind::InvalidData
+        || (copy_only
+            && error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<PayloadError>())
+                .is_some_and(|cause| cause.source.raw_os_error() == Some(libc::EIO)))
 }
 
 fn full() -> io::Error {
@@ -511,26 +542,29 @@ impl<D: Device> Volume<D> {
                 .map_err(|error| {
                     io::Error::new(
                         error.kind(),
-                        format!("payload at image offset {offset}: {error}"),
+                        PayloadError {
+                            offset,
+                            source: error,
+                        },
                     )
                 })?;
         }
         Ok(())
     }
 
-    pub fn repair_sequence(&self) -> io::Result<u64> {
+    pub fn repair_sequence(&self, copy_only: bool) -> io::Result<u64> {
         let Some(previous) = self.previous.as_ref() else {
             self.verify()?;
             return Ok(self.current.sequence);
         };
         match self.verify() {
             Ok(_) => return Err(bad_input("both checkpoints and all payloads are healthy")),
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
+            Err(error) if recoverable_payload(&error, copy_only) => {}
             Err(error) => return Err(error),
         }
         match self.verify_payloads(self.snapshot.extents.values()) {
             Ok(()) => Ok(self.current.sequence),
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            Err(error) if recoverable_payload(&error, copy_only) => {
                 self.verify_payloads(previous.extents.values())?;
                 Ok(self.current.sequence - 1)
             }

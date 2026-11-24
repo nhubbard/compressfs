@@ -150,7 +150,8 @@ file or one of its parent directories was renamed.
 `fsck.compressfs --repair-copy OUTPUT SOURCE` verifies v2 through v4 storage
 and publishes a new image under an unused name. It selects the newest
 checkpoint whose metadata and all referenced payloads verify. If payload
-damage is confined to the newest checkpoint, the tool copies the older
+corruption or a payload read returning `EIO` is confined to the newest
+checkpoint, the tool copies the older
 checkpoint and reports its sequence. Changes exclusive to the damaged
 checkpoint are lost from the repaired copy. Both output roots initially
 describe the selected state. A verified repair returns 1. The source stays

@@ -673,12 +673,12 @@ fn interrupted_repair_preserves_the_verified_root() {
             let mut disk = seed.device.crash();
             disk.fail = Some((at, mode));
             let mut volume = Volume::open(disk, capacity).unwrap();
-            assert_eq!(volume.repair_sequence().unwrap(), 1);
+            assert_eq!(volume.repair_sequence(false).unwrap(), 1);
             assert!(volume.repair_in_place(1).is_err(), "{at} {mode:?}");
 
             let mut recovered = Volume::open(volume.device.crash(), capacity).unwrap();
             if !matches!(recovered.verify(), Ok((_, 2, _))) {
-                let sequence = recovered.repair_sequence().unwrap();
+                let sequence = recovered.repair_sequence(false).unwrap();
                 assert_eq!(sequence, 1);
                 recovered.repair_in_place(sequence).unwrap();
             }
@@ -770,7 +770,7 @@ fn copy_recovery_uses_a_readable_root_without_writing_the_source() {
     ));
     let (mut volume, unreadable) = Volume::open_for_copy(&mut disk, capacity).unwrap();
     assert_eq!(unreadable, Some(0));
-    assert_eq!(volume.repair_sequence().unwrap(), 1);
+    assert_eq!(volume.repair_sequence(false).unwrap(), 1);
     assert!(volume.write(0, 0, b"change", 3).is_err());
     let mut destination = Disk::new(capacity);
     volume.repair_copy(&mut destination, 1).unwrap();
@@ -790,7 +790,7 @@ fn salvage_skips_unreadable_payloads_without_changing_the_source() {
     disk.unreadable = Some(seed.snapshot.extents[&(0, 0)].offset);
     let volume = Volume::open(&mut disk, capacity).unwrap();
     assert_eq!(
-        volume.repair_sequence().unwrap_err().kind(),
+        volume.repair_sequence(false).unwrap_err().kind(),
         io::Error::from_raw_os_error(libc::EIO).kind()
     );
     let mut destination = Disk::new(capacity);
@@ -805,4 +805,25 @@ fn salvage_skips_unreadable_payloads_without_changing_the_source() {
     let mut expected = vec![0; CHUNK];
     expected.extend_from_slice(b"intact");
     assert_eq!(bytes(&recovered, 0), expected);
+}
+
+#[test]
+fn repair_copy_falls_back_from_unreadable_newest_payloads() {
+    let mut seed = volume(8);
+    seed.write(0, 0, b"verified older content", 1).unwrap();
+    seed.write(0, 0, b"unreadable new content", 2).unwrap();
+    let capacity = seed.current.capacity;
+    let mut disk = seed.device.crash();
+    disk.unreadable = Some(seed.snapshot.extents[&(0, 0)].offset);
+    let volume = Volume::open_for_copy(&mut disk, capacity).unwrap().0;
+    assert!(volume.repair_sequence(false).is_err());
+    let sequence = volume.repair_sequence(true).unwrap();
+    assert_eq!(sequence, 1);
+    let mut destination = Disk::new(capacity);
+    volume.repair_copy(&mut destination, sequence).unwrap();
+    assert_eq!(disk.operation, 0);
+
+    let recovered = Volume::open(destination, capacity).unwrap();
+    assert_eq!(recovered.verify().unwrap().1, 2);
+    assert_eq!(bytes(&recovered, 0), b"verified older content");
 }
