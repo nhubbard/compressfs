@@ -8,6 +8,15 @@ uncompressed bytes through the Linux page cache.
 The module has been built and tested against CachyOS `7.3.5-2-cachyos` on
 x86-64. Format v1 supports a single root directory containing regular files and
 empty directories. Its 8 GiB logical image limit is for the prototype.
+Formats v2 through v4 support writable mounts. V3 and v4 add nested
+directories and native namespace changes. V4 holds up to 131,072 extents
+and 256 inode slots, enough for 16 GiB of fully mapped 128 KiB chunks
+across the volume. Sparse files can have larger logical sizes.
+[V4 capacity and checkpoint geometry](docs/format-v4.md)
+
+The extent limit applies to mapped bytes before compression. The
+original 700 GB Lean workload therefore exceeds the capacity of one
+v4 volume even if the compressed payloads fit on the backing device.
 
 ## Build an image
 
@@ -71,13 +80,12 @@ block device. On a writable mount backed by a discard-capable device,
 [Offline reclaim](docs/format-v2.md#release-older-checkpoint-allocations) ·
 [Trim detached images](docs/format-v2.md#reclaim-host-space-from-a-detached-image)
 
-The experimental [offline v2 image tool](docs/format-v2.md) supports
+The [offline checkpointed image tool](docs/format-v2.md) supports
 transactional raw writes, truncate, recovery, verification, and manual Zstd
 recompression.
-It requires userspace Rust 1.89 or newer for file locking. The native
-module mounts v1 read-only and supports experimental writes to existing files
-on v2. Each write can commit up to eight chunks together. Synchronous commits
-are the default. A v2 read-write mount can opt into deferred commits with
+It requires userspace Rust 1.89 or newer for file locking. Each write on
+a checkpointed mount can commit up to eight chunks together. Synchronous
+commits are the default. A writable mount can opt into deferred commits with
 `writeback` or background compression with
 `recompress=60`. On an existing writable mount with recompression enabled,
 `mount -o remount,recompress=120 MOUNT` changes the cold delay.
