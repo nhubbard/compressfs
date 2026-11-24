@@ -3409,6 +3409,9 @@ static void io_probe(const char *mode)
 	if (inject_error) {
 		unsigned char across[32], expected[32];
 
+		check(posix_fadvise(fd, CHUNK - 4096, 8192, POSIX_FADV_WILLNEED) == 0 &&
+		      io_metric(root, "readahead_pairs") == 1,
+		      "failed extent is exercised through paired readahead");
 		memset(across, 0xa5, sizeof(across));
 		memset(expected, 0xa5, sizeof(expected));
 		memset(expected, 'Z', sizeof(expected) / 2);
