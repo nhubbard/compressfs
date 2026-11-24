@@ -211,6 +211,39 @@ fn fsck_literal_sources_preserve_exit_statuses() {
 }
 
 #[test]
+fn fsck_refuses_to_repair_conflicting_checkpoint_families() {
+    let scratch = Scratch::create();
+    let id = "1bfb0449885b9ae2ce530fa87a304326";
+    scratch.expect(&["format", "fixed", "2097152", id, "sample"]);
+    fs::write(scratch.0.join("input"), b"fixed data").unwrap();
+    scratch.expect(&["write", "fixed", "sample", "0", "input"]);
+    fs::create_dir(scratch.0.join("tree")).unwrap();
+    let indexed = scratch.run_version("--indexed", &["format", "indexed", "2097152", id, "tree"]);
+    assert!(indexed.status.success(), "{:?}", indexed.stderr);
+    let path = scratch.0.join("fixed");
+    let before = fs::read(scratch.0.join("indexed")).unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all_at(&before[..4096], 0)
+        .unwrap();
+    let mixed = fs::read(&path).unwrap();
+    for args in [
+        &["-n", "fixed"][..],
+        &["--repair-in-place", "fixed"],
+        &["--repair-copy", "recovered", "fixed"],
+        &["--salvage-copy", "recovered", "fixed"],
+    ] {
+        let output = scratch.fsck(args);
+        assert_eq!(output.status.code(), Some(4), "{:?}", output.stderr);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("conflicting format families"));
+    }
+    assert_eq!(fs::read(path).unwrap(), mixed);
+    assert!(!scratch.0.join("recovered").exists());
+}
+
+#[test]
 fn fsck_repairs_a_copy_without_touching_the_source() {
     let scratch = Scratch::create();
     scratch.expect(&[
@@ -225,12 +258,14 @@ fn fsck_repairs_a_copy_without_touching_the_source() {
     scratch.expect(&["write", "v2.img", "sample", "0", "input"]);
     let source = scratch.0.join("v2.img");
     let image = OpenOptions::new().write(true).open(&source).unwrap();
-    // Slot one can survive even if slot zero starts with valid v1 magic.
-    image.write_all_at(b"CFSZSTD\0", 0).unwrap();
+    // A recognized magic alone cannot hide the surviving checkpoint.
+    for magic in [b"CFSZSTD\0", b"CFSPG001", b"CFSPG002", b"CFSPG003"] {
+        image.write_all_at(magic, 0).unwrap();
+        let degraded = scratch.fsck(&["-n", "v2.img"]);
+        assert_eq!(degraded.status.code(), Some(4), "{:?}", degraded.stderr);
+        assert!(String::from_utf8_lossy(&degraded.stdout).contains("Verified v2 sequence 1"));
+    }
     let before = fs::read(&source).unwrap();
-    let degraded = scratch.fsck(&["-n", "v2.img"]);
-    assert_eq!(degraded.status.code(), Some(4));
-    assert!(String::from_utf8_lossy(&degraded.stdout).contains("Verified v2 sequence 1"));
     assert_eq!(scratch.fsck(&["-a", "-f", "v2.img"]).status.code(), Some(4));
     assert_eq!(fs::read(&source).unwrap(), before);
     let repair = ["--repair-copy", "repaired", "v2.img"];

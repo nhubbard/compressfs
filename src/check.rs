@@ -39,6 +39,43 @@ pub(super) enum Repair<'a> {
     InPlace,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckpointFamily {
+    Fixed,
+    Paged,
+    Indexed,
+}
+
+impl CheckpointFamily {
+    fn recognize(header: &[u8]) -> Option<Self> {
+        if header.starts_with(crate::disk_v2::MAGIC) {
+            Some(Self::Fixed)
+        } else if header.starts_with(paged_checkpoint::MAGIC) {
+            Some(Self::Paged)
+        } else if IndexedFormat::from_header(header).is_some() {
+            Some(Self::Indexed)
+        } else {
+            None
+        }
+    }
+
+    fn valid(self, file: &File, slot: u64, capacity: u64) -> io::Result<bool> {
+        let offset = slot * PAGE_SIZE as u64;
+        let mut page = [0; PAGE_SIZE];
+        file.read_exact_at(&mut page, offset)?;
+        Ok(match self {
+            Self::Fixed => crate::disk_v2::Checkpoint::decode(&page, slot, capacity).is_ok(),
+            Self::Paged => {
+                crate::paged_wire::Checkpoint::decode_wire(&page, slot, capacity).is_ok()
+            }
+            Self::Indexed => {
+                crate::indexed_checkpoint::IndexedCheckpoint::decode(&page, offset, capacity)
+                    .is_ok()
+            }
+        })
+    }
+}
+
 impl Repair<'_> {
     pub(super) fn can_read_degraded(&self) -> bool {
         !matches!(self, Self::InPlace)
@@ -126,15 +163,30 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         }
     }
     let mut alternate = [0; 8];
-    if !header.starts_with(crate::disk_v2::MAGIC)
-        && !header.starts_with(paged_checkpoint::MAGIC)
-        && IndexedFormat::from_header(&header).is_none()
-    {
-        let _ = file.read_exact_at(&mut alternate, PAGE_SIZE as u64);
-    }
-    if IndexedFormat::from_header(&header).is_some()
-        || IndexedFormat::from_header(&alternate).is_some()
-    {
+    let first = CheckpointFamily::recognize(&header);
+    let second = file
+        .read_exact_at(&mut alternate, PAGE_SIZE as u64)
+        .ok()
+        .and_then(|()| CheckpointFamily::recognize(&alternate));
+    let family = match (first, second) {
+        (Some(first), Some(second)) if first != second => {
+            match (
+                first.valid(&file, 0, capacity)?,
+                second.valid(&file, 1, capacity)?,
+            ) {
+                (true, true) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "checkpoint slots contain conflicting format families",
+                    ));
+                }
+                (false, true) => Some(second),
+                _ => Some(first),
+            }
+        }
+        _ => first.or(second),
+    };
+    if family == Some(CheckpointFamily::Indexed) {
         return match repair {
             Repair::Check => crate::indexed_check::check(&file, capacity),
             Repair::Copy(output) => crate::indexed_check::repair(&file, capacity, Some(output)),
@@ -142,7 +194,7 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             Repair::Salvage(output) => crate::indexed_check::salvage(&file, capacity, output),
         };
     }
-    if header.starts_with(paged_checkpoint::MAGIC) || &alternate == paged_checkpoint::MAGIC {
+    if family == Some(CheckpointFamily::Paged) {
         return match repair {
             Repair::Check => check_paged(&file, capacity),
             Repair::Copy(output) => repair_paged_copy(&file, capacity, output),
