@@ -305,8 +305,16 @@ for each record, followed by packed records ordered by parent inode
 number and raw filename bytes. Each record carries a parent, target
 inode, and name of up to 255 bytes. The codec validates the contiguous
 slot layout, unique keys, legal name components, and page CRC.
-Checkpoint roots, index branches, and validation across namespace
-and extent indexes are still required before mounting this layout.
+The indexed layout uses a separate checkpoint magic, `CFSPG002`.
+Each checkpoint stores the UUID and capacity and sequence at the
+same offsets as the inline format. Bytes 40, 48, and 56 hold the
+inode, directory, and extent root addresses. Byte 64 starts the
+64-bit next inode number, which cannot decrease between retained
+generations. A zero root denotes an empty directory or extent index.
+The inode index always contains the root directory. A checkpoint CRC
+covers all three pointers, so fallback selects the complete older
+generation. Index branches and validation across namespace and
+extent indexes are still required before mounting this layout.
 
 Header selection accepts an older readable slot when its alternate
 has invalid metadata. An I/O error is returned to the caller because
