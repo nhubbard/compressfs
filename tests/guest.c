@@ -396,6 +396,21 @@ static void verify_capacity_report(unsigned long long filesystem, unsigned long 
 	close(root);
 }
 
+static void verify_statfs_uuid(int fd)
+{
+	struct fsuuid2 uuid;
+	struct statfs space;
+	uint64_t folded = 0;
+
+	check(ioctl(fd, FS_IOC_GETFSUUID, &uuid) == 0 && uuid.len == 16,
+	      "read UUID for statfs identity");
+	for (unsigned int i = 0; i < 8; i++)
+		folded |= (uint64_t)(uuid.uuid[i] ^ uuid.uuid[i + 8]) << (i * 8);
+	check(fstatfs(fd, &space) == 0 && (uint32_t)space.f_fsid.__val[0] == (uint32_t)folded &&
+	      (uint32_t)space.f_fsid.__val[1] == (uint32_t)(folded >> 32),
+	      "statfs identity folds the checkpoint UUID");
+}
+
 static void verify_v2_uuid(int root)
 {
 	static const unsigned char expected[] = {
@@ -403,14 +418,11 @@ static void verify_v2_uuid(int root)
 		0xba, 0x32, 0x9a, 0x1c, 0x28, 0x59, 0x87, 0x6f,
 	};
 	struct fsuuid2 uuid;
-	struct statfs space;
 
 	check(ioctl(root, FS_IOC_GETFSUUID, &uuid) == 0 &&
 	      uuid.len == sizeof(expected) && !memcmp(uuid.uuid, expected, sizeof(expected)),
 	      "filesystem UUID ioctl reports the checkpoint UUID");
-	check(fstatfs(root, &space) == 0 && (uint32_t)space.f_fsid.__val[0] == 0x08addf21U &&
-	      (uint32_t)space.f_fsid.__val[1] == 0x7fc550c1U,
-	      "statfs identity folds the checkpoint UUID");
+	verify_statfs_uuid(root);
 	check(report_metric(root, STATS_XATTR, "volume_uuid_hi") == UINT64_C(0x9bed3714e9094210) &&
 	      report_metric(root, STATS_XATTR, "volume_uuid_lo") == UINT64_C(0xba329a1c2859876f),
 	      "statistics identify the checkpoint volume");
@@ -2733,6 +2745,7 @@ static void verify_indexed(void)
 	      report_metric(root, STATS_XATTR, "orphan_allocated_bytes") ==
 	      (uint64_t)left.st_blocks * 512,
 	      "mounted accounting includes the open indexed orphan");
+	verify_statfs_uuid(root);
 	uint64_t orphan_bytes = (uint64_t)left.st_blocks * 512;
 
 	if (getenv("compressfs_fsck"))
@@ -2923,6 +2936,7 @@ static void verify_paged(void)
 	      "create and publish the empty paged file");
 	check(fstatfs(fd, &space) == 0 && space.f_files == 2 && !space.f_ffree,
 	      "paged file creation consumes the free inode slot");
+	verify_statfs_uuid(fd);
 	check(open(ROOT "/second", O_CREAT | O_EXCL | O_WRONLY, 0644) < 0 &&
 	      errno == ENOSPC, "paged create leaves the one-file capacity intact");
 	check(write(fd, "created", 7) == 7 && fsync(fd) == 0,
