@@ -411,8 +411,10 @@ inodes store numeric owners and groups and nine basic mode bits.
 Explicit access and modification time changes are persisted with ctime.
 They repack the inode index so a full legacy leaf can be replaced by
 multiple timestamp-bearing leaves. Directory entries and file extents
-remain attached to the same inode numbers. Automatic timestamp
-persistence for ordinary reads, writes, and namespace operations is pending.
+remain attached to the same inode numbers. Creation initializes atime,
+mtime, and ctime in the transaction that publishes the new inode and
+name. Automatic timestamp updates on reads, writes, and changes to
+existing directory entries are pending.
 
 Header selection accepts an older readable slot when its alternate
 has invalid metadata. An I/O error is returned to the caller because

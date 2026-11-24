@@ -3675,13 +3675,16 @@ static void punch_fault(void)
 
 static void verify_indexed_partition_file(mode_t expected_mode)
 {
-	struct stat info;
+	struct stat info, directory;
 	char data[8];
 	int fd = open_file(ROOT "/work/output");
 
 	check(fstat(fd, &info) == 0 && (info.st_mode & 0777) == expected_mode &&
+	      info.st_mtim.tv_sec > 0 && info.st_ctim.tv_sec > 0 &&
 	      info.st_nlink == 1 && read(fd, data, sizeof(data)) == 7 &&
 	      !memcmp(data, "persist", 7), "verify persisted indexed file and metadata");
+	check(stat(ROOT "/work", &directory) == 0 && directory.st_mtim.tv_sec > 0 &&
+	      directory.st_ctim.tv_sec > 0, "recover indexed directory creation timestamps");
 	close(fd);
 }
 

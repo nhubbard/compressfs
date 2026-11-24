@@ -2134,6 +2134,7 @@ static int cfs_indexed_create_node(struct mnt_idmap *idmap, struct inode *dir,
 		.links = 1,
 	};
 	struct inode *inode = NULL;
+	struct timespec64 now;
 	unsigned int nofs;
 	u32 failure_stage = 0;
 	u64 number;
@@ -2152,6 +2153,10 @@ static int cfs_indexed_create_node(struct mnt_idmap *idmap, struct inode *dir,
 	ret = cfs_indexed_next_inode(s->metadata, &number);
 	if (ret)
 		goto out;
+	now = current_time(dir);
+	entry.atime_ns = timespec64_to_ns(&now);
+	entry.mtime_ns = entry.atime_ns;
+	entry.ctime_ns = entry.atime_ns;
 	entry.index = number - CFS_FIRST_INO;
 	inode = cfs_iget(sb, number, &entry);
 	if (!inode) {

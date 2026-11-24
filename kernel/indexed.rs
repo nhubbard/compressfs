@@ -1097,9 +1097,9 @@ unsafe extern "C" fn cfs_add_indexed_name(
                     links: if entry.directory { 2 } else { 1 },
                     size: 0,
                     allocated: 0,
-                    atime_ns: 0,
-                    mtime_ns: 0,
-                    ctime_ns: 0,
+                    atime_ns: entry.atime_ns as i64,
+                    mtime_ns: entry.mtime_ns as i64,
+                    ctime_ns: entry.ctime_ns as i64,
                 },
                 GFP_KERNEL,
             )?;
