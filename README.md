@@ -42,11 +42,12 @@ a staging directory. The module uses Kbuild's installation rules and
 lands under `lib/modules/<kernel-release>/updates/compressfs`. Staging
 skips dependency indexing so the package can be installed alongside the
 target kernel's other modules. The installation leaves loading to the
-administrator. On the target system,
-refresh module dependencies with `depmod -a` if the package manager
-hasn't done so, then load the module with `modprobe compressfs`. If
-the target kernel enforces module signatures, use a module signed with
-a key it trusts.
+administrator. On the target system, refresh module dependencies with
+`depmod -a` if the package manager hasn't done so. A mount naming
+`compressfs` can then request the module through the `fs-compressfs`
+alias. You can also load it ahead of time with `modprobe compressfs`.
+If the target kernel enforces module signatures, use a module signed
+with a key it trusts.
 
 The indexed format is ready for writable experiments on disposable
 partitions. The same filesystem driver mounts loop devices and direct
@@ -104,8 +105,10 @@ the already committed prefix as a short write.
 `make vm-nvme-indexed-write-enospc` verifies that behavior on a full
 volume, including the file offset, failed retry, remount, and offline fsck.
 
-The partition test requires guest tracefs block events to verify that
-readahead merges the adjacent payload reads. It stages the file tools
+The partition test uses `modinfo`, `depmod`, and a guest-compatible
+`modprobe` to exercise automatic module loading. It requires guest
+tracefs block events to verify that readahead merges adjacent payload
+reads. It stages the file tools
 from the host by default. Set
 `GUEST_PARTITION_TOOLS` to a directory containing guest-compatible
 binaries when the host tools require CPU features unavailable in QEMU.
@@ -114,7 +117,7 @@ tools' shared libraries there too. For example, GNU `install -m` calls
 into libacl, which can use unsupported instructions when copied from a
 host built for a newer CPU.
 
-The following commands require a loaded CompressFS module. Set
+To format and mount a disposable partition, set
 `DEVICE` to an unmounted, dedicated test partition with zeroed checkpoint
 slots, `SOURCE` to an existing input directory (empty is fine), and
 `MOUNT` to an existing empty mountpoint. Formatting overwrites data on

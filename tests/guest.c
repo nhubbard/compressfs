@@ -4776,7 +4776,6 @@ static void mount_indexed_partition_from_fstab(const char *device)
 static void indexed_format_device(bool recovered, bool repair_in_place)
 {
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed format devtmpfs");
-	load("/compressfs.ko", "");
 	probe_device();
 	const char *device = "/dev/nvme0n1p1";
 
@@ -4840,6 +4839,8 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	indexed_readahead_probe(device, true);
 	trace_setting("/trace/events/block/block_rq_issue/enable", "0");
 	check(umount("/trace") == 0, "unmount indexed NVMe tracefs");
+	check(syscall(SYS_delete_module, "compressfs", O_NONBLOCK) == 0,
+	      "unload the module before testing fstab autoload");
 	mount_indexed_partition_from_fstab(device);
 	verify_indexed_symlink();
 	struct statfs space;

@@ -212,13 +212,21 @@ elif [[ "$mode" == --indexed-format ]]; then
   stage_tool "$mkfs" /mkcompressfs
   stage_tool "$fsck" /fsck.compressfs
   stage_tool "${CFSSTAT:-target/release/cfsstat}" /cfsstat
-  for tool in chmod cp install ln mount mv rm tar touch; do
+  for tool in chmod cp install ln modprobe mount mv rm tar touch; do
+    guest_path=/bin/$tool
+    if [[ "$tool" == modprobe ]]; then guest_path=/sbin/modprobe; fi
     if [[ -n "${GUEST_PARTITION_TOOLS:-}" ]]; then
-      stage_tool "$GUEST_PARTITION_TOOLS/$tool" "/bin/$tool"
+      stage_tool "$GUEST_PARTITION_TOOLS/$tool" "$guest_path"
     else
-      stage_tool "$(command -v "$tool")" "/bin/$tool"
+      stage_tool "$(command -v "$tool")" "$guest_path"
     fi
   done
+  kernel_release=$(modinfo -F vermagic "$work/root/compressfs.ko")
+  kernel_release=${kernel_release%% *}
+  module_dir="$work/root/lib/modules/$kernel_release"
+  install -Dm644 "$work/root/compressfs.ko" "$module_dir/updates/compressfs/compressfs.ko"
+  touch "$module_dir/"{modules.order,modules.builtin,modules.builtin.modinfo}
+  depmod -b "$work/root" "$kernel_release"
   mkdir -p "$work/root/tree/inside"
   python3 -c 'import sys; sys.stdout.buffer.write(b"I" * 131072 + b"tail")' > "$work/root/tree/sample"
   printf 'nested' > "$work/root/tree/inside/sample"
