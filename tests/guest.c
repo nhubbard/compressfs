@@ -3209,6 +3209,7 @@ static void concurrent_nvme_probe(int writable)
 					unsigned char payload[4096];
 					char token;
 					int fd = open(paths[w], O_WRONLY | (deferred ? 0 : O_SYNC));
+					int clean = deferred ? open_file(ROOT "/file0") : -1;
 
 					check(fd >= 0, "open mixed workload writer");
 					close(gate[1]);
@@ -3218,12 +3219,16 @@ static void concurrent_nvme_probe(int writable)
 						memset(payload, i + 32 * w, sizeof(payload));
 						check(pwrite(fd, payload, sizeof(payload), 0) == sizeof(payload),
 						      "publish mixed workload checkpoint");
-						if (deferred)
+						if (deferred) {
+							check(fsync(clean) == 0, "sync unrelated clean file during writeback");
 							check(fsync(fd) == 0, "drain mixed workload writeback");
+						}
 						if (!w && !i)
 							latencies[samples] = monotonic_ns();
 					}
 					close(fd);
+					if (deferred)
+						close(clean);
 					_exit(0);
 				}
 			}
@@ -3303,12 +3308,15 @@ static void concurrent_nvme_probe(int writable)
 			unsigned long long queue_ns = io_metric(root, "writeback_queue_ns");
 			unsigned long long drains = io_metric(root, "writeback_drains");
 			unsigned long long drain_ns = io_metric(root, "writeback_drain_ns");
+			unsigned long long fsync_skips = io_metric(root, "writeback_fsync_skips");
 			unsigned long long preflush_ns = io_metric(root, "preflush_ns");
 			unsigned long long final_flush_ns = io_metric(root, "final_flush_ns");
 
 			check(starts == (deferred ? 64U : 0U) && (queue_ns > 0) == deferred &&
 			      (drains > 0) == (drain_ns > 0) && (deferred || !drains),
 			      "mixed workload attributes work to the deferred worker only");
+			check((fsync_skips > 0) == deferred,
+			      "clean file fsync skips unrelated deferred publication");
 			check(preflush_ns && final_flush_ns &&
 			      preflush_ns + final_flush_ns == io_metric(root, "flush_ns"),
 			      "both checkpoint flush stages account for total flush time");

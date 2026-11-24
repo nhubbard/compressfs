@@ -274,6 +274,8 @@ operations can contain values from slightly different instants.
   time flushes of pending or running writeback work. Multiple callers
   can wait for the same publication, so drain time is cumulative caller
   time.
+  `writeback_fsync_skips` counts regular-file sync calls that see an
+  unrelated pending checkpoint and can return without draining it.
 - `file_prepare_calls` and `file_prepare_ns` cover checkpoint preparation
   for writes, truncates, and hole punches. Timing starts after acquiring
   the snapshot lock and includes old payload reads required by the change.
