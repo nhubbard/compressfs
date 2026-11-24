@@ -173,10 +173,17 @@ int cfs_load_v2(struct super_block *sb, u64 device, bool readonly, u8 **metadata
 		size_t *length, struct cfs_mount_info *info,
 		struct cfs_commit_state *commit);
 struct cfs_paged_space {
-	u64 payload_bytes;
+	struct {
+		u64 allocated;
+		u64 mapped;
+		u64 stored;
+		u64 raw;
+		u64 zstd;
+	} payload;
 	u64 free_bytes;
 	u64 free_ranges;
 	u64 largest_free_range;
+	u64 retained_payload_bytes;
 };
 int cfs_load_paged(struct super_block *sb, u64 device, u8 **metadata,
 		   size_t *length, struct cfs_mount_info *info, u8 *uuid, u64 *sequence,

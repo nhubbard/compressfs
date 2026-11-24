@@ -439,8 +439,58 @@ impl PagedClaim {
         Self {
             offset: extent.offset,
             end: extent.offset + disk_v2::blocks(u64::from(extent.stored)),
-            payload: Some((key, extent_wire::Extent { visible: extent.logical, ..extent })),
+            payload: Some((key, extent)),
         }
+    }
+
+    fn same_allocation(self, other: Self) -> bool {
+        let normalize = |claim: Self| Self {
+            payload: claim.payload.map(|(key, extent)| (key, extent_wire::Extent {
+                visible: extent.logical, ..extent
+            })),
+            ..claim
+        };
+        normalize(self) == normalize(other)
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PagedPayloadStats {
+    allocated: u64,
+    mapped: u64,
+    stored: u64,
+    raw: u64,
+    zstd: u64,
+}
+
+impl PagedPayloadStats {
+    fn from_claim(claim: PagedClaim) -> Self {
+        let Some((_, extent)) = claim.payload else { return Self::default(); };
+        Self {
+            allocated: claim.end - claim.offset,
+            mapped: u64::from(extent.visible),
+            stored: u64::from(extent.stored),
+            raw: u64::from(extent.codec == disk_v2::RAW),
+            zstd: u64::from(extent.codec == disk_v2::ZSTD),
+        }
+    }
+
+    fn add(&mut self, other: Self) {
+        self.allocated += other.allocated;
+        self.mapped += other.mapped;
+        self.stored += other.stored;
+        self.raw += other.raw;
+        self.zstd += other.zstd;
+    }
+
+    fn remove(&mut self, other: Self) -> Result {
+        self.allocated = self.allocated.checked_sub(other.allocated).ok_or(EUCLEAN)?;
+        self.mapped = self.mapped.checked_sub(other.mapped).ok_or(EUCLEAN)?;
+        self.stored = self.stored.checked_sub(other.stored).ok_or(EUCLEAN)?;
+        self.raw = self.raw.checked_sub(other.raw).ok_or(EUCLEAN)?;
+        self.zstd = self.zstd.checked_sub(other.zstd).ok_or(EUCLEAN)?;
+        Ok(())
     }
 }
 
@@ -449,7 +499,7 @@ type PagedGaps = KVVec<core::ops::Range<u64>>;
 #[derive(Default)]
 struct PagedClaims {
     sorted: KVVec<PagedClaim>,
-    payload_bytes: u64,
+    payload: PagedPayloadStats,
 }
 
 struct PagedMount {
@@ -463,10 +513,11 @@ struct PagedMount {
 #[repr(C)]
 #[derive(Default)]
 struct PagedSpace {
-    payload_bytes: u64,
+    payload: PagedPayloadStats,
     free_bytes: u64,
     free_ranges: u64,
     largest_free_range: u64,
+    retained_payload_bytes: u64,
 }
 
 impl PagedSpace {
@@ -506,7 +557,7 @@ fn paged_claims(sb: *mut c_void, checkpoint: &paged_wire::Checkpoint) -> Result<
                 extent_wire::Item::Payload(key, extent) => {
                     checkpoint.validate_extent(key, extent)?;
                     let claim = PagedClaim::payload(key, extent);
-                    claims.payload_bytes += claim.end - claim.offset;
+                    claims.payload.add(PagedPayloadStats::from_claim(claim));
                     claim
                 }
             };
@@ -519,7 +570,7 @@ fn paged_claims(sb: *mut c_void, checkpoint: &paged_wire::Checkpoint) -> Result<
     )?;
     if checkpoint.extent_pages.is_some_and(|pages| pages != nodes)
         || checkpoint.inode.and_then(|inode| inode.allocated_bytes)
-            .is_some_and(|bytes| bytes != claims.payload_bytes)
+            .is_some_and(|bytes| bytes != claims.payload.allocated)
     {
         return Err(EUCLEAN);
     }
@@ -570,10 +621,11 @@ fn replace_paged_claims(
     let added = &mut added[..=new_pages.len()];
     sort_paged_claims(added);
 
-    let replaced_bytes = replaced.map_or(0, |claim| claim.end - claim.offset);
-    let payload_bytes = previous.payload_bytes.checked_sub(replaced_bytes).ok_or(EUCLEAN)?
-        + (payload.end - payload.offset);
-    let mut updated = PagedClaims { payload_bytes, ..PagedClaims::default() };
+    let mut updated = PagedClaims { payload: previous.payload, ..PagedClaims::default() };
+    if let Some(claim) = replaced {
+        updated.payload.remove(PagedPayloadStats::from_claim(claim))?;
+    }
+    updated.payload.add(PagedPayloadStats::from_claim(payload));
     let mut added = added.iter().copied().peekable();
     let mut removed = 0;
     for &claim in previous.sorted.iter() {
@@ -606,19 +658,25 @@ fn merge_paged_claims(
 ) -> Result<PagedSpace> {
     let mut left = current.sorted.iter().peekable();
     let mut right = previous.iter().peekable();
-    let mut space = PagedSpace { payload_bytes: current.payload_bytes, ..PagedSpace::default() };
+    let mut space = PagedSpace { payload: current.payload, ..PagedSpace::default() };
     let mut cursor = paged_wire::DATA_START;
     loop {
         let claim = match (left.peek(), right.peek()) {
             (Some(a), Some(b)) if a.offset == b.offset => {
-                if a != b {
+                if !a.same_allocation(**b) {
                     return Err(EUCLEAN);
                 }
                 right.next();
                 left.next()
             }
             (Some(a), Some(b)) if a.offset < b.offset => left.next(),
-            (_, Some(_)) => right.next(),
+            (_, Some(prior)) => {
+                if prior.payload.is_some() {
+                    space.retained_payload_bytes += prior.end - prior.offset;
+                }
+                right.next()
+            }
+
             (Some(_), None) => left.next(),
             (None, None) => break,
         }.ok_or(EUCLEAN)?;
@@ -803,7 +861,7 @@ unsafe fn finish_paged(
         |gap| gaps.push(gap, GFP_KERNEL).map_err(|_| ENOMEM),
     )?;
     if let Some(inode) = updated.inode.as_mut() {
-        inode.allocated_bytes = Some(space.payload_bytes);
+        inode.allocated_bytes = Some(space.payload.allocated);
     }
     next.current = updated;
     let mut final_flush = false;

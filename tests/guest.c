@@ -1258,27 +1258,32 @@ static void verify_stats_recorder(uint64_t counters[2][HISTORY_METRICS])
 	puts("VM: cfsstat records mounted filesystem samples in SQLite");
 }
 
-static void verify_stats_history(const uint64_t counters[2][HISTORY_METRICS])
+static void export_stats_history(const char *database, const char *path)
 {
-	FILE *output;
-	char *line = NULL;
-	size_t size = 0;
 	int status;
 	pid_t child = fork();
 
 	check(child >= 0, "fork accounting history export");
 	if (!child) {
-		int fd = open("/samples.jsonl", O_WRONLY | O_CREAT | O_EXCL, 0600);
+		int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
 
 		check(fd >= 0 && dup2(fd, STDOUT_FILENO) == STDOUT_FILENO,
 		      "capture accounting history");
 		close(fd);
-		execl("/cfsstat", "cfsstat", "--history", "/samples.sqlite", NULL);
+		execl("/cfsstat", "cfsstat", "--history", database, NULL);
 		perror("exec cfsstat history");
 		_exit(127);
 	}
 	check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
 	      WEXITSTATUS(status) == 0, "export accounting history after unmount");
+}
+
+static void verify_stats_history(const uint64_t counters[2][HISTORY_METRICS])
+{
+	FILE *output;
+	char *line = NULL;
+	size_t size = 0;
+	export_stats_history("/samples.sqlite", "/samples.jsonl");
 	output = fopen("/samples.jsonl", "r");
 	check(output != NULL, "open exported accounting history");
 	for (int sample = 0; sample < 2; sample++) {
@@ -2116,18 +2121,6 @@ static void verify_paged(void)
 	      report_metric(root, STATS_XATTR, "mount_id_lo") == io_metric(root, "mount_id_lo"),
 	      "paged volume and file accounting expose known totals and identities");
 	close(root);
-	if (getenv("compressfs_fsck")) {
-		int status;
-		pid_t child = fork();
-
-		check(child >= 0, "fork paged stats collector");
-		if (!child) {
-			execl("/cfsstat", "cfsstat", "--record", "/paged.sqlite", ROOT, NULL);
-			_exit(127);
-		}
-		check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
-		      WEXITSTATUS(status) == 0, "record paged accounting in SQLite");
-	}
 	check(pread(fd, cross, sizeof(cross), 83 * CHUNK - 8) == sizeof(cross),
 	      "read across paged extent leaves");
 	for (size_t i = 0; i < sizeof(cross); i++)
@@ -2241,9 +2234,42 @@ static void verify_paged(void)
 	      report_metric(root, STATS_XATTR, "free_data_ranges") == 1 &&
 	      report_metric(root, STATS_XATTR, "largest_free_data_range_bytes") == 35 * 4096,
 	      "verified paged accounting reports the free tail");
+	check(report_metric(root, STATS_XATTR, "mapped_bytes") == 84 * CHUNK + 7 &&
+	      report_metric(root, STATS_XATTR, "raw_extents") == 1 &&
+	      report_metric(root, STATS_XATTR, "zstd_extents") == 84 &&
+	      report_metric(root, STATS_XATTR, "retained_only_bytes") == 4096 &&
+	      report_metric(root, STATS_XATTR, "stored_bytes") < 85 * 4096,
+	      "verified paged accounting reports compression and retained payloads");
+	if (getenv("compressfs_fsck")) {
+		int status;
+		pid_t child = fork();
+
+		check(child >= 0, "fork paged stats collector");
+		if (!child) {
+			execl("/cfsstat", "cfsstat", "--record", "/paged.sqlite", ROOT, NULL);
+			_exit(127);
+		}
+		check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+		      WEXITSTATUS(status) == 0, "record paged accounting in SQLite");
+	}
 	close(root);
 	check(umount(ROOT) == 0, "unmount verified paged allocation map");
 	detach(loop);
+	if (getenv("compressfs_fsck")) {
+		char *line = NULL;
+		size_t capacity = 0;
+
+		export_stats_history("/paged.sqlite", "/paged.jsonl");
+		FILE *history = fopen("/paged.jsonl", "r");
+
+		check(history && getline(&line, &capacity, history) > 0 &&
+		      strstr(line, "\"raw_extents\":\"1\"") &&
+		      strstr(line, "\"zstd_extents\":\"84\"") &&
+		      strstr(line, "\"retained_only_bytes\":\"4096\""),
+		      "SQLite history preserves paged compression counters after unmount");
+		free(line);
+		fclose(history);
+	}
 
 	loop = attach("paged-overwritten", 1);
 	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
@@ -2274,6 +2300,10 @@ static void verify_paged(void)
 	      io_metric(root, "encode_workspace_allocs") == 1 &&
 	      io_metric(root, "encode_workspace_bytes") > 0,
 	      "paged writes reuse the encoder workspace and skip one-block inputs");
+	check(report_metric(fd, STATS_XATTR, "raw_extents") == 1 &&
+	      report_metric(fd, STATS_XATTR, "zstd_extents") == 84 &&
+	      report_metric(fd, STATS_XATTR, "mapped_bytes") == 84 * CHUNK + 7,
+	      "paged compression totals follow copy-on-write updates");
 	close(root);
 	check(pwrite(fd, "go", 2, 84 * CHUNK + 10) == 2 && fsync(fd) == 0 &&
 	      fstat(fd, &st) == 0 && st.st_size == 84 * CHUNK + 12 &&
@@ -2355,6 +2385,10 @@ static void verify_paged(void)
 	      fstat(fd, &st) == 0 && st.st_blocks == 43 * 8 &&
 	      pread(fd, cross, sizeof(cross), 42 * CHUNK) == 3 &&
 	      !memcmp(cross, "QQQ", 3), "truncate prunes suffix leaves and clips the boundary");
+	check(report_metric(fd, STATS_XATTR, "mapped_bytes") == 42 * CHUNK + 3 &&
+	      report_metric(fd, STATS_XATTR, "zstd_extents") == 43 &&
+	      !report_metric(fd, STATS_XATTR, "raw_extents"),
+	      "paged compression accounting uses the clipped visible length");
 	pid_t probe = fork();
 	int probe_status;
 	check(probe >= 0, "fork paged private-mapping probe");

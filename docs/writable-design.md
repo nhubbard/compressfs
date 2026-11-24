@@ -371,7 +371,11 @@ rejects degraded checkpoints, overlapping claims, and inconsistent
 inode block or metadata page totals. It reports free blocks through
 `statfs` after counting shared allocations once. The root accounting
 report also includes `free_data_bytes`, `free_data_ranges`, and
-`largest_free_data_range_bytes` for these verified mounts. The scan holds one
+`largest_free_data_range_bytes` for these verified mounts. File and
+root reports include mapped and stored bytes and both codec counts.
+The root also reports payload blocks retained only by the older
+checkpoint. `cfsstat --record` captures these counters in SQLite.
+The scan holds one
 record per reference in a virtually contiguous buffer. Total claimed
 bytes in each tree cannot exceed its volume capacity. The scan sorts
 the claims to detect allocation conflicts. Reads and offline fsck

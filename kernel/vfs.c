@@ -2131,6 +2131,13 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 			       CFS_PAGED_VERSION, s->commit.sequence, logical,
 			       s->mount_id[0], s->mount_id[1],
 			       get_unaligned_be64(s->commit.uuid), get_unaligned_be64(s->commit.uuid + 8));
+		if (s->verify_allocations) {
+			allocated = s->paged_space.payload.allocated;
+			seq_buf_printf(&report,
+				       "mapped_bytes=%llu\nstored_bytes=%llu\nraw_extents=%llu\nzstd_extents=%llu\n",
+				       s->paged_space.payload.mapped, s->paged_space.payload.stored,
+				       s->paged_space.payload.raw, s->paged_space.payload.zstd);
+		}
 		if (allocated != U64_MAX)
 			seq_buf_printf(&report, "allocated_bytes=%llu\n", allocated);
 		if (root)
@@ -2143,9 +2150,9 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 		if (root && s->verify_allocations)
 			seq_buf_printf(&report,
 				       "free_data_bytes=%llu\nfree_data_ranges=%llu\n"
-				       "largest_free_data_range_bytes=%llu\n",
+				       "largest_free_data_range_bytes=%llu\nretained_only_bytes=%llu\n",
 				       s->paged_space.free_bytes, s->paged_space.free_ranges,
-				       s->paged_space.largest_free_range);
+				       s->paged_space.largest_free_range, s->paged_space.retained_payload_bytes);
 		up_read(&s->snapshot_lock);
 		goto copy_report;
 	}
