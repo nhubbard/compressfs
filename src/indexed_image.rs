@@ -29,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed inspect SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
 
 struct Input {
     inode: InodeRecord,
@@ -398,6 +398,49 @@ fn trim(path: &Path, device: bool) -> io::Result<()> {
     Ok(())
 }
 
+fn inspect(source: &Path) -> io::Result<()> {
+    let (file, capacity) = crate::check::open_source(source, false)?;
+    let retained = indexed_check::load(&file, capacity)?;
+    let (totals, usage) = indexed_check::verify_layout(&file, &retained, |_| Ok(()))?;
+    let current = retained.current;
+    let previous = usize::from(retained.previous.is_some());
+    let payload = usage.payload_per_root[previous];
+    let uuid: String = current
+        .uuid
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let growable = if capacity.is_multiple_of(PAGE_SIZE as u64) {
+        capacity - current.capacity
+    } else {
+        0
+    };
+
+    println!(
+        "volume_uuid={uuid}\nsequence={}\ncheckpoint_roots={}\ncheckpoint_degraded={}\nfilesystem_bytes={}\nbacking_device_bytes={capacity}\ngrowable_bytes={growable}\ninodes={}\norphan_inodes={}",
+        current.sequence, 1 + previous, u8::from(retained.degraded), current.capacity,
+        totals.inodes, totals.orphan_inodes,
+    );
+    if let Some(logical) = totals.logical_bytes {
+        println!("logical_bytes={logical}");
+    }
+    println!(
+        "mapped_bytes={}\nstored_bytes={}\nallocated_bytes={}\nraw_extents={}\nzstd_extents={}",
+        payload.mapped, payload.stored, payload.allocated, payload.raw, payload.zstd,
+    );
+    if !retained.degraded {
+        let (free, ranges, largest) = usage.free_ranges(DATA_START, current.capacity).fold(
+            (0, 0, 0),
+            |(free, count, largest), gap| {
+                let length = gap.end - gap.start;
+                (free + length, count + 1, largest.max(length))
+            },
+        );
+        println!("free_data_bytes={free}\nfree_data_ranges={ranges}\nlargest_free_data_range_bytes={largest}");
+    }
+    Ok(())
+}
+
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
     if args.as_slice() == ["--help"] {
@@ -405,6 +448,9 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         return Ok(());
     }
     if let [command, target] = args.as_slice() {
+        if command == "inspect" {
+            return inspect(Path::new(target));
+        }
         if command == "grow" {
             return grow(Path::new(target));
         }

@@ -156,10 +156,28 @@ pub(crate) fn load(file: &File, capacity: u64) -> io::Result<IndexedCheckpoints>
     })
 }
 
+pub(crate) struct NamespaceTotals {
+    pub inodes: usize,
+    pub orphan_inodes: usize,
+    pub logical_bytes: Option<u64>,
+}
+
 pub(crate) fn verify(
     file: &File,
     retained: &IndexedCheckpoints,
-) -> io::Result<(usize, extent_tree::AllocationUsage)> {
+) -> io::Result<(NamespaceTotals, extent_tree::AllocationUsage)> {
+    let mut packed = vec![0; MAX_STORED];
+    let mut decoded = vec![0; CHUNK];
+    verify_layout(file, retained, |extent| {
+        read_paged_payload(file, extent, &mut packed, &mut decoded)
+    })
+}
+
+pub(crate) fn verify_layout(
+    file: &File,
+    retained: &IndexedCheckpoints,
+    verify_payload: impl FnMut(extent_tree::Extent) -> io::Result<()>,
+) -> io::Result<(NamespaceTotals, extent_tree::AllocationUsage)> {
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
     let checkpoints: Vec<_> = retained
         .previous
@@ -185,8 +203,6 @@ pub(crate) fn verify(
             return Err(malformed("indexed inode number was reused"));
         }
     }
-    let mut packed = vec![0; MAX_STORED];
-    let mut decoded = vec![0; CHUNK];
     let mut usage = extent_tree::verify_root_allocations(
         &roots,
         DATA_START,
@@ -206,7 +222,7 @@ pub(crate) fn verify(
                 .ok_or_else(|| malformed("inode allocation total overflows"))?;
             Ok(())
         },
-        |extent| read_paged_payload(file, extent, &mut packed, &mut decoded),
+        verify_payload,
     )?;
     for address in metadata.into_keys() {
         usage.claim_namespace_page(address)?;
@@ -220,12 +236,26 @@ pub(crate) fn verify(
             "indexed inode allocation total does not match its extents",
         ));
     }
-    Ok((namespaces.last().map_or(0, BTreeMap::len), usage))
+    let current = namespaces
+        .last()
+        .ok_or_else(|| malformed("missing indexed namespace"))?;
+    let totals = NamespaceTotals {
+        inodes: current.len(),
+        orphan_inodes: current
+            .values()
+            .filter(|inode| inode.record.links == 0)
+            .count(),
+        logical_bytes: current
+            .values()
+            .try_fold(0u64, |sum, inode| sum.checked_add(inode.record.size)),
+    };
+    Ok((totals, usage))
 }
 
 pub(crate) fn check(file: &File, capacity: u64) -> io::Result<u8> {
     let retained = load(file, capacity)?;
-    let (inodes, usage) = verify(file, &retained)?;
+    let (totals, usage) = verify(file, &retained)?;
+    let inodes = totals.inodes;
     let sequence = retained.current.sequence;
     if retained.degraded {
         eprintln!(

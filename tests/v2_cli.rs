@@ -1570,6 +1570,32 @@ fn indexed_formatter_builds_deterministic_nested_images() {
         fs::read(scratch.0.join("one")).unwrap(),
         fs::read(scratch.0.join("two")).unwrap()
     );
+    let inspect = |target| {
+        let output = scratch.run_version("--indexed", &["inspect", target]);
+        assert!(output.status.success(), "{:?}", output.stderr);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let report = inspect("one");
+    for metric in [
+        "checkpoint_degraded=0",
+        "inodes=6",
+        "orphan_inodes=0",
+        "logical_bytes=131081",
+        "mapped_bytes=131081",
+        "raw_extents=2",
+        "zstd_extents=1",
+        "free_data_bytes=32768",
+    ] {
+        assert!(report.lines().any(|line| line == metric), "{report}");
+    }
+    let path = scratch.0.join("two");
+    let mut damaged = fs::read(&path).unwrap();
+    damaged[4096] = 1;
+    fs::write(path, damaged).unwrap();
+    let report = inspect("two");
+    assert!(report.lines().any(|line| line == "checkpoint_degraded=1"));
+    assert!(!report.contains("free_data_bytes="));
+
     let output = scratch.run_version(
         "--indexed",
         &["format", "empty", "12288", id, "tree/empty-dir"],

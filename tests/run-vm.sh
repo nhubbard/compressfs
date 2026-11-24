@@ -377,6 +377,9 @@ if [[ "$mode" == --indexed-format ]]; then
   cmp <(printf 'guard') <(dd if="$drive" bs=4096 skip=512 count=1 status=none | head -c 5)
   dd if="$drive" of="$work/partition.cfs" bs=1M skip=1 count=1 status=none
   "$fsck" -n "$work/partition.cfs" | tee -a "$log"
+  "$mkfs" --indexed inspect "$work/partition.cfs" | tee "$work/partition-report" | tee -a "$log"
+  rg -qx 'filesystem_bytes=1048576' "$work/partition-report"
+  rg -qx 'checkpoint_roots=2' "$work/partition-report"
   cmp <(head -c 5 /dev/zero) <(dd if="$work/partition.cfs" bs=4096 skip=255 count=1 status=none | head -c 5)
   # Publish a mode change after the last unmount, when orphan retirement
   # can no longer race with the checkpoint we intend to damage.

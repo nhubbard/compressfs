@@ -93,6 +93,10 @@ For v2 through v4, both image and device formatting read back the
 initial checkpoint and confirm the alternate slot is empty before
 reporting success.
 
+Use `mkcompressfs --indexed inspect DEVICE_OR_IMAGE` to report checkpoint,
+namespace, compression, and free-space totals for an unmounted indexed
+volume. It checks metadata. Use `fsck.compressfs -n` to verify payloads.
+
 Use `mkcompressfs --v4 inspect DEVICE_OR_IMAGE` on a detached volume to
 read its UUID, checkpoint sequence, committed and backing sizes, and
 compression accounting. Free and retained-only bytes are reported when
