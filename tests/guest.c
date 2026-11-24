@@ -3949,12 +3949,13 @@ static void partition_namespace_churn(const char *device)
 	dir = open_file(ROOT "/churn");
 	check(clock_gettime(CLOCK_MONOTONIC, &start) == 0, "start NVMe create timer");
 	for (unsigned int i = 0; i < FILES; i++) {
-		unsigned long long written;
+		unsigned long long written, windows;
 
 		if (i == FILES - 1)
 			check(fchmodat(dir, changed, 0640, 0) == 0,
 			      "edit a middle inode leaf before namespace staging");
 		written = i == FILES - 1 ? io_metric(root, "write_bytes") : 0;
+		windows = i == FILES - 1 ? io_metric(root, "write_windows") : 0;
 
 		int length = snprintf(path, sizeof(path), "entry-%03u", i);
 
@@ -3968,9 +3969,12 @@ static void partition_namespace_churn(const char *device)
 		/* Two inode leaves, an inode branch, one directory leaf,
 		 * two directory branches, and the checkpoint slot.
 		 */
-		if (i == FILES - 1)
+		if (i == FILES - 1) {
 			check(io_metric(root, "write_bytes") - written <= 7 * 4096,
 			      "appending a name reuses unchanged inode leaves, directory leaves, and a branch");
+			check(io_metric(root, "write_windows") - windows <= 2,
+			      "appending a name batches its namespace pages before publishing the slot");
+		}
 	}
 	check(fsync(dir) == 0 && clock_gettime(CLOCK_MONOTONIC, &end) == 0,
 	      "sync the expanded NVMe namespace");

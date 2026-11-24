@@ -1225,21 +1225,19 @@ const INDEXED_BATCH_PAGES: usize =
     extent_wire::MAX_UPDATE_PAGES + namespace_tree::MAX_LEVEL as usize + 1;
 
 struct IndexedWriteBatch<'a> {
-    payload: &'a [u8],
-    payload_offset: u64,
+    payload: Option<(u64, &'a [u8])>,
     staged: Buffer,
     offsets: [u64; INDEXED_BATCH_PAGES],
     count: usize,
 }
 
 impl<'a> IndexedWriteBatch<'a> {
-    fn new(pages: usize, offset: u64, payload: &'a [u8]) -> Result<Self> {
+    fn new(pages: usize, payload: Option<(u64, &'a [u8])>) -> Result<Self> {
         if pages > INDEXED_BATCH_PAGES {
             return Err(EUCLEAN);
         }
         Ok(Self {
             payload,
-            payload_offset: offset,
             staged: Buffer::new(pages * PAGE)?,
             offsets: [0; INDEXED_BATCH_PAGES],
             count: 0,
@@ -1258,14 +1256,21 @@ impl<'a> IndexedWriteBatch<'a> {
     // SAFETY: The caller pins the device. All segments use aligned buffers
     // reserved outside both retained roots. I/O completes before returning.
     unsafe fn submit(&self, sb: *mut c_void) -> Result {
-        let mut segments =
-            [super::WriteSegment::new(self.payload_offset, self.payload); INDEXED_BATCH_PAGES + 1];
+        let mut segments = [super::WriteSegment::new(0, &[]); INDEXED_BATCH_PAGES + 1];
+        let prefix = usize::from(self.payload.is_some());
+        if let Some((offset, payload)) = self.payload {
+            segments[0] = super::WriteSegment::new(offset, payload);
+        }
         let pages = self.staged.bytes().as_chunks::<PAGE>().0;
         for (index, (&offset, page)) in self.offsets[..self.count].iter().zip(pages).enumerate() {
-            segments[index + 1] = super::WriteSegment::new(offset, page);
+            segments[index + prefix] = super::WriteSegment::new(offset, page);
+        }
+        let count = self.count + prefix;
+        if count == 0 {
+            return Ok(());
         }
         kernel::error::to_result(unsafe {
-            super::cfs_write_segments(sb, segments.as_ptr(), self.count + 1)
+            super::cfs_write_segments(sb, segments.as_ptr(), count)
         })
     }
 }
@@ -1289,7 +1294,7 @@ unsafe fn stage_indexed_extent<'a>(
         extent_wire::Reservation::plan(gaps.iter().cloned(), payload.len() as u64, path.required())
             .ok_or(ENOSPC)?;
     extent.offset = plan.payload;
-    let mut batch = IndexedWriteBatch::new(plan.metadata().len() + inode_pages, plan.payload, payload)?;
+    let mut batch = IndexedWriteBatch::new(plan.metadata().len() + inode_pages, Some((plan.payload, payload)))?;
     let root = path.replace(
         extent,
         plan.metadata(),
@@ -1862,9 +1867,11 @@ unsafe fn stage_namespace(
     inodes: &[InodeRecord],
     entries: &[DirectoryRecord<'_>],
 ) -> Result<(u64, u64, Buffer)> {
+    const NAMESPACE_BATCH_PAGES: usize = 8;
     let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
     let mut free = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
     let mut scratch = Buffer::new(PAGE)?;
+    let mut batch = IndexedWriteBatch::new(NAMESPACE_BATCH_PAGES, None)?;
     let current = mount.checkpoint;
     let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
     let (inode_root, directory_root) = pack_namespace(
@@ -1879,10 +1886,17 @@ unsafe fn stage_namespace(
         },
         || free.next().ok_or(ENOSPC),
         |offset, page| {
-            // SAFETY: Every page is reserved outside the retained roots.
-            unsafe { super::write_blocks(sb, offset, page) }
+            batch.push(offset, page)?;
+            if batch.count == NAMESPACE_BATCH_PAGES {
+                // SAFETY: All pages are reserved outside the retained roots.
+                unsafe { batch.submit(sb)? };
+                batch.count = 0;
+            }
+            Ok(())
         },
     )?;
+    // SAFETY: The device and all reserved buffers remain live through I/O.
+    unsafe { batch.submit(sb)? };
     Ok((inode_root, directory_root, scratch))
 }
 

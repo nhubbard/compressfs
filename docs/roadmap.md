@@ -83,7 +83,10 @@ Indexed writes and recompression submit the replacement extent pages
 and payload together with the inode path when it can be copied without
 repacking the inode tree. The NVMe partition test checks that overwriting a short
 chunk takes at most two write windows, one for the staged pages and
-payload and one for the checkpoint slot.
+payload and one for the checkpoint slot. Namespace transactions stage
+their copied pages in batches of up to eight. The long-name churn
+test verifies that its final create stages metadata in one window
+before publishing the checkpoint slot in a separate window.
 
 The `vm-nvme-concurrent` probe measures 256 cold file-cache pages on two
 QEMU vCPUs. Each page comes from a different 128 KiB Zstd chunk, with
