@@ -13,18 +13,29 @@ use crate::{
 use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
-    io::{self, Read},
+    io::{self, Read, Write},
     os::unix::fs::{FileExt, OpenOptionsExt},
     path::Path,
 };
 
-const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]";
+const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK";
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
     if args.as_slice() == ["--help"] {
         println!("{USAGE}");
         return Ok(());
+    }
+    if let [command, image, inode, chunk] = args.as_slice() {
+        if command == "read-chunk" {
+            let inode = number(inode)?;
+            let chunk =
+                u32::try_from(number(chunk)?).map_err(|_| invalid("chunk number exceeds u32"))?;
+            if inode == 0 {
+                return Err(invalid("inode number must be positive"));
+            }
+            return read_chunk(Path::new(image), (inode, chunk));
+        }
     }
     let [command, image, capacity, id, source @ ..] = args.as_slice() else {
         return Err(invalid(USAGE));
@@ -59,6 +70,21 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         crate::check::verify_paged(file, &opened)?;
         Ok(())
     })
+}
+
+fn read_chunk(image: &Path, key: extent_tree::Key) -> io::Result<()> {
+    let (file, capacity) = crate::check::open_source(image, false)?;
+    let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
+    let checkpoints = CheckpointSet::open(capacity, read)?;
+    let extent = checkpoints.current().lookup(key, read)?.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "no mapped extent for this chunk")
+    })?;
+    let mut packed = vec![0; MAX_STORED];
+    let mut output = vec![0; CHUNK];
+    crate::check::read_paged_payload(&file, extent, &mut packed, &mut output)?;
+    io::stdout()
+        .lock()
+        .write_all(&output[..extent.visible as usize])
 }
 
 fn write_source(image: &File, path: &Path, capacity: u64) -> io::Result<u64> {

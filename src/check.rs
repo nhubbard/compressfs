@@ -127,19 +127,31 @@ pub(super) fn verify_paged(
     let mut packed = vec![0; format::MAX_STORED];
     let mut output = vec![0; format::CHUNK];
     checkpoints.verify_extents(read, |extent| {
-        let frame = &mut packed[..extent.stored as usize];
-        file.read_exact_at(frame, extent.offset)?;
-        if format::crc32(frame) != extent.crc {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("paged payload checksum mismatch at byte {}", extent.offset),
-            ));
-        }
-        if extent.codec == crate::disk_v2::ZSTD {
-            codec::decode(frame, &mut output[..extent.logical as usize])?;
-        }
-        Ok(())
+        read_paged_payload(file, extent, &mut packed, &mut output)
     })
+}
+
+pub(super) fn read_paged_payload(
+    file: &File,
+    extent: crate::extent_tree::Extent,
+    packed: &mut [u8],
+    output: &mut [u8],
+) -> io::Result<()> {
+    let frame = &mut packed[..extent.stored as usize];
+    file.read_exact_at(frame, extent.offset)?;
+    if format::crc32(frame) != extent.crc {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("paged payload checksum mismatch at byte {}", extent.offset),
+        ));
+    }
+    let data = &mut output[..extent.logical as usize];
+    if extent.codec == crate::disk_v2::ZSTD {
+        codec::decode(frame, data)
+    } else {
+        data.copy_from_slice(frame);
+        Ok(())
+    }
 }
 
 pub(super) fn open_source(path: &Path, writable: bool) -> io::Result<(File, u64)> {

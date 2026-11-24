@@ -838,6 +838,20 @@ fn paged_formatter_produces_deterministic_images_checked_by_fsck() {
     );
     assert!(format("empty", "12288", None).status.success());
     assert_eq!(scratch.fsck(&["-n", "empty"]).status.code(), Some(0));
+    let read_chunk = |index| {
+        Command::new(env!("CARGO_BIN_EXE_mkcompressfs"))
+            .current_dir(&scratch.0)
+            .args(["--paged", "read-chunk", "first", "1", index])
+            .output()
+            .unwrap()
+    };
+    let compressed = read_chunk("83");
+    assert!(compressed.status.success());
+    assert_eq!(compressed.stdout, vec![b'a'; 131072]);
+    let raw_tail = read_chunk("84");
+    assert!(raw_tail.status.success());
+    assert_eq!(raw_tail.stdout, b"aaaaaaa");
+    assert!(!read_chunk("85").status.success());
     assert!(!format("full", "32768", Some("input")).status.success());
     assert!(!scratch.0.join("full").exists());
 }

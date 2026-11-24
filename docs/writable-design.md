@@ -300,3 +300,7 @@ experimental image. With a source, it streams chunks into the extent
 tree under provisional inode key 1 and keeps Zstd when it saves a
 4 KiB allocation. It verifies the resulting checkpoint, tree, and
 payloads before publishing the image. There is no stored filename yet.
+`mkcompressfs --paged read-chunk IMAGE INODE CHUNK` writes the visible
+prefix of a mapped chunk to stdout after checking its payload checksum.
+An unmapped chunk returns an error. Regular reads with file-size and hole
+semantics require inode metadata.
