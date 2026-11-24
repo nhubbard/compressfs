@@ -3310,8 +3310,16 @@ static void io_probe(const char *mode)
 		check(posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM) == 0, "isolate the raw extent read");
 
 	if (inject_error) {
-		check(pread(fd, &byte, 1, 0) < 0 && errno == EIO, "physical read failure");
-		check(pread(fd, &byte, 1, CHUNK) == 1 && byte == 'y', "intact extent after failed batch");
+		unsigned char across[32], expected[32];
+
+		memset(across, 0xa5, sizeof(across));
+		memset(expected, 0xa5, sizeof(expected));
+		memset(expected, 'Z', sizeof(expected) / 2);
+		check(pread(fd, across, sizeof(across), CHUNK - sizeof(across) / 2) ==
+		      sizeof(across) / 2 && !memcmp(across, expected, sizeof(across)),
+		      "read returns only the intact prefix before a failed chunk");
+		check(pread(fd, &byte, 1, CHUNK) < 0 && errno == EIO, "physical read failure");
+		check(pread(fd, &byte, 1, 0) == 1 && byte == 'Z', "intact extent after failed batch");
 		check(io_metric(root, "read_errors") > 0, "read failure counted");
 		puts("COMPRESSFS_READ_FAULT_PASS");
 	} else {

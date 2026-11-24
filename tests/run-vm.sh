@@ -382,11 +382,11 @@ elif [[ "$mode" == --io-trace || "$mode" == --read-fault ]]; then
   probe=trace
   probe_marker=COMPRESSFS_IO_TRACE_PASS
   if [[ "$mode" == --read-fault ]]; then
-    # The first data extent starts at sector 1552. Fail its 14th 4 KiB block.
+    # The second data extent starts at sector 1808. Fail its 14th 4 KiB block.
     cat > "$work/blkdebug.conf" <<'RULE'
 [inject-error]
 event = "read_aio"
-sector = "1656"
+sector = "1912"
 errno = "5"
 RULE
     drive=blkdebug:$work/blkdebug.conf:$drive
