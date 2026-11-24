@@ -110,7 +110,9 @@ elif [[ "$mode" == --orphan-recovery-fault ]]; then
 elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
   stage_tool "$mkfs" /mkcompressfs
   stage_tool "$fsck" /fsck.compressfs
-  "$mkfs" --v3 format "$work/powercut.cfs" 2097152 829e2b2fcbcd49d7a1dfbd492dfb4320 sample
+  capacity=$((2 * 1024 * 1024))
+  if [[ "$mode" == --fitrim ]]; then capacity=$((72 * 1024 * 1024)); fi
+  "$mkfs" --v3 format "$work/powercut.cfs" "$capacity" 829e2b2fcbcd49d7a1dfbd492dfb4320 sample
   for byte in A B C; do
     python3 -c 'import sys; sys.stdout.buffer.write(sys.argv[1].encode() * 131072)' "$byte" > "$work/expected"
     "$mkfs" --v3 write "$work/powercut.cfs" sample 0 "$work/expected"

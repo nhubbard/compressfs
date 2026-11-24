@@ -37,6 +37,7 @@
 /* Include a full packed frame even when it crosses both block edges. */
 #define CFS_READ_BATCH_BLOCKS 64
 #define CFS_WRITE_BATCH_BLOCKS 64
+#define CFS_DISCARD_BATCH_BYTES (64ULL * 1024 * 1024)
 #define CFS_MAGIC 0x5a534643
 #define CFS_ROOT_INO 1
 #define CFS_FIRST_INO 2
@@ -61,6 +62,10 @@ enum cfs_metric {
 	CFS_FLUSH_CALLS,
 	CFS_FLUSH_NS,
 	CFS_FLUSH_ERRORS,
+	CFS_DISCARD_CALLS,
+	CFS_DISCARD_BYTES,
+	CFS_DISCARD_NS,
+	CFS_DISCARD_ERRORS,
 	CFS_ENCODE_ATTEMPTS,
 	CFS_ENCODE_INPUT_BYTES,
 	CFS_ENCODE_NS,
@@ -1604,10 +1609,30 @@ static const struct inode_operations cfs_root_iops = {
 
 int cfs_discard_range(struct super_block *sb, u64 offset, u64 length)
 {
-	if (fatal_signal_pending(current))
-		return -EINTR;
-	return blkdev_issue_discard(sb->s_bdev, offset >> SECTOR_SHIFT,
-				    length >> SECTOR_SHIFT, GFP_NOFS);
+	struct cfs_sb *s = sb->s_fs_info;
+
+	while (length) {
+		u64 batch = min(length, CFS_DISCARD_BATCH_BYTES);
+		u64 start;
+		int ret;
+
+		if (fatal_signal_pending(current))
+			return -EINTR;
+		start = ktime_get_ns();
+		ret = blkdev_issue_discard(sb->s_bdev, offset >> SECTOR_SHIFT,
+					    batch >> SECTOR_SHIFT, GFP_NOFS);
+		atomic64_inc(&s->metrics[CFS_DISCARD_CALLS]);
+		atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_DISCARD_NS]);
+		if (ret) {
+			atomic64_inc(&s->metrics[CFS_DISCARD_ERRORS]);
+			return ret;
+		}
+		atomic64_add(batch, &s->metrics[CFS_DISCARD_BYTES]);
+		offset += batch;
+		length -= batch;
+		cond_resched();
+	}
+	return 0;
 }
 
 static long cfs_dir_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -1808,6 +1833,10 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_FLUSH_CALLS] = "flush_calls",
 		[CFS_FLUSH_NS] = "flush_ns",
 		[CFS_FLUSH_ERRORS] = "flush_errors",
+		[CFS_DISCARD_CALLS] = "discard_calls",
+		[CFS_DISCARD_BYTES] = "discard_bytes",
+		[CFS_DISCARD_NS] = "discard_ns",
+		[CFS_DISCARD_ERRORS] = "discard_errors",
 		[CFS_ENCODE_ATTEMPTS] = "encode_attempts",
 		[CFS_ENCODE_INPUT_BYTES] = "encode_input_bytes",
 		[CFS_ENCODE_NS] = "encode_ns",

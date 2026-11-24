@@ -412,7 +412,10 @@ discard requests. New publishers wait so they cannot allocate a range
 until discard finishes. The ioctl intersects the requested byte range
 with whole filesystem blocks and uses the device discard granularity
 as a lower bound for the minimum length. Frozen or degraded checkpoint state
-prevents trimming.
+prevents trimming. The block adapter submits at most 64 MiB at a time
+and checks for a fatal signal between submissions. The checkpoint gate
+remains held for the full operation. `cfsstat --io` reports discard call
+counts, completed bytes, elapsed nanoseconds, and failed submissions.
 
 ## Bounded asynchronous v2 commits
 

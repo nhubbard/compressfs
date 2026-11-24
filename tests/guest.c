@@ -2673,8 +2673,12 @@ static void nvme_trim_probe(int mounted)
 		root = open_file(ROOT);
 		check(ioctl(root, FITRIM, &live) == 0 && !live.len,
 		      "FITRIM skips ranges owned by retained checkpoints");
-		check(ioctl(root, FITRIM, &trim) == 0 && trim.len == 1040384,
+		check(ioctl(root, FITRIM, &trim) == 0 && trim.len == 72 * 1024 * 1024 - 794624 - 2 * CHUNK,
 		      "FITRIM reports all eligible free bytes");
+		check(io_metric(root, "discard_calls") == 3 &&
+		      io_metric(root, "discard_bytes") == trim.len &&
+		      io_metric(root, "discard_ns") > 0 && !io_metric(root, "discard_errors"),
+		      "account for completed discard windows");
 		close(root);
 		check(umount(ROOT) == 0, "unmount after mounted discard");
 	} else {
