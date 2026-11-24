@@ -455,6 +455,12 @@ Both attributes are discoverable through `listxattr(2)` at the mount
 root. Regular files list their compression accounting attribute.
 Volume and file accounting reports share the I/O report's mount ID,
 so applications can correlate the reports without collecting I/O counters.
+For an unmounted indexed volume, run
+`mkcompressfs --indexed inspect-file SOURCE INODE` with the inode number
+from `stat -c %i` or the mounted accounting report. The command verifies
+the checkpoint layout and reports the file's logical, mapped, stored,
+and allocated bytes, along with its raw and Zstd extent counts. Use
+`fsck.compressfs -n SOURCE` to verify payload contents.
 
 Run `cfsstat --record history.sqlite /path/to/mount` to persist both
 reports in SQLite. Use `cfsstat --record-file history.sqlite PATH` to

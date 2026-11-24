@@ -1384,7 +1384,8 @@ static void expect_format_device(int expected)
 	expect_format_device_at(LOOP, "--v3", "sample", NULL, NULL, expected);
 }
 
-static void inspect_device(const char *format, const char *device, char *report, size_t capacity)
+static void inspect_device(const char *format, const char *device, const char *inode,
+			   char *report, size_t capacity)
 {
 	int output[2], status;
 	size_t bytes;
@@ -1398,7 +1399,8 @@ static void inspect_device(const char *format, const char *device, char *report,
 		close(output[0]);
 		check(dup2(output[1], STDOUT_FILENO) == STDOUT_FILENO, "redirect inspect output");
 		close(output[1]);
-		execl("/mkcompressfs", "mkcompressfs", format, "inspect", device, NULL);
+		execl("/mkcompressfs", "mkcompressfs", format, inode ? "inspect-file" : "inspect",
+		      device, inode, NULL);
 		_exit(127);
 	}
 	close(output[1]);
@@ -1466,7 +1468,7 @@ static void verify_block_format(void)
 	close(root);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount newly formatted device");
-	inspect_device("--v3", LOOP, offline, sizeof(offline));
+	inspect_device("--v3", LOOP, NULL, offline, sizeof(offline));
 	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
 		check(metric_value(offline, fields[i]) == mounted[i], fields[i]);
 	check(strstr(offline, "\nvolume_uuid=82a67fe781144c36aa19f4817be3dd3b\n") != NULL,
@@ -1496,7 +1498,7 @@ static void verify_block_format(void)
 	check(statfs(ROOT, &space) == 0 && space.f_blocks == 512, "old geometry remains active");
 	verify_capacity_report(2 * 1024 * 1024, 3 * 1024 * 1024);
 	check(umount(ROOT) == 0, "unmount before offline growth");
-	inspect_device("--v3", LOOP, offline, sizeof(offline));
+	inspect_device("--v3", LOOP, NULL, offline, sizeof(offline));
 	check(metric_value(offline, "growable_bytes") == 1024 * 1024,
 	      "offline inspection reports the same growable capacity as the mount");
 	expect_device_maintenance(LOOP, "inspect", 0);
@@ -5049,7 +5051,24 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	verify_partition_boundary_times();
 	verify_partition_shared_directory(false);
 	verify_indexed_punched_file();
+	static const char * const fields[] = {
+		"sequence", "volume_uuid_hi", "volume_uuid_lo", "inode_number",
+		"logical_bytes", "mapped_bytes", "stored_bytes", "allocated_bytes",
+		"raw_extents", "zstd_extents",
+	};
+	unsigned long long live[sizeof(fields) / sizeof(fields[0])];
+	char offline[1024], inode[32];
+	int sample = open_file(ROOT "/sample");
+
+	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
+		live[i] = report_metric(sample, STATS_XATTR, fields[i]);
+	snprintf(inode, sizeof(inode), "%llu", report_metric(sample, STATS_XATTR, "inode_number"));
+	check(close(sample) == 0, "close the accounting sample");
 	check(umount(ROOT) == 0, "unmount the checked NVMe partition");
+	inspect_device("--indexed", device, inode, offline, sizeof(offline));
+	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
+		check(metric_value(offline, fields[i]) == live[i], fields[i]);
+	puts("VM: mounted and offline indexed file accounting agree");
 }
 
 enum symlink_probe {
@@ -6521,7 +6540,7 @@ static void indexed_checkpoint_read_fault(bool newest_unreadable)
 	expect_offline_check(device, "-n", NULL, 4);
 	char inspection[2048];
 
-	inspect_device("--indexed", device, inspection, sizeof(inspection));
+	inspect_device("--indexed", device, NULL, inspection, sizeof(inspection));
 	check(strstr(inspection, "checkpoint_degraded=1\n") &&
 	      strstr(inspection, "checkpoint_roots=1\n") &&
 	      strstr(inspection, newest_unreadable ? "sequence=0\n" : "sequence=1\n") &&

@@ -3,7 +3,7 @@
 use crate::{
     directory_page::{DirectoryLeaf, DirectoryRecord},
     extent_tree::{self, Extent, PAGE_SIZE},
-    extent_wire::Geometry,
+    extent_wire::{Geometry, PayloadTotals},
     format::{crc32, CHUNK, MAX_STORED},
     indexed_check,
     indexed_checkpoint::{IndexedCheckpoint, IndexedCheckpoints, IndexedFormat},
@@ -29,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed convert-copy SOURCE OUTPUT\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed readlink SOURCE INODE [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed inspect-file SOURCE INODE\n       mkcompressfs --indexed convert-copy SOURCE OUTPUT\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed readlink SOURCE INODE [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
 
 struct Input {
     inode: InodeRecord,
@@ -574,6 +574,37 @@ fn find_inode(file: &File, checkpoint: IndexedCheckpoint, inode: u64) -> io::Res
     record.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "indexed inode not found"))
 }
 
+fn inspect_file(source: &Path, inode: u64) -> io::Result<()> {
+    let (file, capacity) = crate::check::open_source(source, false)?;
+    let checkpoint = select_read_checkpoint(&file, capacity, false)?;
+    let record = find_inode(&file, checkpoint, inode)?;
+    if record.mode & 0o170000 != 0o100000 {
+        return Err(invalid("indexed inode is not a regular file"));
+    }
+    let mut totals = PayloadTotals::default();
+    extent_tree::walk(
+        checkpoint.extent_root,
+        DATA_START,
+        checkpoint.capacity,
+        checkpoint.sequence,
+        |at, page| file.read_exact_at(page, at),
+        |(number, _), extent| {
+            if number == inode {
+                totals.add(PayloadTotals::from_extent(extent))?;
+            }
+            Ok(())
+        },
+    )?;
+    println!(
+        "sequence={}\nvolume_uuid_hi={}\nvolume_uuid_lo={}\ninode_number={inode}\nlogical_bytes={}\nmapped_bytes={}\nstored_bytes={}\nallocated_bytes={}\nraw_extents={}\nzstd_extents={}",
+        checkpoint.sequence,
+        u64::from_be_bytes(checkpoint.uuid[..8].try_into().unwrap()),
+        u64::from_be_bytes(checkpoint.uuid[8..].try_into().unwrap()),
+        record.size, totals.mapped, totals.stored, totals.allocated, totals.raw, totals.zstd,
+    );
+    Ok(())
+}
+
 fn list(source: &Path, parent: u64) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(source, false)?;
     let checkpoint = select_read_checkpoint(&file, capacity, false)?;
@@ -909,6 +940,9 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         }
         if command == "inspect" && force == "--require-healthy" {
             return inspect(Path::new(target), true);
+        }
+        if command == "inspect-file" {
+            return inspect_file(Path::new(target), number(force)?);
         }
         if command == "ls" {
             return list(Path::new(target), number(force)?);
