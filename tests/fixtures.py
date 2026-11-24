@@ -2,6 +2,7 @@
 """Build deterministic guest fixtures and independently mutate the wire format."""
 import pathlib
 import random
+from math import gcd
 import struct
 import subprocess
 import sys
@@ -70,10 +71,16 @@ def wide_checkpoint(wide, names, spare_blocks, wide_extents=4097, sparse_payload
         image.write(header)
 
 
-def indexed_wide_checkpoint(image_path, compressed, count):
+def indexed_wide_checkpoint(image_path, compressed, count, layout):
     page_size, chunk = 4096, 128 * 1024
     if not 131_073 <= count < 2**32:
         raise ValueError("indexed wide extent count must exceed v4 and leave room for one append")
+    stride = 1
+    if layout == "permuted":
+        stride = count // 2
+        while gcd(stride, count) != 1:
+            stride += 1
+    inverse_stride = pow(stride, -1, count)
     source = out / "indexed-wide-source"
     source.mkdir()
     (source / "sample").touch()
@@ -120,7 +127,7 @@ def indexed_wide_checkpoint(image_path, compressed, count):
             image.seek(payload_base)
             for first in range(0, count, 256):
                 image.write(b"".join(
-                    frames[markers.get(index, b"A")].ljust(page_size, b"\0")
+                    frames[markers.get(index * inverse_stride % count, b"A")].ljust(page_size, b"\0")
                     for index in range(first, min(first + 256, count))
                 ))
 
@@ -128,7 +135,7 @@ def indexed_wide_checkpoint(image_path, compressed, count):
         for first in range(0, count, 83):
             rows = []
             for index in range(first, min(first + 83, count)):
-                offset = payload_base + index * page_size
+                offset = payload_base + (index * stride % count) * page_size
                 if compressed:
                     stored, logical, codec = frames[markers.get(index, b"A")], chunk, 1
                 else:
@@ -161,9 +168,12 @@ def indexed_wide_checkpoint(image_path, compressed, count):
         write_page(0, checkpoint)
 
 
-if len(sys.argv) in (4, 5) and sys.argv[3] in ("--indexed-wide", "--indexed-wide-compressed"):
-    count = int(sys.argv[4]) if len(sys.argv) == 5 else 131_073
-    indexed_wide_checkpoint(out / "powercut.cfs", sys.argv[3].endswith("-compressed"), count)
+if 4 <= len(sys.argv) <= 6 and sys.argv[3] in ("--indexed-wide", "--indexed-wide-compressed"):
+    count = int(sys.argv[4]) if len(sys.argv) >= 5 else 131_073
+    layout = sys.argv[5] if len(sys.argv) == 6 else "ordered"
+    if layout not in ("ordered", "permuted"):
+        raise ValueError("indexed wide layout must be ordered or permuted")
+    indexed_wide_checkpoint(out / "powercut.cfs", sys.argv[3].endswith("-compressed"), count, layout)
     sys.exit(0)
 
 if len(sys.argv) == 4 and sys.argv[3] == "--wide-flush":

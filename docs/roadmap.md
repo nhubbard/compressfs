@@ -102,6 +102,8 @@ When payloads arrive in physical order, only the metadata list needs
 sorting. The lists are merged before checking for overlaps. At 5,340,577
 extents, one QEMU run mounted in 13.25 s, compared with 41.98 s in the
 preceding run that sorted the combined list.
+Set `VM_INDEXED_WIDE_LAYOUT=permuted` to exercise the sort when logical
+and physical payload order differ. This works with both payload modes.
 The sparse fixture has one visible byte in each mapped 128 KiB chunk.
 Set `VM_INDEXED_WIDE_PAYLOAD=compressed` to use full RLE chunks. In that
 mode, a 32 MiB sequential read reports successful Rust decodes and
