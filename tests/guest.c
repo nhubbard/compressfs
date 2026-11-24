@@ -988,6 +988,37 @@ static void verify_v3(void)
 	puts("VM: v3 live create and rename, stable inode keys, permissions, directory fsync and ENOSPC verified");
 }
 
+static void verify_retired_inode(void)
+{
+	int loop = attach("v3-retired", 1);
+	struct stat st;
+	int fd;
+
+	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "mount v3 with retired inode");
+	DIR *dir = opendir(ROOT);
+	struct dirent *entry;
+	unsigned int names = 0;
+
+	check(dir != NULL, "open v3 directory with retired inode");
+	while ((entry = readdir(dir)))
+		if (!strcmp(entry->d_name, "a") || !strcmp(entry->d_name, "c"))
+			names++;
+		else
+			check(!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."),
+			      "directory does not emit retired name");
+	check(names == 2 && closedir(dir) == 0, "directory scan across retired key");
+	check(open(ROOT "/b", O_RDONLY) < 0 && errno == ENOENT, "retired name hidden");
+	check(stat(ROOT "/c", &st) == 0 && st.st_ino == 4, "later inode keeps its key");
+	fd = open(ROOT "/b", O_CREAT | O_EXCL | O_RDWR, 0600);
+	check(fd >= 0 && fstat(fd, &st) == 0 && st.st_ino == 5 && st.st_size == 0,
+	      "recreation gets a fresh inode key and no old data");
+	check(fchmod(fd, 0640) == 0, "metadata expansion preserves retired record");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount v3 with retired inode");
+	detach(loop);
+	puts("VM: detached v3 removal preserves directory cookies and stable inode keys");
+}
+
 static void run(void)
 {
 	struct stat st;
@@ -1073,6 +1104,7 @@ static void run(void)
 	verify_online_recompression();
 	verify_readonly_remount();
 	verify_v3();
+	verify_retired_inode();
 	puts("VM: compression accounting verified across v1, sparse v2, repair and online recompression");
 	puts("VM: v2 native writes, append, truncate, fsync, remount and ENOSPC verified");
 	puts("VM: v2 raw, Zstd, sparse and clipped reads, checkpoint fallback, fsck repair and errors verified");

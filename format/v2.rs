@@ -251,6 +251,15 @@ impl<'a> View<'a> {
         }
         let at = self.file_offset(index);
         let row = &self.bytes[at..at + FILE];
+        if row[17] == 1 {
+            if !zero(&row[..17])
+                || !zero(&row[18..])
+                || !zero(&self.bytes[at + FILE..at + self.file_width])
+            {
+                return Err(Invalid("invalid retired inode"));
+            }
+            return Ok((&[], 0, 0));
+        }
         let length = row[16] as usize;
         if length > NAME_MAX {
             return Err(Invalid("invalid name length"));
@@ -272,7 +281,7 @@ impl<'a> View<'a> {
         if index >= self.files {
             return Err(Invalid("invalid inode attributes index"));
         }
-        if self.file_width == FILE {
+        if self.file(index)?.0.is_empty() || self.file_width == FILE {
             return Ok(FileAttrs {
                 ctime_ns: self.file(index)?.2,
                 ..FileAttrs::default()
@@ -372,6 +381,9 @@ impl<'a> View<'a> {
             let mut names = [0u16; MAX_FILES * 2];
             for i in 0..self.files {
                 let name = self.file(i)?.0;
+                if name.is_empty() {
+                    continue;
+                }
                 let mut slot = crc32(name) as usize % names.len();
                 while names[slot] != 0 {
                     if self.file(usize::from(names[slot] - 1))?.0 == name {
@@ -420,7 +432,9 @@ pub(crate) fn validate_retained(
         return Err(Invalid("conflicting namespaces"));
     }
     for i in 0..older.files {
-        if version == 2 && older.file(i)?.0 != newer.file(i)?.0 {
+        let old = older.file(i)?.0;
+        let new = newer.file(i)?.0;
+        if (version == 2 && old != new) || (old.is_empty() && !new.is_empty()) {
             return Err(Invalid("conflicting namespaces"));
         }
     }

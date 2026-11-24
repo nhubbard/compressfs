@@ -80,6 +80,7 @@ else
   fi
   python3 tests/fixtures.py "$work/root/fixtures" "$mkfs"
   "$fsck" -n "$work/root/fixtures/v3-appended" >> "$log"
+  "$fsck" -n "$work/root/fixtures/v3-retired" >> "$log"
   for damage in bad-latest-snapshot bad-slot-zero; do
     result=0
     "$fsck" --repair-copy "$work/root/fixtures/v2-repaired-$damage" \

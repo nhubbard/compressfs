@@ -416,3 +416,27 @@ fn v3_exchange_recovers_both_names_together() {
     assert_eq!(recovered.inode(b"a").unwrap(), 1);
     assert_eq!(recovered.inode(b"b").unwrap(), 0);
 }
+
+#[test]
+fn v3_remove_preserves_the_older_payload_until_checkpoint_rotation() {
+    let capacity = DATA + 8 * BLOCK;
+    let mut volume = Volume::format(
+        Disk::new(capacity),
+        capacity,
+        3,
+        [1; 16],
+        vec![b"a".to_vec(), b"b".to_vec()],
+    )
+    .unwrap();
+    volume.write(0, 0, b"retired payload", 1).unwrap();
+    volume.remove(0).unwrap();
+    assert!(volume.inode(b"a").is_err());
+    assert_eq!(volume.inode(b"b").unwrap(), 1);
+    assert_eq!(volume.verify().unwrap().2, 1);
+
+    volume.create(b"a", 2).unwrap();
+    let recovered = Volume::open(volume.device.crash(), capacity).unwrap();
+    assert_eq!(recovered.inode(b"a").unwrap(), 2);
+    assert_eq!(recovered.size(2).unwrap(), 0);
+    assert_eq!(recovered.verify().unwrap().2, 0);
+}

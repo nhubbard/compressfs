@@ -166,6 +166,12 @@ impl<D: Device> Volume<D> {
                             .files
                             .iter()
                             .map(|file| &file.name)))
+                    || old
+                        .1
+                        .files
+                        .iter()
+                        .zip(&latest.1.files)
+                        .any(|(old, new)| old.name.is_empty() && !new.name.is_empty())
                 {
                     return Err(corrupt("conflicting checkpoints"));
                 }
@@ -188,7 +194,7 @@ impl<D: Device> Volume<D> {
         self.snapshot
             .files
             .iter()
-            .position(|file| file.name == name)
+            .position(|file| !file.name.is_empty() && file.name == name)
             .map(|i| i as u32)
             .ok_or_else(|| io::ErrorKind::NotFound.into())
     }
@@ -244,6 +250,25 @@ impl<D: Device> Volume<D> {
         let (lo, hi) = (first.min(second) as usize, first.max(second) as usize);
         let (left, right) = tx.snapshot.files.split_at_mut(hi);
         std::mem::swap(&mut left[lo].name, &mut right[0].name);
+        self.commit(tx)
+    }
+
+    pub fn remove(&mut self, file: u32) -> io::Result<()> {
+        if self.current.version != 3 {
+            return Err(bad_input("remove requires a v3 image"));
+        }
+        let mut tx = self.transaction()?;
+        let record = tx
+            .snapshot
+            .files
+            .get_mut(file as usize)
+            .filter(|record| !record.name.is_empty())
+            .ok_or(io::ErrorKind::NotFound)?;
+        record.name.clear();
+        record.size = 0;
+        record.mtime_ns = 0;
+        record.attrs = FileAttrs::default();
+        tx.snapshot.extents.retain(|&(owner, _), _| owner != file);
         self.commit(tx)
     }
 

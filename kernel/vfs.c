@@ -833,6 +833,12 @@ static int cfs_iterate(struct file *file, struct dir_context *ctx)
 			else
 				memcpy(name, entry.name, entry.len);
 		}
+		if (ret == 0 && ctx->pos - 2 < s->info.entries) {
+			/* A retired v3 key still occupies its directory cookie. */
+			ctx->pos++;
+			mutex_unlock(&s->lock);
+			continue;
+		}
 		mutex_unlock(&s->lock);
 		if (ret <= 0)
 			return ret;

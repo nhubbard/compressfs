@@ -42,6 +42,10 @@ impl Snapshot {
         );
         for (i, file) in self.files.iter().enumerate() {
             let at = 8 + i * width;
+            if file.name.is_empty() {
+                out[at + 17] = 1;
+                continue;
+            }
             put(&mut out, at, file.size.to_le_bytes());
             put(&mut out, at + 8, file.mtime_ns.to_le_bytes());
             out[at + 16] = file.name.len() as u8;

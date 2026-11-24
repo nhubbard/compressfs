@@ -68,5 +68,16 @@ Writable v3 regular files support `chmod` and `chown`. The changes
 commit before the in-memory attributes are updated. Writes invoke the
 VFS privilege-removal checks before changing file contents.
 
-Replacement rename, unlink, and nested directories remain pending.
-The snapshot is limited to 256 files and 4096 extents.
+The detached image tool supports `--v3 remove IMAGE NAME`. It writes a
+retired inode record with byte 17 set to one and every other byte zero,
+and drops that inode's extents from the new checkpoint. Recovery
+continues to validate and pin payloads reachable from the older root
+until it rotates out. Readdir skips retired records while keeping their
+directory cookies. Recreating a name allocates a fresh key. A retired
+key cannot become live in a later root.
+
+The snapshot is limited to 256 inode keys, including retired keys, and
+4096 extents. Live unlink and replacement rename still need support
+for open descriptors to retain access after a name is removed. Nested
+directories remain pending. Earlier development builds must be upgraded
+before using images with retired records.

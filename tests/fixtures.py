@@ -222,6 +222,14 @@ for slot in (0, 4096):
     set32(legacy, slot + 4092, zlib.crc32(legacy[slot:slot + 4096]))
 image_v3.write_bytes(legacy)
 
+retired = out / "v3-retired"
+v3("format", retired, 2 * 1024 * 1024,
+   "984284cab9f84d219371c357749b8d04", "a", "b", "c")
+source.write_bytes(b"retained by the older checkpoint")
+v3("write", retired, "b", 0, source)
+v3("remove", retired, "b")
+source.unlink()
+
 v3("format", out / "v3-full", 2 * 1024 * 1024,
    "6cc2f6e3dce24f6186623a9b6f71242e", *(f"file-{i}" for i in range(256)))
 

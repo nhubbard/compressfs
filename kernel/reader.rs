@@ -229,7 +229,7 @@ fn v2_entry(
     }
     let (name, size, mtime_ns) = view.file(index)?;
     let attrs = view.attrs(index)?;
-    if query.is_some_and(|query| name != query) {
+    if name.is_empty() || query.is_some_and(|query| name != query) {
         return Ok(None);
     }
     let first = find_index(view.extents, (index as u32, 0), |i| Ok(view.extent(i)?.key))?;
@@ -951,9 +951,11 @@ fn append_file(bytes: &[u8], view: &View<'_>, name: &[u8], entry: &Entry) -> Res
         let old = view.file_offset(i);
         let at = 8 + i * width;
         out[at..at + view.file_width].copy_from_slice(&bytes[old..old + view.file_width]);
-        view.attrs(i)
-            .map_err(|_| EUCLEAN)?
-            .encode(&mut out[at..at + width]);
+        if !view.file(i).map_err(|_| EUCLEAN)?.0.is_empty() {
+            view.attrs(i)
+                .map_err(|_| EUCLEAN)?
+                .encode(&mut out[at..at + width]);
+        }
     }
     let at = new_table - width;
     let row = &mut out[at..new_table];
@@ -1116,6 +1118,9 @@ unsafe extern "C" fn cfs_commit_attrs(
             let at = 8 + i * width;
             let row = &mut out[at..at + width];
             row[..disk_v2::FILE].copy_from_slice(&bytes[old..old + disk_v2::FILE]);
+            if view.file(i).map_err(|_| EUCLEAN)?.0.is_empty() {
+                continue;
+            }
             let attrs = if i == entry.index {
                 disk_v2::put(row, 8, entry.mtime_ns.to_le_bytes());
                 disk_v2::FileAttrs {
