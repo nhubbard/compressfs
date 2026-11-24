@@ -4364,6 +4364,29 @@ static void unlink_powercut(bool recovered, bool indexed)
 	check(umount(ROOT) == 0, "unmount paged replacement after recovery");
 }
 
+static void indexed_punch_powercut(void)
+{
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed punch devtmpfs");
+	load("/compressfs.ko", "");
+	const char *device = probe_device();
+	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount indexed punch power-cut fixture");
+	int fd = open(ROOT "/sample", O_RDWR);
+	char edges[8];
+
+	check(fd >= 0 && fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+				  CHUNK - 4, CHUNK + 8) == 0 && fsync(fd) == 0,
+	      "sync indexed punch across both partial edges before abrupt stop");
+	check(pread(fd, edges, sizeof(edges), CHUNK - 8) == sizeof(edges) &&
+	      !memcmp(edges, "AAAA\0\0\0\0", sizeof(edges)) &&
+	      pread(fd, edges, sizeof(edges), 2 * CHUNK) == sizeof(edges) &&
+	      !memcmp(edges, "\0\0\0\0CCCC", sizeof(edges)),
+	      "indexed punch preserves bytes on both sides");
+	puts("COMPRESSFS_INDEXED_PUNCH_CUT");
+	for (;;)
+		pause();
+}
+
 static void raw_powercut(bool recovered, bool indexed)
 {
 	unsigned char *expected = malloc(CHUNK);
@@ -5981,6 +6004,8 @@ int main(void)
 
 		if (mode && !strcmp(mode, "paged-raw"))
 			raw_powercut(false, false);
+		else if (mode && !strcmp(mode, "indexed-punch"))
+			indexed_punch_powercut();
 		else if (mode && !strcmp(mode, "indexed-raw"))
 			raw_powercut(false, true);
 		if (mode && !strcmp(mode, "paged-unlink"))

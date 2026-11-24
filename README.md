@@ -300,6 +300,9 @@ offline reclaim, and growth followed by a verified remount.
 It abruptly stops QEMU after a raw write is synced, checks the bytes
 offline, then boots a fresh guest to recompress the recovered chunk.
 The runner compares the full chunk again and checks both checkpoints.
+`make vm-nvme-indexed-punch-powercut` stops the guest after syncing an
+unaligned hole punch. It verifies both checkpoints offline and compares
+each generation with its expected bytes.
 `make vm-indexed-checkpoint-read-fault` injects an I/O failure into each
 checkpoint header in turn. It verifies the degraded read-only mount,
 then mounts an offline repair copy and checks the restored checkpoint
