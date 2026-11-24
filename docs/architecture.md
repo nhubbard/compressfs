@@ -240,6 +240,10 @@ Verified paged mounts expose the same metadata and checkpoint-slot
 fields. Their historical `retained_only_bytes` field counts payloads
 only. Use `retained_metadata_bytes` and `retained_payload_bytes` to
 reconcile capacity on either format.
+The offline paged inspector exposes the same metadata and slot fields.
+Its historical `retained_payload_bytes` counts the union of payloads in
+both checkpoints. Use `retained_only_bytes` for older-only payloads in
+that report.
 
 The root directory exposes a volume report through
 `system.compressfs.stats`. A regular file exposes its own extent counts and byte totals. One query

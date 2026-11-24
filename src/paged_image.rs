@@ -368,7 +368,8 @@ fn inspect(image: &Path) -> io::Result<()> {
         current.capacity,
         usage.payload_bytes,
     );
-    let payload = usage.payload_per_root[usize::from(checkpoints.previous().is_some())];
+    let current_root = usize::from(checkpoints.previous().is_some());
+    let payload = usage.payload_per_root[current_root];
     if current.inode.is_some_and(|inode| inode.orphan) {
         println!("orphan_inode=1");
     }
@@ -379,6 +380,8 @@ fn inspect(image: &Path) -> io::Result<()> {
         usage.payload_bytes - payload.allocated,
     );
     if !checkpoints.degraded() {
+        let current_metadata = usage.nodes_per_root[current_root] * PAGE_SIZE as u64;
+        let retained_metadata = metadata_bytes - current_metadata;
         let free = current.capacity - DATA_START - metadata_bytes - usage.payload_bytes;
         let (ranges, largest) = usage
             .free_ranges(DATA_START, current.capacity)
@@ -386,6 +389,9 @@ fn inspect(image: &Path) -> io::Result<()> {
                 (count + 1, largest.max(gap.end - gap.start))
             });
         println!("free_data_bytes={free}\nfree_data_ranges={ranges}\nlargest_free_data_range_bytes={largest}");
+        println!(
+            "metadata_allocated_bytes={current_metadata}\nretained_metadata_bytes={retained_metadata}\ncheckpoint_slot_bytes={DATA_START}"
+        );
     }
     Ok(())
 }

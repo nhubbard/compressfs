@@ -1439,6 +1439,9 @@ fn paged_recompression_releases_blocks_and_preserves_visible_bytes() {
     assert!(report.contains("mapped_bytes=131058\n"));
     assert!(report.contains("allocated_bytes=4096\nraw_extents=0\nzstd_extents=1\n"));
     assert!(report.contains("retained_only_bytes=131072\n"));
+    assert!(report.contains("metadata_allocated_bytes=4096\n"));
+    assert!(report.contains("retained_metadata_bytes=4096\n"));
+    assert!(report.contains("checkpoint_slot_bytes=8192\n"));
     let read = run(&["read", "raw", "sample", "0", "131077"]);
     assert!(read.status.success());
     assert_eq!(read.stdout, vec![0; CHUNK + 5]);
