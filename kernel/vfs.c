@@ -278,7 +278,9 @@ static bool cfs_recompress_can_reclaim(struct cfs_sb *s)
 	return s->cold_seconds && s->recompress_sequence &&
 	       s->recompress_sequence == s->commit.sequence &&
 	       !s->remounting_ro && !s->commit.frozen && !s->private_checkpoint && !s->pending &&
-	       !atomic_read(&s->foreground);
+	       !atomic_read(&s->foreground) &&
+	       (s->commit.version != CFS_PAGED_VERSION ||
+		(s->info.free_blocks <= 2 && s->paged_space.retained_payload_bytes));
 }
 
 static void cfs_recompress_reclaim(struct cfs_sb *s)
@@ -289,10 +291,23 @@ static void cfs_recompress_reclaim(struct cfs_sb *s)
 	if (!down_write_trylock(&s->snapshot_lock))
 		return;
 	if (cfs_recompress_can_reclaim(s)) {
-		ret = cfs_prepare_reclaim(&s->commit, s->info.image_len, s->metadata,
-					  s->length, s->info.free_blocks, &prepared);
-		if (ret > 0)
-			ret = cfs_publish_checkpoint(s, prepared) ?: ret;
+		if (s->commit.version == CFS_PAGED_VERSION) {
+			u32 failure_stage = 0;
+
+			ret = cfs_reclaim_paged(s->read.sb, s->metadata, &s->paged_space,
+						&failure_stage);
+			if (ret > 0) {
+				s->commit.sequence++;
+				s->info.free_blocks = s->paged_space.free_bytes / CFS_BLOCK;
+			} else if (failure_stage) {
+				cfs_checkpoint_failed(s, ret, failure_stage);
+			}
+		} else {
+			ret = cfs_prepare_reclaim(&s->commit, s->info.image_len, s->metadata,
+						  s->length, s->info.free_blocks, &prepared);
+			if (ret > 0)
+				ret = cfs_publish_checkpoint(s, prepared) ?: ret;
+		}
 		if (ret > 0)
 			atomic64_inc(&s->metrics[CFS_RECOMPRESS_RECLAIMS]);
 		else if (ret < 0)
@@ -335,7 +350,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	picked = 0;
 	if (s->remounting_ro || s->private_checkpoint || s->pending || atomic_read(&s->foreground)) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
-	} else if (!s->commit.frozen && s->info.free_blocks <= 1) {
+	} else if (!s->commit.frozen && s->info.free_blocks <= (paged ? 2 : 1)) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_NO_SPACE]);
 	} else if (!s->commit.frozen) {
 		start = ktime_get_ns();
@@ -348,7 +363,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 						     &s->scan_cursor, &candidate);
 		atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_RECOMPRESS_PICK_NS]);
 	}
-	reclaim = !paged && !picked && cfs_recompress_can_reclaim(s);
+	reclaim = !picked && cfs_recompress_can_reclaim(s);
 	up_read(&s->snapshot_lock);
 	if (reclaim)
 		cfs_recompress_reclaim(s);

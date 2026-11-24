@@ -891,6 +891,30 @@ unsafe fn finish_paged(
 }
 
 #[no_mangle]
+unsafe extern "C" fn cfs_reclaim_paged(
+    sb: *mut c_void,
+    metadata: *mut u8,
+    verified_space: *mut PagedSpace,
+    failure_stage: *mut u32,
+) -> i32 {
+    // SAFETY: C pins the device and holds the snapshot lock exclusively.
+    let mount = unsafe { &mut *metadata.cast::<PagedMount>() };
+    let result = (|| -> Result {
+        let mut successor = mount.index.retained.current;
+        successor.sequence = successor.sequence.checked_add(1).ok_or(ENOSPC)?;
+        successor.extent_pages = None;
+        let mut scratch = Buffer::new(extent_wire::PAGE_SIZE)?;
+        let page: &mut extent_wire::Page = scratch.bytes_mut().try_into().map_err(|_| EUCLEAN)?;
+        // SAFETY: The device and mount remain pinned through publication.
+        let space = unsafe { finish_paged(sb, &mut mount.index, successor, None, page, failure_stage)? };
+        // SAFETY: C lends a separate writable accounting output.
+        unsafe { verified_space.write(space) };
+        Ok(())
+    })();
+    result.map_or_else(|error| error.to_errno(), |()| 1)
+}
+
+#[no_mangle]
 unsafe extern "C" fn cfs_name_paged(
     sb: *mut c_void,
     state: *mut u8,

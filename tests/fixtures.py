@@ -455,7 +455,10 @@ struct.pack_into("<QIQQIIIII", leaf, 64, 1, 0, 12288, 0,
 set32(leaf, 4092, zlib.crc32(leaf[:4092]))
 paged[8192:12288] = leaf
 paged[12288:12288 + len(raw)] = raw
-save("paged-cold-raw", paged)
+tight = bytearray(paged[:38 * 4096])
+struct.pack_into("<Q", tight, 24, len(tight))
+set32(tight, 4092, zlib.crc32(tight[:4092]))
+save("paged-cold-raw", tight)
 save("paged-recompressed", paged)
 subprocess.run([mkfs, "--paged", "recompress", out / "paged-recompressed", "sample", "0", "19"],
                check=True)

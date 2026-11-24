@@ -2400,13 +2400,16 @@ static void verify_paged(void)
 	root = open_file(ROOT);
 	check(fstat(fd, &st) == 0 && st.st_blocks == CHUNK / 512,
 	      "paged recompression starts with the raw allocation");
-	for (int i = 0; i < 100 && !io_metric(root, "level10_commits"); i++)
+	for (int i = 0; i < 100 && !io_metric(root, "recompress_reclaims"); i++)
 		usleep(100000);
 	check(io_metric(root, "level10_commits") == 1 &&
-	      report_metric(fd, STATS_XATTR, "sequence") == 1 &&
+	      io_metric(root, "recompress_reclaims") == 1 &&
+	      report_metric(fd, STATS_XATTR, "sequence") == 2 &&
+	      !report_metric(root, STATS_XATTR, "retained_only_bytes") &&
+	      fstatfs(fd, &space) == 0 && space.f_bfree == 34 &&
 	      report_metric(fd, STATS_XATTR, "zstd_extents") == 1 &&
 	      fstat(fd, &st) == 0 && st.st_blocks == 8,
-	      "cold paged recompression publishes a smaller allocation");
+	      "cold paged recompression releases the raw allocation via checkpoint rotation");
 	check(pread(fd, cross, sizeof(cross), CHUNK - 16) == sizeof(cross) &&
 	      !memcmp(cross, "RR\0\0\0\0\0\0\0\0\0\0\0\0\0\0", sizeof(cross)),
 	      "cold paged recompression preserves data and the hidden suffix");
@@ -2416,7 +2419,7 @@ static void verify_paged(void)
 	if (getenv("compressfs_fsck"))
 		expect_fsck_status("-n", 0);
 	detach(loop);
-	puts("VM: paged cold recompression commits a smaller extent");
+	puts("VM: paged cold recompression releases retained blocks under space pressure");
 	verify_paged_level19();
 
 	loop = attach("paged-reclaimed", 1);
