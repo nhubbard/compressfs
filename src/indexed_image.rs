@@ -596,28 +596,35 @@ fn read_chunk(source: &Path, inode: u64, chunk: u32, previous: bool) -> io::Resu
 }
 
 fn find_inode(file: &File, checkpoint: IndexedCheckpoint, inode: u64) -> io::Result<InodeRecord> {
-    let read = |at, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, at);
-    let mut record = None;
-    namespace_tree::walk(
-        checkpoint.inode_root,
-        Index::Inode,
-        Geometry::new(DATA_START, checkpoint.capacity, checkpoint.sequence)?,
-        &mut vec![[0; PAGE_SIZE]; usize::from(MAX_LEVEL) + 1],
-        read,
-        |address, page| {
-            if record.is_none() {
-                if let Some(page) = page {
-                    let leaf = InodeLeaf::decode(page, address, DATA_START, checkpoint.capacity)
-                        .map_err(|_| {
-                            io::Error::new(io::ErrorKind::InvalidData, "invalid indexed inode leaf")
-                        })?;
-                    record = leaf.lookup(inode);
-                }
+    // The callers have verified the checkpoint layout. Follow the keyed path
+    // instead of re-reading unrelated leaves after that verification.
+    let geometry = Geometry::new(DATA_START, checkpoint.capacity, checkpoint.sequence)?;
+    let missing = || io::Error::new(io::ErrorKind::NotFound, "indexed inode not found");
+    let mut address = checkpoint.inode_root;
+    let mut level = None;
+    let mut page = [0; PAGE_SIZE];
+    loop {
+        file.read_exact_at(&mut page, address)?;
+        if level.is_none_or(|level| level == 0) {
+            if let Ok(leaf) = InodeLeaf::decode(&page, address, DATA_START, checkpoint.capacity) {
+                return leaf.lookup(inode).ok_or_else(missing);
             }
-            Ok::<_, io::Error>(())
-        },
-    )?;
-    record.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "indexed inode not found"))
+        }
+        let branch = Branch::decode(&page, Index::Inode, geometry, address)?;
+        if level.is_some_and(|level| level != branch.level) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid inode index level",
+            ));
+        }
+        address = branch
+            .children()
+            .take_while(|child| child.lower.number <= inode)
+            .last()
+            .ok_or_else(missing)?
+            .address;
+        level = Some(branch.level - 1);
+    }
 }
 
 pub fn inspect_indexed_file(source: &Path, inode: u64) -> io::Result<String> {
