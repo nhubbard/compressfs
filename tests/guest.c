@@ -2350,14 +2350,14 @@ static void verify_indexed_level19(void)
 	puts("VM: indexed level-19 recompression saves blocks and survives remount");
 }
 
-static void verify_indexed_compression_attribute(int fd, bool compressed)
+static void verify_compression_attribute(int fd, bool compressed)
 {
 	struct statx info;
 
 	check(syscall(SYS_statx, fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS, &info) == 0 &&
 	      (info.stx_attributes_mask & STATX_ATTR_COMPRESSED) &&
 	      !!(info.stx_attributes & STATX_ATTR_COMPRESSED) == compressed,
-	      "statx reports the indexed compression state");
+	      "statx reports the file compression state");
 }
 
 static void verify_indexed_fiemap(int fd)
@@ -2414,8 +2414,8 @@ static void verify_indexed(void)
 	      "indexed readahead skips a hole after a short extent");
 	close(sparse_root);
 	nested = open_file(ROOT "/empty-dir/sample");
-	verify_indexed_compression_attribute(fd, true);
-	verify_indexed_compression_attribute(nested, false);
+	verify_compression_attribute(fd, true);
+	verify_compression_attribute(nested, false);
 	check(fstat(fd, &left) == 0 && fstat(nested, &right) == 0 &&
 	      left.st_ino != right.st_ino && left.st_size == 3 * CHUNK + 3 &&
 	      (left.st_mode & 0777) == 0640 && right.st_size == 6,
@@ -2902,9 +2902,16 @@ static void verify_paged(void)
 	      !memcmp(cross, "raw-end", 7), "paged raw tail and EOF");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount paged image");
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "mount paged image read-only for compression attributes");
+	fd = open_file(ROOT "/sample");
+	verify_compression_attribute(fd, true);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount verified read-only paged image");
 	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations,pair_readahead") == 0,
 	      "mount paged image writable with paired readahead");
 	fd = open(ROOT "/sample", O_RDWR);
+	verify_compression_attribute(fd, true);
 	root = open_file(ROOT);
 	check(fd >= 0 && posix_fadvise(fd, CHUNK - 4096, 8192, POSIX_FADV_WILLNEED) == 0 &&
 	      io_metric(root, "readahead_pairs") == 1,
@@ -2936,6 +2943,7 @@ static void verify_paged(void)
 	      "create and publish the empty paged file");
 	check(fstatfs(fd, &space) == 0 && space.f_files == 2 && !space.f_ffree,
 	      "paged file creation consumes the free inode slot");
+	verify_compression_attribute(fd, false);
 	verify_statfs_uuid(fd);
 	check(open(ROOT "/second", O_CREAT | O_EXCL | O_WRONLY, 0644) < 0 &&
 	      errno == ENOSPC, "paged create leaves the one-file capacity intact");
@@ -4479,7 +4487,7 @@ static void verify_indexed_cold_write(const char *device)
 	      io_metric(root, "indexed_raw_deferred_bytes") == CHUNK &&
 	      report_metric(root, STATS_XATTR, "recompress_candidates") == candidates + 1,
 	      "indexed hot write accounts for one committed raw deferral");
-	verify_indexed_compression_attribute(fd, false);
+	verify_compression_attribute(fd, false);
 	check(fstatfs(root, &space) == 0 && space.f_bavail <= 64,
 	      "hot raw extent takes the volume below the background reclaim threshold");
 	raw_free = space.f_bavail;
@@ -4508,7 +4516,7 @@ static void verify_indexed_cold_write(const char *device)
 	      after.st_ctim.tv_sec == before.st_ctim.tv_sec &&
 	      after.st_ctim.tv_nsec == before.st_ctim.tv_nsec,
 	      "indexed cold recompression saves blocks and preserves inode timestamps");
-	verify_indexed_compression_attribute(fd, true);
+	verify_compression_attribute(fd, true);
 	check(mincore(mapped, 4096, &resident) == 0 && (resident & 1) &&
 	      !memcmp(mapped, data, 4096) && munmap(mapped, 4096) == 0,
 	      "cold recompression preserves the resident mapped data");

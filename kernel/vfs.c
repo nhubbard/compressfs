@@ -1637,7 +1637,7 @@ static int cfs_rw_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct
 	return cfs_update_inode(inode, attr->ia_size, NULL, 0, 0, false);
 }
 
-static int cfs_rw_getattr(struct mnt_idmap *idmap, const struct path *path, struct kstat *stat,
+static int cfs_getattr(struct mnt_idmap *idmap, const struct path *path, struct kstat *stat,
 			  u32 request_mask, unsigned int query_flags)
 {
 	struct inode *inode = d_inode(path->dentry);
@@ -1645,10 +1645,11 @@ static int cfs_rw_getattr(struct mnt_idmap *idmap, const struct path *path, stru
 
 	down_read(&s->snapshot_lock);
 	generic_fillattr(idmap, request_mask, inode, stat);
-	if (s->commit.version == CFS_INDEXED_VERSION && s->verify_allocations &&
-	    S_ISREG(inode->i_mode)) {
+	if (s->verify_allocations && S_ISREG(inode->i_mode) &&
+	    (s->commit.version == CFS_INDEXED_VERSION || s->commit.version == CFS_PAGED_VERSION)) {
 		stat->attributes_mask |= STATX_ATTR_COMPRESSED;
-		if (cfs_indexed_is_compressed(s->metadata, inode->i_ino))
+		if (s->commit.version == CFS_PAGED_VERSION ? s->paged_space.payload.zstd != 0 :
+		    cfs_indexed_is_compressed(s->metadata, inode->i_ino))
 			stat->attributes |= STATX_ATTR_COMPRESSED;
 	}
 	up_read(&s->snapshot_lock);
@@ -1656,12 +1657,13 @@ static int cfs_rw_getattr(struct mnt_idmap *idmap, const struct path *path, stru
 }
 
 static const struct inode_operations cfs_rw_iops = {
-	.getattr = cfs_rw_getattr,
+	.getattr = cfs_getattr,
 	.setattr = cfs_rw_setattr,
 	.listxattr = generic_listxattr,
 };
 
 static const struct inode_operations cfs_ro_iops = {
+	.getattr = cfs_getattr,
 	.listxattr = generic_listxattr,
 };
 
@@ -1817,14 +1819,14 @@ out:
 
 static const struct inode_operations cfs_indexed_file_iops = {
 	.fiemap = cfs_indexed_fiemap,
-	.getattr = cfs_rw_getattr,
+	.getattr = cfs_getattr,
 	.setattr = cfs_indexed_setattr,
 	.listxattr = generic_listxattr,
 };
 
 static const struct inode_operations cfs_indexed_symlink_iops = {
 	.get_link = page_get_link,
-	.getattr = cfs_rw_getattr,
+	.getattr = cfs_getattr,
 	.setattr = cfs_indexed_setattr,
 	.listxattr = generic_listxattr,
 };
@@ -2833,7 +2835,7 @@ static int cfs_indexed_link(struct dentry *source, struct inode *dir, struct den
 }
 
 static const struct inode_operations cfs_indexed_dir_iops = {
-	.getattr = cfs_rw_getattr,
+	.getattr = cfs_getattr,
 	.setattr = cfs_indexed_setattr,
 	.listxattr = generic_listxattr,
 	.lookup = cfs_lookup,
