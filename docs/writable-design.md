@@ -362,8 +362,8 @@ Mounted paged images expose their known logical and allocated totals
 in `system.compressfs.stats`, with format value 5. The report includes
 the checkpoint sequence, volume UUID, and mount ID, so `cfsstat --record`
 can save it alongside the I/O counters. The root report sets
-`checkpoint_degraded` when a slot is invalid or mount falls back from
-an invalid root page. A fresh image with a blank alternate slot
+`checkpoint_degraded` when a slot or either retained root page fails
+validation. A fresh image with a blank alternate slot
 reports zero. Fields that require a full
 extent walk are omitted.
 

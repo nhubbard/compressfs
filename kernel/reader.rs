@@ -375,7 +375,7 @@ unsafe extern "C" fn cfs_seek_paged(
     data: bool,
 ) -> i64 {
     // SAFETY: The file pins the mounted and immutable decoded checkpoint.
-    let checkpoint = unsafe { &*state.cast::<paged_wire::Checkpoint>() };
+    let checkpoint = unsafe { &(*state.cast::<paged_wire::Retained>()).current };
     let result = (|| -> Result<u64> {
         let inode = checkpoint.inode.ok_or(ENXIO)?;
         let mut scratch = Buffer::new(extent_wire::PAGE_SIZE)?;
@@ -473,28 +473,41 @@ unsafe extern "C" fn cfs_load_paged(
             })?;
             Ok(())
         };
-        let checkpoint = match validate_root(&newest) {
-            Ok(()) => newest,
+        let retained = match validate_root(&newest) {
+            Ok(()) => match older {
+                Some(previous) if validate_root(&previous).is_err() => paged_wire::Retained {
+                    current: newest,
+                    previous: None,
+                    degraded: true,
+                },
+                _ => retained,
+            },
             Err(error) if error == EUCLEAN => {
                 let previous = older.ok_or(error)?;
                 validate_root(&previous)?;
-                previous
+                paged_wire::Retained {
+                    current: previous,
+                    previous: None,
+                    degraded: true,
+                }
             }
             Err(error) => return Err(error),
         };
+        let checkpoint = retained.current;
+        let degraded_mount = retained.degraded;
         let entries = u32::from(checkpoint.inode.is_some());
         let free_blocks = if alternate_blank && checkpoint.sequence == 0 {
             checkpoint.fresh_free_blocks().unwrap_or(0)
         } else {
             0
         };
-        let state = Buffer::new(size_of::<paged_wire::Checkpoint>())?;
+        let state = Buffer::new(size_of::<paged_wire::Retained>())?;
         let state = core::mem::ManuallyDrop::new(state);
-        // SAFETY: The buffer is aligned and large enough for Checkpoint. It
+        // SAFETY: The buffer is aligned and large enough for Retained. It
         // holds no owned resources and C releases the allocation with kvfree.
-        // Paged callbacks borrow it as a Checkpoint, never as raw wire bytes.
+        // Paged callbacks borrow it as Retained, never as raw wire bytes.
         unsafe {
-            state.base.as_ptr().cast::<paged_wire::Checkpoint>().write(checkpoint);
+            state.base.as_ptr().cast::<paged_wire::Retained>().write(retained);
             info.write(MountInfo {
                 image_len: checkpoint.capacity,
                 free_blocks,
@@ -512,9 +525,7 @@ unsafe extern "C" fn cfs_load_paged(
             length.write(state.len);
             uuid.write(checkpoint.uuid);
             sequence.write(checkpoint.sequence);
-            degraded.write(
-                checkpoint.sequence != newest.sequence || retained.degraded,
-            );
+            degraded.write(degraded_mount);
         }
         Ok(())
     })();
@@ -526,7 +537,7 @@ unsafe extern "C" fn cfs_paged_totals(state: *const u8, logical: *mut u64, alloc
     // SAFETY: The read-only mount pins the decoded checkpoint and the caller
     // supplies distinct writable result slots.
     unsafe {
-        let checkpoint = &*state.cast::<paged_wire::Checkpoint>();
+        let checkpoint = &(*state.cast::<paged_wire::Retained>()).current;
         logical.write(checkpoint.inode.map_or(0, |inode| inode.size));
         allocated.write(checkpoint.inode.map_or(0, |inode| {
             inode.allocated_bytes.unwrap_or(u64::MAX)
@@ -552,8 +563,8 @@ unsafe extern "C" fn cfs_entry(
         Some(unsafe { slice::from_raw_parts(name, selector) })
     };
     let result = if version == PAGED_VERSION {
-        // SAFETY: The paged mount published an aligned, immutable Checkpoint.
-        let checkpoint = unsafe { &*bytes.cast::<paged_wire::Checkpoint>() };
+        // SAFETY: The paged mount published an aligned, immutable Retained state.
+        let checkpoint = unsafe { &(*bytes.cast::<paged_wire::Retained>()).current };
         Ok(paged_entry(checkpoint, selector, query))
     } else {
         // SAFETY: For the flat formats, C supplies length live wire bytes.
@@ -601,7 +612,7 @@ unsafe extern "C" fn cfs_read_span(
     // SAFETY: The mount allocated both disjoint scratch buffers using MountInfo.
     let result = unsafe {
         if state.version == PAGED_VERSION {
-            let checkpoint = &*bytes.cast::<paged_wire::Checkpoint>();
+            let checkpoint = &(*bytes.cast::<paged_wire::Retained>()).current;
             paged_read_span(state, checkpoint, index, offset, span_len)
         } else {
             let bytes = slice::from_raw_parts(bytes, length);

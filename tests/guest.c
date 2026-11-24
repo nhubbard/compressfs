@@ -2218,6 +2218,17 @@ static void verify_paged(void)
 	}
 	puts("VM: native paged reads verified both retained offline overwrite generations");
 
+	loop = attach("paged-bad-older-root", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+	      "paged mount keeps the valid newest root when the older root is damaged");
+	root = open_file(ROOT);
+	check(report_metric(root, STATS_XATTR, "checkpoint_degraded") == 1 &&
+	      report_metric(root, STATS_XATTR, "sequence") == 1,
+	      "paged accounting reports a damaged older root without falling back");
+	close(root);
+	check(umount(ROOT) == 0, "unmount paged image with damaged older root");
+	detach(loop);
+
 	loop = attach("paged-bad-root", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
 	      "paged mount falls back from invalid newest root page");
