@@ -70,19 +70,29 @@ def wide_checkpoint(wide, names, spare_blocks, wide_extents=4097, sparse_payload
         image.write(header)
 
 
-def indexed_wide_checkpoint(image_path, compressed):
-    page_size, chunk, count = 4096, 128 * 1024, 131_073
+def indexed_wide_checkpoint(image_path, compressed, count):
+    page_size, chunk = 4096, 128 * 1024
+    if not 131_073 <= count < 2**32:
+        raise ValueError("indexed wide extent count must exceed v4 and leave room for one append")
     source = out / "indexed-wide-source"
     source.mkdir()
     (source / "sample").touch()
-    capacity = (count + 2048) * page_size
+    # Reserve room for checkpoint slots, namespace roots, the extent tree,
+    # and free blocks for the copy-on-write updates exercised by the guest.
+    level_pages = (count + 82) // 83
+    tree_pages = level_pages
+    while level_pages > 1:
+        level_pages = (level_pages + 166) // 167
+        tree_pages += level_pages
+    payload_page = max(2048, tree_pages + 4 + 64)
+    capacity = (count + payload_page) * page_size
     subprocess.run([mkfs, "--indexed", "format", str(image_path), str(capacity),
                     "215bca19acd2446aabf8fdf67a484a28", str(source)], check=True)
     with image_path.open("r+b") as image:
         checkpoint = bytearray(image.read(page_size))
         inode_page, directory_page = struct.unpack_from("<QQ", checkpoint, 40)
         next_page = max(inode_page, directory_page) + page_size
-        payload_base = 2048 * page_size
+        payload_base = payload_page * page_size
 
         def write_page(address, page):
             struct.pack_into("<I", page, page_size - 4, zlib.crc32(page[:-4]))
@@ -151,8 +161,9 @@ def indexed_wide_checkpoint(image_path, compressed):
         write_page(0, checkpoint)
 
 
-if len(sys.argv) == 4 and sys.argv[3] in ("--indexed-wide", "--indexed-wide-compressed"):
-    indexed_wide_checkpoint(out / "powercut.cfs", sys.argv[3].endswith("-compressed"))
+if len(sys.argv) in (4, 5) and sys.argv[3] in ("--indexed-wide", "--indexed-wide-compressed"):
+    count = int(sys.argv[4]) if len(sys.argv) == 5 else 131_073
+    indexed_wide_checkpoint(out / "powercut.cfs", sys.argv[3].endswith("-compressed"), count)
     sys.exit(0)
 
 if len(sys.argv) == 4 and sys.argv[3] == "--wide-flush":

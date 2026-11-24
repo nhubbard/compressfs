@@ -7176,7 +7176,10 @@ static void verify_indexed_write_enospc(void)
 
 static void verify_indexed_wide(void)
 {
-	const off_t count = 131073;
+	const char *extent_count = getenv("compressfs_indexed_wide_extents");
+	check(extent_count != NULL, "read the indexed wide extent count");
+	const off_t count = strtoll(extent_count, NULL, 10);
+	check(count > 131072 && count < (1LL << 32), "validate the indexed wide extent count");
 	const off_t end = count * CHUNK;
 	bool compressed = getenv("compressfs_indexed_wide_compressed") != NULL;
 	const off_t tail = compressed ? end - 2 : (count - 1) * CHUNK;
@@ -7203,12 +7206,12 @@ static void verify_indexed_wide(void)
 	      "verify allocation and logical size for the indexed wide fixture");
 	check(pread(fd, &marker, 1, (count / 2) * CHUNK) == 1 && marker == 'M' &&
 	      pread(fd, &marker, 1, (count - 1) * CHUNK) == 1 && marker == 'T',
-	      "read markers from separate extent branches at and beyond 8 GiB");
+	      "read markers from separate extent branches at the midpoint and end");
 	if (compressed) {
 		check(pread(fd, pair, sizeof(pair), (count / 2) * CHUNK - 1) == sizeof(pair) &&
 		      !memcmp(pair, "AM", sizeof(pair)) &&
 		      !io_metric(root, "decode_workspace_inits"),
-		      "decode across the Rust RLE chunk boundary at 8 GiB without Zstd scratch");
+		      "decode across the midpoint RLE chunk boundary without Zstd scratch");
 		unsigned char *data = malloc(CHUNK);
 		uint64_t decoded = io_metric(root, "decode_simple_successes");
 		uint64_t elapsed = io_metric(root, "decode_simple_ns");

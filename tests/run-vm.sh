@@ -381,12 +381,17 @@ elif [[ "$mode" == --indexed-write-enospc ]]; then
   printf 'seed' > "$work/tree/sample"
   "$mkfs" --indexed format "$work/powercut.cfs" 36864 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/tree"
 elif [[ "$mode" == --indexed-wide ]]; then
+  indexed_wide_extents=${VM_INDEXED_WIDE_EXTENTS:-131073}
+  if [[ ! "$indexed_wide_extents" =~ ^[0-9]+$ ]]; then
+    printf 'VM_INDEXED_WIDE_EXTENTS must be a decimal extent count\n' >&2
+    exit 2
+  fi
   case "${VM_INDEXED_WIDE_PAYLOAD:-sparse}" in
     sparse) fixture=--indexed-wide ;;
     compressed) fixture=--indexed-wide-compressed ;;
     *) printf 'VM_INDEXED_WIDE_PAYLOAD must be sparse or compressed\n' >&2; exit 2 ;;
   esac
-  python3 tests/fixtures.py "$work" "$mkfs" "$fixture"
+  python3 tests/fixtures.py "$work" "$mkfs" "$fixture" "$indexed_wide_extents"
   "$fsck" -n "$work/powercut.cfs"
   if [[ "$fixture" == --indexed-wide-compressed ]]; then
     mv "$work/powercut.cfs" "$work/classic.cfs"
@@ -1086,7 +1091,7 @@ elif [[ "$mode" == --indexed-salvage ]]; then
   cmdline+=" compressfs_io_probe=indexed-salvage"
   probe_marker=COMPRESSFS_INDEXED_SALVAGE_PASS
 elif [[ "$mode" == --indexed-wide ]]; then
-  cmdline+=" compressfs_io_probe=indexed-wide"
+  cmdline+=" compressfs_io_probe=indexed-wide compressfs_indexed_wide_extents=$indexed_wide_extents"
   if [[ "$fixture" == --indexed-wide-compressed ]]; then
     cmdline+=" compressfs_indexed_wide_compressed=1"
   fi

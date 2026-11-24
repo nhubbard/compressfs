@@ -65,7 +65,12 @@ targets and references whose extent does not fit its inode.
 ## NVMe and multiqueue I/O
 
 The `vm-nvme-indexed-wide` probe mounts an indexed volume with 131,073
-extents, appends one more, remounts, and verifies the volume offline.
+extents by default, appends one more, remounts, and verifies the volume
+offline. Use `VM_INDEXED_WIDE_EXTENTS` to increase the number of mapped
+chunks. For example, 1048577 extents exercise writes beyond 128 GiB.
+In one QEMU run at that size, mount took 6.68 s and an extent insertion
+with fsync took 448 ms. Staged validation accounted for 419 ms, and
+the insertion still used six backing read windows.
 The sparse fixture has one visible byte in each mapped 128 KiB chunk.
 Set `VM_INDEXED_WIDE_PAYLOAD=compressed` to use full RLE chunks. In that
 mode, a 32 MiB sequential read reports successful Rust decodes and
