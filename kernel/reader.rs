@@ -422,18 +422,24 @@ fn paged_entry(
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct PagedClaim {
     offset: u64,
     end: u64,
-    root: usize,
     payload: Option<(extent_wire::Key, extent_wire::Extent)>,
 }
 
 type PagedGaps = KVVec<core::ops::Range<u64>>;
 
+#[derive(Default)]
+struct PagedClaims {
+    sorted: KVVec<PagedClaim>,
+    payload_bytes: u64,
+}
+
 struct PagedMount {
     retained: paged_wire::Retained,
+    current_claims: PagedClaims,
     gaps: PagedGaps,
 }
 
@@ -454,104 +460,125 @@ impl PagedSpace {
     }
 }
 
-fn paged_space(
-    sb: *mut c_void,
-    retained: &paged_wire::Retained,
-    mut gap: impl FnMut(core::ops::Range<u64>) -> Result,
-) -> Result<PagedSpace> {
-    if retained.degraded {
-        return Err(EUCLEAN);
-    }
-
+fn paged_claims(sb: *mut c_void, checkpoint: &paged_wire::Checkpoint) -> Result<PagedClaims> {
     const LEVELS: usize = extent_wire::MAX_LEVEL as usize + 1;
     let mut scratch = Buffer::new(LEVELS * extent_wire::PAGE_SIZE)?;
     let (pages, _) = scratch.bytes_mut().as_chunks_mut::<{ extent_wire::PAGE_SIZE }>();
-    // Large volumes can outgrow a physically contiguous allocation.
-    let mut claims = KVVec::<PagedClaim>::new();
-    let mut space = PagedSpace::default();
-    for (root, checkpoint) in [Some(&retained.current), retained.previous.as_ref()]
-        .into_iter().flatten()
-        .enumerate()
+    let mut claims = PagedClaims::default();
+    let geometry = extent_wire::Geometry::new(
+        paged_wire::DATA_START, checkpoint.capacity, checkpoint.sequence,
+    )?;
+    let mut nodes = 0;
+    let mut unclaimed = checkpoint.capacity - paged_wire::DATA_START;
+    extent_wire::walk_items(
+        checkpoint.extent_root,
+        geometry,
+        pages,
+        |offset, page| {
+            // SAFETY: Mount owns the block device and the walker lends a writable page.
+            kernel::error::to_result(unsafe {
+                cfs_read_bytes(sb, offset, page.as_mut_ptr(), page.len())
+            })
+        },
+        |item| -> Result {
+            let (offset, length, payload) = match item {
+                extent_wire::Item::Node(offset) => {
+                    nodes += 1;
+                    (offset, extent_wire::PAGE_SIZE as u64, None)
+                }
+                extent_wire::Item::Payload(key, extent) => {
+                    checkpoint.validate_extent(key, extent)?;
+                    let length = disk_v2::blocks(u64::from(extent.stored));
+                    claims.payload_bytes += length;
+                    (extent.offset, length, Some((key, extent_wire::Extent {
+                        visible: extent.logical, ..extent
+                    })))
+                }
+            };
+            // Every allocation must fit within its own checkpoint even
+            // before exact ownership and cross-root sharing are checked.
+            unclaimed = unclaimed.checked_sub(length).ok_or(EUCLEAN)?;
+            claims.sorted.push(PagedClaim {
+                offset, end: offset + length, payload,
+            }, GFP_KERNEL).map_err(|_| ENOMEM)?;
+            Ok(())
+        },
+    )?;
+    if checkpoint.extent_pages.is_some_and(|pages| pages != nodes)
+        || checkpoint.inode.and_then(|inode| inode.allocated_bytes)
+            .is_some_and(|bytes| bytes != claims.payload_bytes)
     {
-        let geometry = extent_wire::Geometry::new(
-            paged_wire::DATA_START, checkpoint.capacity, checkpoint.sequence,
-        )?;
-        let mut nodes = 0;
-        let mut payload_bytes = 0;
-        let mut unclaimed = checkpoint.capacity - paged_wire::DATA_START;
-        extent_wire::walk_items(
-            checkpoint.extent_root,
-            geometry,
-            pages,
-            |offset, page| {
-                // SAFETY: Mount owns the block device and the walker lends a writable page.
-                kernel::error::to_result(unsafe {
-                    cfs_read_bytes(sb, offset, page.as_mut_ptr(), page.len())
-                })
-            },
-            |item| -> Result {
-                let (offset, length, payload) = match item {
-                    extent_wire::Item::Node(offset) => {
-                        nodes += 1;
-                        (offset, extent_wire::PAGE_SIZE as u64, None)
-                    }
-                    extent_wire::Item::Payload(key, extent) => {
-                        checkpoint.validate_extent(key, extent)?;
-                        let length = disk_v2::blocks(u64::from(extent.stored));
-                        payload_bytes += length;
-                        (extent.offset, length, Some((key, extent_wire::Extent {
-                            visible: extent.logical, ..extent
-                        })))
-                    }
-                };
-                // Every allocation must fit within its own checkpoint even
-                // before exact ownership and cross-root sharing are checked.
-                unclaimed = unclaimed.checked_sub(length).ok_or(EUCLEAN)?;
-                claims.push(PagedClaim {
-                    offset, end: offset + length, root, payload,
-                }, GFP_KERNEL).map_err(|_| ENOMEM)?;
-                Ok(())
-            },
-        )?;
-        if root == 0 {
-            space.payload_bytes = payload_bytes;
-        }
-        if checkpoint.extent_pages.is_some_and(|pages| pages != nodes)
-            || checkpoint.inode.and_then(|inode| inode.allocated_bytes)
-                .is_some_and(|bytes| bytes != payload_bytes)
-        {
-            return Err(EUCLEAN);
+        return Err(EUCLEAN);
+    }
+    sort_paged_claims(&mut claims.sorted);
+    if claims.sorted.windows(2).any(|pair| pair[0].end > pair[1].offset) {
+        return Err(EUCLEAN);
+    }
+    Ok(claims)
+}
+
+// Core's quicksort can use several KiB per recursive frame for a claim.
+// Heap sort keeps kernel stack use constant even for fragmented images.
+fn sort_paged_claims(claims: &mut [PagedClaim]) {
+    fn sift(claims: &mut [PagedClaim], mut parent: usize) {
+        while parent < claims.len() / 2 {
+            let mut child = 2 * parent + 1;
+            if child + 1 < claims.len() && claims[child].offset < claims[child + 1].offset {
+                child += 1;
+            }
+            if claims[parent].offset >= claims[child].offset {
+                break;
+            }
+            claims.swap(parent, child);
+            parent = child;
         }
     }
 
-    claims.sort_unstable_by_key(|claim| claim.offset);
+    for parent in (0..claims.len() / 2).rev() {
+        sift(claims, parent);
+    }
+    for end in (1..claims.len()).rev() {
+        claims.swap(0, end);
+        sift(&mut claims[..end], 0);
+    }
+}
+
+fn merge_paged_claims(
+    current: &PagedClaims,
+    previous: &[PagedClaim],
+    capacity: u64,
+    mut gap: impl FnMut(core::ops::Range<u64>) -> Result,
+) -> Result<PagedSpace> {
+    let mut left = current.sorted.iter().peekable();
+    let mut right = previous.iter().peekable();
+    let mut space = PagedSpace { payload_bytes: current.payload_bytes, ..PagedSpace::default() };
     let mut cursor = paged_wire::DATA_START;
-    let mut last: Option<PagedClaim> = None;
-    for &claim in claims.iter() {
-        if let Some(previous) = last {
-            if previous.end > claim.offset {
-                if previous.offset != claim.offset || previous.end != claim.end
-                    || previous.root == claim.root || previous.root == usize::MAX
-                    || previous.payload != claim.payload
-                {
+    loop {
+        let claim = match (left.peek(), right.peek()) {
+            (Some(a), Some(b)) if a.offset == b.offset => {
+                if a != b {
                     return Err(EUCLEAN);
                 }
-                // An exact allocation can appear once in each retained tree.
-                // A third claim would necessarily repeat one of the roots.
-                last = Some(PagedClaim { root: usize::MAX, ..claim });
-                continue;
+                right.next();
+                left.next()
             }
+            (Some(a), Some(b)) if a.offset < b.offset => left.next(),
+            (_, Some(_)) => right.next(),
+            (Some(_), None) => left.next(),
+            (None, None) => break,
+        }.ok_or(EUCLEAN)?;
+        if claim.offset < cursor {
+            return Err(EUCLEAN);
         }
         if cursor < claim.offset {
             gap(cursor..claim.offset)?;
             space.add_gap(claim.offset - cursor);
         }
         cursor = claim.end;
-        last = Some(claim);
     }
-    if cursor < retained.current.capacity {
-        gap(cursor..retained.current.capacity)?;
-        space.add_gap(retained.current.capacity - cursor);
+    if cursor < capacity {
+        gap(cursor..capacity)?;
+        space.add_gap(capacity - cursor);
     }
     Ok(space)
 }
@@ -685,7 +712,18 @@ unsafe fn finish_paged(
         current: updated, previous: Some(mount.retained.current), degraded: false,
     };
     let mut gaps = PagedGaps::new();
-    let space = paged_space(sb, &next, |gap| gaps.push(gap, GFP_KERNEL).map_err(|_| ENOMEM))?;
+    // A metadata-only change that keeps the root has the same claims.
+    // Truncate already checked and pruned the right edge when shrinking.
+    let fresh_claims = if updated.extent_root == mount.retained.current.extent_root {
+        None
+    } else {
+        Some(paged_claims(sb, &updated)?)
+    };
+    let space = merge_paged_claims(
+        fresh_claims.as_ref().unwrap_or(&mount.current_claims),
+        &mount.current_claims.sorted, updated.capacity,
+        |gap| gaps.push(gap, GFP_KERNEL).map_err(|_| ENOMEM),
+    )?;
     if let Some(inode) = updated.inode.as_mut() {
         inode.allocated_bytes = Some(space.payload_bytes);
     }
@@ -704,7 +742,11 @@ unsafe fn finish_paged(
         unsafe { uncertain.write(matches!(failure, paged_wire::PublishFailure::SlotUncertain(_))) };
         return Err(failure.into_error());
     }
-    *mount = PagedMount { retained: next, gaps };
+    mount.retained = next;
+    mount.gaps = gaps;
+    if let Some(claims) = fresh_claims {
+        mount.current_claims = claims;
+    }
     Ok(space)
 }
 
@@ -870,15 +912,30 @@ unsafe extern "C" fn cfs_load_paged(
         let degraded_mount = retained.degraded;
         let entries = u32::from(checkpoint.inode.is_some());
         let mut gaps = PagedGaps::new();
+        let mut current_claims = PagedClaims::default();
         let space = if verified_space.is_null() {
             None
         } else {
-            Some(paged_space(sb, &retained, |gap| {
-                if writable {
-                    gaps.push(gap, GFP_KERNEL).map_err(|_| ENOMEM)?;
-                }
-                Ok(())
-            })?)
+            if degraded_mount {
+                return Err(EUCLEAN);
+            }
+            let current = paged_claims(sb, &checkpoint)?;
+            let previous = retained.previous.as_ref()
+                .map(|checkpoint| paged_claims(sb, checkpoint)).transpose()?;
+            let space = merge_paged_claims(
+                &current, previous.as_ref().map_or(&[], |claims| &claims.sorted[..]),
+                checkpoint.capacity,
+                |gap| {
+                    if writable {
+                        gaps.push(gap, GFP_KERNEL).map_err(|_| ENOMEM)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            if writable {
+                current_claims = current;
+            }
+            Some(space)
         };
         let free_blocks = if let Some(space) = &space {
             space.free_bytes / extent_wire::PAGE_SIZE as u64
@@ -887,7 +944,7 @@ unsafe extern "C" fn cfs_load_paged(
         } else {
             0
         };
-        let state = KBox::new(PagedMount { retained, gaps }, GFP_KERNEL)?;
+        let state = KBox::new(PagedMount { retained, current_claims, gaps }, GFP_KERNEL)?;
         // SAFETY: C lends distinct aligned result slots and takes ownership of
         // the mount state through the pointer returned here.
         unsafe {

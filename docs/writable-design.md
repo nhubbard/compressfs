@@ -423,10 +423,11 @@ while reserving space and publishing. It keeps Zstd level 10 when
 compression saves a block, updates the in-memory checkpoint after
 the final flush, and freezes further writes if slot durability is
 uncertain. Writable mounts cache free ranges from the verified
-checkpoint pair. A transaction builds the next map from its proposed
-pair and installs it only after the final flush. This removes the
-pre-write full-tree scan. Rebuilding the proposed map still requires
-a full-tree scan per publication. Truncate prunes mappings past EOF and clips the
+checkpoint pair and retain the current tree's sorted allocation claims.
+A transaction scans the proposed tree when its root changes and merges
+its claims with the cached current claims. Sparse growth keeps the root
+and reuses the claims without reading tree pages. The cache changes
+only after the final flush. Truncate prunes mappings past EOF and clips the
 boundary extent's visible length. Growing by truncate changes the inode
 size and leaves the added space sparse. Both operations publish through
 the same checkpoint protocol as writes. Namespace changes, background

@@ -2351,8 +2351,14 @@ static void verify_paged(void)
 	check(waitpid(probe, &probe_status, 0) == probe && WIFSIGNALED(probe_status) &&
 	      WTERMSIG(probe_status) == SIGBUS, "paged truncate revokes private pages past EOF");
 	check(munmap((void *)private, 4096) == 0, "unmap private paged view");
+	root = open_file(ROOT);
+	uint64_t reads = io_metric(root, "read_windows");
+
 	check(ftruncate(fd, 84 * CHUNK) == 0 && fsync(fd) == 0 &&
-	      pread(fd, cross, sizeof(cross), 42 * CHUNK) == sizeof(cross) &&
+	      io_metric(root, "read_windows") == reads,
+	      "paged sparse growth reuses current claims without reading tree pages");
+	close(root);
+	check(pread(fd, cross, sizeof(cross), 42 * CHUNK) == sizeof(cross) &&
 	      !memcmp(cross, "QQQ\0\0\0\0\0\0\0\0\0\0\0\0\0", sizeof(cross)) &&
 	      pread(fd, cross, 2, 83 * CHUNK) == 2 && !cross[0] && !cross[1],
 	      "growing a truncated paged file does not expose old bytes");
