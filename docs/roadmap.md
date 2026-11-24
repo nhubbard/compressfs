@@ -58,8 +58,11 @@ and a directory branch. Branch reuse requires matching the level and
 every child pointer and key against the current checkpoint. The test
 changes the mode of a file on a reused inode leaf before the final create
 and checks that the mode survives remount. Inode branches still get
-repacked, and staged checkpoints still go through full validation. The workflow
-continues through unmount, offline verification, and checkpoint recovery
+repacked. When the extent root and capacity stay the same, staged namespace
+validation reuses its verified allocation claims instead of reading the
+extent tree again. It rechecks payload ownership, file bounds, accounting,
+and overlaps against the staged namespace. The workflow continues through
+unmount, offline verification, and checkpoint recovery
 on the same partition.
 
 The `vm-nvme-concurrent` probe measures 256 cold file-cache pages on two

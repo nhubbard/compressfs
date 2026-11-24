@@ -3885,8 +3885,12 @@ static void partition_namespace_churn(const char *device)
 	char path[NAME_BYTES + 1], changed[NAME_BYTES + 1];
 	int dir, root = open_file(ROOT);
 	struct stat info;
+	unsigned long long reads = io_metric(root, "read_windows");
 
 	check(mkdir(ROOT "/churn", 0755) == 0, "create NVMe churn directory");
+	/* Read the staged inode and directory leaves. The populated extent root is shared. */
+	check(io_metric(root, "read_windows") - reads <= 2,
+	      "namespace mutation skips reading the unchanged extent tree");
 	dir = open_file(ROOT "/churn");
 	check(clock_gettime(CLOCK_MONOTONIC, &start) == 0, "start NVMe create timer");
 	for (unsigned int i = 0; i < FILES; i++) {

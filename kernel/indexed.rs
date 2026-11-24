@@ -338,6 +338,7 @@ fn load_namespace(
     sb: *mut c_void,
     checkpoint: IndexedCheckpoint,
     verify: bool,
+    verified_extents: Option<&PagedClaims>,
 ) -> Result<(IndexedMount, PagedClaims)> {
     let mut claims = PagedClaims::default();
     let mut mount = IndexedMount {
@@ -440,32 +441,34 @@ fn load_namespace(
     )?;
     mount.verify_namespace()?;
     if verify {
-        extent_wire::walk_items(
-            checkpoint.extent_root,
-            geometry,
-            pages,
-            read,
-            |item| -> Result {
+        let mut record_extent_claim = |claim: PagedClaim| -> Result {
+            if let Some((key, extent)) = claim.payload {
+                let index = mount.inode_index(key.0)?;
+                let inode = &mut mount.inodes[index];
+                let end = u64::from(key.1) * format::CHUNK as u64 + u64::from(extent.visible);
+                if directory(inode.record) || end > inode.record.size {
+                    return Err(EUCLEAN);
+                }
+                let totals = extent_wire::PayloadTotals::from_extent(extent);
+                inode.payload.add(totals)?;
+                claims.payload.add(totals)?;
+            }
+            claims.sorted.push(claim, GFP_KERNEL)?;
+            Ok(())
+        };
+        if let Some(verified) = verified_extents {
+            for claim in verified.sorted.iter().filter(|claim| claim.kind == 0) {
+                record_extent_claim(*claim)?;
+            }
+        } else {
+            extent_wire::walk_items(checkpoint.extent_root, geometry, pages, read, |item| {
                 let claim = match item {
                     extent_wire::Item::Node(address) => PagedClaim::node(address),
-                    extent_wire::Item::Payload(key, extent) => {
-                        let index = mount.inode_index(key.0)?;
-                        let inode = &mut mount.inodes[index];
-                        let end =
-                            u64::from(key.1) * format::CHUNK as u64 + u64::from(extent.visible);
-                        if directory(inode.record) || end > inode.record.size {
-                            return Err(EUCLEAN);
-                        }
-                        let totals = extent_wire::PayloadTotals::from_extent(extent);
-                        inode.payload.add(totals)?;
-                        claims.payload.add(totals)?;
-                        PagedClaim::payload(key, extent)
-                    }
+                    extent_wire::Item::Payload(key, extent) => PagedClaim::payload(key, extent),
                 };
-                claims.sorted.push(claim, GFP_KERNEL)?;
-                Ok(())
-            },
-        )?;
+                record_extent_claim(claim)
+            })?;
+        }
         sort_paged_claims(&mut claims.sorted);
         if claims
             .sorted
@@ -524,11 +527,11 @@ unsafe extern "C" fn cfs_load_indexed(
             return Err(EUCLEAN);
         }
         let recoverable = |error| !writable && (error == EUCLEAN || error == EIO);
-        let (mut mount, claims) = match load_namespace(sb, retained.current, verify) {
+        let (mut mount, claims) = match load_namespace(sb, retained.current, verify, None) {
             Ok(loaded) => loaded,
             Err(error) if recoverable(error) => {
                 let previous = retained.previous.take().ok_or(error)?;
-                let loaded = load_namespace(sb, previous, verify)?;
+                let loaded = load_namespace(sb, previous, verify, None)?;
                 retained.current = previous;
                 retained.degraded = true;
                 loaded
@@ -539,7 +542,7 @@ unsafe extern "C" fn cfs_load_indexed(
         let previous = if verify {
             match retained
                 .previous
-                .map(|previous| load_namespace(sb, previous, true))
+                .map(|previous| load_namespace(sb, previous, true, None))
                 .transpose()
             {
                 Ok(previous) => previous,
@@ -817,7 +820,12 @@ unsafe fn finish_indexed(
     // SAFETY: The measurement helper takes no pointers.
     let started = unsafe { super::cfs_measure_start() };
     let checked = (|| -> Result<IndexedMount> {
-        let (mut updated, claims) = load_namespace(sb, next, true)?;
+        // A shared root still owns the same immutable extent pages. Recheck
+        // every payload against the staged inodes before publishing.
+        let verified_extents = (next.extent_root == current.extent_root
+            && next.capacity == current.capacity)
+            .then_some(current_claims);
+        let (mut updated, claims) = load_namespace(sb, next, true, verified_extents)?;
         let mut gaps = PagedGaps::new();
         updated.space =
             merge_paged_claims(&claims, &current_claims.sorted, next.capacity, |gap| {
