@@ -7,6 +7,7 @@
 #include <linux/loop.h>
 #include <linux/fs.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2649,6 +2650,63 @@ static void checkpoint_read_fault(void)
 	puts("COMPRESSFS_CHECKPOINT_READ_FAULT_PASS");
 }
 
+enum { TRIM_RACE_SAMPLES = 16 };
+
+static void verify_trim_with_writes(int root)
+{
+	struct interval { uint64_t start, end; };
+	struct interval *trims = mmap(NULL, TRIM_RACE_SAMPLES * sizeof(*trims),
+				     PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	struct interval writes[TRIM_RACE_SAMPLES];
+	unsigned char payload[4096];
+	uint64_t max_write = 0;
+	int gate[2], status, fd;
+	bool overlap = false;
+	pid_t child;
+
+	check(trims != MAP_FAILED && pipe(gate) == 0, "allocate FITRIM race state");
+	fd = open(ROOT "/writer", O_RDWR | O_CREAT | O_EXCL, 0600);
+	check(fd >= 0, "create FITRIM race file");
+	child = fork();
+	check(child >= 0, "fork FITRIM competitor");
+	if (!child) {
+		char token;
+
+		close(gate[1]);
+		check(read(gate[0], &token, 1) == 0, "start FITRIM competitor");
+		close(gate[0]);
+		for (int i = 0; i < TRIM_RACE_SAMPLES; i++) {
+			struct fstrim_range trim = { .len = UINT64_MAX };
+
+			trims[i].start = monotonic_ns();
+			check(ioctl(root, FITRIM, &trim) == 0 && trim.len > 0, "trim during writes");
+			trims[i].end = monotonic_ns();
+		}
+		_exit(0);
+	}
+	close(gate[0]);
+	close(gate[1]);
+	for (int i = 0; i < TRIM_RACE_SAMPLES; i++) {
+		memset(payload, 'a' + i, sizeof(payload));
+		writes[i].start = monotonic_ns();
+		check(pwrite(fd, payload, sizeof(payload), 0) == sizeof(payload) && fsync(fd) == 0,
+		      "publish write during FITRIM race");
+		writes[i].end = monotonic_ns();
+		if (writes[i].end - writes[i].start > max_write)
+			max_write = writes[i].end - writes[i].start;
+	}
+	close(fd);
+	check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+	      WEXITSTATUS(status) == 0, "join FITRIM competitor");
+	for (int i = 0; i < TRIM_RACE_SAMPLES; i++)
+		for (int j = 0; j < TRIM_RACE_SAMPLES; j++)
+			overlap |= writes[i].start < trims[j].end && trims[j].start < writes[i].end;
+	check(overlap, "a trim call overlaps a write and fsync interval");
+	check(munmap(trims, TRIM_RACE_SAMPLES * sizeof(*trims)) == 0, "release FITRIM race state");
+	printf("VM: %d write+fsync operations during FITRIM probe, max %llu ns\n",
+	       TRIM_RACE_SAMPLES, (unsigned long long)max_write);
+}
+
 static void nvme_trim_probe(int mounted)
 {
 	const char *device;
@@ -2688,6 +2746,7 @@ static void nvme_trim_probe(int mounted)
 		      tail.len == 72 * 1024 * 1024 - tail.start &&
 		      io_metric(root, "discard_calls") == 5,
 		      "minimum length applies to the full gap across batches");
+		verify_trim_with_writes(root);
 		close(root);
 		check(umount(ROOT) == 0, "unmount after mounted discard");
 	} else {
@@ -2697,15 +2756,21 @@ static void nvme_trim_probe(int mounted)
 	expect_offline_check(device, "-n", NULL, 0);
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "mount after NVMe discard");
 	root = open_file(ROOT);
-	check(space_stats(root).sequence == 3 &&
+	check(space_stats(root).sequence == (mounted ? 4 + TRIM_RACE_SAMPLES : 3) &&
 	      report_metric(root, STATS_XATTR, "checkpoint_roots") == 2 &&
-	      report_metric(root, STATS_XATTR, "retained_only_bytes") == CHUNK,
+	      report_metric(root, STATS_XATTR, "retained_only_bytes") == (mounted ? 4096 : CHUNK),
 	      "NVMe discard preserves both roots and the older payload allocation");
 	close(root);
 	fd = open_file(ROOT "/sample");
 	memset(expected, 'C', sizeof(expected));
 	check_window(fd, expected, sizeof(expected), 0, sizeof(expected));
 	close(fd);
+	if (mounted) {
+		fd = open_file(ROOT "/writer");
+		memset(expected, 'a' + TRIM_RACE_SAMPLES - 1, sizeof(expected));
+		check_window(fd, expected, sizeof(expected), 0, sizeof(expected));
+		close(fd);
+	}
 	check(umount(ROOT) == 0, "unmount NVMe trim fixture");
 	puts("COMPRESSFS_NVME_TRIM_PASS");
 }
