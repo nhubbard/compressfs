@@ -658,16 +658,13 @@ fn list(source: &Path, parent: u64) -> io::Result<()> {
         return Err(io::ErrorKind::NotADirectory.into());
     }
     let mut output = io::stdout().lock();
-    namespace_tree::walk(
+    namespace_tree::walk_directory(
         checkpoint.directory_root,
-        Index::Directory,
         Geometry::new(DATA_START, checkpoint.capacity, checkpoint.sequence)?,
+        parent,
         &mut vec![[0; PAGE_SIZE]; usize::from(MAX_LEVEL) + 1],
         |at, page| file.read_exact_at(page, at),
         |address, page| {
-            let Some(page) = page else {
-                return Ok(());
-            };
             let leaf = DirectoryLeaf::decode(page, address, DATA_START, checkpoint.capacity)
                 .map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid indexed directory leaf")

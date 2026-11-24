@@ -226,6 +226,39 @@ pub(crate) fn walk_nodes<E: From<Invalid>>(
     index: Index,
     geometry: Geometry,
     scratch: &mut [Page],
+    read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+    visit: impl FnMut(u64, u8, Option<&Page>) -> Result<(), E>,
+) -> Result<(), E> {
+    walk_selected(root, index, geometry, None, scratch, read, visit)
+}
+
+/// Read directory leaves whose key ranges may contain entries for `parent`.
+#[allow(dead_code, reason = "used by the offline directory listing tool")]
+pub(crate) fn walk_directory<E: From<Invalid>>(
+    root: u64,
+    geometry: Geometry,
+    parent: u64,
+    scratch: &mut [Page],
+    read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+    mut visit: impl FnMut(u64, &Page) -> Result<(), E>,
+) -> Result<(), E> {
+    walk_selected(
+        root,
+        Index::Directory,
+        geometry,
+        Some(parent),
+        scratch,
+        read,
+        |address, _, leaf| leaf.map_or(Ok(()), |page| visit(address, page)),
+    )
+}
+
+fn walk_selected<E: From<Invalid>>(
+    root: u64,
+    index: Index,
+    geometry: Geometry,
+    parent: Option<u64>,
+    scratch: &mut [Page],
     mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
     mut visit: impl FnMut(u64, u8, Option<&Page>) -> Result<(), E>,
 ) -> Result<(), E> {
@@ -233,6 +266,7 @@ pub(crate) fn walk_nodes<E: From<Invalid>>(
         reference: Reference<'_>,
         index: Index,
         geometry: Geometry,
+        parent: Option<u64>,
         scratch: &mut [Page],
         read: &mut impl FnMut(u64, &mut Page) -> Result<(), E>,
         visit: &mut impl FnMut(u64, u8, Option<&Page>) -> Result<(), E>,
@@ -253,15 +287,27 @@ pub(crate) fn walk_nodes<E: From<Invalid>>(
             visit(reference.address, branch.level, None)?;
             let mut children = branch.children().peekable();
             while let Some(child) = children.next() {
+                let upper = children.peek().map(|next| next.lower).or(reference.upper);
+                if let Some(parent) = parent {
+                    if child.lower.number > parent {
+                        break;
+                    }
+                    // A child can contain earlier names of the same parent
+                    // as the next child's lower key.
+                    if upper.is_some_and(|upper| upper.number < parent) {
+                        continue;
+                    }
+                }
                 descend(
                     Reference {
                         address: child.address,
                         level: Some(branch.level - 1),
                         lower: Some(child.lower),
-                        upper: children.peek().map(|next| next.lower).or(reference.upper),
+                        upper,
                     },
                     index,
                     geometry,
+                    parent,
                     remaining,
                     read,
                     visit,
@@ -313,6 +359,7 @@ pub(crate) fn walk_nodes<E: From<Invalid>>(
             },
             index,
             geometry,
+            parent,
             scratch,
             &mut read,
             &mut visit,
@@ -549,6 +596,28 @@ mod tests {
                 (start + PAGE_SIZE as u64, true)
             ]
         );
+        for (parent, expected_reads) in [(0, 1), (1, 3)] {
+            let mut reads = 0;
+            let mut leaves = 0;
+            walk_directory(
+                root,
+                geometry,
+                parent,
+                &mut [[0; PAGE_SIZE]; 3],
+                |address, page| {
+                    reads += 1;
+                    *page = pages[((address - start) / PAGE_SIZE as u64) as usize];
+                    Ok::<_, Invalid>(())
+                },
+                |_, _| {
+                    leaves += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(reads, expected_reads);
+            assert_eq!(leaves, expected_reads - 1);
+        }
         Branch::encode(
             &mut pages[2],
             Index::Directory,
