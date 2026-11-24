@@ -833,7 +833,7 @@ static int cfs_iterate(struct file *file, struct dir_context *ctx)
 			else
 				memcpy(name, entry.name, entry.len);
 		}
-		if (ret == 0 && ctx->pos - 2 < s->info.entries) {
+		if ((ret == 0 || (ret > 0 && !entry.len)) && ctx->pos - 2 < s->info.entries) {
 			/* A retired v3 key still occupies its directory cookie. */
 			ctx->pos++;
 			mutex_unlock(&s->lock);
@@ -898,7 +898,7 @@ static int cfs_create(struct mnt_idmap *idmap, struct inode *dir,
 	entry.uid = i_uid_read(inode);
 	entry.gid = i_gid_read(inode);
 	ret = cfs_commit_name(&s->read, &s->commit, s->info.image_len,
-			      &s->metadata, &s->length, &entry, SIZE_MAX, &s->info.free_blocks);
+			      &s->metadata, &s->length, &entry, SIZE_MAX, false, &s->info.free_blocks);
 	if (!ret) {
 		s->info.entries++;
 		cfs_note_access(inode);
@@ -935,7 +935,9 @@ static int cfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 			return -ENOENT;
 		other = d_inode(new)->i_ino - CFS_FIRST_INO;
 	} else if (d_really_is_positive(new)) {
-		return flags & RENAME_NOREPLACE ? -EEXIST : -EOPNOTSUPP;
+		if (flags & RENAME_NOREPLACE)
+			return -EEXIST;
+		other = d_inode(new)->i_ino - CFS_FIRST_INO;
 	}
 	if (entry.len > s->info.name_max)
 		return -ENAMETOOLONG;
@@ -946,16 +948,45 @@ static int cfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 		ret = -EROFS;
 	else
 		ret = cfs_commit_name(&s->read, &s->commit, s->info.image_len,
-				      &s->metadata, &s->length, &entry, other, &s->info.free_blocks);
+				      &s->metadata, &s->length, &entry, other,
+				      flags & RENAME_EXCHANGE, &s->info.free_blocks);
+	if (!ret && other != SIZE_MAX && !(flags & RENAME_EXCHANGE))
+		drop_nlink(d_inode(new));
 	mutex_unlock(&s->lock);
 	memalloc_nofs_restore(nofs);
 	/* VFS moves the dentry after this callback succeeds. */
 	return ret;
 }
 
+static int cfs_unlink(struct inode *dir, struct dentry *dentry)
+{
+	struct inode *inode = d_inode(dentry);
+	struct cfs_sb *s = dir->i_sb->s_fs_info;
+	struct cfs_entry entry = { .index = inode->i_ino - CFS_FIRST_INO };
+	unsigned int nofs;
+	int ret;
+
+	if (s->commit.version != 3)
+		return -EOPNOTSUPP;
+	nofs = memalloc_nofs_save();
+	cfs_lock_namespace(s);
+	if (s->remounting_ro)
+		ret = -EROFS;
+	else
+		ret = cfs_commit_name(&s->read, &s->commit, s->info.image_len,
+				      &s->metadata, &s->length, &entry, SIZE_MAX, false,
+				      &s->info.free_blocks);
+	if (!ret)
+		drop_nlink(inode);
+	mutex_unlock(&s->lock);
+	memalloc_nofs_restore(nofs);
+	return ret;
+}
+
 static const struct inode_operations cfs_root_iops = {
 	.create = cfs_create,
 	.rename = cfs_rename,
+	.unlink = cfs_unlink,
 	.setattr = cfs_dir_setattr,
 	.lookup = cfs_lookup,
 };
@@ -1133,6 +1164,16 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	s->read.decoded = vmalloc(s->info.chunk_size);
 	if (!s->read.decoder || !s->read.stored || !s->read.decoded)
 		return -ENOMEM;
+
+	if (s->mounted_writable && s->commit.version == 3) {
+		unsigned int nofs = memalloc_nofs_save();
+
+		ret = cfs_reap_orphans(&s->read, &s->commit, s->info.image_len,
+				      &s->metadata, &s->length, &s->info.free_blocks);
+		memalloc_nofs_restore(nofs);
+		if (ret)
+			return ret;
+	}
 
 	sb->s_magic = CFS_MAGIC;
 	sb->s_op = &cfs_super_ops;

@@ -229,7 +229,7 @@ fn v2_entry(
     }
     let (name, size, mtime_ns) = view.file(index)?;
     let attrs = view.attrs(index)?;
-    if name.is_empty() || query.is_some_and(|query| name != query) {
+    if view.inode_state(index) == disk_v2::RETIRED || query.is_some_and(|query| name != query) {
         return Ok(None);
     }
     let first = find_index(view.extents, (index as u32, 0), |i| Ok(view.extent(i)?.key))?;
@@ -951,7 +951,7 @@ fn append_file(bytes: &[u8], view: &View<'_>, name: &[u8], entry: &Entry) -> Res
         let old = view.file_offset(i);
         let at = 8 + i * width;
         out[at..at + view.file_width].copy_from_slice(&bytes[old..old + view.file_width]);
-        if !view.file(i).map_err(|_| EUCLEAN)?.0.is_empty() {
+        if view.inode_state(i) != disk_v2::RETIRED {
             view.attrs(i)
                 .map_err(|_| EUCLEAN)?
                 .encode(&mut out[at..at + width]);
@@ -980,18 +980,25 @@ fn append_file(bytes: &[u8], view: &View<'_>, name: &[u8], entry: &Entry) -> Res
     })
 }
 
+fn orphan_name(bytes: &mut [u8], at: usize) {
+    bytes[at + 16] = 0;
+    bytes[at + 17] = disk_v2::ORPHAN;
+    bytes[at + 24..at + disk_v2::FILE].fill(0);
+}
+
 fn rename_file(
     bytes: &[u8],
     view: &View<'_>,
     name: &[u8],
     index: usize,
-    exchange: Option<usize>,
+    target: Option<usize>,
+    exchange: bool,
 ) -> Result<Change> {
     if !format::valid_name(name) || index >= view.files {
         return Err(EINVAL);
     }
     let (old_name, size, _) = view.file(index).map_err(|_| EUCLEAN)?;
-    if let Some(other) = exchange {
+    if let Some(other) = target {
         if other == index || view.file(other).map_err(|_| EUCLEAN)?.0 != name {
             return Err(EUCLEAN);
         }
@@ -1014,8 +1021,12 @@ fn rename_file(
         field[..name.len()].copy_from_slice(name);
     };
     set_name(index, name);
-    if let Some(other) = exchange {
-        set_name(other, old_name);
+    if let Some(other) = target {
+        if exchange {
+            set_name(other, old_name);
+        } else {
+            orphan_name(out, view.file_offset(other));
+        }
     }
     Ok(Change {
         snapshot,
@@ -1035,6 +1046,7 @@ unsafe extern "C" fn cfs_commit_name(
     length: *mut usize,
     entry: *const Entry,
     other: usize,
+    exchange: bool,
     free_blocks: *mut u64,
 ) -> i32 {
     // SAFETY: The mount mutex pins the existing snapshot and protects the
@@ -1053,8 +1065,28 @@ unsafe extern "C" fn cfs_commit_name(
         }
         let view = View::tables(bytes, capacity, commit.sequence).map_err(|_| EUCLEAN)?;
         // SAFETY: The dentry name remains immutable under the VFS directory lock.
-        let name = unsafe { slice::from_raw_parts(entry.name, entry.len) };
-        let change = if entry.index == view.files {
+        let name = if entry.len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(entry.name, entry.len) }
+        };
+        let change = if name.is_empty() {
+            let (old_name, size, _) = view.file(entry.index).map_err(|_| EUCLEAN)?;
+            if old_name.is_empty() {
+                return Err(EUCLEAN);
+            }
+            let len = bytes.len();
+            let mut snapshot = Buffer::new(disk_v2::blocks(len as u64) as usize)?;
+            snapshot.bytes_mut()[..len].copy_from_slice(bytes);
+            orphan_name(snapshot.bytes_mut(), view.file_offset(entry.index));
+            Change {
+                snapshot,
+                len,
+                size,
+                accepted: 0,
+                payloads: Payloads::new(),
+            }
+        } else if entry.index == view.files {
             append_file(bytes, &view, name, entry)?
         } else {
             rename_file(
@@ -1063,10 +1095,76 @@ unsafe extern "C" fn cfs_commit_name(
                 name,
                 entry.index,
                 (other != usize::MAX).then_some(other),
+                exchange,
             )?
         };
         let mut prepared = prepare_snapshot(commit, capacity, &view, entry.index, change)?;
         // SAFETY: The mount mutex protects all slots and the result counter.
+        unsafe {
+            publish_prepared(state, commit, metadata, length, &mut prepared)?;
+            free_blocks.write(prepared.written.free_blocks);
+        }
+        Ok(())
+    })();
+    result.map_or_else(|e| e.to_errno(), |()| 0)
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_reap_orphans(
+    state: *mut ReadState,
+    commit: *mut CommitState,
+    capacity: u64,
+    metadata: *mut *mut u8,
+    length: *mut usize,
+    free_blocks: *mut u64,
+) -> i32 {
+    // SAFETY: The mount is still private and C lends the metadata slots exclusively.
+    let (state, commit, bytes) = unsafe {
+        (
+            &mut *state,
+            &mut *commit,
+            slice::from_raw_parts(*metadata, *length),
+        )
+    };
+    let result = (|| -> Result {
+        let view = View::tables(bytes, capacity, commit.sequence).map_err(|_| EUCLEAN)?;
+        if !(0..view.files).any(|i| view.inode_state(i) == disk_v2::ORPHAN) {
+            return Ok(());
+        }
+        let table = view.file_offset(view.files);
+        let mut snapshot = Buffer::new(disk_v2::blocks(bytes.len() as u64) as usize)?;
+        let out = snapshot.bytes_mut();
+        out[..table].copy_from_slice(&bytes[..table]);
+        for i in 0..view.files {
+            if view.inode_state(i) == disk_v2::ORPHAN {
+                let at = view.file_offset(i);
+                out[at..at + view.file_width].fill(0);
+                out[at + 17] = disk_v2::RETIRED;
+            }
+        }
+        let mut count = 0;
+        for i in 0..view.extents {
+            let range = view.extent(i).map_err(|_| EUCLEAN)?;
+            if view.inode_state(range.key.0 as usize) != disk_v2::ORPHAN {
+                let at = table + count * disk_v2::EXTENT;
+                range.encode(&mut out[at..at + disk_v2::EXTENT]);
+                count += 1;
+            }
+        }
+        disk_v2::put(
+            out,
+            4,
+            disk_v2::extent_count_word(view.file_width, count).to_le_bytes(),
+        );
+        let change = Change {
+            snapshot,
+            len: table + count * disk_v2::EXTENT,
+            size: 0,
+            accepted: 0,
+            payloads: Payloads::new(),
+        };
+        let mut prepared = prepare_snapshot(commit, capacity, &view, usize::MAX, change)?;
+        // SAFETY: No user or worker can access the superblock before publication.
         unsafe {
             publish_prepared(state, commit, metadata, length, &mut prepared)?;
             free_blocks.write(prepared.written.free_blocks);
@@ -1118,7 +1216,7 @@ unsafe extern "C" fn cfs_commit_attrs(
             let at = 8 + i * width;
             let row = &mut out[at..at + width];
             row[..disk_v2::FILE].copy_from_slice(&bytes[old..old + disk_v2::FILE]);
-            if view.file(i).map_err(|_| EUCLEAN)?.0.is_empty() {
+            if view.inode_state(i) == disk_v2::RETIRED {
                 continue;
             }
             let attrs = if i == entry.index {

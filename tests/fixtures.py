@@ -230,6 +230,8 @@ v3("write", retired, "b", 0, source)
 v3("remove", retired, "b")
 source.unlink()
 
+v3("format", out / "v3-orphans", 2 * 1024 * 1024,
+   "ee2146de93ac45a182c35f184d6fe9cc")
 v3("format", out / "v3-full", 2 * 1024 * 1024,
    "6cc2f6e3dce24f6186623a9b6f71242e", *(f"file-{i}" for i in range(256)))
 

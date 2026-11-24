@@ -76,8 +76,16 @@ until it rotates out. Readdir skips retired records while keeping their
 directory cookies. Recreating a name allocates a fresh key. A retired
 key cannot become live in a later root.
 
+Live unlink and replacement rename commit an orphan record. Byte 17 is
+two, the name length and name bytes are zero, and the record keeps its
+size, attributes, and extents. An open descriptor can keep reading and
+writing through the original key. Replacement rename orphans the
+destination in the same checkpoint that moves the source name.
+
+The next writable mount retires orphan records in one checkpoint.
+Until then they count toward volume storage accounting. Any extents
+reachable from the older checkpoint stay pinned until it rotates out.
 The snapshot is limited to 256 inode keys, including retired keys, and
-4096 extents. Live unlink and replacement rename still need support
-for open descriptors to retain access after a name is removed. Nested
+4096 extents. Reclaiming closed orphans during a live mount and nested
 directories remain pending. Earlier development builds must be upgraded
-before using images with retired records.
+before using images with orphan or retired records.

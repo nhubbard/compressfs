@@ -18,6 +18,8 @@ pub(crate) const RAW: u32 = 0;
 pub(crate) const ZSTD: u32 = 1;
 pub(crate) const MAGIC: &[u8; 8] = b"CFS2COW\0";
 pub(crate) const FILE: usize = 88;
+pub(crate) const RETIRED: u8 = 1;
+pub(crate) const ORPHAN: u8 = 2;
 pub(crate) const OWNED_FILE: usize = 100;
 pub(crate) const OWNED_RECORDS: u32 = 1 << 31;
 pub(crate) const TIMED_RECORDS: u32 = 1 << 30;
@@ -251,7 +253,7 @@ impl<'a> View<'a> {
         }
         let at = self.file_offset(index);
         let row = &self.bytes[at..at + FILE];
-        if row[17] == 1 {
+        if row[17] == RETIRED {
             if !zero(&row[..17])
                 || !zero(&row[18..])
                 || !zero(&self.bytes[at + FILE..at + self.file_width])
@@ -266,8 +268,12 @@ impl<'a> View<'a> {
         }
         let name = &row[24..24 + length];
         let size = n64(row, 0);
-        if !valid_name(name) || !zero(&row[17..24]) || !zero(&row[24 + length..]) || size > MAX_SIZE
-        {
+        let valid = match row[17] {
+            0 => valid_name(name),
+            ORPHAN => name.is_empty(),
+            _ => false,
+        };
+        if !valid || !zero(&row[18..24]) || !zero(&row[24 + length..]) || size > MAX_SIZE {
             return Err(Invalid("invalid inode record"));
         }
         Ok((name, size, n64(row, 8)))
@@ -277,11 +283,15 @@ impl<'a> View<'a> {
         8 + index * self.file_width
     }
 
+    pub(crate) fn inode_state(&self, index: usize) -> u8 {
+        self.bytes[self.file_offset(index) + 17]
+    }
+
     pub(crate) fn attrs(&self, index: usize) -> Result<FileAttrs> {
         if index >= self.files {
             return Err(Invalid("invalid inode attributes index"));
         }
-        if self.file(index)?.0.is_empty() || self.file_width == FILE {
+        if self.inode_state(index) == RETIRED || self.file_width == FILE {
             return Ok(FileAttrs {
                 ctime_ns: self.file(index)?.2,
                 ..FileAttrs::default()
@@ -434,7 +444,10 @@ pub(crate) fn validate_retained(
     for i in 0..older.files {
         let old = older.file(i)?.0;
         let new = newer.file(i)?.0;
-        if (version == 2 && old != new) || (old.is_empty() && !new.is_empty()) {
+        if (version == 2 && old != new)
+            || (old.is_empty() && !new.is_empty())
+            || (older.inode_state(i) == RETIRED && newer.inode_state(i) != RETIRED)
+        {
             return Err(Invalid("conflicting namespaces"));
         }
     }

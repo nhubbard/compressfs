@@ -896,8 +896,6 @@ static void verify_v3(void)
 	check(fsync(dir) == 0, "root directory fsync drains staged data");
 	close(dir);
 	check(statfs(ROOT, &capacity) == 0 && capacity.f_ffree == 253, "updated v3 inode count");
-	check(rename(ROOT "/z", ROOT "/first") < 0 && errno == EOPNOTSUPP,
-	      "replacement rename remains unavailable");
 	check(syscall(SYS_renameat2, AT_FDCWD, ROOT "/z", AT_FDCWD, ROOT "/first",
 		      RENAME_NOREPLACE) < 0 && errno == EEXIST, "no-replace collision");
 	check(rename(ROOT "/z", ROOT "/renamed") == 0, "rename to unused name");
@@ -1019,6 +1017,58 @@ static void verify_retired_inode(void)
 	puts("VM: detached v3 removal preserves directory cookies and stable inode keys");
 }
 
+static void verify_live_unlink(void)
+{
+	int loop = attach("v3-orphans", 1);
+	int old, source, target, current;
+	struct stat st;
+	struct space_stats before, recovered;
+	int root;
+
+	check(mount(LOOP, ROOT, "compressfs", 0, "writeback,recompress=60") == 0,
+	      "mount v3 orphan test");
+	old = open(ROOT "/sample", O_CREAT | O_RDWR, 0600);
+	check(old >= 0 && write(old, "old", 3) == 3, "stage original bytes");
+	check(unlink(ROOT "/sample") == 0, "unlink drains staged bytes");
+	check(fstat(old, &st) == 0 && st.st_nlink == 0 && st.st_size == 3,
+	      "open inode survives unlink");
+	check(open(ROOT "/sample", O_RDONLY) < 0 && errno == ENOENT, "unlinked name absent");
+	check(pwrite(old, "new", 3, 0) == 3 && fsync(old) == 0, "write through orphan descriptor");
+	check_window(old, (const unsigned char *)"new", 3, 0, 3);
+	source = open(ROOT "/source", O_CREAT | O_RDWR, 0600);
+	target = open(ROOT "/target", O_CREAT | O_RDWR, 0600);
+	check(source >= 0 && target >= 0 && write(source, "src", 3) == 3 &&
+	      write(target, "dst", 3) == 3, "populate replacement files");
+	check(rename(ROOT "/source", ROOT "/target") == 0, "atomic replacement rename");
+	check(fstat(target, &st) == 0 && st.st_nlink == 0, "replaced target is orphaned");
+	check_window(target, (const unsigned char *)"dst", 3, 0, 3);
+	current = open_file(ROOT "/target");
+	check_window(current, (const unsigned char *)"src", 3, 0, 3);
+	close(current);
+	close(target);
+	close(source);
+	close(old);
+	root = open_file(ROOT);
+	before = space_stats(root);
+	close(root);
+	check(umount(ROOT) == 0, "unmount with orphan records");
+	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "mount reaps closed orphans");
+	root = open_file(ROOT);
+	recovered = space_stats(root);
+	close(root);
+	check(recovered.sequence == before.sequence + 1 && recovered.logical == 3,
+	      "orphan data removed from new checkpoint");
+	current = open_file(ROOT "/target");
+	check_window(current, (const unsigned char *)"src", 3, 0, 3);
+	close(current);
+	check(open(ROOT "/sample", O_RDONLY) < 0 && errno == ENOENT &&
+	      open(ROOT "/source", O_RDONLY) < 0 && errno == ENOENT,
+	      "namespace survives orphan recovery");
+	check(umount(ROOT) == 0, "unmount recovered orphan image");
+	detach(loop);
+	puts("VM: live unlink, replacement rename and orphan recovery verified");
+}
+
 static void run(void)
 {
 	struct stat st;
@@ -1105,6 +1155,7 @@ static void run(void)
 	verify_readonly_remount();
 	verify_v3();
 	verify_retired_inode();
+	verify_live_unlink();
 	puts("VM: compression accounting verified across v1, sparse v2, repair and online recompression");
 	puts("VM: v2 native writes, append, truncate, fsync, remount and ENOSPC verified");
 	puts("VM: v2 raw, Zstd, sparse and clipped reads, checkpoint fallback, fsck repair and errors verified");

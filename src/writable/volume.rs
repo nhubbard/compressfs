@@ -111,6 +111,7 @@ impl<D: Device> Volume<D> {
                     size: 0,
                     mtime_ns: 0,
                     attrs: FileAttrs::default(),
+                    orphan: false,
                 })
                 .collect(),
             ..Snapshot::default()
@@ -166,12 +167,9 @@ impl<D: Device> Volume<D> {
                             .files
                             .iter()
                             .map(|file| &file.name)))
-                    || old
-                        .1
-                        .files
-                        .iter()
-                        .zip(&latest.1.files)
-                        .any(|(old, new)| old.name.is_empty() && !new.name.is_empty())
+                    || old.1.files.iter().zip(&latest.1.files).any(|(old, new)| {
+                        old.name.is_empty() && (!new.name.is_empty() || (!old.orphan && new.orphan))
+                    })
                 {
                     return Err(corrupt("conflicting checkpoints"));
                 }
@@ -213,6 +211,7 @@ impl<D: Device> Volume<D> {
         transaction.snapshot.file_width = transaction.snapshot.file_width.max(OWNED_FILE);
         transaction.snapshot.files.push(FileRecord {
             name: name.to_vec(),
+            orphan: false,
             size: 0,
             mtime_ns,
             attrs: FileAttrs {
