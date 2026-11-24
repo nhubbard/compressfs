@@ -1429,6 +1429,7 @@ unsafe extern "C" fn cfs_read_span(
 
 #[no_mangle]
 unsafe extern "C" fn cfs_prefetch_pair(
+    state: *mut ReadState,
     version: u32,
     bytes: *const u8,
     length: usize,
@@ -1436,15 +1437,19 @@ unsafe extern "C" fn cfs_prefetch_pair(
     offset: u64,
     physical: *mut u64,
 ) -> usize {
-    if version == PAGED_VERSION || version == INDEXED_VERSION {
-        return 0;
-    }
-    // SAFETY: The flat-format mount supplies live metadata and a separate result slot.
-    let bytes = unsafe { slice::from_raw_parts(bytes, length) };
-    let pair = if version >= 2 {
-        checkpoint_prefetch_pair(version, bytes, index, offset)
+    let pair = if version == INDEXED_VERSION {
+        // SAFETY: The caller pins indexed metadata and owns the read workspace.
+        unsafe { indexed::prefetch_pair(&mut *state, bytes, index, offset) }
+    } else if version == PAGED_VERSION {
+        None
     } else {
-        packed_prefetch_pair(bytes, index, offset)
+        // SAFETY: The flat-format mount supplies live metadata.
+        let bytes = unsafe { slice::from_raw_parts(bytes, length) };
+        if version >= 2 {
+            checkpoint_prefetch_pair(version, bytes, index, offset)
+        } else {
+            packed_prefetch_pair(bytes, index, offset)
+        }
     };
     let Some((start, len)) = pair else {
         return 0;

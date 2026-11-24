@@ -2283,7 +2283,7 @@ static void verify_indexed(void)
 
 	check(mount(LOOP, ROOT, "compressfs", 0, NULL) < 0 && errno == EROFS,
 	      "indexed writable mount is refused");
-	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations,pair_readahead") == 0,
 	      "mount formatter-generated indexed image");
 	struct statfs space;
 	check(statfs(ROOT, &space) == 0 && space.f_bfree == 7 && !space.f_bavail,
@@ -2291,6 +2291,11 @@ static void verify_indexed(void)
 	list(ROOT, 27);
 	list(ROOT "/empty-dir", 19);
 	fd = open_file(ROOT "/sample");
+	int sparse_root = open_file(ROOT);
+	check(posix_fadvise(fd, 2 * CHUNK - 4096, 8192, POSIX_FADV_WILLNEED) == 0 &&
+	      !io_metric(sparse_root, "readahead_pairs"),
+	      "indexed readahead skips a hole after a short extent");
+	close(sparse_root);
 	nested = open_file(ROOT "/empty-dir/sample");
 	check(fstat(fd, &left) == 0 && fstat(nested, &right) == 0 &&
 	      left.st_ino != right.st_ino && left.st_size == 3 * CHUNK + 3 &&
@@ -3950,12 +3955,18 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	      "create a source hard link in the guest");
 	expect_format_device_at(device, "--indexed", "/tree", 0);
 	expect_format_device_at(device, "--indexed", "/tree", 1);
-	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations,pair_readahead") == 0,
 	      "mount an indexed volume formatted directly on NVMe");
 	struct statfs space;
 	check(statfs(ROOT, &space) == 0 && space.f_blocks == 256 && !space.f_bavail,
 	      "indexed direct formatter uses the partition capacity");
 	int fd = open_file(ROOT "/sample");
+	int readahead_root = open_file(ROOT);
+	check(posix_fadvise(fd, CHUNK - 4096, 8192, POSIX_FADV_WILLNEED) == 0 &&
+	      io_metric(readahead_root, "readahead_pairs") == 1 &&
+	      io_metric(readahead_root, "readahead_pair_bytes") == 4100,
+	      "indexed NVMe readahead submits an adjacent compressed and raw extent");
+	close(readahead_root);
 	unsigned char data[8];
 	check(pread(fd, data, sizeof(data), CHUNK - 4) == sizeof(data) &&
 	      !memcmp(data, "IIIItail", sizeof(data)),

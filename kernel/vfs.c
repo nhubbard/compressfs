@@ -1277,7 +1277,8 @@ static void cfs_readahead(struct readahead_control *ractl)
 		}
 		if (prefetch_pair && end - start > span) {
 			u64 physical;
-			size_t bytes = cfs_prefetch_pair(s->commit.version, s->metadata, s->length,
+			size_t bytes = cfs_prefetch_pair(&workspace->state, s->commit.version,
+						s->metadata, s->length,
 						inode->i_ino - CFS_FIRST_INO, start, &physical);
 
 			if (bytes) {

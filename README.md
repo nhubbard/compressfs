@@ -307,7 +307,8 @@ space plus its Zstd decoder workspace.
 `max_folio_order=N` caps page-cache folio size at `2^N` base pages.
 The default is 2. Use 0 to compare against base-page-only caching.
 The option requires a fresh mount and is reported by `cfsstat --io`.
-Use `pair_readahead` on a fresh read-only mount to submit adjacent
+Use `pair_readahead` on a fresh read-only mount, including indexed
+volumes, to submit adjacent
 backing extents together. Standard VFS readahead is enabled by default.
 
 ## Compression accounting
