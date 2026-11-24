@@ -367,6 +367,33 @@ fn v2_entry(
     }))
 }
 
+#[no_mangle]
+unsafe extern "C" fn cfs_seek_paged(
+    sb: *mut c_void,
+    state: *const u8,
+    offset: u64,
+    data: bool,
+) -> i64 {
+    // SAFETY: The file pins the mounted and immutable decoded checkpoint.
+    let checkpoint = unsafe { &*state.cast::<paged_wire::Checkpoint>() };
+    let result = (|| -> Result<u64> {
+        let inode = checkpoint.inode.ok_or(ENXIO)?;
+        let mut scratch = Buffer::new(extent_wire::PAGE_SIZE)?;
+        let page = scratch.bytes_mut().try_into().map_err(|_| EUCLEAN)?;
+        let geometry = extent_wire::Geometry::new(
+            paged_wire::DATA_START, checkpoint.capacity, checkpoint.sequence,
+        )?;
+        extent_wire::seek(checkpoint.extent_root, geometry, 1, inode.size, offset, data, page,
+            |offset, page| {
+                // SAFETY: The file pins the mount and the page is writable.
+                kernel::error::to_result(unsafe {
+                    cfs_read_bytes(sb, offset, page.as_mut_ptr(), page.len())
+                })
+            })?.ok_or(ENXIO)
+    })();
+    result.map_or_else(|error| error.to_errno() as i64, |offset| offset as i64)
+}
+
 fn paged_entry(
     checkpoint: &paged_wire::Checkpoint,
     selector: usize,

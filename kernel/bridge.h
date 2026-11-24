@@ -175,6 +175,7 @@ int cfs_load_paged(struct super_block *sb, u64 device, u8 **metadata,
 		   size_t *length, struct cfs_mount_info *info, u8 *uuid, u64 *sequence,
 		   bool *degraded);
 void cfs_paged_totals(const u8 *state, u64 *logical, u64 *allocated);
+s64 cfs_seek_paged(struct super_block *sb, const u8 *state, u64 offset, bool data);
 int cfs_retired_slots(u32 version, const u8 *metadata, size_t length, size_t *first);
 int cfs_prepare_name(const struct cfs_commit_state *commit, u64 capacity,
 		     const u8 *metadata, size_t length, const struct cfs_entry *entry,

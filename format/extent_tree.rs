@@ -237,3 +237,73 @@ pub(crate) fn lookup<E: From<Invalid>>(
     }
     Ok(None)
 }
+
+/// Find the next mapped or unmapped byte, skipping absent logical chunks.
+#[allow(dead_code, reason = "kernel sparse seek")]
+pub(crate) fn seek<E: From<Invalid>>(
+    root: u64,
+    geometry: Geometry,
+    inode: u64,
+    size: u64,
+    mut offset: u64,
+    data: bool,
+    page: &mut Page,
+    mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+) -> Result<Option<u64>, E> {
+    if offset >= size {
+        return Ok(None);
+    }
+    if root == 0 {
+        return Ok((!data).then_some(offset));
+    }
+    let mut target = (inode, (offset / CHUNK as u64) as u32);
+    loop {
+        let mut reference = NodeRef {
+            offset: root,
+            ..NodeRef::default()
+        };
+        let leaf = loop {
+            let node = read_node(page, reference, geometry, &mut read)?;
+            if node.level == 0 {
+                break node;
+            }
+            let mut children = node.children(reference.upper);
+            let Some(first) = children.next() else {
+                return Err(Invalid("missing extent child").into());
+            };
+            reference = children
+                .take_while(|child| child.lower <= Some(target))
+                .last()
+                .unwrap_or(first);
+        };
+        for row in leaf.rows().filter(|row| key(row) >= target) {
+            let key = key(row);
+            if key.0 != inode {
+                return Ok((!data).then_some(offset));
+            }
+            let value = extent(row, geometry.start, geometry.capacity, geometry.sequence)?;
+            let base = u64::from(key.1) * CHUNK as u64;
+            let end = base + u64::from(value.visible);
+            if end > size {
+                return Err(Invalid("paged extent lies outside its inode").into());
+            }
+            if data {
+                if offset < end {
+                    return Ok(Some(offset.max(base)));
+                }
+            } else {
+                if offset < base || offset >= end {
+                    return Ok(Some(offset));
+                }
+                offset = end;
+                if value.visible < CHUNK as u32 || offset == size {
+                    return Ok(Some(offset));
+                }
+            }
+        }
+        let Some(next) = reference.upper.filter(|key| key.0 == inode) else {
+            return Ok((!data).then_some(offset));
+        };
+        target = next;
+    }
+}

@@ -1470,10 +1470,16 @@ static loff_t cfs_file_llseek(struct file *file, loff_t offset, int whence)
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	loff_t ret;
 
-	if (!s->v2 || (whence != SEEK_DATA && whence != SEEK_HOLE))
+	if (whence != SEEK_DATA && whence != SEEK_HOLE)
+		return generic_file_llseek(file, offset, whence);
+	if (!s->v2 && s->commit.version != CFS_PAGED_VERSION)
 		return generic_file_llseek(file, offset, whence);
 	if (offset < 0)
 		return -EINVAL;
+	if (s->commit.version == CFS_PAGED_VERSION) {
+		ret = cfs_seek_paged(inode->i_sb, s->metadata, offset, whence == SEEK_DATA);
+		return ret < 0 ? ret : vfs_setpos(file, ret, inode->i_sb->s_maxbytes);
+	}
 
 	down_read(&s->snapshot_lock);
 	ret = cfs_seek_extent(s->commit.version, s->metadata, s->length,

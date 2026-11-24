@@ -2164,6 +2164,13 @@ static void verify_paged(void)
 		      !memcmp(cross, "raw-end", 7) &&
 		      !memcmp(cross + 7, (unsigned char[9]){0}, 9),
 		      "paged pread zero-fills the invisible suffix");
+		check(lseek(fd, 0, SEEK_HOLE) == 84 * CHUNK + 7 &&
+		      lseek(fd, 83 * CHUNK - 1, SEEK_DATA) == 83 * CHUNK - 1 &&
+		      lseek(fd, 85 * CHUNK, SEEK_HOLE) == 85 * CHUNK,
+		      "paged sparse seek crosses leaves and recognizes clipped and absent chunks");
+		check(lseek(fd, 84 * CHUNK + 7, SEEK_DATA) < 0 && errno == ENXIO &&
+		      lseek(fd, 86 * CHUNK, SEEK_HOLE) < 0 && errno == ENXIO,
+		      "paged sparse seek rejects absent data and EOF");
 		void *mapping = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 85 * CHUNK);
 
 		check(mapping != MAP_FAILED && !memcmp(mapping, (unsigned char[4096]){0}, 4096),

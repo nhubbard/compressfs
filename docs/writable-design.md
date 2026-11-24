@@ -341,6 +341,9 @@ extent tree and checks the recorded metadata page count.
 The mount retains the decoded checkpoint in memory. Inode lookup and
 reads reuse it for the lifetime of the read-only mount. Extent nodes
 are still checked when read.
+Paged mounts support `SEEK_DATA` and `SEEK_HOLE`. The search uses
+extent keys to skip unmapped chunks and checks visible lengths for
+partial chunks. Finding the end of a dense run can visit multiple leaves.
 
 `mkcompressfs --paged inspect IMAGE` walks the retained extent trees
 and reports the volume UUID and unique metadata and payload allocations.

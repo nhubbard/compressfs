@@ -373,6 +373,39 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn sparse_seek_skips_a_gap_between_leaves() {
+        let root = page(4096, 1, &[((5, 0), 8192), ((5, 10), 12288)]);
+        let first = page(8192, 0, &[((5, 0), 16384)]);
+        let next = page(12288, 0, &[((5, 10), 20480)]);
+        let next_offset = 10 * crate::format::CHUNK as u64;
+        let seek = |offset, data| {
+            crate::extent_wire::seek(
+                4096,
+                Geometry::new(4096, 24576, 1).unwrap(),
+                5,
+                next_offset + 1,
+                offset,
+                data,
+                &mut [0; PAGE_SIZE],
+                |offset, dest| -> io::Result<()> {
+                    *dest = match offset {
+                        4096 => root,
+                        8192 => first,
+                        12288 => next,
+                        _ => panic!("unexpected node address"),
+                    };
+                    Ok(())
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(seek(0, false), Some(1));
+        assert_eq!(seek(1, true), Some(next_offset));
+        assert_eq!(seek(next_offset, false), Some(next_offset + 1));
+        assert_eq!(seek(next_offset + 1, true), None);
+    }
+
+    #[test]
     fn generated_multilevel_tree_round_trips() {
         let payload_start = 2 * 1024 * 1024;
         let record = |chunk: u32| {
