@@ -3335,7 +3335,7 @@ static const struct super_operations cfs_super_ops = {
 	.evict_inode = cfs_evict_inode,
 };
 
-static int cfs_load_v1(struct super_block *sb, struct cfs_sb *s, u64 size)
+static int cfs_load_v1(struct super_block *sb, struct cfs_sb *s, u64 size, u64 *magic)
 {
 	u8 header[64];
 	int ret;
@@ -3343,6 +3343,7 @@ static int cfs_load_v1(struct super_block *sb, struct cfs_sb *s, u64 size)
 	ret = cfs_read_bytes(sb, 0, header, sizeof(header));
 	if (ret)
 		return ret;
+	memcpy(magic, header, sizeof(*magic));
 	ret = cfs_header(header, sizeof(header), size, &s->length);
 	if (ret)
 		return ret;
@@ -3380,6 +3381,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	struct cfs_sb *s;
 	struct inode *root;
 	u64 size = bdev_nr_bytes(sb->s_bdev);
+	u64 magic = 0;
 	int ret;
 
 	if (!sb_set_blocksize(sb, CFS_BLOCK) || size < CFS_BLOCK)
@@ -3393,13 +3395,13 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	for (unsigned int i = 0; i < CFS_METRICS; i++)
 		atomic64_set(&s->metrics[i], 0);
 
-	ret = cfs_load_v1(sb, s, size);
+	ret = cfs_load_v1(sb, s, size, &magic);
 	if (ret == -EUCLEAN || (ret == -EIO && sb_rdonly(sb))) {
 		bool probe_io_error = ret == -EIO;
 
 		kvfree(s->metadata);
 		s->metadata = NULL;
-		ret = cfs_reject_conflicting_formats(sb, size, sb_rdonly(sb));
+		ret = cfs_reject_conflicting_formats(sb, size, sb_rdonly(sb), magic);
 		if (ret)
 			return ret;
 		/* A damaged slot zero must not hide a valid slot one. */

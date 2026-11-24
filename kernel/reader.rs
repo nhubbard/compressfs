@@ -1168,34 +1168,43 @@ extern "C" fn cfs_reject_conflicting_formats(
     sb: *mut c_void,
     capacity: u64,
     readonly: bool,
+    magic: u64,
 ) -> i32 {
     let result = (|| -> Result {
         const SIZE: usize = extent_wire::PAGE_SIZE;
         if capacity < (2 * SIZE) as u64 {
             return Ok(());
         }
-        let mut scratch = Buffer::new(SIZE)?;
-        if let Err(error) = scratch.read(sb, 0) {
-            return if readonly { Ok(()) } else { Err(error) };
-        }
-        let Some(first) = CheckpointFamily::recognize(scratch.bytes()) else {
+        // C copied the first eight disk bytes into the integer without interpreting them.
+        let Some(first) = CheckpointFamily::recognize(&magic.to_ne_bytes()) else {
             return Ok(());
         };
-        if !first.valid(scratch.bytes().try_into().map_err(|_| EUCLEAN)?, 0, capacity) {
-            return Ok(());
-        }
-        if let Err(error) = scratch.read(sb, SIZE as u64) {
-            // Read-only mounts may still recover from the surviving slot.
+        let mut alternate = [0u8; 8];
+        // SAFETY: Mount holds the superblock and the destination is writable for eight bytes.
+        let read = kernel::error::to_result(unsafe {
+            cfs_read_bytes(sb, SIZE as u64, alternate.as_mut_ptr(), alternate.len())
+        });
+        if let Err(error) = read {
             return if readonly { Ok(()) } else { Err(error) };
         }
-        if let Some(second) = CheckpointFamily::recognize(scratch.bytes()) {
-            if second != first
-                && second.valid(scratch.bytes().try_into().map_err(|_| EUCLEAN)?, 1, capacity)
-            {
-                return Err(EUCLEAN);
+        let Some(second) = CheckpointFamily::recognize(&alternate) else {
+            return Ok(());
+        };
+        if first == second {
+            return Ok(());
+        }
+        // Each format's loader validates matching headers. Only competing
+        // families need complete header validation at this stage.
+        let mut scratch = Buffer::new(SIZE)?;
+        for (slot, family) in [(0, first), (1, second)] {
+            if let Err(error) = scratch.read(sb, slot * SIZE as u64) {
+                return if readonly { Ok(()) } else { Err(error) };
+            }
+            if !family.valid(scratch.bytes().try_into().map_err(|_| EUCLEAN)?, slot, capacity) {
+                return Ok(());
             }
         }
-        Ok(())
+        Err(EUCLEAN)
     })();
     result.map_or_else(|error| error.to_errno(), |_| 0)
 }
