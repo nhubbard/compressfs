@@ -489,6 +489,9 @@ indexed file regardless of the recorded path. Use the 32-digit hex
 volume UUID from `mkcompressfs --indexed inspect SOURCE` and the decimal
 inode number from the file accounting report. Treat cloned volumes
 with the same UUID as one identity when using this filter.
+The next sample recorded in an older database creates the file-history
+index in the same transaction. Read-only exports also work before that
+index exists.
 The export uses decimal strings for timestamps and
 counters to retain their full precision. New samples
 from checkpointed volumes include the persistent volume UUID as the two

@@ -23,6 +23,9 @@ const SQLITE_READONLY: c_int = 0x01;
 const SQLITE_READWRITE_CREATE: c_int = 0x02 | 0x04;
 const SPACE: &CStr = c"system.compressfs.stats";
 const IO: &CStr = c"system.compressfs.io_stats";
+const INDEXED_FILE_SAMPLE: &str = "io_json='{}'
+    AND (json_extract(space_json, '$.format')='6'
+         OR json_extract(space_json, '$.offline')='1')";
 
 #[link(name = "sqlite3")]
 extern "C" {
@@ -239,6 +242,7 @@ fn save_sample(
     let counters = sql_blob(io_json.as_deref().unwrap_or("{}").as_bytes());
     let sql = format!(
         "PRAGMA busy_timeout=5000;
+         PRAGMA trusted_schema=OFF;
          BEGIN IMMEDIATE;
          CREATE TABLE IF NOT EXISTS compressfs_samples_v1 (
              id INTEGER PRIMARY KEY,
@@ -247,6 +251,13 @@ fn save_sample(
              space_json TEXT NOT NULL,
              io_json TEXT NOT NULL
          );
+         CREATE INDEX IF NOT EXISTS compressfs_file_history_v1
+         ON compressfs_samples_v1 (
+             json_extract(space_json, '$.volume_uuid_hi'),
+             json_extract(space_json, '$.volume_uuid_lo'),
+             json_extract(space_json, '$.inode_number'),
+             id
+         ) WHERE {INDEXED_FILE_SAMPLE};
          INSERT INTO compressfs_samples_v1 (captured_ns, mount_path, space_json, io_json)
          VALUES ({captured_ns}, {path}, CAST({space} AS TEXT), CAST({counters} AS TEXT));
          COMMIT;"
@@ -324,9 +335,7 @@ fn write_history(
     // outer fields. Hex retains mount paths that are not valid UTF-8.
     let filter = file.map_or_else(String::new, |(uuid, inode)| {
         format!(
-            " AND io_json='{{}}'
-              AND (json_extract(space_json, '$.format')='6'
-                   OR json_extract(space_json, '$.offline')='1')
+            " AND {INDEXED_FILE_SAMPLE}
               AND json_extract(space_json, '$.volume_uuid_hi')='{}'
               AND json_extract(space_json, '$.volume_uuid_lo')='{}'
               AND json_extract(space_json, '$.inode_number')='{inode}'",
@@ -688,6 +697,32 @@ mod tests {
         assert!(rows[0].contains(r#""file_path_hex":"2f6e65772d6e616d65""#));
         assert!(rows[1].contains(r#""id":"4""#));
         assert!(rows[1].contains(r#""source_path_hex":"2f6465762f706172746974696f6e""#));
+        let connection = Database::open(&db, SQLITE_READWRITE_CREATE).unwrap();
+        connection
+            .exec("DROP INDEX compressfs_file_history_v1")
+            .unwrap();
+        let mut legacy = Vec::new();
+        write_history(&db, 1, Some(2), identity, &mut legacy).unwrap();
+        assert_eq!(legacy, output);
+        save_sample(
+            &db,
+            Path::new("/volume"),
+            6,
+            b"version=1\n",
+            Some(b"version=1\n"),
+        )
+        .unwrap();
+        connection
+            .exec(
+                "SELECT id FROM compressfs_samples_v1 INDEXED BY compressfs_file_history_v1
+             WHERE io_json='{}'
+               AND (json_extract(space_json, '$.format')='6'
+                    OR json_extract(space_json, '$.offline')='1')",
+            )
+            .unwrap();
+        let mut upgraded = Vec::new();
+        write_history(&db, 1, Some(2), identity, &mut upgraded).unwrap();
+        assert_eq!(upgraded, output);
         assert!(file_identity("0000000000000001ffffffffffffffff:1").is_none());
         assert!(file_identity("0000000000000001fffffffffffffff!:9").is_none());
     }
