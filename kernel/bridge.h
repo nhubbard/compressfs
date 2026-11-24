@@ -52,6 +52,9 @@ int cfs_chmod_indexed(struct super_block *sb, u8 *metadata, u64 number,
 int cfs_indexed_next_inode(const u8 *metadata, u64 *number);
 int cfs_create_indexed(struct super_block *sb, u8 *metadata, u64 parent,
 		       const struct cfs_entry *entry, u64 *free_blocks, u32 *failure_stage);
+int cfs_rename_indexed(struct super_block *sb, u8 *metadata, u64 old_parent, u64 new_parent,
+		       const struct cfs_entry *source, const struct cfs_entry *target,
+		       bool exchange, u64 *free_blocks, u32 *failure_stage);
 
 struct cfs_range_index {
 	u8 *base;

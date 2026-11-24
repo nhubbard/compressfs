@@ -2150,6 +2150,57 @@ static int cfs_paged_rename(struct inode *old_dir, struct dentry *old,
 	return ret;
 }
 
+static int cfs_indexed_rename(struct inode *old_dir, struct dentry *old,
+			     struct inode *new_dir, struct dentry *new, unsigned int flags)
+{
+	struct super_block *sb = old_dir->i_sb;
+	struct cfs_sb *s = sb->s_fs_info;
+	struct cfs_entry source = { .name = old->d_name.name, .len = old->d_name.len };
+	struct cfs_entry target = { .name = new->d_name.name, .len = new->d_name.len };
+	bool exchange = flags & RENAME_EXCHANGE;
+	unsigned int nofs;
+	u32 failure_stage = 0;
+	int ret;
+
+	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE))
+		return -EOPNOTSUPP;
+	if (exchange && d_really_is_negative(new))
+		return -ENOENT;
+	if (!exchange && d_really_is_positive(new))
+		return flags & RENAME_NOREPLACE ? -EEXIST : -EOPNOTSUPP;
+	if (target.len > s->info.name_max)
+		return -ENAMETOOLONG;
+
+	nofs = memalloc_nofs_save();
+	cfs_lock_checkpoint(s);
+	if (s->remounting_ro || sb_rdonly(sb))
+		ret = -EROFS;
+	else if (s->commit.frozen)
+		ret = -EIO;
+	else
+		ret = cfs_rename_indexed(sb, s->metadata, old_dir->i_ino, new_dir->i_ino,
+					 &source, &target, exchange, &s->info.free_blocks, &failure_stage);
+	if (!ret) {
+		s->commit.sequence++;
+		if (old_dir != new_dir) {
+			if (d_is_dir(old)) {
+				drop_nlink(old_dir);
+				inc_nlink(new_dir);
+			}
+			if (exchange && d_is_dir(new)) {
+				drop_nlink(new_dir);
+				inc_nlink(old_dir);
+			}
+		}
+	} else if (failure_stage) {
+		cfs_checkpoint_failed(s, ret, failure_stage);
+		mapping_set_error(old_dir->i_mapping, ret);
+	}
+	up_write(&s->snapshot_lock);
+	memalloc_nofs_restore(nofs);
+	return ret;
+}
+
 static int cfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 		      struct dentry *old, struct inode *new_dir, struct dentry *new,
 		      unsigned int flags)
@@ -2171,6 +2222,8 @@ static int cfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 
 	if (s->commit.version == CFS_PAGED_VERSION)
 		return cfs_paged_rename(old_dir, old, new_dir, new, flags);
+	if (s->commit.version == CFS_INDEXED_VERSION)
+		return cfs_indexed_rename(old_dir, old, new_dir, new, flags);
 	if (!s->v2 || s->commit.version < 3 || flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE))
 		return -EOPNOTSUPP;
 	if (exchange) {
@@ -2271,6 +2324,7 @@ static const struct inode_operations cfs_indexed_dir_iops = {
 	.lookup = cfs_lookup,
 	.create = cfs_create,
 	.mkdir = cfs_mkdir,
+	.rename = cfs_rename,
 };
 
 static int cfs_discard_range(struct cfs_sb *s, u64 offset, u64 length)

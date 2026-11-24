@@ -8,7 +8,7 @@ use core::{ffi::c_void, mem::size_of, ptr, slice};
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox, KVVec},
     error::{
-        code::{EEXIST, EFBIG, EINVAL, ENOSPC, ENXIO, EOVERFLOW, EROFS, EUCLEAN},
+        code::{EEXIST, EFBIG, EINVAL, ENOENT, ENOSPC, ENXIO, EOVERFLOW, EROFS, EUCLEAN},
         Result,
     },
 };
@@ -920,6 +920,47 @@ fn pack_namespace(
     Ok((inode_root, directory_root))
 }
 
+impl IndexedMount {
+    fn directory_slot(&self, parent: u64, name: &[u8]) -> core::result::Result<usize, usize> {
+        self.entries
+            .binary_search_by(|record| (record.parent, self.label(record)).cmp(&(parent, name)))
+    }
+
+    fn directory_record(&self, entry: &Name) -> DirectoryRecord<'_> {
+        DirectoryRecord {
+            parent: entry.parent,
+            inode: entry.inode,
+            name: self.label(entry),
+        }
+    }
+}
+
+// SAFETY: The caller pins sb and serializes the free-space reservations.
+unsafe fn stage_namespace(
+    sb: *mut c_void,
+    mount: &IndexedMount,
+    inodes: &[InodeRecord],
+    entries: &[DirectoryRecord<'_>],
+) -> Result<(u64, u64, Buffer)> {
+    let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
+    let mut free = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
+    let mut scratch = Buffer::new(PAGE)?;
+    let current = mount.checkpoint;
+    let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+    let (inode_root, directory_root) = pack_namespace(
+        geometry,
+        inodes,
+        entries,
+        scratch.bytes_mut().try_into().map_err(|_| EUCLEAN)?,
+        || free.next().ok_or(ENOSPC),
+        |offset, page| {
+            // SAFETY: Every page is reserved outside the retained roots.
+            unsafe { super::write_blocks(sb, offset, page) }
+        },
+    )?;
+    Ok((inode_root, directory_root, scratch))
+}
+
 #[no_mangle]
 unsafe extern "C" fn cfs_indexed_next_inode(metadata: *const u8, number: *mut u64) -> i32 {
     // SAFETY: The caller pins the mount and serializes namespace mutation.
@@ -981,18 +1022,11 @@ unsafe extern "C" fn cfs_create_indexed(
             },
             GFP_KERNEL,
         )?;
-        let slot = match mount
-            .entries
-            .binary_search_by(|record| (record.parent, mount.label(record)).cmp(&(parent, name)))
-        {
+        let slot = match mount.directory_slot(parent, name) {
             Ok(_) => return Err(EEXIST),
             Err(slot) => slot,
         };
-        let record = |entry: &Name| DirectoryRecord {
-            parent: entry.parent,
-            inode: entry.inode,
-            name: mount.label(entry),
-        };
+        let record = |entry: &Name| mount.directory_record(entry);
         let mut entries = KVVec::new();
         for row in mount.entries[..slot]
             .iter()
@@ -1006,21 +1040,9 @@ unsafe extern "C" fn cfs_create_indexed(
         {
             entries.push(row, GFP_KERNEL)?;
         }
-        let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
-        let mut free = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
-        let mut scratch = Buffer::new(PAGE)?;
-        let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
-        let (inode_root, directory_root) = pack_namespace(
-            geometry,
-            &inodes,
-            &entries,
-            scratch.bytes_mut().try_into().map_err(|_| EUCLEAN)?,
-            || free.next().ok_or(ENOSPC),
-            |offset, page| {
-                // SAFETY: The reservations come from verified aligned free ranges.
-                unsafe { super::write_blocks(sb, offset, page) }
-            },
-        )?;
+        // SAFETY: The snapshot lock serializes reservations and sb is pinned.
+        let (inode_root, directory_root, mut scratch) =
+            unsafe { stage_namespace(sb, mount, &inodes, &entries)? };
         let next = IndexedCheckpoint {
             sequence,
             next_inode,
@@ -1034,6 +1056,112 @@ unsafe extern "C" fn cfs_create_indexed(
             finish_indexed(sb, mount, next, &mut scratch, failure_stage)?;
         }
         // SAFETY: The caller lends a separate writable accounting slot.
+        unsafe {
+            free_blocks.write(mount.space.free_bytes / PAGE as u64);
+        }
+        Ok(())
+    })();
+    result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_rename_indexed(
+    sb: *mut c_void,
+    metadata: *mut u8,
+    old_parent: u64,
+    new_parent: u64,
+    source: *const Entry,
+    target: *const Entry,
+    exchange: bool,
+    free_blocks: *mut u64,
+    failure_stage: *mut u32,
+) -> i32 {
+    let result = (|| -> Result {
+        // SAFETY: C pins both names and serializes namespace mutation.
+        let (mount, source, target) =
+            unsafe { (&mut *metadata.cast::<IndexedMount>(), &*source, &*target) };
+        if !(1..=directory_page::NAME_MAX).contains(&source.len)
+            || !(1..=directory_page::NAME_MAX).contains(&target.len)
+        {
+            return Err(EINVAL);
+        }
+        // SAFETY: Each VFS qstr lends the stated bytes.
+        let (old_name, new_name) = unsafe {
+            (
+                slice::from_raw_parts(source.name, source.len),
+                slice::from_raw_parts(target.name, target.len),
+            )
+        };
+        let source_slot = mount
+            .directory_slot(old_parent, old_name)
+            .map_err(|_| ENOENT)?;
+        let number = mount.entries[source_slot].inode;
+        let (target_slot, other) = match (exchange, mount.directory_slot(new_parent, new_name)) {
+            (true, Ok(slot)) => (slot, Some(mount.entries[slot].inode)),
+            (true, Err(_)) => return Err(ENOENT),
+            (false, Ok(_)) => return Err(EEXIST),
+            (false, Err(slot)) => (slot, None),
+        };
+        let current = mount.checkpoint;
+        let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
+        let source_is_dir = directory(mount.inode(number)?);
+        let target_is_dir = other
+            .map(|number| mount.inode(number))
+            .transpose()?
+            .is_some_and(directory);
+        let mut inodes = KVVec::new();
+        for inode in mount.inodes.iter() {
+            let mut record = inode.record;
+            if old_parent != new_parent {
+                let delta = i32::from(source_is_dir) - i32::from(target_is_dir);
+                if record.number == old_parent {
+                    record.links = record.links.checked_add_signed(-delta).ok_or(EUCLEAN)?;
+                } else if record.number == new_parent {
+                    record.links = record.links.checked_add_signed(delta).ok_or(ENOSPC)?;
+                }
+            }
+            inodes.push(record, GFP_KERNEL)?;
+        }
+        let moved = DirectoryRecord {
+            parent: new_parent,
+            name: new_name,
+            inode: number,
+        };
+        let mut entries = KVVec::new();
+        for (slot, row) in mount.entries.iter().enumerate() {
+            if slot == target_slot {
+                entries.push(moved, GFP_KERNEL)?;
+                if exchange {
+                    continue;
+                }
+            }
+            let mut record = mount.directory_record(row);
+            if slot == source_slot {
+                let Some(other) = other else {
+                    continue;
+                };
+                record.inode = other;
+            }
+            entries.push(record, GFP_KERNEL)?;
+        }
+        if target_slot == mount.entries.len() {
+            entries.push(moved, GFP_KERNEL)?;
+        }
+        // SAFETY: The snapshot lock serializes reservations and sb is pinned.
+        let (inode_root, directory_root, mut scratch) =
+            unsafe { stage_namespace(sb, mount, &inodes, &entries)? };
+        drop(entries);
+        let next = IndexedCheckpoint {
+            sequence,
+            inode_root,
+            directory_root,
+            ..current
+        };
+        // SAFETY: C pins the device and holds the exclusive publication lock.
+        unsafe {
+            finish_indexed(sb, mount, next, &mut scratch, failure_stage)?;
+        }
+        // SAFETY: C lends the accounting output exclusively.
         unsafe {
             free_blocks.write(mount.space.free_bytes / PAGE as u64);
         }

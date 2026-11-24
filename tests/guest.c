@@ -2430,16 +2430,31 @@ static void verify_indexed(void)
 	      "create and write an indexed regular file in the new directory");
 	check(open(ROOT "/created/sample", O_CREAT | O_EXCL | O_RDWR, 0640) < 0 &&
 	      errno == EEXIST, "indexed exclusive create refuses a duplicate name");
+	check(rename(ROOT "/created/sample", ROOT "/moved") == 0 &&
+	      access(ROOT "/created/sample", F_OK) < 0 && errno == ENOENT &&
+	      stat(ROOT "/moved", &left) == 0 && left.st_ino == 253 &&
+	      pread(fd, bytes, sizeof(bytes), 0) == 7 && !memcmp(bytes, "created", 7),
+	      "indexed cross-directory rename preserves the open file and inode number");
+	check(mkdir(ROOT "/created/swapdir", 0750) == 0 &&
+	      syscall(SYS_renameat2, AT_FDCWD, ROOT "/moved", AT_FDCWD, ROOT "/created/swapdir",
+		      RENAME_NOREPLACE) < 0 && errno == EEXIST,
+	      "indexed rename with NOREPLACE refuses an existing entry");
+	check(syscall(SYS_renameat2, AT_FDCWD, ROOT "/moved", AT_FDCWD, ROOT "/created/swapdir",
+		      RENAME_EXCHANGE) == 0 &&
+	      stat(ROOT "/moved", &left) == 0 && S_ISDIR(left.st_mode) && left.st_ino == 254 &&
+	      stat(ROOT, &left) == 0 && left.st_nlink == 4 &&
+	      stat(ROOT "/created", &left) == 0 && left.st_nlink == 2,
+	      "indexed exchange updates links when a directory changes parent");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount after indexed namespace creation");
 	if (getenv("compressfs_fsck"))
 		expect_fsck_status("-n", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "remount new indexed directory");
-	fd = open_file(ROOT "/created/sample");
+	fd = open_file(ROOT "/created/swapdir");
 	check(fstat(fd, &left) == 0 && left.st_ino == 253 &&
 	      pread(fd, bytes, sizeof(bytes), 0) == 7 && !memcmp(bytes, "created", 7),
-	      "indexed mkdir and file creation persist after remount");
+	      "indexed creation, rename and exchange persist after remount");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount indexed namespace creation readback");
 	detach(loop);
