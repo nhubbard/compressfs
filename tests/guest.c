@@ -3054,6 +3054,16 @@ static void verify_paged(void)
 	detach(loop);
 
 
+	loop = attach("paged-no-allocation-summary", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "mount legacy paged image with verified allocations");
+	fd = open_file(ROOT "/sample");
+	check(fstat(fd, &st) == 0 && st.st_blocks == 85 * (4096 / 512),
+	      "legacy paged file reports allocated blocks from the verified extent tree");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount verified legacy paged image");
+	detach(loop);
+
 	const char *const sparse_images[] = { "paged-sparse", "paged-slot-one" };
 	for (size_t i = 0; i < sizeof(sparse_images) / sizeof(sparse_images[0]); i++) {
 		loop = attach(sparse_images[i], 0);

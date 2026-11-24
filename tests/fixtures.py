@@ -644,8 +644,12 @@ struct.pack_into("<Q", leaf, 128, 4096 + 1)
 set32(leaf, 4092, zlib.crc32(leaf[:4092]))
 save("paged-leaf-bad-allocation-total", leaf)
 
-# A newer checkpoint shares the unchanged tree and extends the inode sparsely.
 paged = bytearray((out / "paged").read_bytes())
+without_allocation = paged.copy()
+struct.pack_into("<QQ", without_allocation, 128, 0, 0)
+set32(without_allocation, 4092, zlib.crc32(without_allocation[:4092]))
+save("paged-no-allocation-summary", without_allocation)
+# A newer checkpoint shares the unchanged tree and extends the inode sparsely.
 newer = bytearray(paged[:4096])
 struct.pack_into("<Q", newer, 32, 1)
 struct.pack_into("<Q", newer, 48, 86 * 131072)

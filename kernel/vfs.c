@@ -1669,6 +1669,9 @@ static int cfs_getattr(struct mnt_idmap *idmap, const struct path *path, struct 
 	if (s->verify_allocations && S_ISREG(inode->i_mode) &&
 	    (s->commit.version == CFS_INDEXED_VERSION || s->commit.version == CFS_PAGED_VERSION)) {
 		stat->attributes_mask |= STATX_ATTR_COMPRESSED;
+		/* Legacy paged checkpoints can omit the inode allocation total. */
+		if (s->commit.version == CFS_PAGED_VERSION)
+			stat->blocks = s->paged_space.payload.allocated / 512;
 		if (s->commit.version == CFS_PAGED_VERSION ? s->paged_space.payload.zstd != 0 :
 		    cfs_indexed_is_compressed(s->metadata, inode->i_ino))
 			stat->attributes |= STATX_ATTR_COMPRESSED;
