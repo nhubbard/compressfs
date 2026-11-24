@@ -22,8 +22,9 @@ CompressFS uses the same Linux block interface for loop devices, whole
 devices, and partitions. The indexed format supports a multi-file
 writable namespace with nested directories. It supports file creation,
 buffered writes, truncate, rename with replacement, hard links, unlink,
-mkdir, rmdir, and chmod. The indexed format still repacks the namespace
-indexes on create. Writable indexed mounts can opt into cold compression
+mkdir, rmdir, and chmod. Creating files still repacks the namespace
+indexes, with unchanged directory leaves shared across checkpoints.
+Writable indexed mounts can opt into cold compression
 with `recompress=60`.
 
 ## Mount a partition

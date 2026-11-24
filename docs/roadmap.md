@@ -54,7 +54,11 @@ again. One QEMU run took 392 ms for creation and 734 ms for deletion,
 including the directory syncs. These are guest baselines for namespace
 changes that still repack indexes. The workflow continues through
 unmount, offline verification, and checkpoint recovery on the same
-partition.
+partition. Namespace staging now reuses a directory leaf when the
+entire group of entries matches the currently verified leaf. The churn
+test checks that the final creation writes at most 32 KiB of metadata, with the
+first directory leaf retained. Inode pages and directory branches still
+get repacked, and the staged checkpoint still goes through full validation.
 
 The `vm-nvme-concurrent` probe measures 256 cold file-cache pages on two
 QEMU vCPUs. Each page comes from a different 128 KiB Zstd chunk, with

@@ -80,6 +80,7 @@ unsafe extern "C" fn cfs_find_indexed_trim_range(
 }
 
 struct Name {
+    leaf: u64,
     parent: u64,
     inode: u64,
     start: usize,
@@ -125,7 +126,7 @@ impl IndexedMount {
         &self.names[entry.start..entry.start + entry.len]
     }
 
-    fn add_entry(&mut self, entry: directory_page::DirectoryRecord<'_>) -> Result {
+    fn add_entry(&mut self, leaf: u64, entry: DirectoryRecord<'_>) -> Result {
         let parent = self.inode_index(entry.parent)?;
         let target = self.inode_index(entry.inode)?;
         if !directory(self.inodes[parent].record) {
@@ -145,6 +146,7 @@ impl IndexedMount {
         }
         self.entries.push(
             Name {
+                leaf,
                 parent: entry.parent,
                 inode: entry.inode,
                 start,
@@ -411,7 +413,7 @@ fn load_namespace(
                 let leaf = DirectoryLeaf::decode(page, address, START, checkpoint.capacity)
                     .map_err(|_| EUCLEAN)?;
                 for entry in leaf.records() {
-                    mount.add_entry(entry)?;
+                    mount.add_entry(address, entry)?;
                 }
             }
             Ok::<_, kernel::error::Error>(())
@@ -1502,6 +1504,7 @@ fn pack_inodes(
 }
 
 fn pack_namespace(
+    mount: &IndexedMount,
     geometry: extent_wire::Geometry,
     inodes: &[InodeRecord],
     entries: &[DirectoryRecord<'_>],
@@ -1518,10 +1521,15 @@ fn pack_namespace(
             return Err(EUCLEAN);
         }
         let (group, rest) = remaining.split_at(count);
-        let address = reserve()?;
-        DirectoryLeaf::encode(page, address, START, geometry.capacity, group)
-            .map_err(|_| EINVAL)?;
-        put(address, page)?;
+        let address = if let Some(address) = mount.unchanged_directory_leaf(group) {
+            address
+        } else {
+            let address = reserve()?;
+            DirectoryLeaf::encode(page, address, START, geometry.capacity, group)
+                .map_err(|_| EINVAL)?;
+            put(address, page)?;
+            address
+        };
         children.push(
             Child {
                 lower: Key {
@@ -1551,6 +1559,25 @@ impl IndexedMount {
             .binary_search_by(|record| (record.parent, self.label(record)).cmp(&(parent, name)))
     }
 
+    // The staged group must cover the entire verified leaf in the current root.
+    fn unchanged_directory_leaf(&self, group: &[DirectoryRecord<'_>]) -> Option<u64> {
+        let first = group.first()?;
+        let start = self.directory_slot(first.parent, first.name).ok()?;
+        let end = start.checked_add(group.len())?;
+        let address = self.entries[start].leaf;
+        if (start > 0 && self.entries[start - 1].leaf == address)
+            || self.entries.get(end).is_some_and(|entry| entry.leaf == address)
+        {
+            return None;
+        }
+        self.entries
+            .get(start..end)?
+            .iter()
+            .zip(group)
+            .all(|(entry, record)| entry.leaf == address && self.directory_record(entry) == *record)
+            .then_some(address)
+    }
+
     fn directory_record(&self, entry: &Name) -> DirectoryRecord<'_> {
         DirectoryRecord {
             parent: entry.parent,
@@ -1573,6 +1600,7 @@ unsafe fn stage_namespace(
     let current = mount.checkpoint;
     let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
     let (inode_root, directory_root) = pack_namespace(
+        mount,
         geometry,
         inodes,
         entries,
