@@ -487,6 +487,20 @@ PYTHON
   if rg -n "$faults" "$log"; then exit 1; fi
   "$fsck" -n "$drive" | tee -a "$log"
   rg -q '^Verified indexed sequence 5, 3 inode\(s\), 2 unique payload\(s\)' "$log"
+  before=$("$mkfs" --indexed inspect "$drive")
+  retained=$(rg '^retained_only_bytes=[0-9]+$' <<< "$before")
+  free_before=$(rg '^free_data_bytes=[0-9]+$' <<< "$before")
+  retained=${retained#*=}
+  free_before=${free_before#*=}
+  (( retained > 0 ))
+  "$mkfs" --indexed reclaim "$drive" | tee -a "$log"
+  after=$("$mkfs" --indexed inspect "$drive")
+  rg -qx 'retained_only_bytes=0' <<< "$after"
+  rg -qx "free_data_bytes=$((free_before + retained))" <<< "$after"
+  for metric in allocated_bytes metadata_allocated_bytes checkpoint_slot_bytes orphan_inodes; do
+    rg -Fxq "$(rg "^$metric=[0-9]+$" <<< "$before")" <<< "$after"
+  done
+  "$fsck" -n "$drive" | tee -a "$log"
   exit
 fi
 if [[ "$mode" == --paged-unlink-power-cut ]]; then
