@@ -1454,6 +1454,49 @@ static const struct inode_operations cfs_ro_iops = {
 	.listxattr = generic_listxattr,
 };
 
+static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+			       struct iattr *attr)
+{
+	struct inode *inode = d_inode(dentry);
+	struct cfs_sb *s = inode->i_sb->s_fs_info;
+	unsigned int nofs;
+	u32 failure_stage = 0;
+	int ret;
+
+	if (!(attr->ia_valid & ATTR_MODE) || (attr->ia_valid & ~(ATTR_MODE | ATTR_CTIME)) ||
+	    (attr->ia_mode & (S_ISUID | S_ISGID | S_ISVTX)))
+		return -EOPNOTSUPP;
+	ret = setattr_prepare(idmap, dentry, attr);
+	if (ret)
+		return ret;
+	nofs = memalloc_nofs_save();
+	cfs_lock_checkpoint(s);
+	if (s->remounting_ro || sb_rdonly(inode->i_sb))
+		ret = -EROFS;
+	else if (s->commit.frozen)
+		ret = -EIO;
+	else
+		ret = cfs_chmod_indexed(inode->i_sb, s->metadata, inode->i_ino,
+					attr->ia_mode & 0777, &s->info.free_blocks, &failure_stage);
+	if (ret > 0) {
+		s->commit.sequence++;
+		inode->i_mode = (inode->i_mode & S_IFMT) | (attr->ia_mode & 0777);
+		ret = 0;
+	} else if (ret < 0 && failure_stage) {
+		cfs_checkpoint_failed(s, ret, failure_stage);
+		mapping_set_error(inode->i_mapping, ret);
+	}
+	up_write(&s->snapshot_lock);
+	memalloc_nofs_restore(nofs);
+	return ret;
+}
+
+static const struct inode_operations cfs_indexed_file_iops = {
+	.getattr = cfs_rw_getattr,
+	.setattr = cfs_indexed_setattr,
+	.listxattr = generic_listxattr,
+};
+
 /* Called with snapshot_lock held exclusively after synchronous publication. */
 static void cfs_paged_commit_result(struct inode *inode, int ret, u32 failure_stage)
 {
@@ -1636,8 +1679,10 @@ static loff_t cfs_file_llseek(struct file *file, loff_t offset, int whence)
 	if (s->commit.version == CFS_INDEXED_VERSION) {
 		if (offset < 0)
 			return -EINVAL;
+		down_read(&s->snapshot_lock);
 		ret = cfs_seek_indexed(inode->i_sb, s->metadata, inode->i_ino, offset,
 				       whence == SEEK_DATA);
+		up_read(&s->snapshot_lock);
 		return ret < 0 ? ret : vfs_setpos(file, ret, inode->i_sb->s_maxbytes);
 	}
 	if (!s->v2 && s->commit.version != CFS_PAGED_VERSION)
@@ -1668,6 +1713,7 @@ static int cfs_file_open(struct inode *inode, struct file *file)
 }
 
 static struct file_operations cfs_ro_fops;
+static struct file_operations cfs_indexed_fops;
 
 static const struct file_operations cfs_rw_fops = {
 	.llseek = cfs_file_llseek,
@@ -1687,6 +1733,7 @@ static const struct address_space_operations cfs_aops = {
 };
 
 static const struct inode_operations cfs_root_iops;
+static const struct inode_operations cfs_indexed_dir_iops;
 static const struct file_operations cfs_root_fops;
 
 static u16 cfs_parent_key(const struct inode *dir)
@@ -1738,6 +1785,11 @@ static struct inode *cfs_iget(struct super_block *sb, unsigned long ino,
 		mapping_set_folio_order_range(inode->i_mapping, 0,
 					     min_t(unsigned int, s->max_folio_order,
 						   get_order(s->info.chunk_size)));
+	}
+	if (s->commit.version == CFS_INDEXED_VERSION) {
+		inode->i_op = S_ISDIR(inode->i_mode) ? &cfs_indexed_dir_iops : &cfs_indexed_file_iops;
+		if (S_ISREG(inode->i_mode))
+			inode->i_fop = &cfs_indexed_fops;
 	}
 	unlock_new_inode(inode);
 	return inode;
@@ -2111,6 +2163,13 @@ static const struct inode_operations cfs_root_iops = {
 	.unlink = cfs_remove_name,
 	.rmdir = cfs_remove_name,
 	.setattr = cfs_dir_setattr,
+	.lookup = cfs_lookup,
+};
+
+static const struct inode_operations cfs_indexed_dir_iops = {
+	.getattr = cfs_rw_getattr,
+	.setattr = cfs_indexed_setattr,
+	.listxattr = generic_listxattr,
 	.lookup = cfs_lookup,
 };
 
@@ -2713,7 +2772,8 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	    s->commit.version == CFS_INDEXED_VERSION)
 		super_set_uuid(sb, s->commit.uuid, sizeof(s->commit.uuid));
 	if (opts && ((opts->writeback && (!s->v2 || sb_rdonly(sb))) ||
-		     (opts->cold_seconds && sb_rdonly(sb))))
+		     (opts->cold_seconds && (sb_rdonly(sb) ||
+					     s->commit.version == CFS_INDEXED_VERSION))))
 		return -EROFS;
 
 	if (s->info.chunk_size < PAGE_SIZE || s->info.chunk_size % PAGE_SIZE)
@@ -3015,7 +3075,7 @@ static int cfs_reconfigure(struct fs_context *fc)
 		     (opts->pair_readahead_set && opts->pair_readahead != s->pair_readahead)))
 		return -EOPNOTSUPP;
 	if (opts && opts->recompress_set && opts->cold_seconds != s->cold_seconds) {
-		if (change_ro || sb_rdonly(sb))
+		if (change_ro || sb_rdonly(sb) || s->commit.version == CFS_INDEXED_VERSION)
 			return -EOPNOTSUPP;
 		if (!s->recompress_wq)
 			return cfs_start_recompress(s, opts->cold_seconds);
@@ -3069,6 +3129,8 @@ int cfs_register(void)
 	cfs_ro_fops.llseek = cfs_file_llseek;
 	cfs_ro_fops.open = cfs_file_open;
 	cfs_ro_fops.read_iter = cfs_file_read_iter;
+	cfs_indexed_fops = cfs_ro_fops;
+	cfs_indexed_fops.fsync = cfs_rw_fsync;
 	return register_filesystem(&cfs_type);
 }
 

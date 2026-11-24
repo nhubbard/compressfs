@@ -2,13 +2,13 @@
 
 use super::{
     cfs_read_bytes, extent_wire, fill_paged_chunk, format, merge_paged_claims, sort_paged_claims,
-    Buffer, Entry, MountInfo, PagedClaim, PagedClaims, PagedSpace, ReadState,
+    Buffer, Entry, MountInfo, PagedClaim, PagedClaims, PagedGaps, PagedSpace, ReadState,
 };
 use core::{ffi::c_void, mem::size_of, ptr, slice};
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox, KVVec},
     error::{
-        code::{EOVERFLOW, EROFS, EUCLEAN},
+        code::{ENOSPC, ENXIO, EOVERFLOW, EROFS, EUCLEAN},
         Result,
     },
 };
@@ -62,6 +62,7 @@ struct IndexedMount {
     space: PagedSpace,
     totals: Option<(u64, u64)>,
     roots: u32,
+    allocator: Option<(PagedClaims, PagedGaps)>,
 }
 
 impl IndexedMount {
@@ -195,6 +196,7 @@ fn load_namespace(
         space: PagedSpace::default(),
         totals: None,
         roots: 1,
+        allocator: None,
     };
     let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
     let mut scratch = Buffer::new(PAGE * (usize::from(namespace_tree::MAX_LEVEL) + 1))?;
@@ -339,7 +341,7 @@ unsafe extern "C" fn cfs_load_indexed(
                 })
             },
         )?;
-        if writable {
+        if writable && !verify {
             return Err(EROFS);
         }
         let checkpoint = retained.current;
@@ -375,7 +377,16 @@ unsafe extern "C" fn cfs_load_indexed(
             let older = previous
                 .as_ref()
                 .map_or(&[][..], |(_, claims)| &claims.sorted);
-            mount.space = merge_paged_claims(&claims, older, checkpoint.capacity, |_| Ok(()))?;
+            let mut gaps = PagedGaps::new();
+            mount.space = merge_paged_claims(&claims, older, checkpoint.capacity, |gap| {
+                if writable {
+                    gaps.push(gap, GFP_KERNEL)?;
+                }
+                Ok(())
+            })?;
+            if writable {
+                mount.allocator = Some((claims, gaps));
+            }
         }
         let free_blocks = mount.space.free_bytes / PAGE as u64;
         let boxed = KBox::new(mount, GFP_KERNEL)?;
@@ -403,6 +414,104 @@ unsafe extern "C" fn cfs_load_indexed(
         Ok(())
     })();
     result.map_or_else(|e| e.to_errno(), |()| 0)
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_chmod_indexed(
+    sb: *mut c_void,
+    metadata: *mut u8,
+    number: u64,
+    mode: u16,
+    free_blocks: *mut u64,
+    failure_stage: *mut u32,
+) -> i32 {
+    use crate::paged_wire::PublishFailure;
+
+    let result = (|| -> Result<i32> {
+        // SAFETY: The caller pins the mount and holds the snapshot lock for write.
+        let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
+        if mount.inode(number)?.mode & 0o777 == mode {
+            return Ok(0);
+        }
+        let (current_claims, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
+        let current = mount.checkpoint;
+        let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
+        let mut scratch = Buffer::new(PAGE * (usize::from(namespace_tree::MAX_LEVEL) + 1))?;
+        let mut free = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
+        let inode_root = namespace_tree::update_inode_mode(
+            current.inode_root,
+            extent_wire::Geometry::new(START, current.capacity, current.sequence)?,
+            number,
+            mode,
+            scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
+            |offset, page| {
+                // SAFETY: The pinned device and exclusive scratch cover the read.
+                kernel::error::to_result(unsafe {
+                    cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE)
+                })
+            },
+            || free.next().ok_or(ENOSPC),
+            |offset, page| {
+                // SAFETY: The allocator reserved this aligned page outside both roots.
+                unsafe { super::write_blocks(sb, offset, page) }
+            },
+        )?
+        .ok_or(ENXIO)?;
+        let next = IndexedCheckpoint {
+            sequence,
+            inode_root,
+            ..current
+        };
+        let (mut updated, claims) = load_namespace(sb, next, true)?;
+        let mut gaps = PagedGaps::new();
+        updated.space =
+            merge_paged_claims(&claims, &current_claims.sorted, next.capacity, |gap| {
+                gaps.push(gap, GFP_KERNEL)?;
+                Ok(())
+            })?;
+        updated.allocator = Some((claims, gaps));
+        updated.totals = mount.totals;
+        updated.roots = 2;
+        let page = scratch
+            .bytes_mut()
+            .as_chunks_mut::<PAGE>()
+            .0
+            .first_mut()
+            .ok_or(EUCLEAN)?;
+        let mut final_flush = false;
+        let mut reached_final_flush = false;
+        if let Err(failure) = next.publish_successor(
+            current,
+            page,
+            |offset, page| {
+                // SAFETY: The device is pinned and the checkpoint slot is aligned.
+                unsafe { super::write_blocks(sb, offset, page) }
+            },
+            || {
+                reached_final_flush = final_flush;
+                // SAFETY: The transaction pins the block device.
+                let result = kernel::error::to_result(unsafe { super::cfs_flush(sb, final_flush) });
+                final_flush = true;
+                result
+            },
+        ) {
+            if matches!(failure, PublishFailure::SlotUncertain(_)) {
+                let stage = if reached_final_flush {
+                    super::CheckpointStage::FinalFlush
+                } else {
+                    super::CheckpointStage::Slot
+                };
+                // SAFETY: C lends an exclusive failure stage output.
+                unsafe { failure_stage.write(stage as u32) };
+            }
+            return Err(failure.into_error());
+        }
+        // SAFETY: C lends the free block accounting output exclusively.
+        unsafe { free_blocks.write(updated.space.free_bytes / PAGE as u64) };
+        *mount = updated;
+        Ok(1)
+    })();
+    result.unwrap_or_else(|error| error.to_errno())
 }
 
 #[no_mangle]

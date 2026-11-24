@@ -2317,7 +2317,7 @@ static void verify_indexed(void)
 	detach(loop);
 	puts("VM: indexed nested directory and compressed reads verified");
 
-	loop = attach("indexed-branched", 0);
+	loop = attach("indexed-branched", 1);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "mount branched indexed image");
 	check(statfs(ROOT, &space) == 0 && space.f_blocks == 2 * 1048576 / 4096,
@@ -2342,8 +2342,28 @@ static void verify_indexed(void)
 	      "lookup a 255-byte name in the final namespace leaf and decompress its file");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount branched indexed image");
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount a verified indexed namespace for live chmod");
+	fd = open_file(path);
+	root = open_file(ROOT);
+	uint64_t sequence = report_metric(root, STATS_XATTR, "sequence");
+	check(chmod(path, 0644) == 0 && fsync(fd) == 0 &&
+	      fstat(fd, &left) == 0 && (left.st_mode & 0777) == 0644 &&
+	      report_metric(root, STATS_XATTR, "sequence") == sequence + 1,
+	      "live chmod publishes and updates an existing indexed inode");
+	check(chmod(path, 0644) == 0 && report_metric(root, STATS_XATTR, "sequence") == sequence + 1,
+	      "unchanged indexed mode needs no new checkpoint");
+	check(pread(fd, bytes, sizeof(bytes), CHUNK - 4) == sizeof(bytes) &&
+	      !memcmp(bytes, "WWWWlast", sizeof(bytes)), "indexed chmod preserves open file data");
+	close(root);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount after indexed chmod");
 	if (getenv("compressfs_fsck"))
 		expect_fsck_status("-n", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0 &&
+	      stat(path, &left) == 0 && (left.st_mode & 0777) == 0644,
+	      "indexed chmod persists across remount");
+	check(umount(ROOT) == 0, "unmount after verifying indexed chmod persistence");
 	detach(loop);
 	puts("VM: branched indexed directory and compressed reads verified");
 }

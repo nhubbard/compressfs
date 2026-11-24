@@ -320,14 +320,17 @@ Each child must start at its advertised key and end before the next
 child's key. Traversal is bounded to eight branch levels. The checker
 checks directory reachability, link counts, inode allocation totals,
 overlap across the retained roots, and payload integrity. The kernel
-mounts branched namespaces read-only, with nested VFS lookup and
+mounts branched namespaces with nested VFS lookup and
 directory iteration. It loads the namespace into compact sorted
 in-memory tables and checks directory ancestry and link counts before
 exposing it. Mount memory scales with the number of inodes, directory
 entries, and bytes in names.
 File reads traverse the existing paged extent tree and use the shared
 folio and Zstd path. `SEEK_DATA` and `SEEK_HOLE` traverse that tree
-within the requested inode's logical size. A writable mount is refused.
+within the requested inode's logical size. Indexed mounts opened
+writable require `verify_allocations` and currently support permission
+changes. Other metadata changes, data writes, and namespace mutations
+remain unavailable.
 The optional `verify_allocations` mount checks ownership across both
 retained checkpoints and reconciles per-inode allocation totals.
 Verified mounts report the resulting free space through `statfs`.
@@ -362,6 +365,9 @@ checkpoint. Device trim holds an exclusive block-device claim.
 permissions on a detached volume. It copies only the inode leaf and
 its ancestors into blocks free under both checkpoints, verifies the
 proposed roots, and publishes the new inode root with ordered flushes.
+Mounted `chmod` uses the same path-copy logic and installs the new
+snapshot after the final flush. Permission changes currently store only
+the nine basic mode bits. The inode wire format has no timestamps yet.
 
 Header selection accepts an older readable slot when its alternate
 has invalid metadata. An I/O error is returned to the caller because
