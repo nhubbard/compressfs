@@ -86,7 +86,9 @@ file and permissions on the NVMe partition. The guest also repairs the
 damaged checkpoint directly on the unmounted partition and verifies
 that the checker refuses in-place repair once it is mounted. A freeze
 and thaw test checks that a pending rename waits until the writable
-partition thaws and can then be synced. The guest
+partition thaws and can then be synced. The same mount cycles through
+read-only and writable modes while an existing reader stays open. This
+requires a mount that was initially writable. The guest
 runs `cp`, `mv`, `rm`, `tar`, `install`, `ln`, `chmod`, and `touch`.
 It checks that `install -m` preserves the data and sets the requested
 mode, and that mode and timestamp changes through a hard link affect

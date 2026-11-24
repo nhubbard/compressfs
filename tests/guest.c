@@ -4779,7 +4779,7 @@ static void verify_indexed_tmpfile(void)
 
 static void indexed_foreground_latency(const char *device);
 
-static void verify_indexed_freeze(void)
+static void verify_indexed_mount_lifecycle(void)
 {
 	const char *old = ROOT "/work/freeze-source";
 	const char *new = ROOT "/work/freeze-target";
@@ -4817,9 +4817,28 @@ static void verify_indexed_freeze(void)
 	      "thaw releases the namespace writer");
 	close(done[0]);
 	fd = open_file(new);
-	check(read(fd, &byte, 1) == 1 && byte == 'F' &&
-	      close(fd) == 0 && unlink(new) == 0 && fsync(dir) == 0 && close(dir) == 0,
-	      "verify and retire the thawed indexed file");
+	check(read(fd, &byte, 1) == 1 && byte == 'F', "verify the thawed indexed file");
+	int root = open_file(ROOT);
+	uint64_t mount_hi = io_metric(root, "mount_id_hi");
+	uint64_t mount_lo = io_metric(root, "mount_id_lo");
+	uint64_t sequence = report_metric(fd, STATS_XATTR, "sequence");
+
+	check(mount(NULL, ROOT, "compressfs", MS_REMOUNT | MS_RDONLY, NULL) == 0 &&
+	      open(new, O_WRONLY) < 0 && errno == EROFS &&
+	      pread(fd, &byte, 1, 0) == 1 && byte == 'F' &&
+	      report_metric(fd, STATS_XATTR, "sequence") == sequence,
+	      "read-only remount rejects writes and preserves the committed view");
+	check(mount(NULL, ROOT, "compressfs", MS_REMOUNT, NULL) == 0 &&
+	      io_metric(root, "mount_id_hi") == mount_hi &&
+	      io_metric(root, "mount_id_lo") == mount_lo, "resume the same writable mount");
+	int writer = open(new, O_WRONLY);
+
+	check(writer >= 0 && pwrite(writer, "W", 1, 0) == 1 && fsync(writer) == 0 &&
+	      close(writer) == 0 && pread(fd, &byte, 1, 0) == 1 && byte == 'W' &&
+	      report_metric(fd, STATS_XATTR, "sequence") == sequence + 1,
+	      "writes resume and an existing reader sees the new checkpoint");
+	check(close(root) == 0 && close(fd) == 0 && unlink(new) == 0 &&
+	      fsync(dir) == 0 && close(dir) == 0, "retire the indexed lifecycle fixture");
 }
 
 static void mount_indexed_partition_from_fstab(const char *device)
@@ -5020,7 +5039,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	      "restore the source after testing writable paired readahead");
 	close(fd);
 	check(mkdir(ROOT "/work", 0755) == 0, "mkdir on the NVMe partition");
-	verify_indexed_freeze();
+	verify_indexed_mount_lifecycle();
 	struct timespec epoch[] = {{0, UTIME_OMIT}, {0, 0}};
 	struct stat dir;
 
