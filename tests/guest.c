@@ -2490,6 +2490,8 @@ static void verify_indexed(void)
 	      fstat(fd, &left) == 0 && (left.st_mode & 0777) == 0644 &&
 	      report_metric(root, STATS_XATTR, "sequence") == sequence + 1,
 	      "live chmod publishes and updates an existing indexed inode");
+	check(io_metric(root, "write_windows") == 2,
+	      "indexed chmod batches the inode leaf and branch before the slot write");
 	check(io_metric(root, "indexed_validation_calls") == 1 &&
 	      io_metric(root, "indexed_validation_ns") > 0 &&
 	      io_metric(root, "checkpoint_io_calls") == 1 &&

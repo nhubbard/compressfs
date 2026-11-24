@@ -792,7 +792,9 @@ unsafe extern "C" fn cfs_set_indexed_attrs(
         let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
         let current = mount.checkpoint;
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
-        let mut scratch = Buffer::new(PAGE * WALK_PAGES)?;
+        let mut scratch = Buffer::new(PAGE * (WALK_PAGES + INDEXED_METADATA_BATCH_PAGES))?;
+        let (pages, staging) = scratch.bytes_mut().as_chunks_mut::<PAGE>().0.split_at_mut(WALK_PAGES);
+        let mut batch = IndexedWriteBatch::from_storage(IndexedBatchStorage::Borrowed(staging), None)?;
         let mut free = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
         let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
         let edit = |inode: &mut InodeRecord| {
@@ -810,7 +812,7 @@ unsafe extern "C" fn cfs_set_indexed_attrs(
             number,
             update_times,
             edit,
-            scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
+            pages,
             |offset, page| {
                 // SAFETY: The pinned device and exclusive scratch cover the read.
                 kernel::error::to_result(unsafe {
@@ -820,9 +822,11 @@ unsafe extern "C" fn cfs_set_indexed_attrs(
             || free.next().ok_or(ENOSPC),
             |offset, page| {
                 // SAFETY: The allocator reserved the page outside the retained roots.
-                unsafe { super::write_blocks(sb, offset, page) }
+                unsafe { batch.queue_metadata(sb, offset, page) }
             },
         )?;
+        // SAFETY: The pinned device and reservations cover all staged pages.
+        unsafe { batch.submit(sb)? };
         let next = IndexedCheckpoint {
             sequence,
             inode_root,
