@@ -1715,6 +1715,35 @@ pub(super) unsafe fn read_span(
 }
 
 #[no_mangle]
+unsafe extern "C" fn cfs_reclaim_indexed(
+    sb: *mut c_void,
+    state: *mut u8,
+    free_blocks: *mut u64,
+    failure_stage: *mut u32,
+) -> i32 {
+    let result = (|| -> Result<bool> {
+        // SAFETY: The caller pins the mount and holds its exclusive snapshot lock.
+        let mount = unsafe { &mut *state.cast::<IndexedMount>() };
+        if mount.space.retained_payload_bytes == 0 {
+            return Ok(false);
+        }
+        let current = mount.checkpoint;
+        let next = IndexedCheckpoint {
+            sequence: current.sequence.checked_add(1).ok_or(ENOSPC)?,
+            ..current
+        };
+        let mut scratch = Buffer::new(PAGE)?;
+        // SAFETY: C pins the device, serializes publication, and lends the output.
+        unsafe {
+            finish_indexed(sb, mount, next, &mut scratch, failure_stage)?;
+            free_blocks.write(mount.space.free_bytes / PAGE as u64);
+        }
+        Ok(true)
+    })();
+    result.map_or_else(|error| error.to_errno(), i32::from)
+}
+
+#[no_mangle]
 unsafe extern "C" fn cfs_recompress_pick_indexed(
     state: *mut ReadState,
     metadata: *const u8,

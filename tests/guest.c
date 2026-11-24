@@ -3771,10 +3771,26 @@ static void verify_indexed_cold_write(const char *device)
 {
 	unsigned char *data = malloc(CHUNK);
 	struct stat before, after;
+	struct statfs space;
+	unsigned long long raw_free;
+	int random = open_file("/dev/urandom");
+	int filler = open(ROOT "/work/filler", O_CREAT | O_EXCL | O_WRONLY, 0644);
 	int root = open_file(ROOT);
 	int fd = open(ROOT "/work/cold", O_CREAT | O_EXCL | O_RDWR, 0644);
 
-	check(data && fd >= 0, "prepare indexed cold-write fixture");
+	check(data && fd >= 0 && filler >= 0, "prepare indexed cold-write fixture");
+	check(fstatfs(root, &space) == 0, "measure free space before filling");
+	while (space.f_bavail > 82) {
+		size_t bytes = (space.f_bavail - 82) * 4096;
+
+		if (bytes > CHUNK)
+			bytes = CHUNK;
+		check(read(random, data, bytes) == (ssize_t)bytes &&
+		      write(filler, data, bytes) == (ssize_t)bytes &&
+		      fstatfs(root, &space) == 0, "fill the indexed volume to the reclaim threshold");
+	}
+	close(random);
+	close(filler);
 	check(mount(device, ROOT, "compressfs", MS_REMOUNT, "recompress=1") == 0,
 	      "enable indexed cold recompression");
 	memset(data, 'C', CHUNK);
@@ -3783,6 +3799,9 @@ static void verify_indexed_cold_write(const char *device)
 	check(fstat(fd, &before) == 0 && before.st_blocks == CHUNK / 512 &&
 	      report_metric(fd, STATS_XATTR, "raw_extents") == 1,
 	      "indexed hot write starts with a raw extent");
+	check(fstatfs(root, &space) == 0 && space.f_bavail <= 64,
+	      "hot raw extent takes the volume below the background reclaim threshold");
+	raw_free = space.f_bavail;
 	for (unsigned int attempt = 0; attempt < 15; attempt++) {
 		check_window(fd, data, CHUNK, 0, 4096);
 		usleep(100000);
@@ -3800,6 +3819,12 @@ static void verify_indexed_cold_write(const char *device)
 	      after.st_ctim.tv_sec == before.st_ctim.tv_sec &&
 	      after.st_ctim.tv_nsec == before.st_ctim.tv_nsec,
 	      "indexed cold recompression saves blocks and preserves inode timestamps");
+	for (unsigned int attempt = 0; attempt < 100 && !io_metric(root, "recompress_reclaims"); attempt++)
+		usleep(100000);
+	check(io_metric(root, "recompress_reclaims") == 1 &&
+	      fstatfs(root, &space) == 0 && space.f_bavail > raw_free &&
+	      report_metric(root, STATS_XATTR, "retained_only_bytes") == 0,
+	      "indexed background reclaim makes the saved blocks available");
 	for (size_t offset = 0; offset < CHUNK; offset += 8192)
 		check_window(fd, data, CHUNK, offset, 8192);
 	check(mount(device, ROOT, "compressfs", MS_REMOUNT, "recompress=0") == 0,

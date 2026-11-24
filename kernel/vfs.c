@@ -287,11 +287,12 @@ static void cfs_free_read_state(struct cfs_read_state *state);
 
 static bool cfs_recompress_can_reclaim(struct cfs_sb *s)
 {
-	return s->commit.version != CFS_INDEXED_VERSION &&
-	       s->cold_seconds && s->recompress_sequence &&
+	return s->cold_seconds && s->recompress_sequence &&
 	       s->recompress_sequence == s->commit.sequence &&
 	       !s->remounting_ro && !s->commit.frozen && !s->private_checkpoint && !s->pending &&
 	       !atomic_read(&s->foreground) &&
+	       (s->commit.version != CFS_INDEXED_VERSION ||
+		s->info.free_blocks <= 2 * s->info.chunk_size / CFS_BLOCK) &&
 	       (s->commit.version != CFS_PAGED_VERSION ||
 		(s->info.free_blocks <= 2 && s->paged_space.retained_payload_bytes));
 }
@@ -304,7 +305,16 @@ static void cfs_recompress_reclaim(struct cfs_sb *s)
 	if (!down_write_trylock(&s->snapshot_lock))
 		return;
 	if (cfs_recompress_can_reclaim(s)) {
-		if (s->commit.version == CFS_PAGED_VERSION) {
+		if (s->commit.version == CFS_INDEXED_VERSION) {
+			u32 failure_stage = 0;
+
+			ret = cfs_reclaim_indexed(s->read.sb, s->metadata, &s->info.free_blocks,
+						  &failure_stage);
+			if (ret > 0)
+				s->commit.sequence++;
+			else if (failure_stage)
+				cfs_checkpoint_failed(s, ret, failure_stage);
+		} else if (s->commit.version == CFS_PAGED_VERSION) {
 			u32 failure_stage = 0;
 
 			ret = cfs_reclaim_paged(s->read.sb, s->metadata, &s->paged_space,
@@ -366,7 +376,8 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
 	} else if (!s->commit.frozen && s->info.free_blocks <= (paged ? 2 : 1)) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_NO_SPACE]);
-	} else if (!s->commit.frozen) {
+	} else if (!s->commit.frozen && !(indexed && cfs_recompress_can_reclaim(s))) {
+		/* Under pressure, reclaim the last indexed saving before scanning again. */
 		start = ktime_get_ns();
 		if (indexed)
 			picked = cfs_recompress_pick_indexed(&s->recompress_read, s->metadata,

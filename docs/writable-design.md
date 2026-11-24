@@ -377,8 +377,11 @@ worker checks the inode, extent generation, and access age again.
 It publishes only when compression saves at least one allocation block,
 preserving timestamps and logical contents. Indexed access tracking uses
 a bounded hash table. Collisions postpone compression of the affected
-inodes. Indexed recompression retains the previous generation and
-leaves checkpoint reclaim to later writes or offline maintenance.
+inodes. Indexed recompression normally retains the previous generation.
+When free space falls to two raw chunks or less, the idle worker can
+publish the current roots again to release payload blocks pinned by
+its preceding recompression. It skips the reclaim if another transaction
+has advanced the checkpoint.
 The optional `verify_allocations` mount checks ownership across both
 retained checkpoints and reconciles per-inode allocation totals.
 Verified mounts report the resulting free space through `statfs`.

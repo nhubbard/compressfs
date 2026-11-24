@@ -216,6 +216,8 @@ int cfs_load_paged(struct super_block *sb, u64 device, u8 **metadata,
 		   size_t *length, struct cfs_mount_info *info, u8 *uuid, u64 *sequence,
 		   bool *degraded, struct cfs_paged_space *verified_space, bool writable);
 void cfs_drop_paged(u8 *state);
+int cfs_reclaim_indexed(struct super_block *sb, u8 *state, u64 *free_blocks,
+			u32 *failure_stage);
 int cfs_recompress_pick_indexed(struct cfs_read_state *read, const u8 *state,
 			       struct cfs_recompress_attempt *attempts, size_t count,
 			       size_t *cursor, struct cfs_recompress_candidate *candidate);
