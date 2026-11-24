@@ -365,7 +365,7 @@ can save it alongside the I/O counters. The root report sets
 `checkpoint_degraded` when a slot or either retained root page fails
 validation. A fresh image with a blank alternate slot
 reports zero. Fields that require a full
-extent walk are omitted by default. The read-only `verify_allocations`
+extent walk are omitted by default. The paged `verify_allocations`
 mount option walks both retained trees before exposing the mount. It
 rejects degraded checkpoints, overlapping claims, and inconsistent
 inode block or metadata page totals. It reports free blocks through
@@ -407,8 +407,20 @@ blocks. This offline allocator builds
 an in-memory map. The shared extent walker takes one caller-provided
 page per level so it can feed an ownership map without putting wire
 pages on the kernel stack. The visitor remains responsible for detecting
-repeated references and conflicting allocations. Native writable mounts and an on-disk allocation
-index remain pending.
+repeated references and conflicting allocations.
+
+A paged mount with `-o rw,verify_allocations` accepts whole visible
+mapped chunks at chunk-aligned offsets, including short final chunks.
+The writer holds the inode, mapping invalidation, and snapshot locks
+while reserving space and publishing. It keeps Zstd level 10 when
+compression saves a block, updates the in-memory checkpoint after
+the final flush, and freezes further writes if slot durability is
+uncertain. Free-space accounting comes from full tree scans before
+and after replacement. That cost makes this an initial paged writer
+for controlled use. Partial overwrites, insertion into holes, file
+growth, namespace changes, background writeback and recompression,
+and a persistent allocation index remain pending for the paged
+format.
 The guest regression mounts a multileaf image after an offline
 overwrite and checks both its new data and its unchanged leaf. It
 then mounts a copy with a damaged newest checkpoint and checks the

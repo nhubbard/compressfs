@@ -1335,8 +1335,11 @@ static int cfs_rw_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct
 {
 	const unsigned int allowed = ATTR_SIZE | ATTR_CTIME | ATTR_MTIME | ATTR_FILE | ATTR_OPEN;
 	struct inode *inode = d_inode(dentry);
+	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	int ret;
 
+	if (s->commit.version == CFS_PAGED_VERSION)
+		return -EOPNOTSUPP;
 	if (!(attr->ia_valid & ATTR_SIZE))
 		return cfs_set_file_attrs(idmap, dentry, attr);
 	if (attr->ia_valid & ~allowed)
@@ -1371,6 +1374,46 @@ static const struct inode_operations cfs_ro_iops = {
 	.listxattr = generic_listxattr,
 };
 
+/* The caller holds i_rwsem exclusively. Paged writes publish synchronously. */
+static ssize_t cfs_paged_write(struct inode *inode, u64 offset, const u8 *input, size_t len)
+{
+	struct cfs_sb *s = inode->i_sb->s_fs_info;
+	bool uncertain = false;
+	unsigned int nofs;
+	int ret;
+
+	filemap_invalidate_lock(inode->i_mapping);
+	ret = invalidate_inode_pages2_range(inode->i_mapping, offset >> PAGE_SHIFT,
+					    (offset + len - 1) >> PAGE_SHIFT);
+	if (ret)
+		goto unlock_mapping;
+	nofs = memalloc_nofs_save();
+	down_write(&s->snapshot_lock);
+	if (s->remounting_ro)
+		ret = -EROFS;
+	else if (s->commit.frozen)
+		ret = -EIO;
+	else
+		ret = cfs_overwrite_paged(inode->i_sb, s->metadata, offset, input, len,
+					  &s->paged_space, &uncertain);
+	if (!ret) {
+		u64 logical, allocated;
+
+		s->commit.sequence++;
+		s->info.free_blocks = s->paged_space.free_bytes / CFS_BLOCK;
+		cfs_paged_totals(s->metadata, &logical, &allocated);
+		inode->i_blocks = allocated == U64_MAX ? 0 : allocated / 512;
+	} else if (uncertain) {
+		s->commit.frozen = true;
+		mapping_set_error(inode->i_mapping, ret);
+	}
+	up_write(&s->snapshot_lock);
+	memalloc_nofs_restore(nofs);
+unlock_mapping:
+	filemap_invalidate_unlock(inode->i_mapping);
+	return ret ? ret : (ssize_t)len;
+}
+
 static ssize_t cfs_rw_write(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
@@ -1398,9 +1441,13 @@ static ssize_t cfs_rw_write(struct kiocb *iocb, struct iov_iter *from)
 	}
 
 	ret = file_remove_privs(iocb->ki_filp);
-	if (!ret)
-		ret = cfs_update_inode(inode, iocb->ki_pos, input, copied, 0,
-				       !(iocb->ki_flags & IOCB_DSYNC));
+	if (!ret) {
+		if (s->commit.version == CFS_PAGED_VERSION)
+			ret = cfs_paged_write(inode, iocb->ki_pos, input, copied);
+		else
+			ret = cfs_update_inode(inode, iocb->ki_pos, input, copied, 0,
+					       !(iocb->ki_flags & IOCB_DSYNC));
+	}
 	if (ret < 0) {
 		iov_iter_revert(from, copied);
 	} else {
@@ -1419,7 +1466,10 @@ static long cfs_fallocate(struct file *file, int mode, loff_t offset, loff_t len
 	struct inode *inode = file_inode(file);
 	int ret = 0;
 
-	if (mode != (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE))
+	struct cfs_sb *s = inode->i_sb->s_fs_info;
+
+	if (s->commit.version == CFS_PAGED_VERSION ||
+	    mode != (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE))
 		return -EOPNOTSUPP;
 
 	inode_lock(inode);
@@ -1480,7 +1530,9 @@ static loff_t cfs_file_llseek(struct file *file, loff_t offset, int whence)
 	if (offset < 0)
 		return -EINVAL;
 	if (s->commit.version == CFS_PAGED_VERSION) {
+		down_read(&s->snapshot_lock);
 		ret = cfs_seek_paged(inode->i_sb, s->metadata, offset, whence == SEEK_DATA);
+		up_read(&s->snapshot_lock);
 		return ret < 0 ? ret : vfs_setpos(file, ret, inode->i_sb->s_maxbytes);
 	}
 
@@ -1558,7 +1610,7 @@ static struct inode *cfs_iget(struct super_block *sb, unsigned long ino,
 		inode->i_fop = entry && !s->v2 ? &simple_dir_operations : &cfs_root_fops;
 	} else {
 		inode->i_mode = S_IFREG | (s->mounted_writable ? 0644 : 0444);
-		if (s->commit.version >= 3)
+		if (s->v2 && s->commit.version >= 3)
 			inode->i_mode = S_IFREG | entry->mode;
 		i_size_write(inode, entry->size);
 		inode->i_blocks = entry->blocks;
@@ -1668,7 +1720,7 @@ static int cfs_create_node(struct mnt_idmap *idmap, struct inode *dir,
 	unsigned int nofs;
 	int ret;
 
-	if (s->commit.version < 3)
+	if (!s->v2 || s->commit.version < 3)
 		return -EOPNOTSUPP;
 	if (entry.len > s->info.name_max)
 		return -ENAMETOOLONG;
@@ -1756,7 +1808,7 @@ static int cfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 	unsigned int nofs;
 	int ret;
 
-	if (s->commit.version < 3 || flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE))
+	if (!s->v2 || s->commit.version < 3 || flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE))
 		return -EOPNOTSUPP;
 	if (exchange) {
 		if (d_really_is_negative(new))
@@ -1810,7 +1862,7 @@ static int cfs_remove_name(struct inode *dir, struct dentry *dentry)
 	unsigned int nofs;
 	int ret;
 
-	if (s->commit.version < 3)
+	if (!s->v2 || s->commit.version < 3)
 		return -EOPNOTSUPP;
 	nofs = memalloc_nofs_save();
 	cfs_lock_checkpoint(s);
@@ -1965,9 +2017,9 @@ static int cfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	buf->f_files = s->info.entries + 1;
 	if (s->commit.version == CFS_PAGED_VERSION) {
 		buf->f_bfree = s->info.free_blocks;
-		buf->f_bavail = 0;
+		buf->f_bavail = cfs_can_allocate(dentry->d_sb, s) ? buf->f_bfree : 0;
 	}
-	if (!sb_rdonly(dentry->d_sb)) {
+	if (s->v2 && !sb_rdonly(dentry->d_sb)) {
 		if (s->commit.version >= 3) {
 			int retired = cfs_retired_slots(s->commit.version, s->metadata, s->length, NULL);
 
@@ -2045,6 +2097,7 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 	if (s->commit.version == CFS_PAGED_VERSION) {
 		u64 logical, allocated;
 
+		down_read(&s->snapshot_lock);
 		cfs_paged_totals(s->metadata, &logical, &allocated);
 		seq_buf_printf(&report,
 			       "version=1\nformat=%u\nsequence=%llu\nlogical_bytes=%llu\n"
@@ -2068,6 +2121,7 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 				       "largest_free_data_range_bytes=%llu\n",
 				       s->paged_space.free_bytes, s->paged_space.free_ranges,
 				       s->paged_space.largest_free_range);
+		up_read(&s->snapshot_lock);
 		goto copy_report;
 	}
 	if (root)
@@ -2372,8 +2426,11 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (opts->verify_allocations && s->commit.version != CFS_PAGED_VERSION)
 		return -EOPNOTSUPP;
 	s->verify_allocations = opts->verify_allocations;
-	if (!s->v2 && !sb_rdonly(sb))
-		return -EROFS;
+	if (!s->v2 && !sb_rdonly(sb)) {
+		if (!s->verify_allocations)
+			return -EROFS;
+		s->info.write_batch = s->info.chunk_size;
+	}
 	if (s->v2 || s->commit.version == CFS_PAGED_VERSION)
 		super_set_uuid(sb, s->commit.uuid, sizeof(s->commit.uuid));
 	if (opts && (opts->cold_seconds || opts->writeback) && (!s->v2 || sb_rdonly(sb)))
@@ -2413,7 +2470,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			return ret;
 	}
 
-	if (s->mounted_writable && s->commit.version >= 3) {
+	if (s->mounted_writable && s->v2 && s->commit.version >= 3) {
 		unsigned int nofs = memalloc_nofs_save();
 
 		down_write(&s->snapshot_lock);
@@ -2660,7 +2717,7 @@ static int cfs_reconfigure(struct fs_context *fc)
 		     (opts->pair_readahead_set && opts->pair_readahead != s->pair_readahead)))
 		return -EOPNOTSUPP;
 	if (opts && opts->recompress_set && opts->cold_seconds != s->cold_seconds) {
-		if (change_ro || sb_rdonly(sb))
+		if (change_ro || sb_rdonly(sb) || !s->v2)
 			return -EOPNOTSUPP;
 		if (!s->recompress_wq)
 			return cfs_start_recompress(s, opts->cold_seconds);

@@ -379,7 +379,7 @@ unsafe extern "C" fn cfs_seek_paged(
     let result = (|| -> Result<u64> {
         let inode = checkpoint.inode.ok_or(ENXIO)?;
         let mut scratch = Buffer::new(extent_wire::PAGE_SIZE)?;
-        let page = scratch.bytes_mut().try_into().map_err(|_| EUCLEAN)?;
+        let page: &mut extent_wire::Page = scratch.bytes_mut().try_into().map_err(|_| EUCLEAN)?;
         let geometry = extent_wire::Geometry::new(
             paged_wire::DATA_START, checkpoint.capacity, checkpoint.sequence,
         )?;
@@ -446,7 +446,11 @@ impl PagedSpace {
     }
 }
 
-fn paged_space(sb: *mut c_void, retained: &paged_wire::Retained) -> Result<PagedSpace> {
+fn paged_space(
+    sb: *mut c_void,
+    retained: &paged_wire::Retained,
+    mut gap: impl FnMut(core::ops::Range<u64>) -> Result,
+) -> Result<PagedSpace> {
     if retained.degraded {
         return Err(EUCLEAN);
     }
@@ -527,12 +531,129 @@ fn paged_space(sb: *mut c_void, retained: &paged_wire::Retained) -> Result<Paged
                 continue;
             }
         }
-        space.add_gap(claim.offset - cursor);
+        if cursor < claim.offset {
+            gap(cursor..claim.offset)?;
+            space.add_gap(claim.offset - cursor);
+        }
         cursor = claim.end;
         last = Some(claim);
     }
-    space.add_gap(retained.current.capacity - cursor);
+    if cursor < retained.current.capacity {
+        gap(cursor..retained.current.capacity)?;
+        space.add_gap(retained.current.capacity - cursor);
+    }
     Ok(space)
+}
+
+/// The caller serializes access to the retained state and freezes further
+/// writes if the slot outcome is uncertain.
+#[no_mangle]
+unsafe extern "C" fn cfs_overwrite_paged(
+    sb: *mut c_void,
+    state: *mut u8,
+    offset: u64,
+    input: *const u8,
+    length: usize,
+    verified_space: *mut PagedSpace,
+    uncertain: *mut bool,
+) -> i32 {
+    let result = (|| -> Result {
+        if !offset.is_multiple_of(CHUNK as u64) || !(1..=CHUNK).contains(&length) {
+            return Err(EINVAL);
+        }
+        // SAFETY: The caller holds the snapshot lock exclusively, lends the
+        // mounted Retained allocation and separate live input and outputs.
+        let (retained, input) = unsafe {
+            (&mut *state.cast::<paged_wire::Retained>(), slice::from_raw_parts(input, length))
+        };
+        let current = retained.current;
+        if offset >= current.inode.ok_or(ENXIO)?.size {
+            return Err(ENXIO);
+        }
+        let key = (1, (offset / CHUNK as u64) as u32);
+        let mut scratch = Buffer::new(extent_wire::PAGE_SIZE)?;
+        let page: &mut extent_wire::Page = scratch.bytes_mut().try_into().map_err(|_| EUCLEAN)?;
+        let mut read = |offset, page: &mut extent_wire::Page| {
+            // SAFETY: The caller pins the mount and the page is writable.
+            kernel::error::to_result(unsafe {
+                cfs_read_bytes(sb, offset, page.as_mut_ptr(), page.len())
+            })
+        };
+        let write = |offset, bytes: &[u8]| {
+            // SAFETY: The device is pinned and offsets and lengths passed
+            // here are aligned reservations or validated checkpoint slots.
+            unsafe { write_blocks(sb, offset, bytes) }
+        };
+        let old = current.lookup_with_page(key, page, read)?.ok_or(ENXIO)?;
+        if length != old.visible as usize {
+            return Err(EINVAL);
+        }
+        let geometry = extent_wire::Geometry::new(
+            paged_wire::DATA_START, current.capacity, current.sequence,
+        )?;
+        let reference = extent_wire::NodeRef { offset: current.extent_root, ..Default::default() };
+        let depth = usize::from(extent_wire::read_node(page, reference, geometry, &mut read)?.level) + 1;
+        let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
+        let mut packed = Buffer::new(disk_v2::blocks(format::MAX_STORED as u64) as usize)?;
+        let stored = zstd::Encoder::encode_chunk(input, packed.bytes_mut())?;
+        let raw_bytes = disk_v2::blocks(length as u64);
+        let (stored, payload_bytes, codec) = if stored != 0 && disk_v2::blocks(stored as u64) < raw_bytes {
+            (stored, disk_v2::blocks(stored as u64), disk_v2::ZSTD)
+        } else {
+            packed.bytes_mut()[..length].copy_from_slice(input);
+            (length, raw_bytes, disk_v2::RAW)
+        };
+        packed.bytes_mut()[stored..payload_bytes as usize].fill(0);
+        let mut gaps = KVVec::new();
+        paged_space(sb, retained, |gap| gaps.push(gap, GFP_KERNEL).map_err(|_| ENOMEM))?;
+        let plan = extent_wire::Reservation::plan(gaps.iter().cloned(), payload_bytes, depth)
+            .ok_or(ENOSPC)?;
+        let payload = &packed.bytes()[..payload_bytes as usize];
+        let replacement = extent_wire::Extent {
+            offset: plan.payload, generation: sequence,
+            stored: stored as u32, logical: length as u32, visible: length as u32,
+            codec, crc: kernel_crc32(&payload[..stored]),
+        };
+        write(plan.payload, payload)?;
+        let extent_root = extent_wire::replace(
+            current.extent_root, geometry, key, replacement, plan.metadata(),
+            page, read, |offset, page| write(offset, page),
+        )?;
+        let mut updated = current;
+        updated.extent_root = extent_root;
+        updated.sequence = sequence;
+        updated.extent_pages = None;
+        if let Some(bytes) = updated.inode.as_mut().and_then(|inode| inode.allocated_bytes.as_mut()) {
+            *bytes = *bytes - disk_v2::blocks(u64::from(old.stored)) + payload_bytes;
+        }
+        let next = paged_wire::Retained { current: updated, previous: Some(current), degraded: false };
+        let space = paged_space(sb, &next, |_| Ok(()))?;
+        let mut final_flush = false;
+        if let Err(failure) = paged_wire::publish(&updated, page, |offset, page| write(offset, page), || {
+            // SAFETY: The caller pins the block device through publication.
+            let result = kernel::error::to_result(unsafe { cfs_flush(sb, final_flush) });
+            final_flush = true;
+            result
+        }) {
+            // SAFETY: The caller lends the status output exclusively.
+            unsafe { uncertain.write(matches!(failure, paged_wire::PublishFailure::SlotUncertain(_))) };
+            return Err(failure.into_error());
+        }
+        *retained = next;
+        // SAFETY: The caller lends the accounting output exclusively.
+        unsafe { verified_space.write(space) };
+        Ok(())
+    })();
+    result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+impl From<extent_wire::ReplaceError> for kernel::error::Error {
+    fn from(error: extent_wire::ReplaceError) -> Self {
+        match error {
+            extent_wire::ReplaceError::Missing => ENXIO,
+            extent_wire::ReplaceError::NoSpace => ENOSPC,
+        }
+    }
 }
 
 #[no_mangle]
@@ -613,7 +734,7 @@ unsafe extern "C" fn cfs_load_paged(
         let space = if verified_space.is_null() {
             None
         } else {
-            Some(paged_space(sb, &retained)?)
+            Some(paged_space(sb, &retained, |_| Ok(()))?)
         };
         let free_blocks = if let Some(space) = &space {
             space.free_bytes / extent_wire::PAGE_SIZE as u64
@@ -927,9 +1048,9 @@ unsafe fn paged_read_span(
     if len == 0 {
         return Ok((state.decoded, 0));
     }
-    // SAFETY: The validated extent fits the workspace and the mount is read-only.
+    // SAFETY: The validated extent fits the workspace and the checkpoint is pinned.
     unsafe { fill_chunk(state, ChunkRead {
-        id: 1, offset: extent.offset, stored: extent.stored as usize,
+        id: extent.generation, offset: extent.offset, stored: extent.stored as usize,
         logical: extent.logical as usize, crc: extent.crc, raw: extent.codec == disk_v2::RAW,
     })? };
     // SAFETY: A nonempty visible prefix includes the returned start.

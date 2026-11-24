@@ -72,11 +72,18 @@ impl Decoder {
     }
 }
 
-struct Encoder {
+pub(crate) struct Encoder {
     workspace: Option<Buffer>,
 }
 
 impl Encoder {
+    pub(crate) fn encode_chunk(src: &[u8], dst: &mut [u8]) -> Result<usize> {
+        // SAFETY: MaybeUninit<u8> has the same layout, and the encoder
+        // either writes bytes or leaves the already initialized bytes intact.
+        let dst = unsafe { slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len()) };
+        Self { workspace: None }.encode(src, dst, 10)
+    }
+
     fn encode(&mut self, src: &[u8], dst: &mut [MaybeUninit<u8>], level: u32) -> Result<usize> {
         if src.is_empty() || src.len() > crate::format::CHUNK || !matches!(level, 10 | 19) {
             return Ok(0);

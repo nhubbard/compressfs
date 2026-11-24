@@ -2200,6 +2200,18 @@ static void verify_paged(void)
 	detach(loop);
 	puts("VM: mounted formatter-generated 20 GiB sparse file in a 20 KiB paged image");
 
+	loop = attach("paged-large-sparse", 1);
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount full paged image for overwrite");
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0 && pwrite(fd, "new-end", 7, far) < 0 && errno == ENOSPC &&
+	      report_metric(fd, STATS_XATTR, "sequence") == 0 &&
+	      pread(fd, cross, sizeof(cross), far) == 7 && !memcmp(cross, "far-end", 7),
+	      "paged ENOSPC leaves the old checkpoint and data readable");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount full paged image");
+	detach(loop);
+
 	const char *const overwritten_images[] = { "paged-overwritten", "paged-overwrite-fallback" };
 	for (size_t i = 0; i < sizeof(overwritten_images) / sizeof(overwritten_images[0]); i++) {
 		loop = attach(overwritten_images[i], 0);
@@ -2218,6 +2230,7 @@ static void verify_paged(void)
 	}
 	puts("VM: native paged reads verified both retained offline overwrite generations");
 
+
 	loop = attach("paged-overwritten", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "verify allocations across both retained paged roots");
@@ -2231,6 +2244,40 @@ static void verify_paged(void)
 	close(root);
 	check(umount(ROOT) == 0, "unmount verified paged allocation map");
 	detach(loop);
+
+	loop = attach("paged-overwritten", 1);
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount paged image for verified synchronous overwrites");
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0 && pread(fd, cross, sizeof(cross), 84 * CHUNK) == 7 &&
+	      !memcmp(cross, "new-end", 7), "prime paged cache before writing");
+	check(pwrite(fd, "x", 1, 84 * CHUNK) < 0 && errno == EINVAL,
+	      "paged overwrite requires the complete visible chunk");
+	check(pwrite(fd, "liveend", 7, 84 * CHUNK) == 7 && fsync(fd) == 0,
+	      "durably overwrite a paged tail through VFS");
+	check(pread(fd, cross, sizeof(cross), 84 * CHUNK) == 7 &&
+	      !memcmp(cross, "liveend", 7), "paged cache reflects the published bytes");
+	unsigned char *chunk = malloc(CHUNK);
+	check(chunk != NULL, "allocate paged test chunk");
+	memset(chunk, 'Z', CHUNK);
+	check(pwrite(fd, chunk, CHUNK, 0) == CHUNK && fsync(fd) == 0,
+	      "durably overwrite a paged chunk with compressible bytes");
+	free(chunk);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount paged writer");
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "remount after native paged overwrites");
+	fd = open_file(ROOT "/sample");
+	check(report_metric(fd, STATS_XATTR, "sequence") == 3 &&
+	      pread(fd, cross, 1, 0) == 1 && cross[0] == 'Z' &&
+	      pread(fd, cross, sizeof(cross), 84 * CHUNK) == 7 &&
+	      !memcmp(cross, "liveend", 7), "paged overwrites survive remount");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount paged overwrite readback");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 0);
+	detach(loop);
+	puts("VM: native paged overwrite and durable remount verified");
 
 	loop = attach("paged-overlapping-payloads", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") < 0 &&
