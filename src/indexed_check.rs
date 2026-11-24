@@ -422,9 +422,11 @@ pub(crate) fn repair(
                 || destination.sync_all(),
             )
             .map_err(crate::paged_wire::PublishFailure::into_error)?;
-        if load(destination, backing_capacity)? != expected {
+        let published = load(destination, backing_capacity)?;
+        if published != expected {
             return Err(malformed("indexed repair readback mismatch"));
         }
+        verify(destination, &published)?;
         Ok(())
     };
     if let Some(output) = output {
@@ -440,7 +442,6 @@ pub(crate) fn repair(
                     offset += len as u64;
                 }
             }
-            verify(destination, &expected)?;
             let mut page = [0; PAGE_SIZE];
             checkpoint.encode(&mut page)?;
             crate::paged_wire::publish_slot(
