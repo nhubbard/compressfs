@@ -4673,6 +4673,20 @@ static void unlink_powercut(bool recovered, bool indexed)
 		check(fd >= 0 && unlink(ROOT "/sample") == 0 &&
 		      pwrite(fd, "held", 4, 0) == 4 && fsync(fd) == 0,
 		      "sync data through an open descriptor after unlink");
+		if (indexed) {
+			root = open_file(ROOT);
+			unsigned long long metadata =
+				report_metric(root, STATS_XATTR, "retained_metadata_bytes");
+			unsigned long long payload =
+				report_metric(root, STATS_XATTR, "retained_payload_bytes");
+
+			check(metadata > 0 && payload > 0 &&
+			      report_metric(root, STATS_XATTR, "retained_only_bytes") == metadata + payload,
+			      "mounted accounting splits nonzero recovery metadata and payload");
+			printf("retained_metadata_bytes=%llu\nretained_payload_bytes=%llu\n",
+			       metadata, payload);
+			close(root);
+		}
 		puts(indexed ? "COMPRESSFS_INDEXED_UNLINK_CUT" : "COMPRESSFS_PAGED_UNLINK_CUT");
 		for (;;)
 			pause();

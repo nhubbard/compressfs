@@ -454,6 +454,14 @@ if [[ "$mode" == --indexed-unlink-power-cut ]]; then
   report=$("$mkfs" --indexed inspect "$drive")
   rg -qx 'orphan_inodes=1' <<< "$report"
   rg -qx 'orphan_allocated_bytes=4096' <<< "$report"
+  for metric in retained_metadata_bytes retained_payload_bytes; do
+    mounted=$(tr -d '\r' < "$log" | rg "^$metric=[0-9]+$")
+    offline=$(rg "^$metric=[0-9]+$" <<< "$report")
+    if [[ "$mounted" != "$offline" ]]; then
+      printf 'Indexed accounting mismatch: mounted %s, offline %s\n' "$mounted" "$offline" >&2
+      exit 1
+    fi
+  done
   # The fixture has a single extent leaf, with one raw chunk per file.
   python3 - "$drive" <<'PYTHON'
 import struct
