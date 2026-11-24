@@ -154,6 +154,26 @@ waits for in-progress work and reports any recorded error. The current
 writable file operations omit mmap and page-cache splice. Mount mode is
 fixed for the life of the superblock.
 
+## Bounded asynchronous v2 commits
+
+On a `writeback` mount, Rust stages and validates a block-padded payload,
+complete snapshot, and encoded checkpoint before handing a single owned
+transaction to C. The mount mutex protects that slot, the immutable overlay,
+and the retained disk snapshots. The VFS inode write lock covers folio
+invalidation and publication of the staged file size. Pending reads populate
+clean folios from the overlay. A worker takes the filesystem's internal
+write guard and commits without the inode lock or user memory. Until the
+worker publishes a new root, competing writers drain the slot and
+recompression skips it.
+
+The worker pins the affected inode while a pending overlay exists. On a
+commit error it records the mapping error and retains the overlay until
+unmount. `sync_fs` drains pending work before the filesystem freeze reaches
+the internal-writer barrier. Unmount drains and disables work before
+tearing down VFS state or releasing the block device. Synchronous flags
+and truncate use the same prepared transaction and commit in the caller.
+[Linux superblock write guards](https://github.com/torvalds/linux/blob/master/include/linux/fs/super.h)
+
 ## Online recompression
 
 The optional v2 worker runs once a second on the freezable workqueue. It

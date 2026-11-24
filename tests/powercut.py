@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Kill the disposable QEMU guest immediately after its fsync marker."""
+"""Kill the disposable QEMU guest immediately after its durability-test marker."""
 import os
 import selectors
 import signal
@@ -8,8 +8,9 @@ import sys
 import time
 
 deadline = time.monotonic() + float(sys.argv[1])
+cut_marker = sys.argv[2].encode("ascii")
 vm = subprocess.Popen(
-    sys.argv[2:], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True
+    sys.argv[3:], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True
 )
 marker = False
 with selectors.DefaultSelector() as selector:
@@ -27,10 +28,10 @@ with selectors.DefaultSelector() as selector:
             sys.stdout.buffer.flush()
             lines = (pending + chunk).split(b"\n")
             pending = lines.pop()
-            marker = any(line.rstrip(b"\r") == b"COMPRESSFS_CUT_AFTER_FSYNC" for line in lines)
+            marker = any(line.rstrip(b"\r") == cut_marker for line in lines)
     finally:
         if vm.poll() is None:
             os.killpg(vm.pid, signal.SIGKILL)
         vm.wait()
 if not marker or vm.returncode != -signal.SIGKILL:
-    sys.exit("QEMU did not reach the fsync power-cut point")
+    sys.exit("QEMU did not reach the requested durability-test marker")

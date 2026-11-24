@@ -32,10 +32,10 @@ abrupt process kill can leave the private staging directory.
 The experimental [offline v2 image tool](docs/format-v2.md) supports
 transactional raw writes, truncate, recovery, and manual Zstd recompression.
 It requires userspace Rust 1.89 or newer for file locking. The native
-module mounts v1 read-only and supports experimental synchronous writes to
-existing files on v2. Mount a disposable v2 image with `recompress=60` to
-enable optional online recompression. Edit images with the offline tool
-while unmounted.
+module mounts v1 read-only and supports experimental writes to existing files
+on v2. Synchronous commits are the default. A v2 read-write mount can opt
+into deferred commits with `writeback` or background compression with
+`recompress=60`. Edit images with the offline tool while unmounted.
 
 ## Build the module and run the VM tests
 
@@ -68,6 +68,9 @@ The optional `make vm-powercut` target uses the same kernel and toolchain
 settings and requires built-in virtio PCI and block drivers. The guest
 writes and syncs a disposable v2 image. The runner kills QEMU before
 unmount, then verifies the recovered bytes with the offline tool.
-See `build/vm-powercut.log` and [native v2 write behavior](docs/format-v2.md).
+The `make vm-writeback-fault` target uses QEMU blkdebug to inject a checkpoint
+write error. It verifies guest error reporting and opens the durable image
+with the offline tool. See `build/vm-powercut.log`,
+`build/vm-writeback-fault.log`, and [native v2 write behavior](docs/format-v2.md).
 
 [On-disk format](docs/format-v1.md) · [Architecture and verified environment](docs/architecture.md) · [Writable design](docs/writable-design.md) · [I/O roadmap](docs/roadmap.md) · [GPL-2.0-only](LICENSE)

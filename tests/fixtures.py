@@ -134,6 +134,7 @@ v2("truncate", image, "sample", 2 * chunk + 26)
 seq4 = image.read_bytes()
 v2("truncate", image, "sample", 2 * chunk + 100)
 seq5 = image.read_bytes()
+(out / "v2-writeback").write_bytes(seq5)
 source.unlink()
 
 expected = sample[:chunk] + bytes(chunk + 17) + b"tail data" + bytes(74)
@@ -182,6 +183,7 @@ save("v2-overlapping-roots", buf)
 
 v2("format", out / "v2-small", 794624 + 2 * 4096,
    "a4f36019712f4b8eb026fee3df4472e4", "sample")
+(out / "v2-small-writeback").write_bytes((out / "v2-small").read_bytes())
 
 online = out / "v2-online"
 strong_source = out / "v2-level19"

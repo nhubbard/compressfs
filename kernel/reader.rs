@@ -3,6 +3,7 @@
 //! Rust driver for the CompressFS VFS bridge.
 use core::{ffi::c_void, mem::size_of, ptr::NonNull, slice};
 use kernel::{
+    alloc::{flags::GFP_KERNEL, KBox},
     error::code::{EAGAIN, EFBIG, EIO, ENOMEM, ENOSPC, EUCLEAN},
     prelude::*,
 };
@@ -591,10 +592,12 @@ struct CommitState {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct WriteResult {
     size: u64,
     blocks: u64,
     free_blocks: u64,
+    reserved_blocks: u64,
 }
 
 fn build_snapshot(
@@ -648,6 +651,7 @@ unsafe extern "C" fn cfs_update_file(
     len: usize,
     mtime_ns: u64,
     output: *mut WriteResult,
+    pending: *mut *mut Prepared,
 ) -> i32 {
     // SAFETY: C holds its mount mutex and supplies the live metadata, input,
     // scratch, and exclusive result slots for the full operation.
@@ -683,13 +687,22 @@ unsafe extern "C" fn cfs_update_file(
             };
             (snapshot, len, size, Some(payload))
         };
-        // SAFETY: The mount lock protects live snapshot slots and the device.
-        let written = unsafe {
-            publish_snapshot(
-                state, commit, capacity, metadata, length, &view, index, snapshot, len, size,
-                payload,
-            )?
-        };
+        let mut prepared =
+            prepare_snapshot(commit, capacity, &view, index, snapshot, len, size, payload)?;
+        let written = prepared.written;
+        if pending.is_null() {
+            // SAFETY: C holds the mount lock throughout publication.
+            unsafe { publish_prepared(state, commit, metadata, length, &mut prepared)? };
+        } else {
+            if input.is_null() {
+                return Err(EIO);
+            }
+            let base = offset / CHUNK as u64 * CHUNK as u64;
+            prepared.overlay = Some(Overlay { index, base });
+            let boxed = KBox::new(prepared, GFP_KERNEL)?;
+            // SAFETY: C assumes ownership of the box and owns the result slot.
+            unsafe { pending.write(KBox::into_raw(boxed)) };
+        }
         // SAFETY: C exclusively lends this write result slot.
         unsafe { output.write(written) };
         Ok(())
@@ -697,21 +710,30 @@ unsafe extern "C" fn cfs_update_file(
     result.map_or_else(|e| e.to_errno(), |()| 0)
 }
 
-// SAFETY: The mount mutex protects live state and metadata slots. The
-// payload and snapshot are block-padded and reference validated free space.
-unsafe fn publish_snapshot(
-    state: &mut ReadState,
-    commit: &mut CommitState,
+struct Overlay {
+    index: usize,
+    base: u64,
+}
+
+struct Prepared {
+    checkpoint: Checkpoint,
+    block: Buffer,
+    snapshot: Option<Buffer>,
+    payload: Option<(u64, Buffer)>,
+    written: WriteResult,
+    overlay: Option<Overlay>,
+}
+
+fn prepare_snapshot(
+    commit: &CommitState,
     capacity: u64,
-    metadata: *mut *mut u8,
-    length: *mut usize,
     view: &View<'_>,
     index: usize,
     snapshot: Buffer,
     len: usize,
     size: u64,
     payload: Option<(u64, Buffer)>,
-) -> Result<WriteResult> {
+) -> Result<Prepared> {
     let sequence = commit.sequence.checked_add(1).ok_or(EFBIG)?;
     let checkpoint = Checkpoint {
         uuid: commit.uuid,
@@ -735,13 +757,46 @@ unsafe fn publish_snapshot(
         .map(|entry| disk_v2::blocks(entry.extent.stored as u64) / 512)
         .sum();
 
+    let reserved_blocks = payload
+        .as_ref()
+        .map_or(0, |(_, data)| data.len as u64 / disk_v2::BLOCK);
+    Ok(Prepared {
+        checkpoint,
+        block,
+        snapshot: Some(snapshot),
+        payload,
+        written: WriteResult {
+            size,
+            blocks,
+            free_blocks,
+            reserved_blocks,
+        },
+        overlay: None,
+    })
+}
+
+// SAFETY: The mount mutex protects live state and metadata slots.
+unsafe fn publish_prepared(
+    state: &mut ReadState,
+    commit: &mut CommitState,
+    metadata: *mut *mut u8,
+    length: *mut usize,
+    prepared: &mut Prepared,
+) -> Result {
+    if commit.frozen || commit.sequence.checked_add(1) != Some(prepared.checkpoint.sequence) {
+        return Err(EIO);
+    }
+    let checkpoint = &prepared.checkpoint;
+    let snapshot = prepared.snapshot.as_ref().ok_or(EIO)?;
+    let len = checkpoint.length;
+
     // A failed submission can leave device state uncertain. Freeze before
     // the first I/O and only reopen mutation after the final flush succeeds.
     commit.frozen = true;
     // SAFETY: The allocated payload, bank, and checkpoint are block-aligned.
     unsafe {
-        if let Some((physical, payload)) = payload {
-            write_blocks(state.sb, physical, payload.bytes())?;
+        if let Some((physical, payload)) = &prepared.payload {
+            write_blocks(state.sb, *physical, payload.bytes())?;
         }
         write_blocks(
             state.sb,
@@ -749,10 +804,14 @@ unsafe fn publish_snapshot(
             &snapshot.bytes()[..disk_v2::blocks(len as u64) as usize],
         )?;
         kernel::error::to_result(cfs_flush(state.sb))?;
-        write_blocks(state.sb, checkpoint.slot() * disk_v2::BLOCK, block.bytes())?;
+        write_blocks(
+            state.sb,
+            checkpoint.slot() * disk_v2::BLOCK,
+            prepared.block.bytes(),
+        )?;
         kernel::error::to_result(cfs_flush(state.sb))?;
     }
-    let snapshot = core::mem::ManuallyDrop::new(snapshot);
+    let snapshot = core::mem::ManuallyDrop::new(prepared.snapshot.take().ok_or(EIO)?);
     // SAFETY: No slice is used after changing the metadata. The previous
     // buffer is retired under the lock, and ownership of snapshot transfers to C.
     unsafe {
@@ -762,14 +821,74 @@ unsafe fn publish_snapshot(
         *metadata = snapshot.base.as_ptr();
         *length = len;
     }
-    commit.sequence = sequence;
+    commit.sequence = checkpoint.sequence;
     commit.frozen = false;
     state.cached = 0;
-    Ok(WriteResult {
-        size,
-        blocks,
-        free_blocks,
-    })
+    Ok(())
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_apply_pending(
+    state: *mut ReadState,
+    commit: *mut CommitState,
+    metadata: *mut *mut u8,
+    length: *mut usize,
+    pending: *mut Prepared,
+    free_blocks: *mut u64,
+) -> i32 {
+    // SAFETY: C holds the mount mutex and owns a live, exclusive pending box.
+    let result =
+        unsafe { publish_prepared(&mut *state, &mut *commit, metadata, length, &mut *pending) };
+    match result {
+        Ok(()) => {
+            // SAFETY: C owns the result slot and the pending box still lives.
+            unsafe { free_blocks.write((*pending).written.free_blocks) };
+            0
+        }
+        Err(error) => error.to_errno(),
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_drop_pending(pending: *mut Prepared) {
+    // SAFETY: C transfers its unique ownership after removing the job from
+    // the mount, so no live overlay can refer to it.
+    unsafe { drop(KBox::from_raw(pending)) };
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_pending_page(
+    pending: *const Prepared,
+    index: usize,
+    offset: u64,
+    page_len: usize,
+    out: *mut *const u8,
+) -> isize {
+    // SAFETY: The mount lock pins the pending job through the folio copy.
+    let pending = unsafe { &*pending };
+    let Some(overlay) = &pending.overlay else {
+        return -1;
+    };
+    if index != overlay.index || offset < overlay.base || offset - overlay.base >= CHUNK as u64 {
+        return -1;
+    }
+    let Some((_, payload)) = &pending.payload else {
+        return -1;
+    };
+    let within = (offset - overlay.base) as usize;
+    let visible = (pending.written.size - overlay.base).min(CHUNK as u64) as usize;
+    let len = page_len.min(visible.saturating_sub(within));
+    // SAFETY: C owns the output slot. Supply a valid pointer even for an
+    // empty result, which the caller handles by zeroing the folio.
+    unsafe {
+        out.write(
+            payload
+                .bytes()
+                .get(within..)
+                .map_or(payload.base.as_ptr(), |v| v.as_ptr()),
+        )
+    };
+    len as isize
 }
 
 // SAFETY: The mount mutex protects all live scratch and retained metadata.
@@ -1104,23 +1223,20 @@ unsafe extern "C" fn cfs_recompress_commit(
             },
         };
         let (snapshot, len) = build_snapshot(bytes, &view, index, slot, true, record, size, stamp)?;
+        let mut prepared = prepare_snapshot(
+            commit,
+            capacity,
+            &view,
+            index,
+            snapshot,
+            len,
+            size,
+            Some((physical, payload)),
+        )?;
         // SAFETY: The same checkpoint protocol publishes this encoding-only
         // replacement. Resident page-cache bytes remain valid.
-        let written = unsafe {
-            publish_snapshot(
-                state,
-                commit,
-                capacity,
-                metadata,
-                length,
-                &view,
-                index,
-                snapshot,
-                len,
-                size,
-                Some((physical, payload)),
-            )?
-        };
+        unsafe { publish_prepared(state, commit, metadata, length, &mut prepared)? };
+        let written = prepared.written;
         // SAFETY: C lends the counter exclusively under the mount mutex.
         unsafe {
             free_blocks.write(written.free_blocks);

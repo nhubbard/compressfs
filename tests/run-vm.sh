@@ -5,7 +5,11 @@ cd "$(dirname "$0")/.."
 
 : "${KERNEL_IMAGE:?set KERNEL_IMAGE to a bzImage or vmlinuz matching the module}"
 mode=${1:-}
-if [[ "$mode" != --power-cut ]]; then
+case "$mode" in
+  ''|--power-cut|--writeback-fault) ;;
+  *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
+esac
+if [[ -z "$mode" ]]; then
   : "${LOOP_MODULE:?set LOOP_MODULE to the matching loop.ko (or loop.ko.zst/xz/gz)}"
 fi
 qemu=${QEMU:-qemu-system-x86_64}
@@ -20,7 +24,7 @@ trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/root/"{dev,mnt,fixtures}
 TMPDIR="$work" "$cc" -static -O2 -Wall -Wextra -Werror tests/guest.c -o "$work/root/init"
 cp "$module" "$work/root/compressfs.ko"
-if [[ "$mode" == --power-cut ]]; then
+if [[ -n "$mode" ]]; then
   "$mkfs" --v2 format "$work/powercut.cfs" 2097152 829e2b2fcbcd49d7a1dfbd492dfb4320 sample
 else
   case "$LOOP_MODULE" in
@@ -43,14 +47,32 @@ qemu_args=(
 )
 cmdline="console=ttyS0 rdinit=/init panic=-1 ${VM_CMDLINE:-}"
 faults='COMPRESSFS_VM_FAIL|BUG:|Oops:|WARNING:|Kernel panic|general protection fault|KASAN:|UBSAN:'
-if [[ "$mode" == --power-cut ]]; then
-  python3 tests/powercut.py "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
-    -drive "if=virtio,format=raw,cache=writeback,file=$work/powercut.cfs" \
-    -append "$cmdline compressfs_powercut=1" 2>&1 | tee "$log"
+if [[ -n "$mode" ]]; then
+  drive=$work/powercut.cfs
+  marker=COMPRESSFS_CUT_AFTER_FSYNC
+  guest_mode=1
+  expected='native checkpoint before abrupt VM stop'
+  pass=COMPRESSFS_POWER_CUT_PASS
+  if [[ "$mode" == --writeback-fault ]]; then
+    cat > "$work/blkdebug.conf" <<'RULE'
+[inject-error]
+event = "write_aio"
+sector = "8"
+errno = "5"
+RULE
+    drive=blkdebug:$work/blkdebug.conf:$drive
+    marker=COMPRESSFS_CUT_AFTER_WRITEBACK_ERROR
+    guest_mode=error
+    expected=''
+    pass=COMPRESSFS_WRITEBACK_FAULT_PASS
+  fi
+  python3 tests/powercut.py "${VM_TIMEOUT:-180}" "$marker" "${qemu_args[@]}" \
+    -drive "if=virtio,format=raw,cache=writeback,werror=report,file=$drive" \
+    -append "$cmdline compressfs_powercut=$guest_mode" 2>&1 | tee "$log"
   if rg -n "$faults" "$log"; then exit 1; fi
   "$mkfs" --v2 read "$work/powercut.cfs" sample > "$work/recovered"
-  printf 'native checkpoint before abrupt VM stop' | cmp - "$work/recovered"
-  printf 'COMPRESSFS_POWER_CUT_PASS\n' | tee -a "$log"
+  printf '%s' "$expected" | cmp - "$work/recovered"
+  printf '%s\n' "$pass" | tee -a "$log"
   exit
 fi
 

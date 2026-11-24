@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/loop.h>
+#include <linux/fs.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -315,9 +316,9 @@ static void verify_v2_faults(void)
 	reject_mount("v2-overlapping-roots", MS_RDONLY, EUCLEAN);
 }
 
-static void verify_v2_writes(void)
+static void verify_v2_writes(const char *image, const char *options)
 {
-	int loop = attach("v2", 1);
+	int loop = attach(image, 1);
 	int source = open_file("/fixtures/v2-expected");
 	struct stat st;
 	size_t size, capacity = 2 * CHUNK + 211;
@@ -331,8 +332,8 @@ static void verify_v2_writes(void)
 	size = st.st_size;
 	check(read(source, expected, size) == (ssize_t)size, "writable fixture data");
 	close(source);
-	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "native v2 writable mount");
-	fd = open(ROOT "/sample", O_RDWR | O_SYNC);
+	check(mount(LOOP, ROOT, "compressfs", 0, options) == 0, "native v2 writable mount");
+	fd = open(ROOT "/sample", O_RDWR | (options ? 0 : O_SYNC));
 	check(fd >= 0, "open writable file");
 	check(mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0) == MAP_FAILED,
 	      "writable mount mmap disabled");
@@ -378,9 +379,25 @@ static void verify_v2_writes(void)
 	check_window(fd, expected, capacity, 2 * CHUNK, 250);
 	close(fd);
 
+	if (options) {
+		fd = open(ROOT "/sample", O_RDWR);
+		check(fd >= 0, "open buffered for freeze");
+		check(pwrite(fd, "freeze", 6, 2 * CHUNK + 40) == 6, "buffer before freeze");
+		memcpy(expected + 2 * CHUNK + 40, "freeze", 6);
+		check_window(fd, expected, capacity, 2 * CHUNK + 35, 20);
+		check(ioctl(fd, FIFREEZE, 0) == 0, "freeze drains pending write");
+		check(ioctl(fd, FITHAW, 0) == 0, "thaw after writeback");
+		check(pwrite(fd, "syncfs", 6, 2 * CHUNK + 50) == 6 && syncfs(fd) == 0,
+		      "syncfs drains pending write");
+		memcpy(expected + 2 * CHUNK + 50, "syncfs", 6);
+		check(pwrite(fd, "unmount", 7, 2 * CHUNK + 60) == 7, "buffer before unmount");
+		memcpy(expected + 2 * CHUNK + 60, "unmount", 7);
+		close(fd);
+	}
+
 	check(umount(ROOT) == 0, "writable unmount");
 	detach(loop);
-	loop = attach("v2", 0);
+	loop = attach(image, 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "committed v2 remount");
 	fd = open_file(ROOT "/sample");
 	check(fstat(fd, &st) == 0 && st.st_size == (off_t)capacity, "durable v2 size");
@@ -392,14 +409,14 @@ static void verify_v2_writes(void)
 	free(expected);
 }
 
-static void verify_v2_space(void)
+static void verify_v2_space(const char *image, const char *options)
 {
 	struct statfs fs;
-	int loop = attach("v2-small", 1);
+	int loop = attach(image, 1);
 	int fd;
 	char byte;
 
-	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "disk-full fixture mount");
+	check(mount(LOOP, ROOT, "compressfs", 0, options) == 0, "disk-full fixture mount");
 	fd = open(ROOT "/sample", O_RDWR);
 	check(fd >= 0, "disk-full fixture open");
 	check(fstatfs(fd, &fs) == 0 && fs.f_bfree == 2, "two free data blocks");
@@ -552,8 +569,11 @@ static void run(void)
 	verify_v2("v2-bad-latest-snapshot", "/fixtures/v2-fallback-expected");
 	verify_v2("v2-bad-slot-zero", "/fixtures/v2-slot-one-expected");
 	verify_v2_faults();
-	verify_v2_writes();
-	verify_v2_space();
+	verify_v2_writes("v2", NULL);
+	verify_v2_space("v2-small", NULL);
+	verify_v2_writes("v2-writeback", "writeback,recompress=60");
+	verify_v2_space("v2-small-writeback", "writeback");
+	puts("VM: asynchronous v2 visibility, freeze, syncfs, unmount and ENOSPC verified");
 	verify_online_recompression();
 	puts("VM: v2 native writes, append, truncate, fsync, remount and ENOSPC verified");
 	puts("VM: v2 raw, Zstd, sparse and clipped reads, checkpoint fallback and errors verified");
@@ -564,19 +584,32 @@ static void run(void)
 	puts("VM: concurrent reads across two files and module pinning verified");
 }
 
-static void powercut(void)
+static void powercut(int inject_error)
 {
 	int fd;
 	const char payload[] = "native checkpoint before abrupt VM stop";
 
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "power-cut devtmpfs");
 	load("/compressfs.ko", "");
-	check(mount("/dev/vda", ROOT, "compressfs", 0, NULL) == 0, "power-cut drive mount");
+	check(mount("/dev/vda", ROOT, "compressfs", 0, "writeback") == 0, "power-cut drive mount");
 	fd = open(ROOT "/sample", O_RDWR);
 	check(fd >= 0, "power-cut file open");
 	check(write(fd, payload, sizeof(payload) - 1) == sizeof(payload) - 1, "power-cut write");
-	check(fsync(fd) == 0, "power-cut fsync");
-	puts("COMPRESSFS_CUT_AFTER_FSYNC");
+	if (inject_error) {
+		char observed[sizeof(payload)];
+
+		check(fsync(fd) < 0 && errno == EIO, "async error from checkpoint write");
+		check(fsync(fd) < 0 && errno == EIO, "frozen checkpoint stays failed");
+		check(pwrite(fd, "x", 1, 0) < 0 && errno == EIO, "frozen mount rejects writes");
+		check(pread(fd, observed, sizeof(payload) - 1, 0) == sizeof(payload) - 1 &&
+		      !memcmp(observed, payload, sizeof(payload) - 1), "failed staging remains readable");
+		close(fd);
+		check(umount(ROOT) == 0, "failed writeback unmount");
+		puts("COMPRESSFS_CUT_AFTER_WRITEBACK_ERROR");
+	} else {
+		check(fsync(fd) == 0, "power-cut fsync");
+		puts("COMPRESSFS_CUT_AFTER_FSYNC");
+	}
 	for (;;)
 		pause();
 }
@@ -590,8 +623,10 @@ int main(void)
 	child = fork();
 	check(child >= 0, "fork guest tests");
 	if (!child) {
-		if (getenv("compressfs_powercut"))
-			powercut();
+		const char *mode = getenv("compressfs_powercut");
+
+		if (mode)
+			powercut(strcmp(mode, "error") == 0);
 		run();
 		_exit(0);
 	}

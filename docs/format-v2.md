@@ -112,8 +112,29 @@ and sync of existing files. Writes finish synchronously and may return a short
 count at a chunk boundary. A commit writes raw copy-on-write data, the new
 snapshot, and a checkpoint with flushes on both sides of checkpoint
 publication. In-place metadata changes, file creation, directory operations
-that change the namespace, and writable-mount mmap remain outside this baseline. The kernel still
-commits foreground writes synchronously.
+that change the namespace, and writable-mount mmap remain outside this baseline. Foreground writes
+commit synchronously by default.
+
+## Deferred writeback
+
+Pass `writeback` when mounting v2 read-write to enable asynchronous
+commits. Rust prepares the complete replacement payload, metadata, and
+checkpoint, and reserves their space before reporting a successful write.
+The mount accepts one pending chunk at a time. A subsequent write drains
+the occupied slot before reserving another. A worker ordinarily starts
+the commit after a short delay. `fsync`, `fdatasync`, `syncfs`, freeze, and
+unmount drain it immediately. `O_SYNC`, `O_DSYNC`, and truncate use
+synchronous commits.
+
+A buffered write becomes visible to reads before its checkpoint is durable.
+Reads populate the page cache from a bounded staging buffer while a job is
+pending. The staging buffer holds at most one chunk and the cache holds
+clean pages. A writeback error is reported through the VFS error cursor,
+freezes further mutation, and keeps the accepted bytes visible in RAM
+until unmount. Recovery selects a durable checkpoint. This mode uses the
+same wire format and reserves payload allocation before returning success.
+It does not provide dirty-folio writeback, multi-chunk batching, or writable
+mappings. Background recompression yields while the slot is occupied.
 
 ## Online recompression
 
@@ -150,5 +171,7 @@ sync, remount, and ENOSPC. The online case verifies that hot reads postpone
 compression, both Zstd passes save blocks, and decoded bytes and modification
 times survive remount. The separate power-cut test kills QEMU after guest
 `fsync` without unmounting and retrieves the expected bytes through the host
-image tool. That test exercises abrupt guest termination. The fault model
+image tool. The injected-error VM rejects a block write to the new checkpoint
+and verifies that `fsync` fails, the frozen mount retains staged reads, and
+the offline tool sees the previous checkpoint. The in-memory fault model
 covers intermediate commit boundaries independently.

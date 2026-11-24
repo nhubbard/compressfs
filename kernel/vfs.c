@@ -25,6 +25,7 @@
 #define CFS_FIRST_INO 2
 #define CFS_COMPRESS_MAX_WORKSPACE (32 * 1024 * 1024)
 #define CFS_RECOMPRESS_MAX_DELAY 86400
+#define CFS_WRITEBACK_DELAY_MS 25
 
 struct cfs_sb {
 	struct cfs_read_state read;
@@ -34,6 +35,10 @@ struct cfs_sb {
 	struct cfs_mount_info info;
 	struct cfs_commit_state commit;
 	bool v2;
+	bool writeback;
+	struct delayed_work writeback_work;
+	struct cfs_prepared *pending;
+	struct inode *pending_inode;
 	u32 cold_seconds;
 	atomic_t foreground;
 	struct delayed_work recompress;
@@ -47,6 +52,7 @@ struct cfs_sb {
 struct cfs_mount_options {
 	u32 cold_seconds;
 	bool recompress_set;
+	bool writeback;
 };
 
 static void cfs_note_access(struct inode *inode)
@@ -63,7 +69,7 @@ bool cfs_recompress_cold(struct super_block *sb, u32 index, u32 level)
 	u32 seconds = level == 10 ? min(s->cold_seconds, 5U) : s->cold_seconds;
 	u64 touched;
 
-	if (index >= s->info.entries || !s->last_touch || atomic_read(&s->foreground))
+	if (index >= s->info.entries || !s->last_touch || s->pending || atomic_read(&s->foreground))
 		return false;
 	touched = atomic64_read(&s->last_touch[index]);
 	return time_after_eq64(get_jiffies_64(), touched + (u64)seconds * HZ);
@@ -265,6 +271,61 @@ int cfs_decode(void *workspace, const u8 *src, size_t src_len, u8 *dst,
 	return zstd_decompress_dctx(ctx, dst, dst_len, src, src_len) == dst_len ? 0 : -EIO;
 }
 
+static void cfs_writeback_work(struct work_struct *work)
+{
+	struct cfs_sb *s = container_of(to_delayed_work(work), struct cfs_sb, writeback_work);
+	struct super_block *sb = s->read.sb;
+	struct cfs_prepared *finished = NULL;
+	struct inode *inode = NULL;
+	unsigned int nofs;
+	int ret;
+
+	/* Freeze drains sync_fs before blocking internal writers. */
+	sb_start_intwrite(sb);
+	nofs = memalloc_nofs_save();
+	mutex_lock(&s->lock);
+	if (s->pending && !s->commit.frozen) {
+		ret = cfs_apply_pending(&s->read, &s->commit, &s->metadata, &s->length,
+					s->pending, &s->info.free_blocks);
+		if (ret) {
+			s->commit.frozen = true;
+			mapping_set_error(s->pending_inode->i_mapping, ret);
+		} else {
+			finished = s->pending;
+			inode = s->pending_inode;
+			s->pending = NULL;
+			s->pending_inode = NULL;
+		}
+	}
+	mutex_unlock(&s->lock);
+	if (finished)
+		cfs_drop_pending(finished);
+	if (inode)
+		iput(inode);
+	memalloc_nofs_restore(nofs);
+	sb_end_intwrite(sb);
+}
+
+static void cfs_drain_writeback(struct cfs_sb *s)
+{
+	if (s->writeback)
+		flush_delayed_work(&s->writeback_work);
+}
+
+static int cfs_sync_fs(struct super_block *sb, int wait)
+{
+	struct cfs_sb *s = sb->s_fs_info;
+	int ret;
+
+	if (!wait || sb_rdonly(sb))
+		return 0;
+	cfs_drain_writeback(s);
+	mutex_lock(&s->lock);
+	ret = s->commit.frozen ? -EIO : 0;
+	mutex_unlock(&s->lock);
+	return ret;
+}
+
 static int cfs_read_folio(struct file *file, struct folio *folio)
 {
 	struct inode *inode = folio->mapping->host;
@@ -273,9 +334,14 @@ static int cfs_read_folio(struct file *file, struct folio *folio)
 	ssize_t len;
 
 	mutex_lock(&s->lock);
-	len = cfs_read_page(s->v2, &s->read, s->metadata, s->length,
-			    inode->i_ino - CFS_FIRST_INO, folio_pos(folio),
-			    folio_size(folio), &data);
+	len = -1;
+	if (s->pending && s->pending_inode == inode)
+		len = cfs_pending_page(s->pending, inode->i_ino - CFS_FIRST_INO,
+				       folio_pos(folio), folio_size(folio), &data);
+	if (len == -1)
+		len = cfs_read_page(s->v2, &s->read, s->metadata, s->length,
+				    inode->i_ino - CFS_FIRST_INO, folio_pos(folio),
+				    folio_size(folio), &data);
 	if (len >= 0) {
 		if (len)
 			memcpy_to_folio(folio, 0, data, len);
@@ -302,7 +368,8 @@ static ssize_t cfs_rw_read(struct kiocb *iocb, struct iov_iter *to)
 }
 
 /* i_rwsem is held exclusively by write_iter or the VFS setattr path. */
-static int cfs_update_inode(struct inode *inode, u64 offset, const u8 *input, size_t len)
+static int cfs_update_inode(struct inode *inode, u64 offset, const u8 *input,
+			    size_t len, bool allow_async)
 {
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	struct cfs_write_result written;
@@ -324,13 +391,27 @@ static int cfs_update_inode(struct inode *inode, u64 offset, const u8 *input, si
 	stamp = current_time(inode);
 	nofs = memalloc_nofs_save();
 	mutex_lock(&s->lock);
+	while (s->pending && !s->commit.frozen) {
+		mutex_unlock(&s->lock);
+		cfs_drain_writeback(s);
+		mutex_lock(&s->lock);
+	}
 	ret = cfs_update_file(&s->read, &s->commit, s->info.image_len,
 			      &s->metadata, &s->length, inode->i_ino - CFS_FIRST_INO,
-			      offset, input, len, timespec64_to_ns(&stamp), &written);
+			      offset, input, len, timespec64_to_ns(&stamp), &written,
+			      s->writeback && allow_async ? &s->pending : NULL);
 	if (!ret) {
 		i_size_write(inode, written.size);
 		inode->i_blocks = written.blocks;
-		s->info.free_blocks = written.free_blocks;
+		if (s->pending) {
+			s->info.free_blocks -= min(s->info.free_blocks, written.reserved_blocks);
+			ihold(inode);
+			s->pending_inode = inode;
+			schedule_delayed_work(&s->writeback_work,
+					      msecs_to_jiffies(CFS_WRITEBACK_DELAY_MS));
+		} else {
+			s->info.free_blocks = written.free_blocks;
+		}
 		inode_set_mtime_to_ts(inode, stamp);
 		inode_set_ctime_to_ts(inode, stamp);
 	} else if (s->commit.frozen) {
@@ -356,7 +437,7 @@ static int cfs_rw_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct
 		return ret;
 	if (attr->ia_size == i_size_read(inode))
 		return 0;
-	return cfs_update_inode(inode, attr->ia_size, NULL, 0);
+	return cfs_update_inode(inode, attr->ia_size, NULL, 0, false);
 }
 
 static int cfs_rw_getattr(struct mnt_idmap *idmap, const struct path *path, struct kstat *stat,
@@ -369,7 +450,7 @@ static int cfs_rw_getattr(struct mnt_idmap *idmap, const struct path *path, stru
 
 	mutex_lock(&s->lock);
 	generic_fillattr(idmap, request_mask, inode, stat);
-	if (s->cold_seconds) {
+	if (s->cold_seconds && s->pending_inode != inode) {
 		ret = cfs_entry(true, s->metadata, s->length, inode->i_ino - CFS_FIRST_INO,
 				NULL, &entry);
 		if (ret > 0)
@@ -412,7 +493,8 @@ static ssize_t cfs_rw_write(struct kiocb *iocb, struct iov_iter *from)
 		goto free;
 	}
 
-	ret = cfs_update_inode(inode, iocb->ki_pos, input, copied);
+	ret = cfs_update_inode(inode, iocb->ki_pos, input, copied,
+			       !(iocb->ki_flags & IOCB_DSYNC));
 	if (ret)
 		goto revert;
 	iocb->ki_pos += copied;
@@ -435,6 +517,7 @@ static int cfs_rw_fsync(struct file *file, loff_t start, loff_t end, int datasyn
 	int ret;
 
 	inode_lock_shared(inode);
+	cfs_drain_writeback(s);
 	mutex_lock(&s->lock);
 	ret = file_check_and_advance_wb_err(file);
 	if (!ret && s->commit.frozen)
@@ -579,8 +662,22 @@ static int cfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	return ret;
 }
 
+static int cfs_freeze_fs(struct super_block *sb)
+{
+	struct cfs_sb *s = sb->s_fs_info;
+	int ret;
+
+	/* sync_fs has already drained accepted work before this freeze level. */
+	mutex_lock(&s->lock);
+	ret = s->pending || s->commit.frozen ? -EIO : 0;
+	mutex_unlock(&s->lock);
+	return ret;
+}
+
 static const struct super_operations cfs_super_ops = {
 	.statfs = cfs_statfs,
+	.sync_fs = cfs_sync_fs,
+	.freeze_fs = cfs_freeze_fs,
 };
 
 static int cfs_load_v1(struct super_block *sb, struct cfs_sb *s, u64 size)
@@ -631,7 +728,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 
 	if (!s->v2 && !sb_rdonly(sb))
 		return -EROFS;
-	if (opts && opts->cold_seconds && (!s->v2 || sb_rdonly(sb)))
+	if (opts && (opts->cold_seconds || opts->writeback) && (!s->v2 || sb_rdonly(sb)))
 		return -EROFS;
 
 	if (s->info.chunk_size < PAGE_SIZE || s->info.chunk_size % PAGE_SIZE)
@@ -640,6 +737,10 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	mutex_init(&s->lock);
 	atomic_set(&s->foreground, 0);
 	s->read.sb = sb;
+	if (opts && opts->writeback) {
+		INIT_DELAYED_WORK(&s->writeback_work, cfs_writeback_work);
+		s->writeback = true;
+	}
 	s->read.workspace = vmalloc(zstd_dctx_workspace_bound());
 	s->read.stored = vmalloc(s->info.max_stored);
 	s->read.decoded = vmalloc(s->info.chunk_size);
@@ -664,6 +765,16 @@ static void cfs_kill_super(struct super_block *sb)
 
 	if (s && s->cold_seconds)
 		disable_delayed_work_sync(&s->recompress);
+	if (s && s->writeback) {
+		cfs_drain_writeback(s);
+		disable_delayed_work_sync(&s->writeback_work);
+		if (s->pending) {
+			cfs_drop_pending(s->pending);
+			s->pending = NULL;
+			iput(s->pending_inode);
+			s->pending_inode = NULL;
+		}
+	}
 	kill_block_super(sb);
 	if (s) {
 		vfree(s->compress_output);
@@ -685,14 +796,23 @@ static int cfs_get_tree(struct fs_context *fc)
 	struct cfs_sb *s;
 	int ret = get_tree_bdev(fc, cfs_fill_super);
 
-	if (ret || !opts || !opts->recompress_set)
+	if (ret || !opts)
 		return ret;
 	s = fc->root->d_sb->s_fs_info;
-	return s->cold_seconds == opts->cold_seconds ? 0 : -EBUSY;
+	if ((opts->recompress_set && s->cold_seconds != opts->cold_seconds) ||
+	    (opts->writeback && !s->writeback))
+		return -EBUSY;
+	return 0;
 }
 
+enum cfs_parameter {
+	Opt_recompress,
+	Opt_writeback,
+};
+
 static const struct fs_parameter_spec cfs_parameters[] = {
-	fsparam_u32("recompress", 1),
+	fsparam_u32("recompress", Opt_recompress),
+	fsparam_flag("writeback", Opt_writeback),
 	{}
 };
 
@@ -704,6 +824,10 @@ static int cfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 
 	if (ret < 0)
 		return ret;
+	if (ret == Opt_writeback) {
+		opts->writeback = true;
+		return 0;
+	}
 	if (result.uint_32 > CFS_RECOMPRESS_MAX_DELAY)
 		return -EINVAL;
 	opts->cold_seconds = result.uint_32;
@@ -720,7 +844,7 @@ static int cfs_reconfigure(struct fs_context *fc)
 {
 	const struct cfs_mount_options *opts = fc->fs_private;
 
-	if (opts && opts->recompress_set)
+	if (opts && (opts->recompress_set || opts->writeback))
 		return -EOPNOTSUPP;
 	return (fc->sb_flags ^ fc->root->d_sb->s_flags) & SB_RDONLY ? -EROFS : 0;
 }
