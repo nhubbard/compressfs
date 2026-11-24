@@ -332,6 +332,10 @@ The optional `verify_allocations` mount checks ownership across both
 retained checkpoints and reconciles per-inode allocation totals.
 Verified mounts report the resulting free space through `statfs`.
 File data is checked when read or during a full offline check.
+Indexed volume and file reports are readable through
+`system.compressfs.stats` and the existing `cfsstat` SQLite recorder.
+A verified mount reports mapped and stored bytes and codec counts
+per file, plus free and retained-only space at the root.
 
 `mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY`
 builds an offline-testable indexed image from a directory tree.

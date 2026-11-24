@@ -489,7 +489,7 @@ struct PagedMount {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct PagedSpace {
     payload: extent_wire::PayloadTotals,
     free_bytes: u64,

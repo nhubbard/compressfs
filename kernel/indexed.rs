@@ -2,13 +2,13 @@
 
 use super::{
     cfs_read_bytes, extent_wire, fill_paged_chunk, format, merge_paged_claims, sort_paged_claims,
-    Buffer, Entry, MountInfo, PagedClaim, PagedClaims, ReadState,
+    Buffer, Entry, MountInfo, PagedClaim, PagedClaims, PagedSpace, ReadState,
 };
 use core::{ffi::c_void, mem::size_of, ptr, slice};
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox, KVVec},
     error::{
-        code::{EROFS, EUCLEAN},
+        code::{EOVERFLOW, EROFS, EUCLEAN},
         Result,
     },
 };
@@ -44,7 +44,7 @@ struct MountedInode {
     parent: Option<usize>,
     links: u32,
     rooted: bool,
-    allocated: u64,
+    payload: extent_wire::PayloadTotals,
 }
 
 struct Name {
@@ -59,6 +59,9 @@ struct IndexedMount {
     inodes: KVVec<MountedInode>,
     entries: KVVec<Name>,
     names: KVVec<u8>,
+    space: PagedSpace,
+    totals: Option<(u64, u64)>,
+    roots: u32,
 }
 
 impl IndexedMount {
@@ -189,6 +192,9 @@ fn load_namespace(
         inodes: KVVec::new(),
         entries: KVVec::new(),
         names: KVVec::new(),
+        space: PagedSpace::default(),
+        totals: None,
+        roots: 1,
     };
     let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
     let mut scratch = Buffer::new(PAGE * (usize::from(namespace_tree::MAX_LEVEL) + 1))?;
@@ -228,7 +234,7 @@ fn load_namespace(
                             parent: None,
                             links: if directory(record) { 2 } else { 0 },
                             rooted: record.number == 1,
-                            allocated: 0,
+                            payload: extent_wire::PayloadTotals::default(),
                         },
                         GFP_KERNEL,
                     )?;
@@ -283,10 +289,7 @@ fn load_namespace(
                             return Err(EUCLEAN);
                         }
                         let totals = extent_wire::PayloadTotals::from_extent(extent);
-                        inode.allocated = inode
-                            .allocated
-                            .checked_add(totals.allocated)
-                            .ok_or(EUCLEAN)?;
+                        inode.payload.add(totals)?;
                         claims.payload.add(totals)?;
                         PagedClaim::payload(key, extent)
                     }
@@ -303,7 +306,7 @@ fn load_namespace(
             || mount
                 .inodes
                 .iter()
-                .any(|inode| inode.allocated != inode.record.allocated)
+                .any(|inode| inode.payload.allocated != inode.record.allocated)
         {
             return Err(EUCLEAN);
         }
@@ -343,10 +346,19 @@ unsafe extern "C" fn cfs_load_indexed(
         if verify && retained.degraded {
             return Err(EUCLEAN);
         }
-        let (mount, claims) = load_namespace(sb, checkpoint, verify)?;
+        let (mut mount, claims) = load_namespace(sb, checkpoint, verify)?;
+        mount.roots += u32::from(retained.previous.is_some());
+        mount.totals = mount
+            .inodes
+            .iter()
+            .try_fold((0u64, 0u64), |(logical, allocated), inode| {
+                Some((
+                    logical.checked_add(inode.record.size)?,
+                    allocated.checked_add(inode.record.allocated)?,
+                ))
+            });
         let root = mount.inode(1)?;
         let count = u32::try_from(mount.inodes.len()).map_err(|_| EUCLEAN)?;
-        let mut free_blocks = 0;
         if verify {
             let previous = retained
                 .previous
@@ -363,10 +375,9 @@ unsafe extern "C" fn cfs_load_indexed(
             let older = previous
                 .as_ref()
                 .map_or(&[][..], |(_, claims)| &claims.sorted);
-            free_blocks = merge_paged_claims(&claims, older, checkpoint.capacity, |_| Ok(()))?
-                .free_bytes
-                / PAGE as u64;
+            mount.space = merge_paged_claims(&claims, older, checkpoint.capacity, |_| Ok(()))?;
         }
+        let free_blocks = mount.space.free_bytes / PAGE as u64;
         let boxed = KBox::new(mount, GFP_KERNEL)?;
         // SAFETY: The outputs are distinct writable slots owned by the mount caller.
         unsafe {
@@ -392,6 +403,42 @@ unsafe extern "C" fn cfs_load_indexed(
         Ok(())
     })();
     result.map_or_else(|e| e.to_errno(), |()| 0)
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_indexed_totals(
+    bytes: *const u8,
+    number: u64,
+    logical: *mut u64,
+    allocated: *mut u64,
+    stats: *mut PagedSpace,
+) -> i32 {
+    let result = (|| -> Result<u32> {
+        // SAFETY: The caller pins the immutable indexed mount state.
+        let mount = unsafe { &*bytes.cast::<IndexedMount>() };
+        let (size, blocks, space) = if number == 1 {
+            let (size, blocks) = mount.totals.ok_or(EOVERFLOW)?;
+            (size, blocks, mount.space)
+        } else {
+            let inode = &mount.inodes[mount.inode_index(number)?];
+            (
+                inode.record.size,
+                inode.record.allocated,
+                PagedSpace {
+                    payload: inode.payload,
+                    ..PagedSpace::default()
+                },
+            )
+        };
+        // SAFETY: The caller lends distinct writable output slots.
+        unsafe {
+            logical.write(size);
+            allocated.write(blocks);
+            stats.write(space);
+        }
+        Ok(mount.roots)
+    })();
+    result.map_or_else(|error| error.to_errno(), |roots| roots as i32)
 }
 
 #[no_mangle]

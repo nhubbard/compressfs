@@ -2299,10 +2299,8 @@ static int cfs_freeze_fs(struct super_block *sb)
 static bool cfs_list_stats(struct dentry *dentry)
 {
 	struct inode *inode = d_inode(dentry);
-	struct cfs_sb *s = inode->i_sb->s_fs_info;
 
-	return s->commit.version != CFS_INDEXED_VERSION &&
-	       (inode->i_ino == CFS_ROOT_INO || S_ISREG(inode->i_mode));
+	return inode->i_ino == CFS_ROOT_INO || S_ISREG(inode->i_mode);
 }
 
 static bool cfs_list_io_stats(struct dentry *dentry)
@@ -2316,7 +2314,8 @@ static void cfs_report_capacity(struct seq_buf *report, struct inode *inode)
 	u64 device_bytes = bdev_nr_bytes(inode->i_sb->s_bdev);
 	u64 growable = 0;
 
-	if ((s->v2 || s->commit.version == CFS_PAGED_VERSION) &&
+	if ((s->v2 || s->commit.version == CFS_PAGED_VERSION ||
+	     s->commit.version == CFS_INDEXED_VERSION) &&
 	    device_bytes > s->info.image_len && IS_ALIGNED(device_bytes, CFS_BLOCK))
 		growable = device_bytes - s->info.image_len;
 	seq_buf_printf(report,
@@ -2335,28 +2334,40 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 	struct seq_buf report;
 	int ret;
 
-	if (s->commit.version == CFS_INDEXED_VERSION || (!root && !S_ISREG(inode->i_mode)))
+	if (!root && !S_ISREG(inode->i_mode))
 		return -ENODATA;
 	seq_buf_init(&report, value, sizeof(value));
-	if (s->commit.version == CFS_PAGED_VERSION) {
+	if (s->commit.version == CFS_PAGED_VERSION || s->commit.version == CFS_INDEXED_VERSION) {
 		u64 logical, allocated;
-		u32 roots;
+		int roots;
+		struct cfs_paged_space indexed_space;
+		const struct cfs_paged_space *space = &s->paged_space;
 
 		down_read(&s->snapshot_lock);
-		roots = cfs_paged_totals(s->metadata, &logical, &allocated);
+		if (s->commit.version == CFS_INDEXED_VERSION) {
+			roots = cfs_indexed_totals(s->metadata, inode->i_ino, &logical,
+						  &allocated, &indexed_space);
+			if (roots < 0) {
+				up_read(&s->snapshot_lock);
+				return roots;
+			}
+			space = &indexed_space;
+		} else {
+			roots = cfs_paged_totals(s->metadata, &logical, &allocated);
+		}
 		seq_buf_printf(&report,
 			       "version=1\nformat=%u\nsequence=%llu\nlogical_bytes=%llu\nfrozen=%u\n"
 			       "mount_id_hi=%llu\nmount_id_lo=%llu\n"
 			       "volume_uuid_hi=%llu\nvolume_uuid_lo=%llu\n",
-			       CFS_PAGED_VERSION, s->commit.sequence, logical, s->commit.frozen,
+			       s->commit.version, s->commit.sequence, logical, s->commit.frozen,
 			       s->mount_id[0], s->mount_id[1],
 			       get_unaligned_be64(s->commit.uuid), get_unaligned_be64(s->commit.uuid + 8));
 		if (s->verify_allocations) {
-			allocated = s->paged_space.payload.allocated;
+			allocated = space->payload.allocated;
 			seq_buf_printf(&report,
 				       "mapped_bytes=%llu\nstored_bytes=%llu\nraw_extents=%llu\nzstd_extents=%llu\n",
-				       s->paged_space.payload.mapped, s->paged_space.payload.stored,
-				       s->paged_space.payload.raw, s->paged_space.payload.zstd);
+				       space->payload.mapped, space->payload.stored,
+				       space->payload.raw, space->payload.zstd);
 		}
 		if (allocated != U64_MAX)
 			seq_buf_printf(&report, "allocated_bytes=%llu\n", allocated);
@@ -2374,10 +2385,10 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 			seq_buf_printf(&report,
 				       "free_data_bytes=%llu\nallocatable_data_bytes=%llu\nfree_data_ranges=%llu\n"
 				       "largest_free_data_range_bytes=%llu\nretained_only_bytes=%llu\n",
-				       s->paged_space.free_bytes,
-				       cfs_can_allocate(inode->i_sb, s) ? s->paged_space.free_bytes : 0,
-				       s->paged_space.free_ranges,
-				       s->paged_space.largest_free_range, s->paged_space.retained_payload_bytes);
+				       space->free_bytes,
+				       cfs_can_allocate(inode->i_sb, s) ? space->free_bytes : 0,
+				       space->free_ranges,
+				       space->largest_free_range, space->retained_payload_bytes);
 		up_read(&s->snapshot_lock);
 		goto copy_report;
 	}

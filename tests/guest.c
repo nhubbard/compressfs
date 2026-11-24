@@ -2260,11 +2260,50 @@ static void verify_indexed(void)
 	check(lseek(fd, 3 * CHUNK + 3, SEEK_DATA) < 0 && errno == ENXIO &&
 	      lseek(nested, 0, SEEK_HOLE) == 6,
 	      "indexed sparse seek ends at the owning inode's EOF");
+	int root = open_file(ROOT);
+	check(report_metric(root, STATS_XATTR, "format") == 6 &&
+	      report_metric(root, STATS_XATTR, "free_data_bytes") == 7 * 4096 &&
+	      report_metric(root, STATS_XATTR, "mapped_bytes") == 2 * CHUNK + 9 &&
+	      report_metric(fd, STATS_XATTR, "zstd_extents") == 2 &&
+	      report_metric(nested, STATS_XATTR, "zstd_extents") == 0 &&
+	      report_metric(nested, STATS_XATTR, "mapped_bytes") == 6,
+	      "indexed allocation accounting distinguishes the volume and individual files");
+	close(root);
+	if (getenv("compressfs_fsck")) {
+		for (int sample = 0; sample < 2; sample++) {
+			pid_t child = fork();
+			int status;
+
+			check(child >= 0, "fork indexed stats collector");
+			if (!child) {
+				execl("/cfsstat", "cfsstat", sample ? "--record-file" : "--record",
+				      "/indexed.sqlite", sample ? ROOT "/empty-dir/sample" : ROOT, NULL);
+				_exit(127);
+			}
+			check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+			      WEXITSTATUS(status) == 0, "record indexed accounting");
+		}
+	}
 	close(nested);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount indexed image");
-	if (getenv("compressfs_fsck"))
+	if (getenv("compressfs_fsck")) {
 		expect_fsck_status("-n", 0);
+		char *line = NULL;
+		size_t capacity = 0;
+
+		export_stats_history("/indexed.sqlite", "/indexed.jsonl");
+		FILE *history = fopen("/indexed.jsonl", "r");
+
+		check(history && getline(&line, &capacity, history) > 0 &&
+		      strstr(line, "\"format\":\"6\"") && strstr(line, "\"free_data_bytes\":\"28672\""),
+		      "indexed volume accounting survives SQLite history export");
+		check(getline(&line, &capacity, history) > 0 &&
+		      strstr(line, "\"mapped_bytes\":\"6\"") && strstr(line, "\"io\":{}"),
+		      "indexed per-file accounting survives SQLite history export");
+		free(line);
+		fclose(history);
+	}
 	detach(loop);
 	loop = attach("indexed-bad-allocation", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") < 0 &&
