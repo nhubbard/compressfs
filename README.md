@@ -146,8 +146,9 @@ and their dependencies alongside the partition tools' runtime. The guest
 adds 512 declarations to `tests/lean/Fixture.lean` inside the guest
 fixture, then compiles it into `.olean`, `.ilean`, and C files on
 CompressFS. The probe compares all three outputs byte for byte with a
-separate compile into guest RAM and checks that the `.olean` spans
-compression chunks and occupies fewer disk blocks than its logical size.
+separate compile into guest RAM before and after remount. It also checks
+that the `.olean` spans compression chunks and occupies fewer disk
+blocks than its logical size.
 A second module imports the object to check two theorems. The probe
 reports compile time, output allocation, and backing writes from two
 SQLite samples. It repeats the import after remount and both offline

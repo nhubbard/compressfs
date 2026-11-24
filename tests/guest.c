@@ -4255,6 +4255,13 @@ static void compare_lean_output(const char *path, const char *reference)
 	close(compiled);
 }
 
+static void compare_partition_lean_outputs(void)
+{
+	compare_lean_output(ROOT "/work/lean/Fixture.olean", "/lean-reference/Fixture.olean");
+	compare_lean_output(ROOT "/work/lean/Fixture.ilean", "/lean-reference/Fixture.ilean");
+	compare_lean_output(ROOT "/work/lean/Fixture.c", "/lean-reference/Fixture.c");
+}
+
 static void verify_partition_lean(void)
 {
 	char *compile[] = {"/opt/lean/bin/lean", "--root=/fixtures", "-o",
@@ -4318,9 +4325,7 @@ static void verify_partition_lean(void)
 
 	check(mkdir("/lean-reference", 0755) == 0, "create the RAM-backed Lean reference directory");
 	run_partition_lean(reference);
-	compare_lean_output(outputs[0], "/lean-reference/Fixture.olean");
-	compare_lean_output(outputs[1], "/lean-reference/Fixture.ilean");
-	compare_lean_output(outputs[2], "/lean-reference/Fixture.c");
+	compare_partition_lean_outputs();
 	puts("VM: all three Lean outputs match the guest RAM reference");
 	consume_partition_lean();
 	puts("COMPRESSFS_LEAN_BUILD_PASS");
@@ -5600,8 +5605,11 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	      reopened.st_ctim.tv_nsec == after_attrs.st_ctim.tv_nsec,
 	      "remount preserved ctime from chmod with the existing mode");
 	verify_final_partition_artifact();
-	if (access("/opt/lean/bin/lean", X_OK) == 0)
+	if (access("/opt/lean/bin/lean", X_OK) == 0) {
+		compare_partition_lean_outputs();
+		puts("VM: all three Lean outputs match the guest RAM reference after remount");
 		consume_partition_lean();
+	}
 	verify_indexed_partition_file(0600);
 	verify_live_indexed_symlink();
 	verify_published_tmpfile();
