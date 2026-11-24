@@ -793,6 +793,14 @@ fn salvage_skips_unreadable_payloads_without_changing_the_source() {
         volume.repair_sequence(false).unwrap_err().kind(),
         io::Error::from_raw_os_error(libc::EIO).kind()
     );
+    let scan = volume.scan_payloads().unwrap();
+    assert!(scan.read_errors);
+    assert_eq!(scan.unique_payloads, 2);
+    assert_eq!(scan.findings.len(), 2);
+    assert!(scan
+        .findings
+        .iter()
+        .all(|finding| finding.range.key == (0, 0)));
     let mut destination = Disk::new(capacity);
     let damaged = volume.salvage_copy(&mut destination).unwrap();
     assert_eq!(damaged.len(), 1);
@@ -805,6 +813,21 @@ fn salvage_skips_unreadable_payloads_without_changing_the_source() {
     let mut expected = vec![0; CHUNK];
     expected.extend_from_slice(b"intact");
     assert_eq!(bytes(&recovered, 0), expected);
+
+    let mut mixed = seed.device.crash();
+    mixed.unreadable = disk.unreadable;
+    let second = seed.snapshot.extents[&(0, 1)].offset as usize;
+    mixed.visible[second] ^= 1;
+    let scan = Volume::open(mixed, capacity)
+        .unwrap()
+        .scan_payloads()
+        .unwrap();
+    assert!(scan.read_errors);
+    assert_eq!(scan.findings.len(), 3);
+    assert!(scan
+        .findings
+        .iter()
+        .any(|finding| finding.range.key == (0, 1)));
 }
 
 #[test]

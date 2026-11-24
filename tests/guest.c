@@ -2437,6 +2437,7 @@ static void io_probe(const char *mode)
 	close(fd);
 	check(umount(ROOT) == 0, "I/O probe unmount");
 	if (inject_error && getenv("compressfs_fsck")) {
+		expect_offline_check(device, "-n", NULL, 8);
 		expect_offline_check(device, "--repair-copy", "/repair.cfs", 1);
 		expect_offline_check("/repair.cfs", "-n", NULL, 0);
 		expect_offline_check(device, "--salvage-copy", "/salvaged.cfs", 1);

@@ -301,7 +301,31 @@ pub(super) fn check_image(file: &File, capacity: u64, repair: Repair<'_>) -> io:
         );
         return Ok(1);
     }
-    let verification = volume.verify();
+    let verification = if matches!(repair, Repair::Check) {
+        let scan = volume.scan_payloads()?;
+        if !scan.findings.is_empty() {
+            for finding in scan.findings {
+                let (inode, chunk) = finding.range.key;
+                let offset = u64::from(chunk) * crate::format::CHUNK as u64;
+                let path = display_path(volume.inode_path(finding.sequence, inode));
+                eprintln!(
+                    "fsck.compressfs: damaged payload at image offset {} in checkpoint {}, inode slot {inode}, logical byte range {offset}..{} in {path}: {}",
+                    finding.range.extent.offset,
+                    finding.sequence,
+                    offset + u64::from(finding.range.extent.visible),
+                    finding.reason
+                );
+            }
+            return Ok(if scan.read_errors { 8 } else { 4 });
+        }
+        Ok((
+            volume.current.sequence,
+            scan.checkpoints,
+            scan.unique_payloads,
+        ))
+    } else {
+        volume.verify()
+    };
     let needs_repair = match &verification {
         Ok((0, 1, _)) => {
             let mut alternate = [0; crate::disk_v2::BLOCK as usize];
@@ -316,20 +340,6 @@ pub(super) fn check_image(file: &File, capacity: u64, repair: Repair<'_>) -> io:
         volume.repair_in_place(sequence)?;
         println!("Rebuilt checkpoint redundancy from sequence {sequence}");
         return Ok(1);
-    }
-    if matches!(repair, Repair::Check)
-        && matches!(&verification, Err(error) if error.kind() == io::ErrorKind::InvalidData)
-    {
-        for (sequence, range) in volume.damaged_ranges()? {
-            let (inode, chunk) = range.key;
-            let offset = u64::from(chunk) * crate::format::CHUNK as u64;
-            let path = display_path(volume.inode_path(sequence, inode));
-            eprintln!(
-                "fsck.compressfs: damaged payload at image offset {} in checkpoint {sequence}, inode slot {inode}, logical byte range {offset}..{} in {path}",
-                range.extent.offset,
-                offset + u64::from(range.extent.visible)
-            );
-        }
     }
     let (sequence, roots, payloads) = verification?;
     println!("Verified v{} sequence {sequence}, {roots} valid checkpoint(s), {payloads} unique payload(s)", volume.current.version);

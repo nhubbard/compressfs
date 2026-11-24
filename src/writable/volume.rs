@@ -36,6 +36,19 @@ pub struct Volume<D> {
     frozen: bool,
 }
 
+pub(super) struct PayloadScan {
+    pub checkpoints: usize,
+    pub unique_payloads: usize,
+    pub findings: Vec<PayloadFinding>,
+    pub read_errors: bool,
+}
+
+pub(super) struct PayloadFinding {
+    pub sequence: u64,
+    pub range: Range,
+    pub reason: String,
+}
+
 fn bad_input(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
 }
@@ -498,7 +511,7 @@ impl<D: Device> Volume<D> {
         ))
     }
 
-    pub fn damaged_ranges(&self) -> io::Result<Vec<(u64, Range)>> {
+    pub(super) fn scan_payloads(&self) -> io::Result<PayloadScan> {
         let ranges = live_ranges(
             &self.snapshot,
             self.previous.as_ref(),
@@ -506,31 +519,41 @@ impl<D: Device> Volume<D> {
         )?;
         let mut packed = vec![0; MAX_STORED as usize];
         let mut decoded = vec![0; CHUNK];
-        let mut damaged = Vec::new();
+        let mut scan = PayloadScan {
+            checkpoints: 1 + usize::from(self.previous.is_some()),
+            unique_payloads: ranges.len(),
+            findings: Vec::new(),
+            read_errors: false,
+        };
         for entry in ranges.values() {
-            match self.decode_extent(&entry.payload, &mut packed, &mut decoded) {
+            let error = match self.decode_extent(&entry.payload, &mut packed, &mut decoded) {
                 Ok(()) => continue,
-                Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => error,
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => {
+                    scan.read_errors = true;
+                    error
+                }
                 Err(error) => return Err(error),
-            }
+            };
             for (age, root) in [Some(&self.snapshot), self.previous.as_ref()]
                 .into_iter()
                 .enumerate()
             {
                 if let Some(extent) = root.and_then(|root| root.extents.get(&entry.key)) {
                     if extent.offset == entry.payload.offset {
-                        damaged.push((
-                            self.current.sequence - age as u64,
-                            Range {
+                        scan.findings.push(PayloadFinding {
+                            sequence: self.current.sequence - age as u64,
+                            range: Range {
                                 key: entry.key,
                                 extent: *extent,
                             },
-                        ));
+                            reason: error.to_string(),
+                        });
                     }
                 }
             }
         }
-        Ok(damaged)
+        Ok(scan)
     }
 
     fn verify_payloads<'a>(&self, extents: impl IntoIterator<Item = &'a Extent>) -> io::Result<()> {
