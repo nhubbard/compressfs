@@ -62,9 +62,14 @@ The sparse fixture has one visible byte in each mapped 128 KiB chunk.
 It exercises tree depth and extent count with a logical file size above
 16 GiB. In one emulated run the verified mount took 956 ms. Insertion
 and fsync took 957 ms, of which 943 ms was staged checkpoint validation
-and 4 ms was checkpoint I/O. The current writer walks the changed
-extent tree after staging the new path. This fixture provides a
-baseline for reducing that validation cost.
+and 4 ms was checkpoint I/O. The indexed writer now updates the
+verified allocation claims from the copied extent path for writes,
+recompression, and symlink creation. It still checks the claims
+against the staged inode records and verifies that both retained
+generations agree on allocation ownership. Mount and offline fsck do
+full walks. The wide insertion used six backing read windows in a
+subsequent run, with 492 ms in staged validation. In-memory claim
+replacement and verification still scale with the allocation count.
 
 The filesystem is a client of the Linux block layer. Backing reads
 submit up to 64 adjacent 4 KiB buffer heads. Aligned write windows can

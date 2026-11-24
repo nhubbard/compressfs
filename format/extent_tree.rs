@@ -602,6 +602,11 @@ impl UpdatePath<'_> {
         self.required
     }
 
+    #[allow(dead_code, reason = "used by the indexed kernel writer")]
+    pub(crate) fn target(&self) -> Key {
+        self.target
+    }
+
     /// Copy the prepared extent path using previously reserved pages.
     /// Insertion splits full nodes and grows the root when necessary.
     pub(crate) fn replace<E: From<Invalid> + From<ReplaceError>>(

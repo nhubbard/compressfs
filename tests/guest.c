@@ -6498,6 +6498,7 @@ static void verify_indexed_wide(void)
 	check(pread(fd, &marker, 1, (count / 2) * CHUNK) == 1 && marker == 'M' &&
 	      pread(fd, &marker, 1, (count - 1) * CHUNK) == 1 && marker == 'T',
 	      "read markers from separate extent branches at and beyond 8 GiB");
+	unsigned long long reads = io_metric(root, "read_windows");
 	unsigned long long validation = io_metric(root, "indexed_validation_ns");
 	unsigned long long checkpoint_io = io_metric(root, "checkpoint_io_ns");
 
@@ -6507,9 +6508,11 @@ static void verify_indexed_wide(void)
 	      "insert and sync another indexed extent beyond the v4 ceiling");
 	printf("VM: indexed wide extent insertion and fsync took %llu ms\n",
 	       (unsigned long long)((monotonic_ns() - start) / 1000000));
-	printf("VM: indexed wide validation %llu ms, checkpoint I/O %llu ms\n",
+	reads = io_metric(root, "read_windows") - reads;
+	check(reads <= 32, "wide insertion reads the changed paths and namespace only");
+	printf("VM: indexed wide validation %llu ms, checkpoint I/O %llu ms, %llu read windows\n",
 	       (io_metric(root, "indexed_validation_ns") - validation) / 1000000,
-	       (io_metric(root, "checkpoint_io_ns") - checkpoint_io) / 1000000);
+	       (io_metric(root, "checkpoint_io_ns") - checkpoint_io) / 1000000, reads);
 	close(root);
 	close(fd);
 	check(umount(ROOT) == 0 && mount(device, ROOT, "compressfs", MS_RDONLY,
