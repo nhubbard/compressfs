@@ -318,6 +318,10 @@ tree under inode key 1 and keeps Zstd when it saves a
 payloads before publishing the image. The inode stores the source
 basename and logical size. The checker verifies that its extent rows
 reference inode key 1 and fit in that size.
+Formatter readback checks its reserved metadata range and contiguous
+payload order with one page of scratch per tree level and fixed
+payload buffers. General fsck uses an allocation index to check
+images with arbitrary physical placement and retained generations.
 The formatter uses `SEEK_DATA` and `SEEK_HOLE` to omit whole source
 chunks in holes. It reads and stores partial chunks that contain data.
 Filesystems without sparse seek support use a dense scan.

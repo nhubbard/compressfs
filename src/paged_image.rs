@@ -92,7 +92,11 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
                 "unexpected paged checkpoint after format",
             ));
         }
-        crate::check::verify_paged(file, &opened)?;
+        let mut packed = vec![0; MAX_STORED];
+        let mut decoded = vec![0; CHUNK];
+        extent_tree::verify_formatted(opened.current(), read, |extent| {
+            crate::check::read_paged_payload(file, extent, &mut packed, &mut decoded)
+        })?;
         Ok(())
     })
 }

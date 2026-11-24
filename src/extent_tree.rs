@@ -259,6 +259,57 @@ pub(crate) fn pages_for_records(records: u64) -> u64 {
     pages
 }
 
+/// Verify the formatter's packed layout without indexing individual allocations.
+pub(crate) fn verify_formatted(
+    checkpoint: &crate::paged_checkpoint::Checkpoint,
+    read: impl FnMut(u64, &mut Page) -> io::Result<()>,
+    mut verify_payload: impl FnMut(Extent) -> io::Result<()>,
+) -> io::Result<()> {
+    use crate::paged_checkpoint::DATA_START;
+
+    checkpoint.validate(checkpoint.capacity)?;
+    let pages = checkpoint
+        .extent_pages
+        .ok_or_else(|| invalid("missing formatted page count"))?;
+    let metadata_end = DATA_START + pages * PAGE_SIZE as u64;
+    let mut next_payload = metadata_end;
+    let mut nodes = 0;
+    walk_items(
+        checkpoint.extent_root,
+        Geometry::new(DATA_START, checkpoint.capacity, checkpoint.sequence)?,
+        read,
+        |item| match item {
+            Item::Node(offset) => {
+                // Distinct paths have disjoint key ranges or different levels.
+                // A repeated page on a stable image fails the node parser.
+                if offset >= metadata_end || nodes == pages {
+                    return Err(invalid("node outside formatted metadata layout"));
+                }
+                nodes += 1;
+                Ok(())
+            }
+            Item::Payload(key, extent) => {
+                checkpoint.validate_extent(key, extent)?;
+                if extent.offset != next_payload {
+                    return Err(invalid("noncontiguous formatted payload layout"));
+                }
+                next_payload += crate::disk_v2::blocks(u64::from(extent.stored));
+                verify_payload(extent)
+            }
+        },
+    )?;
+    let expected = checkpoint
+        .inode
+        .and_then(|inode| inode.allocated_bytes)
+        .unwrap_or(0);
+    if nodes != pages || next_payload - metadata_end != expected {
+        return Err(invalid(
+            "formatted allocation summary does not match extent tree",
+        ));
+    }
+    Ok(())
+}
+
 /// Write a tree from records in strictly increasing key order.
 ///
 /// The caller reserves `metadata_start..metadata_end` exclusively for nodes.
@@ -411,6 +462,37 @@ fn put_key(row: &mut [u8], key: Key) {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn formatted_layout_requires_contiguous_payloads() {
+        let checkpoint = crate::paged_checkpoint::Checkpoint {
+            uuid: [1; 16],
+            capacity: 20480,
+            sequence: 0,
+            extent_root: 8192,
+            extent_pages: Some(1),
+            inode: Some({
+                let mut inode = crate::paged_checkpoint::Inode::new(b"file", 1).unwrap();
+                inode.allocated_bytes = Some(4096);
+                inode
+            }),
+        };
+        let verify = |payload| {
+            verify_formatted(
+                &checkpoint,
+                |offset, output| {
+                    *output = page(offset, 0, &[((1, 0), payload)]);
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+        };
+        verify(12288).unwrap();
+        assert_eq!(
+            verify(16384).unwrap_err().to_string(),
+            "noncontiguous formatted payload layout"
+        );
+    }
 
     #[test]
     fn sparse_seek_skips_a_gap_between_leaves() {
