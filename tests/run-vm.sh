@@ -177,7 +177,11 @@ elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
 elif [[ -n "$mode" ]]; then
   format=--v2
   if [[ "$mode" == --create-fault || "$mode" == --rename-fault ]]; then format=--v3; fi
-  "$mkfs" "$format" format "$work/powercut.cfs" 2097152 829e2b2fcbcd49d7a1dfbd492dfb4320 sample
+  names=(sample)
+  case "$mode" in
+    --writeback-fault|--payload-write-fault|--flush-fault|*-final-flush-fault) names+=(clean) ;;
+  esac
+  "$mkfs" "$format" format "$work/powercut.cfs" 2097152 829e2b2fcbcd49d7a1dfbd492dfb4320 "${names[@]}"
   if [[ "$mode" == --punch-fault ]]; then
     python3 -c 'import sys; sys.stdout.buffer.write(b"P" * (3 * 131072))' > "$work/before-punch"
     "$mkfs" "$format" write "$work/powercut.cfs" sample 0 "$work/before-punch"

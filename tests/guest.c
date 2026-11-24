@@ -2620,6 +2620,10 @@ static void powercut(int inject_error, int reclaim_error, int failed_flush, bool
 		check(syncfs(root) < 0 && errno == EIO, "syncfs sees the frozen checkpoint");
 		check(fsync(fd) < 0 && errno == flush_error, "fsync reports the original flush error");
 		check(fsync(fd) < 0 && errno == EIO, "later fsync still sees the frozen checkpoint");
+		int clean = open_file(ROOT "/clean");
+
+		check(fsync(clean) < 0 && errno == EIO, "clean file sync sees frozen synchronous checkpoint");
+		close(clean);
 		puts("COMPRESSFS_CUT_AFTER_WRITEBACK_ERROR");
 		for (;;)
 			pause();
@@ -2637,6 +2641,11 @@ static void powercut(int inject_error, int reclaim_error, int failed_flush, bool
 		      "transport reports an expected checkpoint error");
 		check(fsync(fd) < 0 && errno == device_error, "async device write error");
 		check(fsync(fd) < 0 && errno == EIO, "frozen checkpoint stays failed");
+		int clean = open_file(ROOT "/clean");
+
+		check(fsync(clean) < 0 && errno == EIO && fsync(root) < 0 && errno == EIO,
+		      "clean file and directory sync see frozen deferred checkpoint");
+		close(clean);
 		struct space_stats stats = space_stats(fd);
 
 		check(stats.format == 2 && stats.sequence == 0 && !stats.logical &&
