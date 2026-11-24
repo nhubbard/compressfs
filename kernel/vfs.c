@@ -1344,7 +1344,7 @@ static int cfs_rw_getattr(struct mnt_idmap *idmap, const struct path *path, stru
 	generic_fillattr(idmap, request_mask, inode, stat);
 	if (s->last_touch && s->pending_inode != inode) {
 		ret = cfs_entry(s->commit.version, s->metadata, s->length, inode->i_ino - CFS_FIRST_INO,
-				0, NULL, &entry);
+				0, NULL, true, &entry);
 		if (ret > 0)
 			stat->blocks = entry.blocks;
 	}
@@ -1571,7 +1571,7 @@ static struct dentry *cfs_lookup(struct inode *dir, struct dentry *dentry,
 
 	down_read(&s->snapshot_lock);
 	ret = cfs_entry(s->commit.version, s->metadata, s->length, dentry->d_name.len,
-			cfs_parent_key(dir), dentry->d_name.name, &entry);
+			cfs_parent_key(dir), dentry->d_name.name, true, &entry);
 	if (ret > 0)
 		inode = cfs_iget(dir->i_sb, entry.index + CFS_FIRST_INO, &entry);
 	up_read(&s->snapshot_lock);
@@ -1595,7 +1595,8 @@ static int cfs_iterate(struct file *file, struct dir_context *ctx)
 		return 0;
 	while (true) {
 		down_read(&s->snapshot_lock);
-		ret = cfs_entry(s->commit.version, s->metadata, s->length, ctx->pos - 2, parent, NULL, &entry);
+		ret = cfs_entry(s->commit.version, s->metadata, s->length, ctx->pos - 2,
+				parent, NULL, false, &entry);
 		if (ret > 0) {
 			if (entry.len > sizeof(name))
 				ret = -EUCLEAN;

@@ -292,6 +292,7 @@ fn v2_entry(
     selector: usize,
     parent: u16,
     query: Option<&[u8]>,
+    with_inode_stats: bool,
 ) -> core::result::Result<Option<Entry>, disk_v2::Invalid> {
     let view = View::tables(bytes, u64::MAX, u64::MAX, version)?;
     let index = match query {
@@ -314,13 +315,14 @@ fn v2_entry(
     if view.inode_state(index) == disk_v2::RETIRED || query.is_some_and(|query| name != query) {
         return Ok(None);
     }
-    let first = find_index(view.extents, (index as u32, 0), |i| Ok(view.extent(i)?.key))?;
-    let last = find_index(view.extents, (index as u32 + 1, 0), |i| {
-        Ok(view.extent(i)?.key)
-    })?;
     let mut blocks = 0;
-    for i in first..last {
-        blocks += disk_v2::blocks(view.extent(i)?.extent.stored as u64) / 512;
+    if with_inode_stats && !disk_v2::is_directory(view.inode_state(index)) {
+        let owner = |slot| Ok(view.extent(slot)?.key.0);
+        let first = find_index(view.extents, index as u32, owner)?;
+        let last = find_index(view.extents, index as u32 + 1, owner)?;
+        for i in first..last {
+            blocks += disk_v2::blocks(view.extent(i)?.extent.stored as u64) / 512;
+        }
     }
     Ok(Some(Entry {
         name: name.as_ptr(),
@@ -336,7 +338,7 @@ fn v2_entry(
         uid: attrs.uid,
         gid: attrs.gid,
         parent: view.parent(index),
-        subdirs: if view.inode_state(index) == disk_v2::DIRECTORY {
+        subdirs: if with_inode_stats && view.inode_state(index) == disk_v2::DIRECTORY {
             (0..view.files)
                 .filter(|&i| {
                     view.inode_state(i) == disk_v2::DIRECTORY
@@ -357,6 +359,7 @@ unsafe extern "C" fn cfs_entry(
     selector: usize,
     parent: u16,
     name: *const u8,
+    with_inode_stats: bool,
     out: *mut Entry,
 ) -> i32 {
     // SAFETY: Metadata is immutable and name, when supplied, is a live qstr
@@ -369,7 +372,7 @@ unsafe extern "C" fn cfs_entry(
         Some(unsafe { slice::from_raw_parts(name, selector) })
     };
     let result = if version >= 2 {
-        v2_entry(version, bytes, selector, parent, query).map_err(|_| EUCLEAN)
+        v2_entry(version, bytes, selector, parent, query, with_inode_stats).map_err(|_| EUCLEAN)
     } else {
         Image::open(bytes, u64::MAX)
             .and_then(|image| match query {

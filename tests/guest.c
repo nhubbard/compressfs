@@ -3628,6 +3628,7 @@ static void verify_v4_extent_limit(void)
 	load("/compressfs.ko", "");
 	device = probe_device();
 	check(mount(device, ROOT, "compressfs", 0, NULL) == 0, "mount v4 extent limit writable");
+	list(ROOT, 1 | 2 | 16);
 	int fd = open(ROOT "/sample", O_RDWR);
 
 	check(fd >= 0, "open v4 file at the extent limit");
