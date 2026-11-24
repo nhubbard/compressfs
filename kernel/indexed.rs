@@ -2032,7 +2032,14 @@ unsafe extern "C" fn cfs_add_indexed_name(
     let result = mount.with_write_scratch(pages, |mount, scratch| -> Result {
         // SAFETY: C pins the VFS entry through the call.
         let entry = unsafe { &*entry };
-        if !(1..=directory_page::NAME_MAX).contains(&entry.len) || entry.mode & !(if entry.directory { 0o3777 } else { 0o777 }) != 0 {
+        let (kind, permission_mask) = if entry.directory {
+            (0o040000, 0o3777)
+        } else {
+            (0o100000, 0o777)
+        };
+        if !(1..=directory_page::NAME_MAX).contains(&entry.len)
+            || (!link && entry.mode & !permission_mask != kind)
+        {
             return Err(EINVAL);
         }
         // SAFETY: A live VFS qstr owns the entry name for the whole transaction.
@@ -2075,7 +2082,7 @@ unsafe extern "C" fn cfs_add_indexed_name(
             inodes.push(
                 InodeRecord {
                     number,
-                    mode: entry.mode | if entry.directory { 0o040000 } else { 0o100000 },
+                    mode: entry.mode,
                     uid: entry.uid,
                     gid: entry.gid,
                     links: if entry.directory { 2 } else { 1 },
@@ -2551,7 +2558,7 @@ unsafe extern "C" fn cfs_indexed_entry(
             ctime_ns: inode.ctime_ns as u64,
             index: (number as usize).saturating_sub(2),
             directory: is_dir,
-            mode: inode.mode & 0o3777,
+            mode: inode.mode,
             uid: inode.uid,
             gid: inode.gid,
             parent: 0,

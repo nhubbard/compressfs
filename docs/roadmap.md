@@ -5,6 +5,25 @@ v2 format, buffered writeback, copy-on-write checkpoints, recovery,
 sync semantics, and adaptive compression. It also defines the gates
 for introducing each writable feature.
 
+## Symbolic links on indexed volumes
+
+Use the inode's on-disk type for lookup and directory entry reporting. A
+symbolic link can use one ordinary checksummed extent at logical offset
+zero. Bound its uncompressed size to one page minus the terminating
+NUL. Store the target bytes without the terminator, and add the
+terminator in memory for VFS path resolution. Validate the target as
+nonempty and reject embedded NULs. Treat its bytes as opaque to preserve
+relative paths, dangling targets, and non-UTF-8 names.
+
+Link creation needs one checkpoint for the payload, extent tree, inode
+tree, and directory entry. Publishing the name separately could leave a
+visible link with no target after power loss. Rename, unlink, hard-link,
+and orphan cleanup must account for the target extent. The builder must
+read targets with readlink, and fsck must validate both their extent
+shape and their decoded bytes. Test this with cp and tar on the direct
+NVMe partition, including checkpoint recovery and a full-volume
+creation failure.
+
 ## NVMe and multiqueue I/O
 
 The filesystem is a client of the Linux block layer. Backing reads

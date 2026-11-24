@@ -6,6 +6,7 @@
 #include <linux/capability.h>
 #include <linux/buffer_head.h>
 #include <linux/fs_context.h>
+#include <linux/fs_dirent.h>
 #include <linux/falloc.h>
 #include <linux/fs_parser.h>
 #include <linux/highmem.h>
@@ -2062,7 +2063,8 @@ static struct inode *cfs_iget(struct super_block *sb, unsigned long ino,
 	if (!entry || entry->directory) {
 		inode->i_mode = S_IFDIR | (!entry && s->commit.version >= 3 ? 0755 : 0555);
 		if (entry && s->commit.version >= 3)
-			inode->i_mode = S_IFDIR | entry->mode;
+			inode->i_mode = s->commit.version == CFS_INDEXED_VERSION ?
+				       entry->mode : S_IFDIR | entry->mode;
 		set_nlink(inode, 2 + (entry ? entry->subdirs : s->info.subdirs));
 		inode->i_op = entry && !s->v2 && s->commit.version != CFS_INDEXED_VERSION ?
 			      &simple_dir_inode_operations : &cfs_root_iops;
@@ -2070,7 +2072,9 @@ static struct inode *cfs_iget(struct super_block *sb, unsigned long ino,
 			       &simple_dir_operations : &cfs_root_fops;
 	} else {
 		inode->i_mode = S_IFREG | (s->mounted_writable ? 0644 : 0444);
-		if ((s->v2 && s->commit.version >= 3) || s->commit.version == CFS_INDEXED_VERSION)
+		if (s->commit.version == CFS_INDEXED_VERSION)
+			inode->i_mode = entry->mode;
+		else if (s->v2 && s->commit.version >= 3)
 			inode->i_mode = S_IFREG | entry->mode;
 		if (s->commit.version == CFS_INDEXED_VERSION)
 			set_nlink(inode, entry->links);
@@ -2155,7 +2159,8 @@ static int cfs_iterate(struct file *file, struct dir_context *ctx)
 		if (ret <= 0)
 			return ret;
 		if (!dir_emit(ctx, name, entry.len, entry.index + CFS_FIRST_INO,
-			      entry.directory ? DT_DIR : DT_REG))
+			      s->commit.version == CFS_INDEXED_VERSION ?
+			      fs_umode_to_dtype(entry.mode) : entry.directory ? DT_DIR : DT_REG))
 			return 0;
 		ctx->pos++;
 	}
@@ -2315,7 +2320,7 @@ static int cfs_indexed_create_node(struct mnt_idmap *idmap, struct inode *dir,
 	struct cfs_entry entry = {
 		.name = dentry->d_name.name,
 		.len = dentry->d_name.len,
-		.mode = mode & S_IALLUGO,
+		.mode = (directory ? S_IFDIR : S_IFREG) | (mode & S_IALLUGO),
 		.directory = directory,
 		.links = 1,
 	};
@@ -2328,7 +2333,7 @@ static int cfs_indexed_create_node(struct mnt_idmap *idmap, struct inode *dir,
 
 	if (entry.len > s->info.name_max)
 		return -ENAMETOOLONG;
-	if (entry.mode & ~(0777 | (directory ? (S_ISVTX | S_ISGID) : 0)))
+	if (entry.mode & (S_ISUID | (directory ? 0 : S_ISVTX | S_ISGID)))
 		return -EOPNOTSUPP;
 	nofs = memalloc_nofs_save();
 	cfs_lock_checkpoint(s);
@@ -2349,8 +2354,8 @@ static int cfs_indexed_create_node(struct mnt_idmap *idmap, struct inode *dir,
 		ret = -ENOMEM;
 		goto out;
 	}
-	inode_init_owner(idmap, inode, dir, (directory ? S_IFDIR : S_IFREG) | entry.mode);
-	entry.mode = inode->i_mode & S_IALLUGO;
+	inode_init_owner(idmap, inode, dir, entry.mode);
+	entry.mode = inode->i_mode;
 	entry.uid = i_uid_read(inode);
 	entry.gid = i_gid_read(inode);
 	ret = cfs_add_indexed_name(sb, s->metadata, dir->i_ino, &entry, false,
