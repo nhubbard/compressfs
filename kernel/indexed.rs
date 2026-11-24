@@ -57,6 +57,25 @@ struct MountedInode {
     payload_end: u64,
 }
 
+impl MountedInode {
+    fn account_extent(
+        &mut self,
+        key: extent_wire::Key,
+        extent: extent_wire::Extent,
+    ) -> Result<extent_wire::PayloadTotals> {
+        let end = u64::from(key.1) * format::CHUNK as u64 + u64::from(extent.visible);
+        if directory(self.record) || end > self.record.size
+            || (self.record.is_symlink() && !self.record.symlink_extent_valid(key.1, extent))
+        {
+            return Err(EUCLEAN);
+        }
+        self.payload_end = self.payload_end.max(end);
+        let totals = extent_wire::PayloadTotals::from_extent(extent);
+        self.payload.add(totals)?;
+        Ok(totals)
+    }
+}
+
 #[no_mangle]
 unsafe extern "C" fn cfs_find_indexed_trim_range(
     state: *const u8,
@@ -467,7 +486,7 @@ fn load_namespace(
     verify: bool,
     track_recompression: bool,
     verified_mount: Option<&IndexedMount>,
-    extent_edit: Option<(&PagedClaims, &IndexedExtentEdit)>,
+    extent_edit: Option<&IndexedExtentEdit>,
     pages: &mut [extent_wire::Page],
 ) -> Result<(IndexedMount, PagedClaims)> {
     let mut claims = PagedClaims::default();
@@ -580,8 +599,12 @@ fn load_namespace(
         },
     )?;
     mount.verify_namespace()?;
-    // The same extent root and orphan set imply the same eligible offsets.
-    let reuse_candidates = verified_mount.is_some_and(|previous| {
+    // One-block extents never enter the recompression scan.
+    let candidate_unchanged = extent_edit.is_none_or(|edit| {
+        let one_block = |claim: PagedClaim| claim.end - claim.offset <= PAGE as u64;
+        one_block(edit.payload) && edit.replaced.is_none_or(one_block)
+    });
+    let reuse_candidates = candidate_unchanged && verified_mount.is_some_and(|previous| {
         previous.orphans.inodes == mount.orphans.inodes
             && (mount.orphans.inodes == 0 || previous.orphan_numbers().eq(mount.orphan_numbers()))
     });
@@ -606,8 +629,9 @@ fn load_namespace(
                 }
                 let inode = next.take().ok_or(EUCLEAN)?;
                 if inode.record.number != prior.record.number
-                    || directory(inode.record)
+                    || inode.record.mode & 0o170000 != prior.record.mode & 0o170000
                     || inode.record.size < prior.payload_end
+                    || (inode.record.is_symlink() && inode.record.size != prior.record.size)
                 {
                     return Err(EUCLEAN);
                 }
@@ -617,6 +641,23 @@ fn load_namespace(
             }
             claims.payload = verified_extents.ok_or(EUCLEAN)?.payload;
         }
+        if let Some(edit) = extent_edit {
+            let (key, extent) = edit.payload.payload.ok_or(EUCLEAN)?;
+            let index = mount.inode_index(key.0)?;
+            let inode = &mut mount.inodes[index];
+            if let Some(replaced) = edit.replaced {
+                let (old_key, old) = replaced.payload.ok_or(EUCLEAN)?;
+                // The last visible offset can be reused only for non-shrinking
+                // path edits. Truncate and punch use the full validation path.
+                if old_key != key || extent.visible < old.visible {
+                    return Err(EUCLEAN);
+                }
+                let totals = extent_wire::PayloadTotals::from_extent(old);
+                inode.payload.remove(totals)?;
+                claims.payload.remove(totals)?;
+            }
+            claims.payload.add(inode.account_extent(key, extent)?)?;
+        }
         let mut record_claim = |claim: PagedClaim| -> Result {
             if let Some((key, extent)) = claim.payload {
                 let candidate = mount.recompressible_offsets.is_some()
@@ -625,17 +666,7 @@ fn load_namespace(
                     let index = mount.inode_index(key.0)?;
                     let inode = &mut mount.inodes[index];
                     if verified_mount.is_none() {
-                        let end = u64::from(key.1) * format::CHUNK as u64
-                            + u64::from(extent.visible);
-                        if directory(inode.record) || end > inode.record.size
-                            || (inode.record.is_symlink() && !inode.record.symlink_extent_valid(key.1, extent))
-                        {
-                            return Err(EUCLEAN);
-                        }
-                        inode.payload_end = inode.payload_end.max(end);
-                        let totals = extent_wire::PayloadTotals::from_extent(extent);
-                        inode.payload.add(totals)?;
-                        claims.payload.add(totals)?;
+                        claims.payload.add(inode.account_extent(key, extent)?)?;
                     }
                     if candidate && inode.links != 0 {
                         if let Some(candidates) = &mut mount.recompressible_offsets {
@@ -647,8 +678,12 @@ fn load_namespace(
             claims.sorted.push(claim, GFP_KERNEL)?;
             Ok(())
         };
-        if let Some((previous, edit)) = extent_edit {
-            edit.merge_claims(previous, namespace.as_deref().ok_or(EUCLEAN)?, record_claim)?;
+        if let Some(edit) = extent_edit {
+            edit.merge_claims(
+                verified_extents.ok_or(EUCLEAN)?,
+                namespace.as_deref().ok_or(EUCLEAN)?,
+                record_claim,
+            )?;
         } else if let Some((verified, namespace)) = verified_extents.zip(namespace) {
             let extents = verified.sorted.iter().copied().filter(|claim| claim.kind == 0);
             for claim in merge_indexed_claims(namespace.iter().copied(), extents) {
@@ -1031,16 +1066,16 @@ unsafe fn finish_indexed(
     // SAFETY: The measurement helper takes no pointers.
     let started = unsafe { super::cfs_measure_start() };
     let checked = (|| -> Result<IndexedMount> {
-        // A shared root still owns the same immutable extent pages. Recheck
-        // every payload against the staged inodes before publishing.
-        let verified_mount = (next.extent_root == current.extent_root
-            && next.capacity == current.capacity)
+        // The prior totals cover unchanged extent claims. A path edit supplies
+        // the precise removal and insertion; other tree edits require a walk.
+        let verified_mount = (next.capacity == current.capacity
+            && (next.extent_root == current.extent_root || extent_edit.is_some()))
             .then_some(&*mount);
         let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
         let (mut updated, claims) =
             load_namespace(
                 sb, next, true, true, verified_mount,
-                extent_edit.map(|edit| (current_claims, edit)), pages,
+                extent_edit, pages,
             )?;
         let mut gaps = PagedGaps::new();
         updated.space =

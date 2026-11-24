@@ -74,6 +74,13 @@ set of extent changes directly into the new namespace claims removes a
 full temporary copy of the allocation map. In a follow-up run,
 insertion and fsync took 289 ms, including 270 ms of staged validation
 and 8 ms of checkpoint I/O, with six backing read windows.
+Single-extent edits also carry forward verified per-inode totals and
+apply the replacement's accounting delta. Edits confined to one-block
+extents can retain the recompression candidate list when the orphan
+set stays the same. The wide fixture verifies both insertion and a
+replacement that extends an existing extent's visible length. Timings
+varied between QEMU runs, and allocation ownership still requires
+an in-memory scan.
 
 The filesystem is a client of the Linux block layer. Backing reads
 submit up to 64 adjacent 4 KiB buffer heads. Aligned write windows can

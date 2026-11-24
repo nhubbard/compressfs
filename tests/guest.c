@@ -6476,7 +6476,7 @@ static void verify_indexed_wide(void)
 {
 	const off_t count = 131073;
 	const off_t end = count * CHUNK;
-	char marker;
+	char marker, pair[2];
 	struct stat info;
 
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed wide devtmpfs");
@@ -6513,6 +6513,10 @@ static void verify_indexed_wide(void)
 	printf("VM: indexed wide validation %llu ms, checkpoint I/O %llu ms, %llu read windows\n",
 	       (io_metric(root, "indexed_validation_ns") - validation) / 1000000,
 	       (io_metric(root, "checkpoint_io_ns") - checkpoint_io) / 1000000, reads);
+	check(pwrite(fd, "U", 1, (count - 1) * CHUNK + 1) == 1 && fsync(fd) == 0 &&
+	      report_metric(root, STATS_XATTR, "raw_extents") == (uint64_t)count + 1 &&
+	      report_metric(root, STATS_XATTR, "mapped_bytes") == (uint64_t)count + 2,
+	      "grow an existing extent and replace its cached accounting");
 	close(root);
 	close(fd);
 	check(umount(ROOT) == 0 && mount(device, ROOT, "compressfs", MS_RDONLY,
@@ -6520,7 +6524,9 @@ static void verify_indexed_wide(void)
 	fd = open_file(ROOT "/sample");
 	check(fstat(fd, &info) == 0 && info.st_size == end + 1 &&
 	      info.st_blocks == (count + 1) * 8 &&
-	      pread(fd, &marker, 1, end) == 1 && marker == 'N',
+	      pread(fd, &marker, 1, end) == 1 && marker == 'N' &&
+	      pread(fd, pair, sizeof(pair), (count - 1) * CHUNK) == sizeof(pair) &&
+	      !memcmp(pair, "TU", sizeof(pair)),
 	      "verify the appended indexed extent after remount");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount the wide indexed fixture");
