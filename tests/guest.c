@@ -4377,6 +4377,7 @@ static void partition_artifact_churn(void)
 	const char *published = ROOT "/work/artifact";
 	const char *staged = ROOT "/work/artifact.tmp";
 	unsigned char *data = malloc(CHUNK + 8);
+	void *unreadable = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	int directory = open_file(ROOT "/work");
 	int root = open_file(ROOT);
 	int previous = -1;
@@ -4385,15 +4386,24 @@ static void partition_artifact_churn(void)
 	uint64_t slowest_file_sync = 0, slowest_publish = 0;
 	uint64_t start = monotonic_ns();
 
-	check(data != NULL, "allocate a multi-chunk build artifact");
+	check(data && unreadable != MAP_FAILED, "allocate build artifact write buffers");
 	for (unsigned int generation = 0; generation < PARTITION_ARTIFACT_GENERATIONS; generation++) {
 		int fd = open(staged, O_CREAT | O_EXCL | O_RDWR, 0600);
 
 		memset(data, 'A' + generation, CHUNK);
 		memset(data + CHUNK, 'a' + generation, 8);
 		uint64_t begin = monotonic_ns();
-		check(fd >= 0 && write(fd, data, CHUNK + 8) == CHUNK + 8 && fsync(fd) == 0,
-		      "write and sync the staged build artifact");
+		check(fd >= 0, "open staged build artifact");
+		if (!generation) {
+			struct iovec pieces[] = {{data, CHUNK}, {unreadable, 8}};
+
+			check(writev(fd, pieces, 2) == CHUNK && lseek(fd, 0, SEEK_CUR) == CHUNK &&
+			      write(fd, data + CHUNK, 8) == 8,
+			      "retry the tail after an indexed vectored write faults beyond its committed prefix");
+		} else {
+			check(write(fd, data, CHUNK + 8) == CHUNK + 8, "write the staged build artifact");
+		}
+		check(fsync(fd) == 0, "sync the staged build artifact");
 		uint64_t synced = monotonic_ns();
 		check(rename(staged, published) == 0 && fsync(directory) == 0,
 		      "write and atomically publish a build artifact");
@@ -4423,6 +4433,7 @@ static void partition_artifact_churn(void)
 	close(previous);
 	close(root);
 	close(directory);
+	check(munmap(unreadable, 4096) == 0, "release faulting artifact write buffer");
 	free(data);
 }
 
