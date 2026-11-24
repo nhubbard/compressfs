@@ -67,6 +67,12 @@ ownership, file bounds, accounting, and overlaps against the staged namespace. T
 unmount, offline verification, and checkpoint recovery
 on the same partition.
 
+The indexed recompression scan keeps one in-memory physical offset per
+linked extent that occupies more than a block. Its bounded scan advances
+through those candidates, skipping metadata, one-block extents, and
+orphans. Publication still checks that the candidate's generation and
+size match the live checkpoint.
+
 The `vm-nvme-concurrent` probe measures 256 cold file-cache pages on two
 QEMU vCPUs. Each page comes from a different 128 KiB Zstd chunk, with
 readahead disabled. With the original mount-wide lock, a single reader took 32.3 ms with no

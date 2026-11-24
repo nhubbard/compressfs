@@ -110,7 +110,7 @@ struct IndexedMount {
     space: PagedSpace,
     totals: Option<(u64, u64)>,
     orphans: IndexedOrphans,
-    has_recompressible_payload: bool,
+    recompressible_offsets: KVVec<u64>,
     roots: u32,
     allocator: Option<(PagedClaims, PagedGaps)>,
     encoder: super::zstd::Encoder,
@@ -384,7 +384,7 @@ fn load_namespace(
         space: PagedSpace::default(),
         totals: None,
         orphans: IndexedOrphans::default(),
-        has_recompressible_payload: false,
+        recompressible_offsets: KVVec::new(),
         roots: 1,
         allocator: None,
         encoder: super::zstd::Encoder::default(),
@@ -495,7 +495,9 @@ fn load_namespace(
                     return Err(EUCLEAN);
                 }
                 let totals = extent_wire::PayloadTotals::from_extent(extent);
-                mount.has_recompressible_payload |= inode.links != 0 && totals.allocated > PAGE as u64;
+                if inode.links != 0 && totals.allocated > PAGE as u64 {
+                    mount.recompressible_offsets.push(claim.offset, GFP_KERNEL)?;
+                }
                 inode.payload.add(totals)?;
                 claims.payload.add(totals)?;
             }
@@ -2498,22 +2500,18 @@ unsafe extern "C" fn cfs_recompress_pick_indexed(
         // Even a one-block result needs an extent page, its inode path,
         // and the final free data block reserved by the worker.
         let minimum = (u64::from(mount.inode_height) + 3) * PAGE as u64;
-        if !mount.has_recompressible_payload || mount.space.free_bytes < minimum {
+        let candidates = &mount.recompressible_offsets;
+        if candidates.is_empty() || mount.space.free_bytes < minimum {
             return Ok(false);
         }
-        for _ in 0..claims.len().min(256) {
-            let position = *cursor % claims.len();
+        for _ in 0..candidates.len().min(256) {
+            let position = *cursor % candidates.len();
             *cursor = position + 1;
-            let Some(((number, chunk), extent)) = claims[position].payload else {
-                continue;
-            };
-            if super::disk_v2::blocks(u64::from(extent.stored)) <= PAGE as u64 {
-                continue;
-            }
+            let index = claims
+                .binary_search_by_key(&candidates[position], |claim| claim.offset)
+                .map_err(|_| EUCLEAN)?;
+            let ((number, chunk), extent) = claims[index].payload.ok_or(EUCLEAN)?;
             let inode = mount.inode(number)?;
-            if inode.links == 0 {
-                continue;
-            }
             let index = number.checked_sub(2).ok_or(EUCLEAN)?;
             let (slot, levels) = recompress_attempt_slot(attempts, extent.generation, index, chunk);
             let (level, bit) = if extent.codec == super::disk_v2::RAW && levels & 1 == 0 {
