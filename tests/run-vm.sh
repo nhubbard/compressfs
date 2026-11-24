@@ -17,6 +17,7 @@ cc=${GUEST_CC:-cc}
 log=${VM_LOG:-build/vm.log}
 module=${MODULE:-kernel/compressfs.ko}
 mkfs=${MKFS:-target/release/mkcompressfs}
+fsck=${FSCK:-target/release/fsck-compressfs}
 mkdir -p "$(dirname "$log")" build
 : > "$log"
 work=$(mktemp -d "$PWD/build/vm.XXXXXXXX")
@@ -38,6 +39,11 @@ else
     *) cp "$LOOP_MODULE" "$work/root/loop.ko" ;;
   esac
   python3 tests/fixtures.py "$work/root/fixtures" "$mkfs"
+  result=0
+  "$fsck" --repair-copy "$work/root/fixtures/v2-repaired" \
+    "$work/root/fixtures/v2-bad-latest-snapshot" >> "$log" || result=$?
+  [[ "$result" == 1 ]]
+  "$fsck" -n "$work/root/fixtures/v2-repaired" >> "$log"
 fi
 (
   cd "$work/root"
@@ -114,7 +120,7 @@ fi
 
 # The ordinary VM receives only the disposable initramfs and no drives.
 if ! timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
-  -append "$cmdline" 2>&1 | tee "$log"; then
+  -append "$cmdline" 2>&1 | tee -a "$log"; then
   printf 'CompressFS VM did not complete successfully. See %s\n' "$log" >&2
   exit 1
 fi

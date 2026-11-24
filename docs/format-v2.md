@@ -106,14 +106,32 @@ only one valid root, it can resume from that root. Device read errors
 during root selection are reported as I/O errors. A payload checksum
 failure fails the affected read.
 
-## Offline verification
+## Offline checking and checkpoint recovery
+
+`fsck.compressfs -n IMAGE` checks v1 and v2 regular image files. Detach the
+image from any loop device before running the checker. Its advisory lock
+coordinates with the image tools, and the kernel does not participate in
+that lock. The exit status is 0 for a clean image, 4 for corruption or
+degraded checkpoint redundancy, 8 for operational errors, or 16 for
+invalid usage. A fresh v2 image with a sequence-zero checkpoint and an
+unused, zeroed second slot is clean.
+
+`fsck.compressfs --repair-copy OUTPUT IMAGE` verifies a v2 image with
+one readable checkpoint and publishes a new image under an unused name.
+It copies only the payloads referenced by the surviving checkpoint
+and writes two valid roots. Both roots initially describe the same
+recovered state. Changes present only in the damaged checkpoint cannot
+be recovered. A verified repair returns 1. The source stays intact,
+including after a failed repair. Conflicting roots and damaged payloads
+require manual recovery.
 
 `mkcompressfs --v2 verify IMAGE` opens an unmounted image read-only with
 a shared advisory lock. It reports the selected sequence and the number
 of valid roots, checks each unique referenced payload by CRC and codec,
 and reports the image offset of a bad payload. Payloads reachable only
 from an older retained root are included. A fresh or recovered image may
-have one valid root. The verifier does not repair the image.
+have one valid root. The verifier treats a valid surviving root as a
+successful verification.
 
 ## Native writable baseline
 

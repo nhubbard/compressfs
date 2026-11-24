@@ -763,6 +763,7 @@ static void run(void)
 	verify_multiple_files(expected, size);
 	verify_v2("v2", "/fixtures/v2-expected");
 	verify_v2("v2-bad-latest-snapshot", "/fixtures/v2-fallback-expected");
+	verify_v2("v2-repaired", "/fixtures/v2-fallback-expected");
 	verify_v2("v2-bad-slot-zero", "/fixtures/v2-slot-one-expected");
 	verify_v2_faults();
 	verify_v2_writes("v2", NULL);
@@ -774,7 +775,7 @@ static void run(void)
 	verify_batch();
 	verify_online_recompression();
 	puts("VM: v2 native writes, append, truncate, fsync, remount and ENOSPC verified");
-	puts("VM: v2 raw, Zstd, sparse and clipped reads, checkpoint fallback and errors verified");
+	puts("VM: v2 raw, Zstd, sparse and clipped reads, checkpoint fallback, fsck repair and errors verified");
 	munmap((void *)expected, size);
 	check(syscall(SYS_delete_module, "compressfs", O_NONBLOCK) == 0, "module unload");
 	check(syscall(SYS_delete_module, "loop", O_NONBLOCK) == 0, "loop unload");

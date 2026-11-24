@@ -16,7 +16,7 @@ use std::{
         ffi::{OsStrExt, OsStringExt},
         fs::FileExt,
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -95,26 +95,8 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         Some("write" | "truncate" | "recompress") => true,
         _ => return Err(invalid(USAGE)),
     };
-    // Reject block devices before opening them and check again on the open file.
-    let path = PathBuf::from(path);
-    if !path.metadata()?.is_file() {
-        return Err(invalid(
-            "v2 commands require a disposable regular image file",
-        ));
-    }
-    let file = OpenOptions::new().read(true).write(writable).open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(invalid(
-            "v2 commands require a disposable regular image file",
-        ));
-    }
-    if writable {
-        file.try_lock()?;
-    } else {
-        file.try_lock_shared()?;
-    }
-    let mut volume = Volume::open(ImageFile(&file), metadata.len())?;
+    let (file, capacity) = open_image(Path::new(path), writable)?;
+    let mut volume = Volume::open(ImageFile(&file), capacity)?;
     if command == "verify" && params.is_empty() {
         let (sequence, roots, payloads) = volume.verify()?;
         println!("Verified sequence {sequence}, {roots} valid checkpoint(s), {payloads} unique payload(s)");
@@ -163,4 +145,52 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         }
         _ => Err(invalid(USAGE)),
     }
+}
+
+pub(super) fn open_image(path: &Path, writable: bool) -> io::Result<(File, u64)> {
+    // Reject block devices before opening them and check again on the open file.
+    if !path.metadata()?.is_file() {
+        return Err(invalid("operation requires a regular image file"));
+    }
+    let file = OpenOptions::new().read(true).write(writable).open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(invalid("operation requires a regular image file"));
+    }
+    if writable {
+        file.try_lock()?;
+    } else {
+        file.try_lock_shared()?;
+    }
+    Ok((file, metadata.len()))
+}
+
+pub(super) fn check_image(file: &File, capacity: u64, output: Option<&Path>) -> io::Result<u8> {
+    let volume = Volume::open(ImageFile(file), capacity)?;
+    let (sequence, roots, payloads) = volume.verify()?;
+    println!("Verified v2 sequence {sequence}, {roots} valid checkpoint(s), {payloads} unique payload(s)");
+    if let Some(output) = output {
+        if roots != 1 {
+            return Err(invalid("repair requires exactly one valid checkpoint"));
+        }
+        publish(output, |destination| {
+            destination.set_len(capacity)?;
+            volume.repair_copy(ImageFile(destination))?;
+            Ok(())
+        })?;
+        println!("Published a repaired copy with two checkpoints");
+        return Ok(1);
+    }
+    if roots == 1 {
+        let mut alternate = [0; crate::disk_v2::BLOCK as usize];
+        file.read_exact_at(
+            &mut alternate,
+            (1 - volume.current.slot()) * crate::disk_v2::BLOCK,
+        )?;
+        if sequence != 0 || alternate.iter().any(|&byte| byte != 0) {
+            eprintln!("fsck.compressfs: v2 checkpoint redundancy is degraded");
+            return Ok(4);
+        }
+    }
+    Ok(0)
 }

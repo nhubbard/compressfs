@@ -86,4 +86,13 @@ The optional `make vm-write-io-trace` target counts requests for a raw
 `make vm-payload-write-fault` injects a write error inside the batched
 payload and verifies offline recovery of the preceding checkpoint.
 
+## Offline filesystem checks
+
+`make tools` builds `target/release/fsck-compressfs`. The
+`make install-tools` target installs it as `fsck.compressfs` and
+supports staging with `DESTDIR`. Run the checker on a detached regular
+image. Use `-n` for a read-only check, or `--repair-copy OUTPUT IMAGE`
+to restore redundancy from a verified surviving v2 checkpoint.
+[Recovery behavior and exit statuses](docs/format-v2.md#offline-checking-and-checkpoint-recovery)
+
 [On-disk format](docs/format-v1.md) · [Architecture and verified environment](docs/architecture.md) · [Writable design](docs/writable-design.md) · [I/O roadmap](docs/roadmap.md) · [GPL-2.0-only](LICENSE)

@@ -121,3 +121,71 @@ fn verifier_checks_payloads_reachable_only_from_the_older_root() {
     assert!(String::from_utf8_lossy(&output.stderr)
         .contains("offset 794624: payload checksum mismatch"));
 }
+
+impl Scratch {
+    fn fsck(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_fsck-compressfs"))
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+}
+
+#[test]
+fn fsck_repairs_a_copy_without_touching_the_source() {
+    let scratch = Scratch::create();
+    scratch.expect(&[
+        "format",
+        "v2.img",
+        "2097152",
+        "1bfb0449885b9ae2ce530fa87a304326",
+        "sample",
+    ]);
+    assert_eq!(scratch.fsck(&["-n", "v2.img"]).status.code(), Some(0));
+    fs::write(scratch.0.join("input"), b"recovered bytes").unwrap();
+    scratch.expect(&["write", "v2.img", "sample", "0", "input"]);
+    let source = scratch.0.join("v2.img");
+    let image = OpenOptions::new().write(true).open(&source).unwrap();
+    image.write_all_at(b"X", 0).unwrap();
+    let before = fs::read(&source).unwrap();
+    assert_eq!(scratch.fsck(&["-n", "v2.img"]).status.code(), Some(4));
+    let repair = ["--repair-copy", "repaired", "v2.img"];
+    assert_eq!(scratch.fsck(&repair).status.code(), Some(1));
+    assert_eq!(scratch.fsck(&repair).status.code(), Some(8));
+    assert_eq!(fs::read(source).unwrap(), before);
+    assert_eq!(scratch.fsck(&["-n", "repaired"]).status.code(), Some(0));
+    assert_eq!(
+        scratch.expect(&["read", "repaired", "sample"]),
+        b"recovered bytes"
+    );
+
+    image.write_all_at(b"X", 794624).unwrap();
+    assert_eq!(
+        scratch
+            .fsck(&["--repair-copy", "bad", "v2.img"])
+            .status
+            .code(),
+        Some(4)
+    );
+    assert!(!scratch.0.join("bad").exists());
+}
+
+#[test]
+fn fsck_checks_v1_frames() {
+    let scratch = Scratch::create();
+    fs::write(scratch.0.join("input"), b"compressible".repeat(1024)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_mkcompressfs"))
+        .current_dir(&scratch.0)
+        .args(["v1.img", "--file", "sample", "input"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(scratch.fsck(&["v1.img"]).status.code(), Some(0));
+    let image = OpenOptions::new()
+        .write(true)
+        .open(scratch.0.join("v1.img"))
+        .unwrap();
+    image.write_all_at(b"X", 4096).unwrap();
+    assert_eq!(scratch.fsck(&["v1.img"]).status.code(), Some(4));
+}

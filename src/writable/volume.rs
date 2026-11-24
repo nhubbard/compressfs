@@ -243,6 +243,35 @@ impl<D: Device> Volume<D> {
         ))
     }
 
+    // Preserve only the verified root and its live payloads in the new image.
+    // Then publish a second root through the normal checkpoint commit path.
+    pub fn repair_copy(&self, mut device: D) -> io::Result<()> {
+        let mut payload = vec![0; MAX_STORED as usize];
+        for extent in self.snapshot.extents.values() {
+            let bytes = &mut payload[..extent.stored as usize];
+            self.device.read(extent.offset, bytes)?;
+            if crc32(bytes) != extent.crc {
+                return Err(corrupt("payload changed during repair"));
+            }
+            device.write(extent.offset, bytes)?;
+        }
+        let metadata = self.snapshot.encode();
+        let current = Checkpoint {
+            length: metadata.len(),
+            snapshot_crc: crc32(&metadata),
+            ..self.current.clone()
+        };
+        device.write(current.bank(), &metadata)?;
+        device.flush()?;
+        device.write(current.slot() * BLOCK, &current.encode())?;
+        device.flush()?;
+        let mut copy = Self::open(device, current.capacity)?;
+        let transaction = copy.transaction()?;
+        copy.commit(transaction)?;
+        copy.verify()?;
+        Ok(())
+    }
+
     pub fn read(&self, file: u32, offset: u64, output: &mut [u8]) -> io::Result<usize> {
         let total = self
             .size(file)?

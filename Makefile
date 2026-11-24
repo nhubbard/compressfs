@@ -2,12 +2,19 @@ KDIR ?= /lib/modules/$(shell uname -r)/build
 LLVM ?= 1
 KERNEL_RUSTC ?= $(or $(RUSTC),rustc)
 CARGO ?= cargo
+PREFIX ?= /usr/local
+BINDIR ?= $(PREFIX)/bin
+SBINDIR ?= $(PREFIX)/sbin
 
-.PHONY: all module tools test vm-test vm-powercut vm-writeback-fault vm-io-trace vm-write-io-trace vm-read-fault vm-payload-write-fault check clean
+.PHONY: all module tools install-tools test vm-test vm-powercut vm-writeback-fault vm-io-trace vm-write-io-trace vm-read-fault vm-payload-write-fault check clean
 all: tools module
 
 tools:
 	$(CARGO) build --release
+
+install-tools: tools
+	install -Dm755 "$${CARGO_TARGET_DIR:-target}/release/mkcompressfs" "$(DESTDIR)$(BINDIR)/mkcompressfs"
+	install -Dm755 "$${CARGO_TARGET_DIR:-target}/release/fsck-compressfs" "$(DESTDIR)$(SBINDIR)/fsck.compressfs"
 
 module:
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" LLVM="$(LLVM)" RUSTC="$(KERNEL_RUSTC)" modules
