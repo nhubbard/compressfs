@@ -413,7 +413,7 @@ if [[ "$mode" == --indexed-format ]]; then
   "$mkfs" --indexed chmod "$work/partition.cfs" 1 1700
   "$fsck" -n "$work/partition.cfs" | tee -a "$log"
   # Damage the last inode root, so the preceding checkpoint must supply the file.
-  python3 - "$work/partition.cfs" <<'DAMAGE'
+  survivor=$(python3 - "$work/partition.cfs" <<'DAMAGE'
 import struct
 import sys
 
@@ -425,7 +425,15 @@ with open(sys.argv[1], "r+b") as image:
     assert inode_root != struct.unpack_from("<Q", previous, 40)[0]
     image.seek(inode_root)
     image.write(b"bad root")
+    print(struct.unpack_from("<Q", previous, 32)[0])
 DAMAGE
+)
+  damaged_hash=$(sha256sum "$work/partition.cfs")
+  result=0
+  "$fsck" -n "$work/partition.cfs" 2>&1 | tee -a "$log" || result=$?
+  [[ "$result" == 4 ]]
+  rg -q "repair can use verified sequence $survivor$" "$log"
+  [[ $(sha256sum "$work/partition.cfs") == "$damaged_hash" ]]
   result=0
   "$fsck" --repair-copy "$work/recovered.cfs" "$work/partition.cfs" | tee -a "$log" || result=$?
   [[ "$result" == 1 ]]
