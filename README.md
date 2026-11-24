@@ -155,6 +155,8 @@ target/release/fsck-compressfs -n "$DEVICE"
 For an empty extended-format volume, install the tools and run
 `mkfs.compressfs --force "$DEVICE"`. The helper generates a random
 UUID and requires an unmounted block device with zeroed checkpoint slots.
+Use `mkfs.compressfs --force --uuid UUID "$DEVICE"` to supply a nonzero
+32-digit hexadecimal UUID.
 `mkfs -t compressfs --force "$DEVICE"` dispatches to the same helper.
 `make vm-nvme-indexed-mkfs` tests formatting on emulated NVMe,
 including refusal to reformat a mounted or already initialized volume.

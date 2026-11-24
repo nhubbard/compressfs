@@ -30,6 +30,7 @@ mod range_output;
 #[path = "../format/paged_checkpoint.rs"]
 mod paged_wire;
 mod writable;
+pub use writable::uuid as parse_uuid;
 #[path = "../format/zstd.rs"]
 mod zstd_frame;
 

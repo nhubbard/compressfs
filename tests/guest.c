@@ -7299,14 +7299,16 @@ static void nvme_trim_probe(int mounted)
 	puts("COMPRESSFS_NVME_TRIM_PASS");
 }
 
-static void expect_native_mkfs(const char *device, bool force, int expected)
+static void expect_native_mkfs(const char *device, bool force, const char *uuid, int expected)
 {
 	int status;
 	pid_t child = fork();
 
 	check(child >= 0, "fork native mkfs helper");
 	if (!child) {
-		if (force)
+		if (uuid)
+			execl("/mkfs.compressfs", "mkfs.compressfs", "--force", "--uuid", uuid, device, NULL);
+		else if (force)
 			execl("/mkfs.compressfs", "mkfs.compressfs", "--force", device, NULL);
 		else
 			execl("/mkfs.compressfs", "mkfs.compressfs", device, NULL);
@@ -7319,6 +7321,11 @@ static void expect_native_mkfs(const char *device, bool force, int expected)
 
 static void verify_indexed_mkfs(void)
 {
+	static const unsigned char expected_uuid[] = {
+		0x82, 0x9e, 0x2b, 0x2f, 0xcb, 0xcd, 0x49, 0xd7,
+		0xa1, 0xdf, 0xbd, 0x49, 0x2d, 0xfb, 0x43, 0x20,
+	};
+	struct fsuuid2 uuid;
 	struct stat info;
 	struct statfs space;
 	char target[8];
@@ -7327,20 +7334,26 @@ static void verify_indexed_mkfs(void)
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "native mkfs devtmpfs");
 	load("/compressfs.ko", "");
 	const char *device = probe_device();
-	expect_native_mkfs(device, false, 1);
-	expect_native_mkfs(device, true, 0);
+	expect_native_mkfs(device, false, NULL, 1);
+	expect_native_mkfs(device, true, "00000000000000000000000000000000", 1);
+	expect_native_mkfs(device, true, "829e2b2fcbcd49d7a1dfbd492dfb4320", 0);
 	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0 &&
 	      stat(ROOT, &info) == 0 && (info.st_mode & 0777) == 0755 &&
 	      info.st_uid == 0 && info.st_gid == 0 &&
 	      statfs(ROOT, &space) == 0 && space.f_blocks == 256 && space.f_files == 1,
 	      "mount the empty extended volume with a single root inode");
-	expect_native_mkfs(device, true, 1);
+	fd = open_file(ROOT);
+	check(ioctl(fd, FS_IOC_GETFSUUID, &uuid) == 0 && uuid.len == sizeof(expected_uuid) &&
+	      !memcmp(uuid.uuid, expected_uuid, sizeof(expected_uuid)),
+	      "native mkfs preserves the requested volume UUID");
+	close(fd);
+	expect_native_mkfs(device, true, NULL, 1);
 	fd = open(ROOT "/file", O_CREAT | O_EXCL | O_WRONLY, 0644);
 	check(fd >= 0 && write(fd, "seed", 4) == 4 && fsync(fd) == 0 && close(fd) == 0 &&
 	      symlink("file", ROOT "/link") == 0,
 	      "create a file and symbolic link on the newly formatted volume");
 	check(umount(ROOT) == 0, "unmount the newly initialized volume");
-	expect_native_mkfs(device, true, 1);
+	expect_native_mkfs(device, true, NULL, 1);
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "remount after the refusal to format an existing volume");
 	fd = open_file(ROOT "/link");

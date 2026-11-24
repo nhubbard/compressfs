@@ -74,8 +74,8 @@ pub(super) fn number(value: &OsString) -> io::Result<u64> {
         .ok_or_else(|| invalid("expected an unsigned decimal integer"))
 }
 
-pub(super) fn uuid(value: &OsString) -> io::Result<[u8; 16]> {
-    let bytes = value.as_os_str().as_bytes();
+pub fn uuid(value: &OsStr) -> io::Result<[u8; 16]> {
+    let bytes = value.as_bytes();
     if bytes.len() != 32 || !bytes.iter().all(u8::is_ascii_hexdigit) {
         return Err(invalid("UUID must contain 32 hexadecimal digits"));
     }
