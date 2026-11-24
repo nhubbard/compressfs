@@ -381,8 +381,106 @@ pub(crate) enum ReplaceError {
     NoSpace,
 }
 
+const MAX_UPDATE_PAGES: usize = 2 * (MAX_LEVEL as usize + 1);
+
+struct UpdatePath {
+    parents: [(NodeRef, usize); MAX_LEVEL as usize],
+    depth: usize,
+    leaf: NodeRef,
+    slot: usize,
+    found: bool,
+    required: usize,
+}
+
+fn update_path<E: From<Invalid> + From<ReplaceError>>(
+    root: u64,
+    geometry: Geometry,
+    target: Key,
+    insert: bool,
+    page: &mut Page,
+    read: &mut impl FnMut(u64, &mut Page) -> Result<(), E>,
+) -> Result<UpdatePath, E> {
+    let mut path = UpdatePath {
+        parents: [(NodeRef::default(), 0); MAX_LEVEL as usize],
+        depth: 0,
+        leaf: NodeRef {
+            offset: root,
+            ..NodeRef::default()
+        },
+        slot: 0,
+        found: false,
+        required: 1,
+    };
+    if root == 0 && insert {
+        return Ok(path);
+    }
+    if root == 0 {
+        return Err(ReplaceError::Missing.into());
+    }
+
+    let mut full_run = 0;
+    loop {
+        let node = read_node(page, path.leaf, geometry, read)?;
+        let count = node.rows.len() / node.width;
+        if count == (CRC_OFFSET - HEADER) / node.width {
+            full_run += 1;
+        } else {
+            full_run = 0;
+        }
+        if node.level == 0 {
+            path.slot = node.rows().take_while(|row| key(row) < target).count();
+            path.found = node
+                .rows()
+                .nth(path.slot)
+                .is_some_and(|row| key(row) == target);
+            if !path.found && !insert {
+                return Err(ReplaceError::Missing.into());
+            }
+            let levels = path.depth + 1;
+            path.required = levels;
+            if !path.found {
+                path.required += full_run;
+                if full_run == levels {
+                    if path.depth == MAX_LEVEL as usize {
+                        return Err(ReplaceError::NoSpace.into());
+                    }
+                    path.required += 1;
+                }
+            }
+            return Ok(path);
+        }
+        let mut children = node.children(path.leaf.upper).enumerate();
+        let first = children.next().ok_or(Invalid("missing extent child"))?;
+        if !insert && first.1.lower > Some(target) {
+            return Err(ReplaceError::Missing.into());
+        }
+        let (slot, child) = children
+            .take_while(|(_, child)| child.lower <= Some(target))
+            .last()
+            .unwrap_or(first);
+        *path
+            .parents
+            .get_mut(path.depth)
+            .ok_or(Invalid("extent path too deep"))? = (path.leaf, slot);
+        path.depth += 1;
+        path.leaf = child;
+    }
+}
+
+#[allow(dead_code, reason = "used by the native writer")]
+pub(crate) fn update_pages<E: From<Invalid> + From<ReplaceError>>(
+    root: u64,
+    geometry: Geometry,
+    target: Key,
+    insert: bool,
+    page: &mut Page,
+    mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+) -> Result<usize, E> {
+    Ok(update_path(root, geometry, target, insert, page, &mut read)?.required)
+}
+
 /// Copy an extent path into reserved pages using caller-owned scratch.
-/// Insertion can create a root or add a key to a leaf with a free row.
+/// Insertion splits full nodes and grows the root when necessary.
 /// The caller owns allocation and checkpoint publication.
 #[allow(dead_code, reason = "used by the offline writer")]
 pub(crate) fn replace<E: From<Invalid> + From<ReplaceError>>(
@@ -393,10 +491,11 @@ pub(crate) fn replace<E: From<Invalid> + From<ReplaceError>>(
     insert: bool,
     metadata: &[u64],
     page: &mut Page,
+    sibling: &mut Page,
     mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
     mut write: impl FnMut(u64, &Page) -> Result<(), E>,
 ) -> Result<u64, E> {
-    if metadata.len() > usize::from(MAX_LEVEL) + 1 {
+    if metadata.len() > MAX_UPDATE_PAGES {
         return Err(Invalid("too many replacement metadata pages").into());
     }
     let sequence = geometry
@@ -419,91 +518,127 @@ pub(crate) fn replace<E: From<Invalid> + From<ReplaceError>>(
             return Err(Invalid("replacement payload overlaps metadata reservation").into());
         }
     }
-    if root == 0 {
-        if !insert {
-            return Err(ReplaceError::Missing.into());
-        }
-        let address = *metadata.first().ok_or(ReplaceError::NoSpace)?;
-        page.fill(0);
-        page[..8].copy_from_slice(MAGIC);
-        put32(page, 20, 1);
-        page[HEADER..HEADER + LEAF_ROW].copy_from_slice(&row);
-        write_relocated_page(page, address, &mut write)?;
-        return Ok(address);
-    }
-
-    // Keep only node references and row offsets on descent. Each page is
-    // reread on unwind, so path construction needs just one page of scratch.
-    let mut path = [(NodeRef::default(), 0); MAX_LEVEL as usize];
-    let mut depth = 0;
-    let mut reference = NodeRef {
-        offset: root,
-        ..NodeRef::default()
-    };
-    loop {
-        if metadata.contains(&reference.offset) {
-            return Err(Invalid("replacement reservation overlaps the old path").into());
-        }
-        let node = read_node(page, reference, geometry, &mut read)?;
-        if node.level == 0 {
-            let count = node.rows.len() / LEAF_ROW;
-            let slot = node.rows().take_while(|row| key(row) < target).count();
-            let found = node.rows().nth(slot).is_some_and(|row| key(row) == target);
-            let start = HEADER + slot * LEAF_ROW;
-            if !found {
-                if !insert {
-                    return Err(ReplaceError::Missing.into());
-                }
-                let end = HEADER + count * LEAF_ROW;
-                if end + LEAF_ROW > CRC_OFFSET {
-                    return Err(ReplaceError::NoSpace.into());
-                }
-                for index in (start..end).rev() {
-                    page[index + LEAF_ROW] = page[index];
-                }
-                put32(page, 20, count as u32 + 1);
-            }
-            page[start..start + LEAF_ROW].copy_from_slice(&row);
-            break;
-        }
-        let mut children = node.children(reference.upper).enumerate();
-        let first = children.next().ok_or(Invalid("missing extent child"))?;
-        if !insert && first.1.lower > Some(target) {
-            return Err(ReplaceError::Missing.into());
-        }
-        let (slot, child) = children
-            .take_while(|(_, child)| child.lower <= Some(target))
-            .last()
-            .unwrap_or(first);
-        *path.get_mut(depth).ok_or(Invalid("extent path too deep"))? = (reference, slot);
-        depth += 1;
-        reference = child;
-    }
-    if depth + 1 > metadata.len() {
+    let path = update_path(root, geometry, target, insert, page, &mut read)?;
+    if metadata.len() < path.required {
         return Err(ReplaceError::NoSpace.into());
     }
+    if root != 0
+        && (metadata.contains(&path.leaf.offset)
+            || path.parents[..path.depth]
+                .iter()
+                .any(|(node, _)| metadata.contains(&node.offset)))
+    {
+        return Err(Invalid("replacement reservation overlaps the old path").into());
+    }
 
-    let mut address = metadata[0];
-    let mut first_key = key(&page[HEADER..]);
-    write_relocated_page(page, address, &mut write)?;
-    for ((parent, slot), &next) in path[..depth].iter().copied().rev().zip(&metadata[1..]) {
+    let addresses = &mut metadata[..path.required].iter().copied();
+    if root == 0 {
+        init_node(page, 0);
+    }
+    let mut right = if path.found {
+        let start = HEADER + path.slot * LEAF_ROW;
+        page[start..start + LEAF_ROW].copy_from_slice(&row);
+        None
+    } else {
+        insert_row(page, sibling, path.slot, &row)
+    };
+    let mut left = write_children(page, sibling, &mut right, addresses, &mut write)?;
+    let mut child = path.leaf;
+    for &(parent, slot) in path.parents[..path.depth].iter().rev() {
         let node = read_node(page, parent, geometry, &mut read)?;
         if !node
             .children(parent.upper)
             .nth(slot)
-            .is_some_and(|child| child.offset == reference.offset)
+            .is_some_and(|entry| entry.offset == child.offset)
         {
             return Err(Invalid("extent parent changed during replacement").into());
         }
-        let row = HEADER + slot * BRANCH_ROW;
-        put_key(&mut page[row..], first_key);
-        put64(page, row + 16, address);
-        first_key = key(&page[HEADER..]);
-        address = next;
-        write_relocated_page(page, address, &mut write)?;
-        reference = parent;
+        let start = HEADER + slot * BRANCH_ROW;
+        put_child(&mut page[start..], left);
+        right = if let Some(entry) = right {
+            let mut row = [0; BRANCH_ROW];
+            put_child(&mut row, entry);
+            insert_row(page, sibling, slot + 1, &row)
+        } else {
+            None
+        };
+        left = write_children(page, sibling, &mut right, addresses, &mut write)?;
+        child = parent;
     }
-    Ok(address)
+    if let Some(right) = right {
+        let level = page[16] + 1;
+        init_node(page, level);
+        put32(page, 20, 2);
+        put_child(&mut page[HEADER..], left);
+        put_child(&mut page[HEADER + BRANCH_ROW..], right);
+        let root = addresses.next().ok_or(ReplaceError::NoSpace)?;
+        write_relocated_page(page, root, &mut write)?;
+        return Ok(root);
+    }
+    Ok(left.1)
+}
+
+fn init_node(page: &mut Page, level: u8) {
+    page.fill(0);
+    page[..8].copy_from_slice(MAGIC);
+    page[16] = level;
+}
+
+fn put_child(row: &mut [u8], child: (Key, u64)) {
+    put_key(row, child.0);
+    put64(row, 16, child.1);
+}
+
+// Split before shifting so we never need an overfull wire page.
+fn insert_row(page: &mut Page, sibling: &mut Page, slot: usize, row: &[u8]) -> Option<(Key, u64)> {
+    let width = row.len();
+    let count = u32_at(page, 20) as usize;
+    if count < (CRC_OFFSET - HEADER) / width {
+        insert_at(page, slot, row);
+        return None;
+    }
+    let middle = count / 2;
+    let split = HEADER + middle * width;
+    let end = HEADER + count * width;
+    init_node(sibling, page[16]);
+    sibling[HEADER..HEADER + end - split].copy_from_slice(&page[split..end]);
+    page[split..end].fill(0);
+    put32(page, 20, middle as u32);
+    put32(sibling, 20, (count - middle) as u32);
+    if slot < middle {
+        insert_at(page, slot, row);
+    } else {
+        insert_at(sibling, slot - middle, row);
+    }
+    Some((key(&sibling[HEADER..]), 0))
+}
+
+fn insert_at(page: &mut Page, slot: usize, row: &[u8]) {
+    let width = row.len();
+    let count = u32_at(page, 20) as usize;
+    let start = HEADER + slot * width;
+    let end = HEADER + count * width;
+    for index in (start..end).rev() {
+        page[index + width] = page[index];
+    }
+    page[start..start + width].copy_from_slice(row);
+    put32(page, 20, count as u32 + 1);
+}
+
+fn write_children<E: From<ReplaceError>>(
+    page: &mut Page,
+    sibling: &mut Page,
+    right: &mut Option<(Key, u64)>,
+    addresses: &mut impl Iterator<Item = u64>,
+    write: &mut impl FnMut(u64, &Page) -> Result<(), E>,
+) -> Result<(Key, u64), E> {
+    let address = addresses.next().ok_or(ReplaceError::NoSpace)?;
+    write_relocated_page(page, address, write)?;
+    if let Some((_, address)) = right {
+        *address = addresses.next().ok_or(ReplaceError::NoSpace)?;
+        write_relocated_page(sibling, *address, write)?;
+    }
+    Ok((key(&page[HEADER..]), address))
 }
 
 fn write_relocated_page<E>(
@@ -545,7 +680,7 @@ fn put_key(row: &mut [u8], key: Key) {
 #[allow(dead_code, reason = "used by offline overwrite")]
 pub(crate) struct Reservation {
     pub(crate) payload: u64,
-    pages: [u64; MAX_LEVEL as usize + 1],
+    pages: [u64; MAX_UPDATE_PAGES],
     count: usize,
 }
 
@@ -561,11 +696,11 @@ impl Reservation {
         let block = PAGE_SIZE as u64;
         if payload_bytes == 0
             || !payload_bytes.is_multiple_of(block)
-            || !(1..=MAX_LEVEL as usize + 1).contains(&count)
+            || !(1..=MAX_UPDATE_PAGES).contains(&count)
         {
             return None;
         }
-        let mut pages = [0; MAX_LEVEL as usize + 1];
+        let mut pages = [0; MAX_UPDATE_PAGES];
         let mut filled = 0;
         let mut payload = None;
         for mut gap in gaps {

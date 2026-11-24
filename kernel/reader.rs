@@ -575,9 +575,10 @@ unsafe extern "C" fn cfs_overwrite_paged(
             return Err(EFBIG);
         }
         let key = (1, (offset / CHUNK as u64) as u32);
-        let mut scratch = Buffer::new(extent_wire::PAGE_SIZE)?;
-        let page: &mut extent_wire::Page = scratch.bytes_mut().try_into().map_err(|_| EUCLEAN)?;
-        let mut read = |offset, page: &mut extent_wire::Page| {
+        let mut scratch = Buffer::new(2 * extent_wire::PAGE_SIZE)?;
+        let (pages, _) = scratch.bytes_mut().as_chunks_mut::<{ extent_wire::PAGE_SIZE }>();
+        let [page, sibling] = pages else { return Err(EUCLEAN); };
+        let read = |offset, page: &mut extent_wire::Page| {
             // SAFETY: The caller pins the mount and the page is writable.
             kernel::error::to_result(unsafe {
                 cfs_read_bytes(sb, offset, page.as_mut_ptr(), page.len())
@@ -614,12 +615,9 @@ unsafe extern "C" fn cfs_overwrite_paged(
         let geometry = extent_wire::Geometry::new(
             paged_wire::DATA_START, current.capacity, current.sequence,
         )?;
-        let reference = extent_wire::NodeRef { offset: current.extent_root, ..Default::default() };
-        let depth = if current.extent_root == 0 {
-            1
-        } else {
-            usize::from(extent_wire::read_node(page, reference, geometry, &mut read)?.level) + 1
-        };
+        let page_count = extent_wire::update_pages(
+            current.extent_root, geometry, key, old.is_none(), page, read,
+        )?;
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
         let mut packed = Buffer::new(disk_v2::blocks(format::MAX_STORED as u64) as usize)?;
         let stored = zstd::Encoder::encode_chunk(input, packed.bytes_mut())?;
@@ -633,7 +631,7 @@ unsafe extern "C" fn cfs_overwrite_paged(
         packed.bytes_mut()[stored..payload_bytes as usize].fill(0);
         let mut gaps = KVVec::new();
         paged_space(sb, retained, |gap| gaps.push(gap, GFP_KERNEL).map_err(|_| ENOMEM))?;
-        let plan = extent_wire::Reservation::plan(gaps.iter().cloned(), payload_bytes, depth)
+        let plan = extent_wire::Reservation::plan(gaps.iter().cloned(), payload_bytes, page_count)
             .ok_or(ENOSPC)?;
         let payload = &packed.bytes()[..payload_bytes as usize];
         let replacement = extent_wire::Extent {
@@ -643,7 +641,7 @@ unsafe extern "C" fn cfs_overwrite_paged(
         };
         let extent_root = extent_wire::replace(
             current.extent_root, geometry, key, replacement, old.is_none(),
-            plan.metadata(), page, read, |offset, page| write(offset, page),
+            plan.metadata(), page, sibling, read, |offset, page| write(offset, page),
         )?;
         write(plan.payload, payload)?;
         let mut updated = current;

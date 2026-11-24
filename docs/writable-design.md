@@ -377,16 +377,16 @@ bytes in each tree cannot exceed its volume capacity. The scan sorts
 the claims to detect allocation conflicts. Reads and offline fsck
 check payload CRCs.
 
-The shared Rust extent update primitive replaces an existing key by
+The shared Rust extent update primitive inserts or replaces a key by
 writing a new leaf and its ancestors, while both versions share
-unchanged branches. It uses caller-provided page scratch and a bounded
+unchanged branches. It uses two caller-provided scratch pages and a bounded
 stack of ancestor references without heap allocation. The offline writer
 currently calls this primitive. It verifies the replacement generation and
 requires reserved metadata pages disjoint from the new payload.
 The caller must reserve those blocks against both retained roots,
 write the replacement payload, and publish the resulting root in
-a durable checkpoint. Insertion, deletion, and checkpoint publication
-are outside this primitive.
+a durable checkpoint. Deletion and checkpoint publication are
+outside this primitive.
 
 `mkcompressfs --paged overwrite-chunk IMAGE NAME CHUNK SOURCE` replaces
 one mapped chunk in a detached regular image. The source must match its
@@ -410,7 +410,9 @@ pages on the kernel stack. The visitor remains responsible for detecting
 repeated references and conflicting allocations.
 
 A paged mount with `-o rw,verify_allocations` accepts writes within
-mapped chunks and into holes where the target leaf has room. It can
+mapped chunks and into holes. A full leaf splits and any full parent
+splits in turn. The reservation includes all split pages and a new
+branch root when needed. It can
 create the first extent of an existing empty file and extend file size
 across unmapped gaps. Partial writes decode the old chunk, preserve bytes
 outside the patched range, and zero-fill any gap between the old
@@ -422,11 +424,9 @@ compression saves a block, updates the in-memory checkpoint after
 the final flush, and freezes further writes if slot durability is
 uncertain. Free-space accounting comes from full tree scans before
 and after replacement. That cost makes this an initial paged writer
-for controlled use. Inserting into a full leaf returns `ENOSPC`.
-Tree splits, resizing via `truncate`, namespace changes, background
-writeback and recompression,
-and a persistent allocation index remain pending for the paged
-format.
+for controlled use. Resizing via `truncate`, namespace changes,
+background writeback and recompression, and a persistent allocation
+index remain pending for the paged format.
 The guest regression mounts a multileaf image after an offline
 overwrite and checks both its new data and its unchanged leaf. It
 then mounts a copy with a damaged newest checkpoint and checks the

@@ -471,6 +471,7 @@ pub fn replace_extent(
         false,
         metadata,
         &mut [0; PAGE_SIZE],
+        &mut [0; PAGE_SIZE],
         read,
         write,
     )
@@ -790,6 +791,90 @@ mod tests {
         let sum = crc32(&page[..CRC_OFFSET]);
         page[CRC_OFFSET..].copy_from_slice(&sum.to_le_bytes());
         page
+    }
+
+    #[test]
+    fn insertion_splits_a_full_leaf_and_parent() {
+        let block = PAGE_SIZE as u64;
+        let root = block;
+        let leaf = 2 * block;
+        let payload = 200 * block;
+        let capacity = 400 * block;
+        let children: Vec<_> = (0..BRANCH_FANOUT)
+            .map(|slot| ((1, (slot * 100) as u32), leaf + slot as u64 * block))
+            .collect();
+        let rows: Vec<_> = (0..(CRC_OFFSET - HEADER) / LEAF_ROW)
+            .map(|chunk| ((1, chunk as u32), payload + chunk as u64 * block))
+            .collect();
+        let mut disk = BTreeMap::from([
+            (root, page(root, 1, &children)),
+            (leaf, page(leaf, 0, &rows)),
+        ]);
+        for (slot, &(key, address)) in children.iter().enumerate().skip(1) {
+            disk.insert(
+                address,
+                page(address, 0, &[(key, (slot as u64 + 300) * block)]),
+            );
+        }
+        // Only the selected path is rewritten. Use a capacity covering the
+        // unchanged leaves and every extent when validating either root.
+        let capacity = capacity + 100 * block;
+        let geometry = Geometry::new(block, capacity, 0).unwrap();
+        let target = (1, 90);
+        let read = |offset, dest: &mut Page| -> io::Result<()> {
+            *dest = disk[&offset];
+            Ok(())
+        };
+        let mut scratch = [0; PAGE_SIZE];
+        let mut sibling = [0; PAGE_SIZE];
+        assert_eq!(
+            crate::extent_wire::update_pages(root, geometry, target, true, &mut scratch, read)
+                .unwrap(),
+            5
+        );
+        let metadata = [490, 492, 494, 496, 498].map(|index| index * block);
+        let replacement = Extent {
+            offset: 489 * block,
+            generation: 1,
+            stored: 1,
+            logical: 1,
+            visible: 1,
+            codec: 0,
+            crc: 0,
+        };
+        let mut output = BTreeMap::new();
+        let new = crate::extent_wire::replace(
+            root,
+            geometry,
+            target,
+            replacement,
+            true,
+            &metadata,
+            &mut scratch,
+            &mut sibling,
+            read,
+            |offset, bytes| {
+                output.insert(offset, *bytes);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(new, metadata[4]);
+        assert_eq!(output[&new][16], 2);
+        assert_eq!(
+            lookup(root, block, capacity, 0, target, read).unwrap(),
+            None
+        );
+        disk.extend(output);
+        let read = |offset, dest: &mut Page| -> io::Result<()> {
+            *dest = disk[&offset];
+            Ok(())
+        };
+        assert_eq!(
+            lookup(new, block, capacity, 1, target, read).unwrap(),
+            Some(replacement)
+        );
+        verify_retained_allocations((root, 0), (new, 1), block, capacity, read).unwrap();
     }
 
     #[test]

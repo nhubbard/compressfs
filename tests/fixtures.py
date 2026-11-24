@@ -444,6 +444,14 @@ paged[leaf + 124:leaf + 132] = paged[leaf + 76:leaf + 84]
 set32(paged, leaf + 4092, zlib.crc32(paged[leaf:leaf + 4092]))
 save("paged-overlapping-payloads", paged)
 
+# Mount the first full leaf as its own root to exercise root growth.
+paged = bytearray((out / "paged").read_bytes())
+struct.pack_into("<Q", paged, 40, 8192)
+struct.pack_into("<Q", paged, 128, 83 * 4096 + 1)
+struct.pack_into("<Q", paged, 136, 0)
+set32(paged, 4092, zlib.crc32(paged[:4092]))
+save("paged-full-leaf", paged)
+
 # A newer checkpoint shares the unchanged tree and extends the inode sparsely.
 paged = bytearray((out / "paged").read_bytes())
 newer = bytearray(paged[:4096])

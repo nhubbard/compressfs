@@ -2308,6 +2308,27 @@ static void verify_paged(void)
 		expect_fsck_status("-n", 0);
 	detach(loop);
 
+	loop = attach("paged-full-leaf", 1);
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount paged image with a full single-leaf root");
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0 && pwrite(fd, "split", 5, 83 * CHUNK) == 5 && fsync(fd) == 0,
+	      "split a full paged leaf and publish a branch root");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount paged split tree");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "remount paged split tree");
+	fd = open_file(ROOT "/sample");
+	check(pread(fd, cross, 5, 83 * CHUNK) == 5 && !memcmp(cross, "split", 5) &&
+	      pread(fd, cross, 1, 0) == 1 && cross[0] == 'A' &&
+	      pread(fd, cross, 1, 82 * CHUNK) == 1 && cross[0] == 'E',
+	      "both split leaves remain readable after remount");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount paged split readback");
+	detach(loop);
+
 	loop = attach("paged-overlapping-payloads", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") < 0 &&
 	      errno == EUCLEAN, "reject overlapping payload ownership on verified mount");
