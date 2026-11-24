@@ -106,6 +106,10 @@ vm-nvme-indexed-punch-flush-fault: tools module
 vm-nvme-indexed-symlink-powercut: tools module
 	VM_LOG="$${VM_LOG:-build/vm-nvme-indexed-symlink-powercut.log}" ./tests/run-vm.sh --nvme-indexed-symlink-power-cut
 
+.PHONY: vm-nvme-indexed-tmpfile-powercut
+vm-nvme-indexed-tmpfile-powercut: tools module
+	VM_LOG="$${VM_LOG:-build/vm-nvme-indexed-tmpfile-powercut.log}" ./tests/run-vm.sh --nvme-indexed-tmpfile-power-cut
+
 .PHONY: vm-nvme-indexed-unlink-powercut
 vm-nvme-indexed-unlink-powercut: tools module
 	VM_LOG="$${VM_LOG:-build/vm-nvme-indexed-unlink-powercut.log}" ./tests/run-vm.sh --nvme-indexed-unlink-power-cut
@@ -165,7 +169,7 @@ check-full: test vm-fsck-block vm-powercut vm-writeback-fault vm-flush-fault vm-
 	vm-io-trace vm-write-io-trace vm-read-fault vm-checkpoint-read-fault vm-paged-checkpoint-read-fault vm-paged-flush-fault vm-paged-namespace-fault vm-paged-slot-fault vm-paged-batch-fault \
 	vm-paged-older-root-read-fault vm-indexed-checkpoint-read-fault vm-paged-truncate-batch-fault vm-payload-write-fault vm-punch-fault vm-reclaim-fault vm-v4-limit \
 	vm-orphan-recovery-fault vm-create-fault vm-rename-fault \
-	vm-nvme vm-nvme-indexed-mkfs vm-nvme-indexed-salvage vm-nvme-indexed-wide vm-nvme-indexed-format vm-nvme-indexed-powercut vm-nvme-indexed-punch-powercut vm-nvme-indexed-punch-flush-fault vm-nvme-indexed-unlink-powercut vm-nvme-indexed-symlink-powercut vm-nvme-paged-powercut vm-nvme-paged-unlink-powercut vm-nvme-paged-flush-fault vm-nvme-concurrent vm-nvme-wide vm-nvme-concurrent-rw vm-nvme-trim vm-nvme-fitrim vm-nvme-paged-fitrim
+	vm-nvme vm-nvme-indexed-mkfs vm-nvme-indexed-salvage vm-nvme-indexed-wide vm-nvme-indexed-format vm-nvme-indexed-powercut vm-nvme-indexed-punch-powercut vm-nvme-indexed-punch-flush-fault vm-nvme-indexed-unlink-powercut vm-nvme-indexed-tmpfile-powercut vm-nvme-indexed-symlink-powercut vm-nvme-paged-powercut vm-nvme-paged-unlink-powercut vm-nvme-paged-flush-fault vm-nvme-concurrent vm-nvme-wide vm-nvme-concurrent-rw vm-nvme-trim vm-nvme-fitrim vm-nvme-paged-fitrim
 
 clean:
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" clean

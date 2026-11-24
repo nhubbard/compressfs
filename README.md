@@ -29,6 +29,8 @@ directory leaves, and directory branches shared across checkpoints.
 Indexed mounts support `O_TMPFILE` and publication with
 `linkat(AT_EMPTY_PATH)`. An unnamed file uses the orphan lifecycle until
 it is linked or its last open reference is dropped.
+`make vm-nvme-indexed-tmpfile-powercut` checks recovery after an abrupt
+stop with a synced unnamed file still open.
 Writable indexed mounts can opt into cold compression
 with `recompress=60`.
 

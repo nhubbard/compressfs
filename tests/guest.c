@@ -4995,6 +4995,65 @@ static void indexed_symlink_powercut(enum symlink_probe probe)
 	check(umount(ROOT) == 0, "unmount indexed symlink test volume");
 }
 
+static void indexed_tmpfile_powercut(bool recovered)
+{
+	struct stat info;
+	char bytes[4];
+	int fd, root;
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "tmpfile power-cut devtmpfs");
+	load("/compressfs.ko", "");
+	const char *device = probe_device();
+
+	if (!recovered) {
+		check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
+		      "mount before the tmpfile power cut");
+		fd = open(ROOT, O_TMPFILE | O_RDWR, 0600);
+		check(fd >= 0 && fstat(fd, &info) == 0 && info.st_ino == 3 && info.st_nlink == 0 &&
+		      write(fd, "held", 4) == 4 && fsync(fd) == 0,
+		      "sync an unnamed inode before cutting power");
+		puts("COMPRESSFS_INDEXED_TMPFILE_CUT");
+		for (;;)
+			pause();
+	}
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "inspect the crashed tmpfile read-only");
+	root = open_file(ROOT);
+	check(report_metric(root, STATS_XATTR, "sequence") == 2 &&
+	      report_metric(root, STATS_XATTR, "orphan_inodes") == 1,
+	      "read-only mount retains the orphan checkpoint");
+	DIR *directory = opendir(ROOT);
+	struct dirent *entry;
+	unsigned int names = 0;
+
+	check(directory != NULL, "open crashed tmpfile directory");
+	while ((entry = readdir(directory))) {
+		if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
+			continue;
+		check(!strcmp(entry->d_name, "keep"), "an unnamed file stays outside the namespace");
+		names++;
+	}
+	check(names == 1 && closedir(directory) == 0, "preserve the only named entry");
+	close(root);
+	check(umount(ROOT) == 0 && mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "recover the crashed tmpfile on writable mount");
+	root = open_file(ROOT);
+	check(report_metric(root, STATS_XATTR, "sequence") == 3 &&
+	      !report_metric(root, STATS_XATTR, "orphan_inodes") &&
+	      report_metric(root, STATS_XATTR, "retained_payload_bytes") == 4096,
+	      "retire the orphan while retaining the preceding checkpoint allocations");
+	fd = open(ROOT "/replacement", O_CREAT | O_EXCL | O_RDWR, 0644);
+	check(fd >= 0 && fstat(fd, &info) == 0 && info.st_ino == 4 &&
+	      write(fd, "new!", 4) == 4 && fsync(fd) == 0 && close(fd) == 0,
+	      "create a replacement without reusing the retired inode number");
+	fd = open_file(ROOT "/keep");
+	check(read(fd, bytes, sizeof(bytes)) == sizeof(bytes) && !memcmp(bytes, "keep", sizeof(bytes)),
+	      "tmpfile recovery preserves the neighboring file");
+	close(fd);
+	close(root);
+	check(umount(ROOT) == 0, "unmount the recovered tmpfile fixture");
+}
+
 static void unlink_powercut(bool recovered, bool indexed)
 {
 	const char *device;
@@ -6935,6 +6994,8 @@ int main(void)
 			raw_powercut(false, true);
 		if (mode && !strcmp(mode, "paged-unlink"))
 			unlink_powercut(false, false);
+		if (mode && !strcmp(mode, "indexed-tmpfile"))
+			indexed_tmpfile_powercut(false);
 		if (mode && !strcmp(mode, "indexed-unlink"))
 			unlink_powercut(false, true);
 		if (mode && (!strcmp(mode, "paged-create-final-flush-fault") ||
@@ -6972,6 +7033,8 @@ int main(void)
 			raw_powercut(true, true);
 		else if (probe && !strcmp(probe, "paged-unlink-recovered"))
 			unlink_powercut(true, false);
+		else if (probe && !strcmp(probe, "indexed-tmpfile-recovered"))
+			indexed_tmpfile_powercut(true);
 		else if (probe && !strcmp(probe, "indexed-unlink-recovered"))
 			unlink_powercut(true, true);
 		else if (probe && !strcmp(probe, "indexed-symlink-full"))
