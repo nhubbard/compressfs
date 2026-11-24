@@ -407,13 +407,16 @@ fn read_file(image: &Path, name: &[u8], mut offset: u64, length: u64) -> io::Res
     }
     let mut packed = vec![0; MAX_STORED];
     let mut chunk = vec![0; CHUNK];
+    let mut decoder = codec::Decoder::default();
     let mut stdout = io::stdout().lock();
     while offset < end {
         let index = (offset / CHUNK as u64) as u32;
         let within = (offset % CHUNK as u64) as usize;
         let count = (end - offset).min((CHUNK - within) as u64) as usize;
         if let Some(extent) = checkpoint.lookup((1, index), read)? {
-            crate::check::read_paged_payload(&file, extent, &mut packed, &mut chunk)?;
+            crate::check::read_paged_payload_with_decoder(
+                &file, extent, &mut packed, &mut chunk, &mut decoder,
+            )?;
             chunk[extent.visible as usize..].fill(0);
         } else {
             chunk.fill(0);

@@ -20,7 +20,7 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs::{self, File, Metadata, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     ops::Range,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
@@ -666,36 +666,32 @@ fn read_file(
         return Err(io::ErrorKind::IsADirectory.into());
     }
     let end = offset.saturating_add(length).min(record.size);
+    if offset >= end {
+        return Ok(());
+    }
     let mut packed = vec![0; MAX_STORED];
     let mut decoded = vec![0; CHUNK];
+    let mut decoder = crate::codec::Decoder::default();
     let mut output = io::stdout().lock();
-    while offset < end {
-        let chunk = (offset / CHUNK as u64) as u32;
-        let within = (offset % CHUNK as u64) as usize;
-        let count = (end - offset).min((CHUNK - within) as u64) as usize;
-        let extent = extent_tree::lookup(
-            checkpoint.extent_root,
-            DATA_START,
-            checkpoint.capacity,
-            checkpoint.sequence,
-            (inode, chunk),
-            read,
-        )?;
-        let visible = if let Some(extent) = extent {
-            crate::check::read_paged_payload(&file, extent, &mut packed, &mut decoded)?;
-            extent.visible as usize
-        } else {
-            0
-        };
-        let data_end = (within + count).min(visible);
-        let data_len = data_end.saturating_sub(within);
-        if data_len != 0 {
-            output.write_all(&decoded[within..data_end])?;
-        }
-        decoded[..count - data_len].fill(0);
-        output.write_all(&decoded[..count - data_len])?;
-        offset += count as u64;
-    }
+    let mut pages = vec![[0; PAGE_SIZE]; crate::extent_wire::MAX_LEVEL as usize + 1];
+    let chunk = |at: u64| (inode, (at / CHUNK as u64) as u32);
+    let geometry = crate::extent_wire::Geometry::new(DATA_START, checkpoint.capacity, checkpoint.sequence)?;
+    crate::extent_wire::walk_inode_range(
+        checkpoint.extent_root, geometry, chunk(offset)..=chunk(end - 1), &mut pages, read,
+        |(_, index), extent| -> io::Result<()> {
+            let base = u64::from(index) * CHUNK as u64;
+            crate::check::read_paged_payload_with_decoder(
+                &file, extent, &mut packed, &mut decoded, &mut decoder,
+            )?;
+            let start = offset.max(base);
+            io::copy(&mut io::repeat(0).take(start - offset), &mut output)?;
+            let stop = end.min(base + u64::from(extent.visible)).max(start);
+            output.write_all(&decoded[(start - base) as usize..(stop - base) as usize])?;
+            offset = stop;
+            Ok(())
+        },
+    )?;
+    io::copy(&mut io::repeat(0).take(end - offset), &mut output)?;
     Ok(())
 }
 

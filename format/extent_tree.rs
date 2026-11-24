@@ -410,9 +410,20 @@ pub(crate) fn walk_inode<E: From<Invalid>>(
     first: Key,
     scratch: &mut [Page],
     read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+    visit: impl FnMut(Key, Extent) -> Result<(), E>,
+) -> Result<(), E> {
+    walk_inode_range(root, geometry, first..=(first.0, u32::MAX), scratch, read, visit)
+}
+
+pub(crate) fn walk_inode_range<E: From<Invalid>>(
+    root: u64,
+    geometry: Geometry,
+    range: core::ops::RangeInclusive<Key>,
+    scratch: &mut [Page],
+    read: impl FnMut(u64, &mut Page) -> Result<(), E>,
     mut visit: impl FnMut(Key, Extent) -> Result<(), E>,
 ) -> Result<(), E> {
-    walk_entries(root, geometry, Some(first), scratch, read, |item| {
+    walk_entries(root, geometry, Some((*range.start(), *range.end())), scratch, read, |item| {
         if let Item::Payload(key, extent) = item {
             visit(key, extent)?;
         }
@@ -449,12 +460,12 @@ pub(crate) fn count_claims<E: From<Invalid>>(
 fn walk_entries<E: From<Invalid>>(
     root: u64,
     geometry: Geometry,
-    first: Option<Key>,
+    bounds: Option<(Key, Key)>,
     scratch: &mut [Page],
     read: impl FnMut(u64, &mut Page) -> Result<(), E>,
     mut visit: impl FnMut(Item) -> Result<(), E>,
 ) -> Result<(), E> {
-    walk_range(root, geometry, first, scratch, read, |step| {
+    walk_range(root, geometry, bounds, scratch, read, |step| {
         let node = match step {
             WalkStep::Address(offset) => return visit(Item::Node(offset)),
             WalkStep::Decoded(node) => node,
@@ -462,7 +473,7 @@ fn walk_entries<E: From<Invalid>>(
         if node.level == 0 {
             for row in node.rows() {
                 let key = key(row);
-                if first.is_some_and(|first| key.0 != first.0 || key < first) {
+                if bounds.is_some_and(|(first, last)| key < first || key > last) {
                     continue;
                 }
                 visit(Item::Payload(key, decode_extent(row)))?;
@@ -480,7 +491,7 @@ enum WalkStep<'a, 'page> {
 fn walk_range<E: From<Invalid>>(
     root: u64,
     geometry: Geometry,
-    first: Option<Key>,
+    bounds: Option<(Key, Key)>,
     scratch: &mut [Page],
     mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
     mut visit: impl FnMut(WalkStep<'_, '_>) -> Result<(), E>,
@@ -488,13 +499,13 @@ fn walk_range<E: From<Invalid>>(
     fn descend<E: From<Invalid>>(
         reference: NodeRef,
         geometry: Geometry,
-        first: Option<Key>,
+        bounds: Option<(Key, Key)>,
         scratch: &mut [Page],
         read: &mut impl FnMut(u64, &mut Page) -> Result<(), E>,
         visit: &mut impl FnMut(WalkStep<'_, '_>) -> Result<(), E>,
     ) -> Result<(), E> {
-        if first.is_some_and(|first| {
-            reference.lower.is_some_and(|key| key.0 > first.0)
+        if bounds.is_some_and(|(first, last)| {
+            reference.lower.is_some_and(|key| key > last)
                 || reference.upper.is_some_and(|key| key <= first)
         }) {
             return Ok(());
@@ -510,7 +521,7 @@ fn walk_range<E: From<Invalid>>(
         visit(WalkStep::Decoded(&node))?;
         if node.level != 0 {
             for child in node.children(reference.upper) {
-                descend(child, geometry, first, remaining, read, visit)?;
+                descend(child, geometry, bounds, remaining, read, visit)?;
             }
         }
         Ok(())
@@ -523,7 +534,7 @@ fn walk_range<E: From<Invalid>>(
                 ..NodeRef::default()
             },
             geometry,
-            first,
+            bounds,
             scratch,
             &mut read,
             &mut visit,

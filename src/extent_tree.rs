@@ -644,6 +644,24 @@ mod tests {
             assert_eq!(reads, expected_reads);
             assert_eq!(payloads, expected_payloads);
         }
+        let mut reads = Vec::new();
+        crate::extent_wire::walk_inode_range(
+            8192,
+            Geometry::new(8192, 65536, 0).unwrap(),
+            (2, 0)..=(2, 0),
+            &mut [[0; PAGE_SIZE]; 2],
+            |offset, output| -> io::Result<()> {
+                reads.push(offset);
+                *output = disk[&offset];
+                Ok(())
+            },
+            |key, extent| {
+                assert_eq!((key, extent.offset), ((2, 0), 32768));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(reads, [8192, 16384]);
     }
 
     #[test]
