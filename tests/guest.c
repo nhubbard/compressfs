@@ -2225,6 +2225,43 @@ static void verify_paged_level19(void)
 	puts("VM: paged level-19 compression waits for cold data and persists");
 }
 
+static void verify_indexed(void)
+{
+	int loop = attach("indexed", 1);
+	int fd, nested;
+	struct stat left, right;
+	unsigned char bytes[8];
+
+	check(mount(LOOP, ROOT, "compressfs", 0, NULL) < 0 && errno == EROFS,
+	      "indexed writable mount is refused");
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+	      "mount formatter-generated indexed image");
+	list(ROOT, 27);
+	list(ROOT "/empty-dir", 19);
+	fd = open_file(ROOT "/sample");
+	nested = open_file(ROOT "/empty-dir/sample");
+	check(fstat(fd, &left) == 0 && fstat(nested, &right) == 0 &&
+	      left.st_ino != right.st_ino && left.st_size == CHUNK + 4 &&
+	      (left.st_mode & 0777) == 0640 && right.st_size == 6,
+	      "indexed files keep distinct identities, size, and permissions");
+	check(pread(fd, bytes, sizeof(bytes), CHUNK - 4) == sizeof(bytes) &&
+	      !memcmp(bytes, "ZZZZtail", sizeof(bytes)),
+	      "indexed read crosses a compressed chunk boundary");
+	check(pread(nested, bytes, sizeof(bytes), 0) == 6 && !memcmp(bytes, "nested", 6),
+	      "indexed lookup resolves the nested file with the same name");
+	close(nested);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount indexed image");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 0);
+	detach(loop);
+	loop = attach("indexed-bad-directory", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) < 0 && errno == EUCLEAN,
+	      "reject a damaged indexed directory page");
+	detach(loop);
+	puts("VM: indexed nested directory and compressed reads verified");
+}
+
 static void verify_paged(void)
 {
 	static const unsigned char expected_uuid[] = {
@@ -3196,6 +3233,7 @@ static void run(void)
 	verify_large_extent_table();
 	verify_upgraded_image();
 	verify_paged();
+	verify_indexed();
 	if (getenv("compressfs_fsck")) {
 		verify_block_fsck();
 		verify_block_format();

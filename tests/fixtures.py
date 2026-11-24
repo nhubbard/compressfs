@@ -5,6 +5,7 @@ import random
 import struct
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import zlib
 
 out = pathlib.Path(sys.argv[1])
@@ -580,3 +581,17 @@ subprocess.run([mkfs, "--paged", "grow", out / "paged-grown-in-place"], check=Tr
 paged = bytearray((out / "paged-overwritten").read_bytes())
 paged[4096] ^= 1
 save("paged-overwrite-fallback", paged)
+
+# A formatter-generated indexed volume with two distinct files named sample.
+with TemporaryDirectory(dir=out) as directory:
+    tree = pathlib.Path(directory)
+    (tree / "empty-dir").mkdir()
+    (tree / "empty-dir" / "sample").write_bytes(b"nested")
+    (tree / "sample").write_bytes(b"Z" * 131072 + b"tail")
+    (tree / "sample").chmod(0o640)
+    subprocess.run([mkfs, "--indexed", "format", out / "indexed", "65536",
+                    "829e2b2fcbcd49d7a1dfbd492dfb4320", tree], check=True)
+indexed = bytearray((out / "indexed").read_bytes())
+directory_root = struct.unpack_from("<Q", indexed, 48)[0]
+indexed[directory_root] ^= 1
+save("indexed-bad-directory", indexed)

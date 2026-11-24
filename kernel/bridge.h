@@ -39,6 +39,13 @@ struct cfs_mount_info {
 	size_t name_max;
 };
 
+int cfs_load_indexed(struct super_block *sb, u64 capacity, bool writable,
+		     u8 **metadata, size_t *length, struct cfs_mount_info *info,
+		     u8 *uuid, u64 *sequence, bool *degraded);
+void cfs_drop_indexed(u8 *metadata);
+int cfs_indexed_entry(const u8 *metadata, u64 parent, size_t selector,
+		      const u8 *name, struct cfs_entry *out);
+
 struct cfs_range_index {
 	u8 *base;
 	size_t count;

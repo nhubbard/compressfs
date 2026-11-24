@@ -42,6 +42,7 @@
 #define CFS_DISCARD_BATCH_BYTES (64ULL * 1024 * 1024)
 #define CFS_MAGIC 0x5a534643
 #define CFS_PAGED_VERSION 5
+#define CFS_INDEXED_VERSION 6
 #define CFS_ROOT_INO 1
 #define CFS_FIRST_INO 2
 #define CFS_RECOMPRESS_MAX_DELAY 86400
@@ -1713,11 +1714,13 @@ static struct inode *cfs_iget(struct super_block *sb, unsigned long ino,
 		if (entry && s->commit.version >= 3)
 			inode->i_mode = S_IFDIR | entry->mode;
 		set_nlink(inode, 2 + (entry ? entry->subdirs : s->info.subdirs));
-		inode->i_op = entry && !s->v2 ? &simple_dir_inode_operations : &cfs_root_iops;
-		inode->i_fop = entry && !s->v2 ? &simple_dir_operations : &cfs_root_fops;
+		inode->i_op = entry && !s->v2 && s->commit.version != CFS_INDEXED_VERSION ?
+			      &simple_dir_inode_operations : &cfs_root_iops;
+		inode->i_fop = entry && !s->v2 && s->commit.version != CFS_INDEXED_VERSION ?
+			       &simple_dir_operations : &cfs_root_fops;
 	} else {
 		inode->i_mode = S_IFREG | (s->mounted_writable ? 0644 : 0444);
-		if (s->v2 && s->commit.version >= 3)
+		if ((s->v2 && s->commit.version >= 3) || s->commit.version == CFS_INDEXED_VERSION)
 			inode->i_mode = S_IFREG | entry->mode;
 		i_size_write(inode, entry->size);
 		inode->i_blocks = entry->blocks;
@@ -1742,8 +1745,12 @@ static struct dentry *cfs_lookup(struct inode *dir, struct dentry *dentry,
 	int ret;
 
 	down_read(&s->snapshot_lock);
-	ret = cfs_entry(s->commit.version, s->metadata, s->length, dentry->d_name.len,
-			cfs_parent_key(dir), dentry->d_name.name, true, &entry);
+	if (s->commit.version == CFS_INDEXED_VERSION)
+		ret = cfs_indexed_entry(s->metadata, dir->i_ino, dentry->d_name.len,
+					dentry->d_name.name, &entry);
+	else
+		ret = cfs_entry(s->commit.version, s->metadata, s->length, dentry->d_name.len,
+				cfs_parent_key(dir), dentry->d_name.name, true, &entry);
 	if (ret > 0)
 		inode = cfs_iget(dir->i_sb, entry.index + CFS_FIRST_INO, &entry);
 	up_read(&s->snapshot_lock);
@@ -1760,22 +1767,28 @@ static int cfs_iterate(struct file *file, struct dir_context *ctx)
 	struct cfs_sb *s = file_inode(file)->i_sb->s_fs_info;
 	u16 parent = cfs_parent_key(file_inode(file));
 	struct cfs_entry entry;
-	u8 name[64];
+	u8 name[255];
 	int ret;
 
 	if (!dir_emit_dots(file, ctx))
 		return 0;
 	while (true) {
 		down_read(&s->snapshot_lock);
-		ret = cfs_entry(s->commit.version, s->metadata, s->length, ctx->pos - 2,
-				parent, NULL, false, &entry);
+		if (s->commit.version == CFS_INDEXED_VERSION)
+			ret = cfs_indexed_entry(s->metadata, file_inode(file)->i_ino,
+						ctx->pos - 2, NULL, &entry);
+		else
+			ret = cfs_entry(s->commit.version, s->metadata, s->length, ctx->pos - 2,
+					parent, NULL, false, &entry);
 		if (ret > 0) {
 			if (entry.len > sizeof(name))
 				ret = -EUCLEAN;
 			else
 				memcpy(name, entry.name, entry.len);
 		}
-		if ((ret == 0 || (ret > 0 && (!entry.len || entry.parent != parent))) && ctx->pos - 2 < s->info.entries) {
+		if (s->commit.version != CFS_INDEXED_VERSION &&
+		    (ret == 0 || (ret > 0 && (!entry.len || entry.parent != parent))) &&
+		    ctx->pos - 2 < s->info.entries) {
 			/* A retired v3 key still occupies its directory cookie. */
 			ctx->pos++;
 			up_read(&s->snapshot_lock);
@@ -2277,8 +2290,10 @@ static int cfs_freeze_fs(struct super_block *sb)
 static bool cfs_list_stats(struct dentry *dentry)
 {
 	struct inode *inode = d_inode(dentry);
+	struct cfs_sb *s = inode->i_sb->s_fs_info;
 
-	return inode->i_ino == CFS_ROOT_INO || S_ISREG(inode->i_mode);
+	return s->commit.version != CFS_INDEXED_VERSION &&
+	       (inode->i_ino == CFS_ROOT_INO || S_ISREG(inode->i_mode));
 }
 
 static bool cfs_list_io_stats(struct dentry *dentry)
@@ -2311,7 +2326,7 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 	struct seq_buf report;
 	int ret;
 
-	if (!root && !S_ISREG(inode->i_mode))
+	if (s->commit.version == CFS_INDEXED_VERSION || (!root && !S_ISREG(inode->i_mode)))
 		return -ENODATA;
 	seq_buf_init(&report, value, sizeof(value));
 	if (s->commit.version == CFS_PAGED_VERSION) {
@@ -2600,7 +2615,8 @@ static int cfs_init_read_state(struct cfs_sb *s, struct cfs_read_state *state)
 	state->sb = s->read.sb;
 	state->version = s->commit.version;
 	state->decoder = cfs_decoder_create();
-	state->stored = s->commit.version == CFS_PAGED_VERSION ?
+	state->stored = (s->commit.version == CFS_PAGED_VERSION ||
+			 s->commit.version == CFS_INDEXED_VERSION) ?
 			vzalloc(s->info.max_stored) : vmalloc(s->info.max_stored);
 	state->decoded = vmalloc(s->info.chunk_size);
 	return state->decoder && state->stored && state->decoded ? 0 : -ENOMEM;
@@ -2650,6 +2666,13 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			if (!ret)
 				s->commit.version = CFS_PAGED_VERSION;
 		}
+		if (ret == -EUCLEAN && size >= 3 * CFS_BLOCK) {
+			ret = cfs_load_indexed(sb, size, !sb_rdonly(sb), &s->metadata, &s->length,
+					       &s->info, s->commit.uuid, &s->commit.sequence,
+					       &s->commit.degraded);
+			if (!ret)
+				s->commit.version = CFS_INDEXED_VERSION;
+		}
 		if (ret == -EUCLEAN && probe_error == -EIO)
 			ret = -EIO;
 	}
@@ -2664,7 +2687,8 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			return -EROFS;
 		s->info.write_batch = s->info.chunk_size;
 	}
-	if (s->v2 || s->commit.version == CFS_PAGED_VERSION)
+	if (s->v2 || s->commit.version == CFS_PAGED_VERSION ||
+	    s->commit.version == CFS_INDEXED_VERSION)
 		super_set_uuid(sb, s->commit.uuid, sizeof(s->commit.uuid));
 	if (opts && ((opts->writeback && (!s->v2 || sb_rdonly(sb))) ||
 		     (opts->cold_seconds && sb_rdonly(sb))))
@@ -2730,7 +2754,16 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_maxbytes = s->commit.version >= 2 ? s->info.max_file_size : MAX_LFS_FILESIZE;
 	sb->s_time_gran = 1;
 	sb->s_flags |= SB_NOATIME;
-	root = cfs_iget(sb, CFS_ROOT_INO, NULL);
+	if (s->commit.version == CFS_INDEXED_VERSION) {
+		struct cfs_entry entry;
+
+		ret = cfs_indexed_entry(s->metadata, 0, 0, NULL, &entry);
+		if (ret <= 0)
+			return ret ? ret : -EUCLEAN;
+		root = cfs_iget(sb, CFS_ROOT_INO, &entry);
+	} else {
+		root = cfs_iget(sb, CFS_ROOT_INO, NULL);
+	}
 	sb->s_root = d_make_root(root);
 	if (!sb->s_root)
 		return -ENOMEM;
@@ -2798,6 +2831,8 @@ static void cfs_kill_super(struct super_block *sb)
 		cfs_free_read_state(&s->read);
 		if (s->commit.version == CFS_PAGED_VERSION)
 			cfs_drop_paged(s->metadata);
+		else if (s->commit.version == CFS_INDEXED_VERSION)
+			cfs_drop_indexed(s->metadata);
 		else
 			kvfree(s->metadata);
 		kvfree(s->commit.previous);

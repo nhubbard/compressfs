@@ -316,8 +316,12 @@ covers all three pointers, so fallback selects the complete older
 generation. The offline checker supports indexed volumes with
 single-leaf inode and directory indexes and a full extent tree. It
 checks directory reachability, link counts, inode allocation totals,
-overlap across the retained roots, and payload integrity. Namespace
-index branches and kernel mounting are still in progress.
+overlap across the retained roots, and payload integrity. The kernel
+mounts the single-leaf namespace read-only, with nested VFS lookup and
+directory iteration. Inode metadata is cached for the mount lifetime.
+File reads traverse the existing paged extent tree and use the shared
+folio and Zstd path. A writable mount is refused. Namespace branches
+and writable transactions are still in progress.
 
 `mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY`
 builds an offline-testable indexed image from a directory tree.

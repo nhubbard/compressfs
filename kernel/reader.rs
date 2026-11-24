@@ -28,6 +28,8 @@ mod extent_wire;
 #[path = "../format/paged_checkpoint.rs"]
 mod paged_wire;
 const PAGED_VERSION: u32 = 5;
+const INDEXED_VERSION: u32 = 6;
+mod indexed;
 
 impl From<extent_wire::Invalid> for kernel::error::Error {
     fn from(error: extent_wire::Invalid) -> Self {
@@ -1388,7 +1390,9 @@ unsafe extern "C" fn cfs_read_span(
     let state = unsafe { &mut *state };
     // SAFETY: The mount allocated both disjoint scratch buffers using MountInfo.
     let result = unsafe {
-        if state.version == PAGED_VERSION {
+        if state.version == INDEXED_VERSION {
+            indexed::read_span(state, bytes, index, offset, span_len)
+        } else if state.version == PAGED_VERSION {
             let checkpoint = &(*bytes.cast::<PagedMount>()).index.retained.current;
             paged_read_span(state, checkpoint, index, offset, span_len)
         } else {
@@ -1419,7 +1423,7 @@ unsafe extern "C" fn cfs_prefetch_pair(
     offset: u64,
     physical: *mut u64,
 ) -> usize {
-    if version == PAGED_VERSION {
+    if version == PAGED_VERSION || version == INDEXED_VERSION {
         return 0;
     }
     // SAFETY: The flat-format mount supplies live metadata and a separate result slot.
