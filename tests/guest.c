@@ -469,7 +469,10 @@ static void race_readahead(int writer, unsigned char *expected, size_t size)
 		for (int i = 0; i < 80; i++) {
 			struct space_stats stats;
 			struct statfs fs;
+			struct stat st;
 
+			check(fstat(fd, &st) == 0 && st.st_size == (off_t)size,
+			      "getattr remains coherent during overwrite");
 			check(posix_fadvise(fd, offset - 4096, 8192, POSIX_FADV_WILLNEED) == 0,
 			      "readahead concurrent with write");
 			stats = space_stats(fd);
@@ -576,6 +579,25 @@ static void verify_v2_writes(const char *image, const char *options)
 	check(sendfile(output, fd, &send_offset, sizeof(patch)) == 0 && send_offset == (off_t)size,
 	      "sendfile stops at logical EOF");
 	close(output);
+
+	int copy = open(ROOT "/empty", O_RDWR);
+	off_t copy_in = patch_at, copy_out = patch_at;
+
+	check(copy >= 0 && copy_file_range(fd, &copy_in, copy, &copy_out, sizeof(patch), 0) ==
+	      sizeof(patch) && copy_in == patch_at + sizeof(patch) && copy_out == copy_in,
+	      "copy_file_range copies across chunk boundaries");
+	unsigned char copy_bytes[sizeof(patch)];
+
+	check(pread(copy, copy_bytes, sizeof(copy_bytes), patch_at) == sizeof(copy_bytes) &&
+	      !memcmp(copy_bytes, patch, sizeof(patch)), "range copy sees staged source bytes");
+	check(fsync(copy) == 0, "sync range copy");
+	close(copy);
+	copy_in = patch_at;
+	copy_out = patch_at + 1;
+	check(copy_file_range(fd, &copy_in, fd, &copy_out, sizeof(patch), 0) < 0 &&
+	      errno == EINVAL && copy_in == patch_at && copy_out == patch_at + 1,
+	      "reject overlapping same-file range copy");
+
 	check(mapped[patch_at] == expected[patch_at] &&
 	      mapped[CHUNK] == expected[CHUNK], "mapped reads see committed or staged overwrite");
 	check(private[2 * CHUNK] == 'C' && mapped[2 * CHUNK] == expected[2 * CHUNK],
@@ -657,6 +679,10 @@ static void verify_v2_writes(const char *image, const char *options)
 	for (size_t offset = 0; offset < capacity; offset += 4093)
 		check_window(fd, expected, capacity, offset, 4099);
 	close(fd);
+	copy = open_file(ROOT "/empty");
+	check(pread(copy, copy_bytes, sizeof(copy_bytes), patch_at) == sizeof(copy_bytes) &&
+	      !memcmp(copy_bytes, patch, sizeof(patch)), "range copy durable after remount");
+	close(copy);
 	check(umount(ROOT) == 0, "committed v2 unmount");
 	detach(loop);
 	free(expected);

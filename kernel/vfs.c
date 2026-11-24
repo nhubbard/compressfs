@@ -939,7 +939,7 @@ static int cfs_rw_getattr(struct mnt_idmap *idmap, const struct path *path, stru
 	struct cfs_entry entry;
 	int ret = 1;
 
-	down_write(&s->snapshot_lock);
+	down_read(&s->snapshot_lock);
 	generic_fillattr(idmap, request_mask, inode, stat);
 	if (s->cold_seconds && s->pending_inode != inode) {
 		ret = cfs_entry(s->commit.version, s->metadata, s->length, inode->i_ino - CFS_FIRST_INO,
@@ -947,7 +947,7 @@ static int cfs_rw_getattr(struct mnt_idmap *idmap, const struct path *path, stru
 		if (ret > 0)
 			stat->blocks = entry.blocks;
 	}
-	up_write(&s->snapshot_lock);
+	up_read(&s->snapshot_lock);
 	if (ret < 0)
 		return ret;
 	return ret ? 0 : -EUCLEAN;
