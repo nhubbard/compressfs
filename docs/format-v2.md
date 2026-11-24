@@ -94,12 +94,15 @@ the implicit last hole, while seeks starting at or beyond EOF return
 `ENXIO`. Sparse seeks use the staged snapshot when the same file has
 pending writeback, matching the contents visible to ordinary reads.
 
-Writable mounts support `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`
-for ranges aligned to the 128 KiB logical chunk size. Punching commits
-the removed mappings without allocating replacement payloads. Reads
-return zeroes and file size stays unchanged. The preceding checkpoint
-continues to pin those physical blocks until another commit rotates it
-out. Unaligned punches and other fallocate modes return `EOPNOTSUPP`.
+Writable mounts support byte-range `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`.
+A complete mapping is removed and a punched suffix is clipped. Punching a
+prefix or an interior range rewrites the visible bytes with zeros in the
+punched range. Sparse seeks may report those zero-filled bytes as data.
+The changes publish together in a single checkpoint, and the file size
+stays unchanged. A punch requiring a replacement payload can return
+`ENOSPC` without publishing any mapping changes. The prior checkpoint
+pins old physical blocks until another commit rotates it out. Other
+fallocate modes return `EOPNOTSUPP`.
 
 ## Commit, recovery, and allocation
 

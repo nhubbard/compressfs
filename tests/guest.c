@@ -1472,8 +1472,10 @@ static void verify_punch_hole(void)
 	check(fd >= 0 && write(fd, payload, 3 * CHUNK) == 3 * CHUNK,
 	      "stage three chunks for hole punch");
 	check_window(fd, payload, 3 * CHUNK, CHUNK, 4096);
-	check(fallocate(fd, mode, CHUNK + 1, CHUNK) < 0 && errno == EOPNOTSUPP,
-	      "unaligned hole punch fails before mutation");
+	check(fallocate(fd, mode, CHUNK + 1, CHUNK) < 0 && errno == ENOSPC,
+	      "edge replacement fails atomically without free blocks");
+	check_window(fd, payload, 3 * CHUNK, CHUNK - 16, 32);
+	check_window(fd, payload, 3 * CHUNK, 2 * CHUNK - 16, 32);
 	check(fallocate(fd, mode, CHUNK, CHUNK) == 0, "punch a complete chunk on a full device");
 	memset(payload + CHUNK, 0, CHUNK);
 	check_window(fd, payload, 3 * CHUNK, CHUNK - 16, 32);
@@ -1497,6 +1499,45 @@ static void verify_punch_hole(void)
 	detach(loop);
 	free(payload);
 	puts("VM: aligned hole punch preserves size and neighboring data across remount");
+}
+
+static void verify_unaligned_punch(void)
+{
+	int loop = attach("v3-punch-edges", 1);
+	unsigned char *payload = malloc(3 * CHUNK);
+	const int mode = FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE;
+	const off_t start = CHUNK - 23;
+	const off_t end = 2 * CHUNK + 17;
+	struct stat st;
+	int fd;
+
+	check(payload != NULL, "allocate unaligned punch fixture");
+	memset(payload, 'P', 3 * CHUNK);
+	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "mount unaligned punch image");
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0 && write(fd, payload, 3 * CHUNK) == 3 * CHUNK,
+	      "populate edge chunks");
+	check_window(fd, payload, 3 * CHUNK, end - 25, 50);
+	check(fallocate(fd, mode, start, end - start) == 0, "punch across partial edges");
+	memset(payload + start, 0, end - start);
+	check(fallocate(fd, mode, end + 6, 19) == 0, "punch interior of one chunk");
+	memset(payload + end + 6, 0, 19);
+	check(fstat(fd, &st) == 0 && st.st_size == 3 * CHUNK, "partial punch keeps size");
+	check(lseek(fd, 0, SEEK_HOLE) == start &&
+	      lseek(fd, start, SEEK_DATA) == 2 * CHUNK, "partial punch reports representable holes");
+	for (size_t offset = 0; offset < 3 * CHUNK; offset += 4096)
+		check_window(fd, payload, 3 * CHUNK, offset, 4096);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount unaligned punch image");
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "reopen unaligned punch image");
+	fd = open_file(ROOT "/sample");
+	check_window(fd, payload, 3 * CHUNK, start - 16, 64);
+	check_window(fd, payload, 3 * CHUNK, end - 16, 64);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount reopened unaligned punch image");
+	detach(loop);
+	free(payload);
+	puts("VM: byte-range punch clips suffixes and preserves partial edge bytes");
 }
 
 static void run(void)
@@ -1593,6 +1634,7 @@ static void run(void)
 	verify_orphan_space_reuse();
 	verify_tail_backfill();
 	verify_punch_hole();
+	verify_unaligned_punch();
 	verify_nested_directories();
 	puts("VM: compression accounting verified across v1, sparse v2, repair and online recompression");
 	puts("VM: v2 native writes, append, truncate, fsync, remount and ENOSPC verified");

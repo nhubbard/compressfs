@@ -861,11 +861,9 @@ unlock:
 static long cfs_fallocate(struct file *file, int mode, loff_t offset, loff_t length)
 {
 	struct inode *inode = file_inode(file);
-	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	int ret = 0;
 
-	if (mode != (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE) ||
-	    offset % s->info.chunk_size || length % s->info.chunk_size)
+	if (mode != (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE))
 		return -EOPNOTSUPP;
 
 	inode_lock(inode);

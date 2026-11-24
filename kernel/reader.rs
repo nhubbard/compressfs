@@ -922,17 +922,42 @@ unsafe extern "C" fn cfs_update_file(
         let view =
             View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| EUCLEAN)?;
         let (_, old_size, _) = view.file(index).map_err(|_| EUCLEAN)?;
-        let change = if input.is_null() {
+        let change = if hole_end != 0 {
+            build_punch(
+                state,
+                commit,
+                &view,
+                bytes,
+                index,
+                offset..hole_end,
+                old_size,
+                mtime_ns,
+                sequence,
+                capacity,
+            )?
+        } else if input.is_null() {
             if offset > disk_v2::MAX_SIZE {
                 return Err(EFBIG);
             }
-            let punch = (hole_end != 0).then_some(offset..hole_end);
-            let size = if punch.is_some() { old_size } else { offset };
-            let (snapshot, len) = build_resize(bytes, &view, index, size, mtime_ns, punch)?;
+            let (snapshot, len) = build_pruned_snapshot(
+                bytes,
+                &view,
+                index,
+                offset,
+                mtime_ns,
+                |_, mut record, base| {
+                    if base >= offset {
+                        return Ok(None);
+                    }
+                    record.extent.visible =
+                        (offset - base).min(u64::from(record.extent.visible)) as u32;
+                    Ok(Some(record))
+                },
+            )?;
             Change {
                 snapshot,
                 len,
-                size,
+                size: offset,
                 accepted: 0,
                 payloads: Payloads::new(),
             }
@@ -1795,13 +1820,13 @@ unsafe fn build_write(
     })
 }
 
-fn build_resize(
+fn build_pruned_snapshot(
     bytes: &[u8],
     view: &View<'_>,
     index: usize,
     size: u64,
     stamp: u64,
-    punch: Option<core::ops::Range<u64>>,
+    mut update: impl FnMut(usize, Range, u64) -> Result<Option<Range>>,
 ) -> Result<(Buffer, usize)> {
     let table = view.file_offset(view.files);
     let mut snapshot = Buffer::new(disk_v2::blocks(bytes.len() as u64) as usize)?;
@@ -1821,10 +1846,10 @@ fn build_resize(
         let mut record = view.extent(i).map_err(|_| EUCLEAN)?;
         if record.key.0 == index as u32 {
             let base = u64::from(record.key.1) * CHUNK as u64;
-            if base >= size || punch.as_ref().is_some_and(|range| range.contains(&base)) {
+            let Some(updated) = update(i, record, base)? else {
                 continue;
-            }
-            record.extent.visible = (size - base).min(u64::from(record.extent.visible)) as u32;
+            };
+            record = updated;
         }
         let at = table + count * disk_v2::EXTENT;
         record.encode(&mut out[at..at + disk_v2::EXTENT]);
@@ -1836,6 +1861,94 @@ fn build_resize(
         disk_v2::extent_count_word(view.file_width, count).to_le_bytes(),
     );
     Ok((snapshot, table + count * disk_v2::EXTENT))
+}
+
+fn build_punch(
+    state: &mut ReadState,
+    commit: &CommitState,
+    view: &View<'_>,
+    bytes: &[u8],
+    index: usize,
+    hole: core::ops::Range<u64>,
+    size: u64,
+    stamp: u64,
+    sequence: u64,
+    capacity: u64,
+) -> Result<Change> {
+    let mut payloads = Payloads::with_capacity(1, GFP_KERNEL)?;
+    let (snapshot, len) =
+        build_pruned_snapshot(bytes, view, index, size, stamp, |slot, mut record, base| {
+            let old = record.extent;
+            let visible = u64::from(old.visible);
+            let start = hole.start.saturating_sub(base).min(visible);
+            let end = hole.end.saturating_sub(base).min(visible);
+
+            if start >= end {
+                return Ok(Some(record));
+            }
+            if end == visible {
+                if start == 0 {
+                    return Ok(None);
+                }
+                // A suffix can be clipped without replacing the immutable payload.
+                record.extent.visible = start as u32;
+                return Ok(Some(record));
+            }
+
+            // The left edge is a clipped suffix. At most one chunk
+            // needs a replacement, with both old roots still pinned.
+            let physical = disk_v2::allocate(
+                [
+                    commit.current_ranges.ranges(),
+                    commit.previous_ranges.ranges(),
+                ],
+                capacity,
+                visible,
+                disk_v2::data_start(commit.version),
+            )
+            .ok_or(ENOSPC)?;
+            let mut payload = Buffer::new(disk_v2::blocks(visible) as usize)?;
+            let chunk = ChunkRead {
+                key: slot,
+                offset: old.offset,
+                stored: old.stored as usize,
+                logical: old.logical as usize,
+                crc: old.crc,
+                raw: old.codec == disk_v2::RAW,
+            };
+            // SAFETY: The caller holds the mount mutex. The validated old extent
+            // and the uniquely borrowed decode workspace remain live.
+            unsafe { fill_chunk(state, chunk)? };
+            let visible_usize = visible as usize;
+            // SAFETY: fill_chunk initialized at least the validated visible prefix.
+            let decoded = unsafe { slice::from_raw_parts(state.decoded, visible_usize) };
+            let out = &mut payload.bytes_mut()[..visible_usize];
+            out.copy_from_slice(decoded);
+            out[start as usize..end as usize].fill(0);
+            record.extent = disk_v2::Extent {
+                offset: physical,
+                id: sequence,
+                stored: visible as u32,
+                logical: visible as u32,
+                visible: visible as u32,
+                codec: disk_v2::RAW,
+                crc: format::crc32(out),
+            };
+            payloads
+                .push_within_capacity(Payload {
+                    record,
+                    data: payload,
+                })
+                .map_err(|_| ENOMEM)?;
+            Ok(Some(record))
+        })?;
+    Ok(Change {
+        snapshot,
+        len,
+        size,
+        accepted: 0,
+        payloads,
+    })
 }
 
 #[repr(C)]
