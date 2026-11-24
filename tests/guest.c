@@ -886,6 +886,14 @@ static void verify_low_space_recompression(void)
 	check(fd >= 0 && write(fd, data, 2 * CHUNK) == 2 * CHUNK &&
 	      fstatfs(fd, &space) == 0 && space.f_bavail == 3,
 	      "leave less than one raw chunk free");
+	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT, "recompress=0") == 0,
+	      "pause recompression with candidates pending");
+	sleep(3);
+	check(space_stats(fd).raw == 2 && io_metric(root, "encode_attempts") == 0,
+	      "paused worker leaves cold data raw");
+	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT, "recompress=1") == 0,
+	      "resume recompression");
+
 	for (int i = 0; i < 80; i++) {
 		stats = space_stats(fd);
 		if (stats.zstd == 2 && io_metric(root, "recompress_reclaims"))
@@ -1279,8 +1287,6 @@ static void verify_readonly_remount(void)
 	      "mount proc for mount options");
 	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT, "recompress=2") == 0,
 	      "retune an enabled recompression policy");
-	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT, "recompress=0") < 0 &&
-	      errno == EOPNOTSUPP, "reject disabling recompression through remount");
 	mountinfo = fopen("/proc/self/mountinfo", "r");
 	check(mountinfo != NULL, "open mountinfo");
 	while (getline(&line, &capacity, mountinfo) >= 0)

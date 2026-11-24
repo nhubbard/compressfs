@@ -52,8 +52,9 @@ on v2. Each write can commit up to eight chunks together. Synchronous commits
 are the default. A v2 read-write mount can opt into deferred commits with
 `writeback` or background compression with
 `recompress=60`. On an existing writable mount with recompression enabled,
-`mount -o remount,recompress=120 MOUNT` changes the cold delay. Set whether
-to enable recompression when mounting the volume. Edit images with the
+`mount -o remount,recompress=120 MOUNT` changes the cold delay.
+On that same mount, `recompress=0` pauses the worker and a positive delay
+resumes it. Mount with a positive delay initially to allocate the worker. Edit images with the
 offline tool while unmounted.
 
 ## Build the module and run the VM tests

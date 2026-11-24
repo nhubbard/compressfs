@@ -149,7 +149,8 @@ bool cfs_recompress_cold(struct super_block *sb, u32 index, u32 level)
 	u32 seconds = READ_ONCE(s->cold_seconds);
 	u64 touched;
 
-	if (index >= s->info.entries || !s->last_touch || s->pending || atomic_read(&s->foreground))
+	if (!seconds || index >= s->info.entries || !s->last_touch || s->pending ||
+	    atomic_read(&s->foreground))
 		return false;
 	if (level == 10)
 		seconds = min(seconds, 5U);
@@ -193,7 +194,8 @@ static int cfs_init_read_state(struct cfs_sb *s, struct cfs_read_state *state);
 
 static bool cfs_recompress_can_reclaim(struct cfs_sb *s)
 {
-	return s->recompress_sequence && s->recompress_sequence == s->commit.sequence &&
+	return s->cold_seconds && s->recompress_sequence &&
+	       s->recompress_sequence == s->commit.sequence &&
 	       !s->commit.frozen && !s->private_checkpoint && !s->pending &&
 	       !atomic_read(&s->foreground);
 }
@@ -1111,7 +1113,7 @@ static int cfs_rw_getattr(struct mnt_idmap *idmap, const struct path *path, stru
 
 	down_read(&s->snapshot_lock);
 	generic_fillattr(idmap, request_mask, inode, stat);
-	if (READ_ONCE(s->cold_seconds) && s->pending_inode != inode) {
+	if (s->last_touch && s->pending_inode != inode) {
 		ret = cfs_entry(s->commit.version, s->metadata, s->length, inode->i_ino - CFS_FIRST_INO,
 				0, NULL, &entry);
 		if (ret > 0)
@@ -1604,7 +1606,7 @@ static int cfs_show_options(struct seq_file *seq, struct dentry *root)
 
 	if (s->writeback)
 		seq_puts(seq, ",writeback");
-	if (seconds)
+	if (s->last_touch)
 		seq_printf(seq, ",recompress=%u", seconds);
 	return 0;
 }
@@ -1924,7 +1926,8 @@ static void cfs_stop_recompress(struct cfs_sb *s)
 {
 	if (!s->recompress_wq)
 		return;
-	disable_delayed_work_sync(&s->recompress);
+	if (s->cold_seconds)
+		disable_delayed_work_sync(&s->recompress);
 	destroy_workqueue(s->recompress_wq);
 	s->recompress_wq = NULL;
 }
@@ -2027,6 +2030,23 @@ static void cfs_free_context(struct fs_context *fc)
 	kfree(fc->fs_private);
 }
 
+/* s_umount serializes policy changes and keeps the queue live. */
+static void cfs_retune_recompress(struct cfs_sb *s, u32 seconds)
+{
+	bool was_paused = !s->cold_seconds;
+
+	down_write(&s->snapshot_lock);
+	WRITE_ONCE(s->cold_seconds, seconds);
+	up_write(&s->snapshot_lock);
+
+	if (!seconds)
+		disable_delayed_work_sync(&s->recompress);
+	else if (was_paused) {
+		enable_delayed_work(&s->recompress);
+		queue_delayed_work(s->recompress_wq, &s->recompress, HZ);
+	}
+}
+
 static int cfs_reconfigure(struct fs_context *fc)
 {
 	const struct cfs_mount_options *opts = fc->fs_private;
@@ -2038,11 +2058,9 @@ static int cfs_reconfigure(struct fs_context *fc)
 	if (opts && opts->writeback && !s->writeback)
 		return -EOPNOTSUPP;
 	if (opts && opts->recompress_set && opts->cold_seconds != s->cold_seconds) {
-		if (change_ro || sb_rdonly(sb) || !s->recompress_wq || !opts->cold_seconds)
+		if (change_ro || sb_rdonly(sb) || !s->recompress_wq)
 			return -EOPNOTSUPP;
-		down_write(&s->snapshot_lock);
-		WRITE_ONCE(s->cold_seconds, opts->cold_seconds);
-		up_write(&s->snapshot_lock);
+		cfs_retune_recompress(s, opts->cold_seconds);
 	}
 	if (!change_ro)
 		return 0;
