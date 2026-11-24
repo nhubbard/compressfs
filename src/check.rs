@@ -49,7 +49,7 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     writable::check_image(&file, capacity, repair)
 }
 
-fn open_source(path: &Path, writable: bool) -> io::Result<(File, u64)> {
+pub(super) fn open_source(path: &Path, writable: bool) -> io::Result<(File, u64)> {
     let kind = path.metadata()?.file_type();
     if kind.is_file() {
         return writable::open_image(path, writable);

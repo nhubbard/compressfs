@@ -375,3 +375,27 @@ fn device_format_refuses_regular_images() {
         assert_eq!(fs::read(&path).unwrap(), b"preserve this file");
     }
 }
+
+#[test]
+fn offline_growth_publishes_capacity_and_preserves_the_previous_root() {
+    let scratch = Scratch::create();
+    scratch.expect(&[
+        "format",
+        "grow.img",
+        "2097152",
+        "82a67fe781144c36aa19f4817be3dd3b",
+        "sample",
+    ]);
+    fs::write(scratch.0.join("input"), b"keep me").unwrap();
+    scratch.expect(&["write", "grow.img", "sample", "0", "input"]);
+    let image = OpenOptions::new()
+        .write(true)
+        .open(scratch.0.join("grow.img"))
+        .unwrap();
+    image.set_len(3 * 1024 * 1024).unwrap();
+    assert_eq!(scratch.fsck(&["-n", "grow.img"]).status.code(), Some(0));
+    scratch.expect(&["grow", "grow.img"]);
+    assert!(!scratch.run(&["grow", "grow.img"]).status.success());
+    assert_eq!(scratch.fsck(&["-n", "grow.img"]).status.code(), Some(0));
+    assert_eq!(scratch.expect(&["read", "grow.img", "sample"]), b"keep me");
+}

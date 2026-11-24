@@ -177,6 +177,7 @@ impl<D: Device> Volume<D> {
                 if latest.0.uuid != old.0.uuid
                     || latest.0.version != old.0.version
                     || latest.0.sequence - old.0.sequence != 1
+                    || latest.0.capacity < old.0.capacity
                     || old.1.files.len() > latest.1.files.len()
                     || (latest.0.version == 2
                         && !old.1.files.iter().map(|file| &file.name).eq(latest
@@ -456,6 +457,19 @@ impl<D: Device> Volume<D> {
         }
     }
 
+    pub fn grow(&mut self, capacity: u64) -> io::Result<()> {
+        if capacity <= self.current.capacity || !capacity.is_multiple_of(BLOCK) {
+            return Err(bad_input(
+                "backing storage must be larger and 4096-byte aligned",
+            ));
+        }
+        self.verify()?;
+        // Leave the old geometry readable until the new checkpoint is durable.
+        let mut transaction = self.transaction()?;
+        transaction.capacity = capacity;
+        self.commit(transaction)
+    }
+
     pub fn repair_in_place(&mut self, sequence: u64) -> io::Result<()> {
         if sequence != self.current.sequence {
             if self.current.sequence.checked_sub(1) != Some(sequence) {
@@ -465,7 +479,7 @@ impl<D: Device> Volume<D> {
                 .previous
                 .take()
                 .ok_or_else(|| bad_input("missing repair checkpoint"))?;
-            self.current.sequence = sequence;
+            self.current = roots(&self.device, sequence % 2, self.current.capacity)?.0;
         }
         // A metadata-only commit selects the alternate slot and a bank other
         // than the selected root's. The verified root and its payloads stay intact.
@@ -749,6 +763,7 @@ impl<D: Device> Volume<D> {
         let bytes = txn.snapshot.encode();
         let checkpoint = Checkpoint {
             sequence: txn.sequence,
+            capacity: txn.capacity,
             length: bytes.len(),
             snapshot_crc: crc32(&bytes),
             ..self.current.clone()

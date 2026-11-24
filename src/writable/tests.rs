@@ -681,3 +681,25 @@ fn interrupted_repair_preserves_the_verified_root() {
         }
     }
 }
+
+#[test]
+fn interrupted_growth_preserves_the_pre_growth_checkpoint() {
+    let mut seed = volume(260);
+    seed.write(0, 0, b"durable before growth", 1).unwrap();
+    let old = seed.current.capacity;
+    let new = old + 8 * BLOCK;
+    seed.device.stable.resize(new as usize, 0);
+
+    for at in 1..=4 {
+        for mode in [Failure::Before, Failure::After, Failure::Tear] {
+            let mut disk = seed.device.crash();
+            disk.fail = Some((at, mode));
+            let mut volume = Volume::open(disk, new).unwrap();
+            assert!(volume.grow(new).is_err(), "{at} {mode:?}");
+            let recovered = Volume::open(volume.device.crash(), new).unwrap();
+            assert!(matches!(recovered.current.capacity, n if n == old || n == new));
+            assert_eq!(bytes(&recovered, 0), b"durable before growth");
+            recovered.verify().unwrap();
+        }
+    }
+}

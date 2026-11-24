@@ -48,7 +48,7 @@ and zero. Fields are:
 | 8 | 4 | Version 2 |
 | 12 | 4 | Checkpoint slot index, equal to sequence modulo 2 |
 | 16 | 16 | Filesystem UUID bytes |
-| 32 | 8 | Image capacity, equal to device length |
+| 32 | 8 | Committed image capacity, at most the device length |
 | 40 | 8 | Sequence, initially zero |
 | 48 | 8 | Bank offset, `8192 + (sequence % 3) * 262144` |
 | 56 | 4 | Metadata snapshot length |
@@ -168,7 +168,24 @@ from an older retained root are included. A fresh or recovered image may
 have one valid root. The verifier treats a valid surviving root as a
 successful verification.
 
-## Grow a detached image
+## Grow a detached volume
+
+After enlarging the backing storage, run
+`mkcompressfs --v4 grow DEVICE_OR_ENLARGED_IMAGE` with the appropriate
+v2, v3, or v4 selector. Unmount the block device or detach all loop
+devices before growing a regular image by path. The command verifies
+the retained checkpoints and their payloads, then publishes a
+metadata-only checkpoint using the aligned backing capacity. Until that
+publication, the mount uses the old capacity. Both checkpoints can
+remain valid with different capacities. Readers validate each against
+its own recorded limit and require capacity to be nondecreasing across
+the retained pair. Existing payloads stay in place.
+
+Use a kernel module and tools that support this operation before
+enlarging the backing storage. Older builds required each checkpoint
+capacity to equal the device length.
+
+## Grow a detached image by copying
 
 `mkcompressfs --v2 grow-copy IMAGE OUTPUT CAPACITY` creates a new
 sparse image with a larger capacity in bytes, aligned to 4096.

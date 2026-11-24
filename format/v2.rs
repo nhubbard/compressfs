@@ -217,7 +217,7 @@ impl Checkpoint {
             || checkpoint.bank() != n64(block, 48)
             || checkpoint.capacity < data_start(checkpoint.version) + BLOCK
             || !checkpoint.capacity.is_multiple_of(BLOCK)
-            || checkpoint.capacity != device
+            || checkpoint.capacity > device
             || !(8..=bank_size(checkpoint.version) as usize).contains(&checkpoint.length)
             || zero(&checkpoint.uuid)
         {

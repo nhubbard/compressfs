@@ -36,6 +36,10 @@ devices are refused. This operation overwrites existing metadata and is
 intended for a dedicated, unmounted device. `UUID` is a nonzero 32-digit
 hexadecimal value. The v2 and v3 selectors also support `format-device`.
 
+After enlarging the backing storage, use `mkcompressfs --v4 grow DEVICE`
+while unmounted to publish the added capacity. Use the image's version
+selector. [Offline growth and compatibility](docs/format-v2.md#grow-a-detached-volume)
+
 The experimental [offline v2 image tool](docs/format-v2.md) supports
 transactional raw writes, truncate, recovery, verification, and manual Zstd
 recompression.

@@ -879,6 +879,21 @@ static void verify_stats_recorder(void)
 	puts("VM: cfsstat records mounted filesystem samples in SQLite");
 }
 
+static void expect_device_grow(int expected)
+{
+	int status;
+	pid_t child = fork();
+
+	check(child >= 0, "fork device grow tool");
+	if (!child) {
+		execl("/mkcompressfs", "mkcompressfs", "--v3", "grow", LOOP, NULL);
+		perror("exec guest device grow tool");
+		_exit(127);
+	}
+	check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+	      WEXITSTATUS(status) == expected, "device grow exit status");
+}
+
 static void expect_format_device(int expected)
 {
 	int status;
@@ -898,6 +913,7 @@ static void expect_format_device(int expected)
 static void verify_block_format(void)
 {
 	int loop = attach("format-device", 1);
+	struct statfs space;
 	int fd;
 	char byte;
 
@@ -905,6 +921,7 @@ static void verify_block_format(void)
 	expect_fsck_status("-n", 0);
 	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "mount newly formatted device");
 	expect_format_device(1);
+	expect_device_grow(1);
 	fd = open(ROOT "/sample", O_RDWR);
 	check(fd >= 0 && write(fd, "F", 1) == 1 && fsync(fd) == 0, "write newly formatted device");
 	close(fd);
@@ -916,7 +933,33 @@ static void verify_block_format(void)
 	close(fd);
 	check(umount(ROOT) == 0, "unmount formatted device");
 	detach(loop);
-	puts("VM: format, mount, write, fsck and remount on a disposable block device");
+
+	check(truncate("/fixtures/format-device", 3 * 1024 * 1024) == 0,
+	      "extend detached device backing file");
+	loop = attach("format-device", 1);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+	      "mount old checkpoint on enlarged device");
+	check(statfs(ROOT, &space) == 0 && space.f_blocks == 512, "old geometry remains active");
+	check(umount(ROOT) == 0, "unmount before offline growth");
+	expect_device_grow(0);
+	expect_fsck_status("-n", 0);
+	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "mount grown device");
+	check(statfs(ROOT, &space) == 0 && space.f_blocks == 768, "publish grown geometry");
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0 && read(fd, &byte, 1) == 1 && byte == 'F', "preserve data on grown device");
+	for (int chunk = 0; chunk < 11; chunk++) {
+		unsigned char *payload = calloc(CHUNK, 1);
+
+		check(payload && pwrite(fd, payload, CHUNK, (off_t)(chunk + 1) * CHUNK) == CHUNK,
+		      "allocate data beyond the old device capacity");
+		free(payload);
+	}
+	check(fsync(fd) == 0, "sync grown device");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount grown device");
+	expect_fsck_status("-n", 0);
+	detach(loop);
+	puts("VM: format, mount, write, fsck, remount and grow on a disposable block device");
 }
 
 static void verify_block_fsck(void)

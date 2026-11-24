@@ -631,19 +631,23 @@ fn select_v2(sb: *mut c_void, device: u64) -> Result<(Root, Option<Root>)> {
             if a.checkpoint.uuid != b.checkpoint.uuid
                 || a.checkpoint.version != b.checkpoint.version
                 || a.checkpoint.sequence.abs_diff(b.checkpoint.sequence) != 1
+                || (a.checkpoint.sequence > b.checkpoint.sequence
+                    && a.checkpoint.capacity < b.checkpoint.capacity)
+                || (b.checkpoint.sequence > a.checkpoint.sequence
+                    && b.checkpoint.capacity < a.checkpoint.capacity)
             {
                 return Err(EUCLEAN);
             }
             let left = View::tables(
                 a.data.bytes(),
-                device,
+                a.checkpoint.capacity,
                 a.checkpoint.sequence,
                 a.checkpoint.version,
             )
             .map_err(|_| EUCLEAN)?;
             let right = View::tables(
                 b.data.bytes(),
-                device,
+                b.checkpoint.capacity,
                 b.checkpoint.sequence,
                 b.checkpoint.version,
             )
@@ -678,21 +682,22 @@ unsafe extern "C" fn cfs_load_v2(
 ) -> i32 {
     let result = (|| -> Result {
         let (mut root, mut previous) = select_v2(sb, device)?;
+        let capacity = root.checkpoint.capacity;
         let view = View::tables(
             root.data.bytes(),
-            device,
+            capacity,
             root.checkpoint.sequence,
             root.checkpoint.version,
         )
         .map_err(|_| EUCLEAN)?;
         let mount = MountInfo {
-            image_len: device,
+            image_len: capacity,
             max_file_size: disk_v2::MAX_SIZE,
             max_extents: disk_v2::max_extents(root.checkpoint.version),
             free_blocks: disk_v2::free_blocks(
                 root.sorted.ranges(),
                 previous.as_mut().map_or(&[], |root| root.sorted.ranges()),
-                device,
+                capacity,
                 disk_v2::data_start(root.checkpoint.version),
             ),
             entries: view.files as u32,
