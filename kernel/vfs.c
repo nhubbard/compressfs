@@ -2427,7 +2427,8 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		if (ret == -EUCLEAN && size >= 3 * CFS_BLOCK) {
 			ret = cfs_load_paged(sb, size, &s->metadata, &s->length, &s->info,
 					     s->commit.uuid, &s->commit.sequence, &s->commit.degraded,
-					     opts->verify_allocations ? &s->paged_space : NULL);
+					     opts->verify_allocations ? &s->paged_space : NULL,
+					     !sb_rdonly(sb));
 			if (!ret)
 				s->commit.version = CFS_PAGED_VERSION;
 		}
@@ -2572,7 +2573,10 @@ static void cfs_kill_super(struct super_block *sb)
 			kfree(s->parallel_reads);
 		}
 		cfs_free_read_state(&s->read);
-		kvfree(s->metadata);
+		if (s->commit.version == CFS_PAGED_VERSION)
+			cfs_drop_paged(s->metadata);
+		else
+			kvfree(s->metadata);
 		kvfree(s->commit.previous);
 		kvfree(s->commit.inactive);
 		kvfree(s->commit.current_ranges.base);
