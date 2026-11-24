@@ -313,15 +313,18 @@ inode, directory, and extent root addresses. Byte 64 starts the
 generations. A zero root denotes an empty directory or extent index.
 The inode index always contains the root directory. A checkpoint CRC
 covers all three pointers, so fallback selects the complete older
-generation. The offline checker supports indexed volumes with
-single-leaf inode and directory indexes and a full extent tree. It
+generation. The offline checker walks branched inode and directory
+indexes and a full extent tree. Namespace branches use `CFSIDX01`,
+their block address, index kind, level, and ordered lower-bound keys.
+Each child must start at its advertised key and end before the next
+child's key. Traversal is bounded to eight branch levels. The checker
 checks directory reachability, link counts, inode allocation totals,
 overlap across the retained roots, and payload integrity. The kernel
 mounts the single-leaf namespace read-only, with nested VFS lookup and
 directory iteration. Inode metadata is cached for the mount lifetime.
 File reads traverse the existing paged extent tree and use the shared
-folio and Zstd path. A writable mount is refused. Namespace branches
-and writable transactions are still in progress.
+folio and Zstd path. A writable mount is refused. The kernel and
+formatter still use single-leaf namespaces.
 
 `mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY`
 builds an offline-testable indexed image from a directory tree.

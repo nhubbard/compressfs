@@ -4,9 +4,11 @@ use crate::{
     check::read_paged_payload,
     directory_page::DirectoryLeaf,
     extent_tree::{self, PAGE_SIZE},
+    extent_wire::Geometry,
     format::{CHUNK, MAX_STORED},
     indexed_checkpoint::{IndexedCheckpoint, IndexedCheckpoints, InvalidIndexedCheckpoint},
     inode_page::{InodeLeaf, InodeRecord},
+    namespace_tree::{self, Index},
     paged_wire::DATA_START,
 };
 use std::{collections::BTreeMap, fs::File, io, os::unix::fs::FileExt};
@@ -35,63 +37,98 @@ impl InodeUsage {
     }
 }
 
-fn namespace(file: &File, checkpoint: IndexedCheckpoint) -> io::Result<BTreeMap<u64, InodeUsage>> {
-    let mut page = [0; PAGE_SIZE];
-    file.read_exact_at(&mut page, checkpoint.inode_root)?;
-    let leaf = InodeLeaf::decode(
-        &page,
-        checkpoint.inode_root,
-        DATA_START,
-        checkpoint.capacity,
-    )
-    .map_err(|_| malformed("invalid inode index leaf"))?;
-    let mut inodes = BTreeMap::new();
-    for record in leaf.records() {
-        if record.number >= checkpoint.next_inode {
-            return Err(malformed("inode number exceeds checkpoint watermark"));
+fn namespace(
+    file: &File,
+    checkpoint: IndexedCheckpoint,
+    metadata: &mut BTreeMap<u64, (Index, u64)>,
+) -> io::Result<BTreeMap<u64, InodeUsage>> {
+    let geometry = Geometry::new(DATA_START, checkpoint.capacity, checkpoint.sequence)?;
+    let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
+    let mut scratch = vec![[0; PAGE_SIZE]; usize::from(namespace_tree::MAX_LEVEL) + 1];
+    let mut claim = |address, index| {
+        if metadata
+            .insert(address, (index, checkpoint.sequence))
+            .is_some_and(|(old, sequence)| old != index || sequence == checkpoint.sequence)
+        {
+            return Err(malformed("conflicting namespace page ownership"));
         }
-        inodes.insert(
-            record.number,
-            InodeUsage {
-                record,
-                references: 0,
-                subdirectories: 0,
-                parent: None,
-                allocated: 0,
-            },
-        );
-    }
+        Ok(())
+    };
+    let mut inodes = BTreeMap::new();
+    namespace_tree::walk(
+        checkpoint.inode_root,
+        Index::Inode,
+        geometry,
+        &mut scratch,
+        read,
+        |address, page| {
+            claim(address, Index::Inode)?;
+            let Some(page) = page else {
+                return Ok(());
+            };
+            let leaf = InodeLeaf::decode(page, address, DATA_START, checkpoint.capacity)
+                .map_err(|_| malformed("invalid inode index leaf"))?;
+            for record in leaf.records() {
+                if record.number >= checkpoint.next_inode {
+                    return Err(malformed("inode number exceeds checkpoint watermark"));
+                }
+                inodes.insert(
+                    record.number,
+                    InodeUsage {
+                        record,
+                        references: 0,
+                        subdirectories: 0,
+                        parent: None,
+                        allocated: 0,
+                    },
+                );
+            }
+            Ok(())
+        },
+    )?;
     if !inodes.get(&1).is_some_and(InodeUsage::directory) {
         return Err(malformed("missing indexed root directory"));
     }
-    if checkpoint.directory_root != 0 {
-        file.read_exact_at(&mut page, checkpoint.directory_root)?;
-        let directory = DirectoryLeaf::decode(
-            &page,
-            checkpoint.directory_root,
-            DATA_START,
-            checkpoint.capacity,
-        )
-        .map_err(|_| malformed("invalid directory index leaf"))?;
-        for entry in directory.records() {
-            let target = inodes
-                .get_mut(&entry.inode)
-                .ok_or_else(|| malformed("directory entry points to a missing inode"))?;
-            target.references += 1;
-            let is_directory = target.directory();
-            if is_directory && target.parent.replace(entry.parent).is_some() {
-                return Err(malformed("directory has more than one parent"));
+    namespace_tree::walk(
+        checkpoint.directory_root,
+        Index::Directory,
+        geometry,
+        &mut scratch,
+        read,
+        |address, page| {
+            claim(address, Index::Directory)?;
+            let Some(page) = page else {
+                return Ok(());
+            };
+            let directory = DirectoryLeaf::decode(page, address, DATA_START, checkpoint.capacity)
+                .map_err(|_| malformed("invalid directory index leaf"))?;
+            for entry in directory.records() {
+                let target = inodes
+                    .get_mut(&entry.inode)
+                    .ok_or_else(|| malformed("directory entry points to a missing inode"))?;
+                target.references = target
+                    .references
+                    .checked_add(1)
+                    .ok_or_else(|| malformed("file link count overflows"))?;
+                let is_directory = target.directory();
+                if is_directory && target.parent.replace(entry.parent).is_some() {
+                    return Err(malformed("directory has more than one parent"));
+                }
+                let parent = inodes
+                    .get_mut(&entry.parent)
+                    .filter(|inode| inode.directory())
+                    .ok_or_else(|| malformed("directory entry has an invalid parent"))?;
+                parent.subdirectories = parent
+                    .subdirectories
+                    .checked_add(u32::from(is_directory))
+                    .ok_or_else(|| malformed("directory link count overflows"))?;
             }
-            let parent = inodes
-                .get_mut(&entry.parent)
-                .filter(|inode| inode.directory())
-                .ok_or_else(|| malformed("directory entry has an invalid parent"))?;
-            parent.subdirectories += u32::from(is_directory);
-        }
-    }
+            Ok(())
+        },
+    )?;
     for inode in inodes.values() {
         if inode.directory() {
-            if inode.record.links != 2 + inode.subdirectories {
+            if Some(inode.record.links) != inode.subdirectories.checked_add(2) {
                 return Err(malformed("invalid directory link count"));
             }
             let mut ancestor = inode.record.number;
@@ -125,24 +162,12 @@ pub(crate) fn check(file: &File, capacity: u64) -> io::Result<u8> {
     let mut roots = Vec::new();
     let mut metadata = BTreeMap::new();
     for checkpoint in checkpoints.iter().copied() {
-        namespaces.push(namespace(file, checkpoint)?);
+        namespaces.push(namespace(file, checkpoint, &mut metadata)?);
         roots.push((
             checkpoint.extent_root,
             checkpoint.sequence,
             checkpoint.capacity,
         ));
-        for (offset, inode_index) in [
-            (checkpoint.inode_root, true),
-            (checkpoint.directory_root, false),
-        ] {
-            if offset != 0
-                && metadata
-                    .insert(offset, inode_index)
-                    .is_some_and(|old| old != inode_index)
-            {
-                return Err(malformed("conflicting namespace page ownership"));
-            }
-        }
     }
     if let Some(previous) = retained.previous {
         if namespaces[1]

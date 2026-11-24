@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! Read traversal for the indexed inode and directory trees.
+
+use crate::{
+    directory_page::{DirectoryLeaf, NAME_MAX},
+    extent_wire::{Geometry, Invalid, Page, PAGE_SIZE},
+    format::crc32,
+    inode_page::InodeLeaf,
+};
+
+const MAGIC: &[u8; 8] = b"CFSIDX01";
+const HEADER: usize = 32;
+const CRC: usize = PAGE_SIZE - 4;
+const PREFIX: usize = 17;
+pub const MAX_LEVEL: u8 = 8;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Index {
+    Inode = 1,
+    Directory = 2,
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Key<'a> {
+    pub number: u64,
+    pub name: &'a [u8],
+}
+
+#[derive(Clone, Copy)]
+pub struct Child<'a> {
+    pub lower: Key<'a>,
+    pub address: u64,
+}
+
+pub struct Branch<'a> {
+    pub level: u8,
+    records: &'a [u8],
+}
+
+fn u64_at(row: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(row[offset..offset + 8].try_into().unwrap())
+}
+
+fn parse_child(bytes: &[u8]) -> Option<(Child<'_>, &[u8])> {
+    let (header, tail) = bytes.split_at_checked(PREFIX)?;
+    let (name, rest) = tail.split_at_checked(usize::from(header[16]))?;
+    Some((
+        Child {
+            lower: Key {
+                number: u64_at(header, 0),
+                name,
+            },
+            address: u64_at(header, 8),
+        },
+        rest,
+    ))
+}
+
+fn valid_child(child: Child<'_>, index: Index, geometry: Geometry, address: u64) -> bool {
+    child.lower.number != 0
+        && child.address != address
+        && geometry.contains_page(child.address)
+        && match index {
+            Index::Inode => child.lower.name.is_empty(),
+            Index::Directory => {
+                !child.lower.name.is_empty()
+                    && child.lower.name.len() <= NAME_MAX
+                    && child.lower.name != b"."
+                    && child.lower.name != b".."
+                    && !child
+                        .lower
+                        .name
+                        .iter()
+                        .any(|&byte| byte == 0 || byte == b'/')
+            }
+        }
+}
+
+impl<'a> Branch<'a> {
+    fn decode(
+        page: &'a Page,
+        index: Index,
+        geometry: Geometry,
+        address: u64,
+    ) -> Result<Self, Invalid> {
+        let level = page[16];
+        let count = usize::from(u16::from_le_bytes([page[18], page[19]]));
+        if &page[..8] != MAGIC
+            || u64_at(page, 8) != address
+            || !geometry.contains_page(address)
+            || !(1..=MAX_LEVEL).contains(&level)
+            || page[17] != index as u8
+            || !(1..=(CRC - HEADER) / PREFIX).contains(&count)
+            || page[20..HEADER].iter().any(|&byte| byte != 0)
+            || u32::from_le_bytes(page[CRC..].try_into().unwrap()) != crc32(&page[..CRC])
+        {
+            return Err(Invalid("invalid namespace branch header"));
+        }
+        let records = &page[HEADER..CRC];
+        let mut remaining = records;
+        let mut previous = None;
+        for _ in 0..count {
+            let (child, next) =
+                parse_child(remaining).ok_or(Invalid("truncated namespace branch row"))?;
+            if !valid_child(child, index, geometry, address)
+                || previous.is_some_and(|key| key >= child.lower)
+            {
+                return Err(Invalid("invalid namespace branch child"));
+            }
+            previous = Some(child.lower);
+            remaining = next;
+        }
+        if remaining.iter().any(|&byte| byte != 0) {
+            return Err(Invalid("invalid namespace branch padding"));
+        }
+        Ok(Self {
+            level,
+            records: &records[..records.len() - remaining.len()],
+        })
+    }
+
+    fn children(&self) -> impl Iterator<Item = Child<'a>> {
+        let mut remaining = self.records;
+        core::iter::from_fn(move || {
+            let (child, next) = parse_child(remaining)?;
+            remaining = next;
+            Some(child)
+        })
+    }
+
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "reserved for the indexed formatter")
+    )]
+    pub(crate) fn encode(
+        page: &mut Page,
+        index: Index,
+        geometry: Geometry,
+        address: u64,
+        level: u8,
+        children: &[Child<'_>],
+    ) -> Result<(), Invalid> {
+        if !(1..=(CRC - HEADER) / PREFIX).contains(&children.len()) {
+            return Err(Invalid("invalid namespace branch child count"));
+        }
+        page.fill(0);
+        page[..8].copy_from_slice(MAGIC);
+        page[8..16].copy_from_slice(&address.to_le_bytes());
+        page[16] = level;
+        page[17] = index as u8;
+        page[18..20].copy_from_slice(&(children.len() as u16).to_le_bytes());
+        let mut offset = HEADER;
+        for &child in children {
+            if !valid_child(child, index, geometry, address)
+                || offset + PREFIX + child.lower.name.len() > CRC
+            {
+                return Err(Invalid("namespace branch child does not fit"));
+            }
+            page[offset..offset + 8].copy_from_slice(&child.lower.number.to_le_bytes());
+            page[offset + 8..offset + 16].copy_from_slice(&child.address.to_le_bytes());
+            page[offset + 16] = child.lower.name.len() as u8;
+            let end = offset + PREFIX + child.lower.name.len();
+            page[offset + PREFIX..end].copy_from_slice(child.lower.name);
+            offset = end;
+        }
+        let checksum = crc32(&page[..CRC]);
+        page[CRC..].copy_from_slice(&checksum.to_le_bytes());
+        Branch::decode(page, index, geometry, address)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Reference<'a> {
+    address: u64,
+    level: Option<u8>,
+    lower: Option<Key<'a>>,
+    upper: Option<Key<'a>>,
+}
+
+impl Reference<'_> {
+    fn validate<'a>(self, mut keys: impl Iterator<Item = Key<'a>>) -> Result<(), Invalid> {
+        let first = keys.next().ok_or(Invalid("empty namespace page"))?;
+        let last = keys.last().unwrap_or(first);
+        if self.lower.is_some_and(|bound| first != bound)
+            || self.upper.is_some_and(|bound| last >= bound)
+        {
+            return Err(Invalid("namespace page outside its key range"));
+        }
+        Ok(())
+    }
+}
+
+/// Walk ordered leaves with one caller-supplied page per level. The visitor
+/// accounts for ownership of every page, including branches (leaf is None).
+pub(crate) fn walk<E: From<Invalid>>(
+    root: u64,
+    index: Index,
+    geometry: Geometry,
+    scratch: &mut [Page],
+    mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+    mut visit: impl FnMut(u64, Option<&Page>) -> Result<(), E>,
+) -> Result<(), E> {
+    fn descend<E: From<Invalid>>(
+        reference: Reference<'_>,
+        index: Index,
+        geometry: Geometry,
+        scratch: &mut [Page],
+        read: &mut impl FnMut(u64, &mut Page) -> Result<(), E>,
+        visit: &mut impl FnMut(u64, Option<&Page>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if !geometry.contains_page(reference.address) {
+            return Err(Invalid("namespace page outside volume").into());
+        }
+        let (page, remaining) = scratch
+            .split_first_mut()
+            .ok_or(Invalid("namespace walk scratch exhausted"))?;
+        read(reference.address, page)?;
+        if page.starts_with(MAGIC) {
+            let branch = Branch::decode(page, index, geometry, reference.address)?;
+            if reference.level.is_some_and(|level| level != branch.level) {
+                return Err(Invalid("namespace branch level mismatch").into());
+            }
+            reference.validate(branch.children().map(|child| child.lower))?;
+            visit(reference.address, None)?;
+            let mut children = branch.children().peekable();
+            while let Some(child) = children.next() {
+                descend(
+                    Reference {
+                        address: child.address,
+                        level: Some(branch.level - 1),
+                        lower: Some(child.lower),
+                        upper: children.peek().map(|next| next.lower).or(reference.upper),
+                    },
+                    index,
+                    geometry,
+                    remaining,
+                    read,
+                    visit,
+                )?;
+            }
+        } else {
+            if reference.level.is_some_and(|level| level != 0) {
+                return Err(Invalid("namespace leaf level mismatch").into());
+            }
+            match index {
+                Index::Inode => {
+                    let leaf = InodeLeaf::decode(
+                        page,
+                        reference.address,
+                        geometry.start,
+                        geometry.capacity,
+                    )
+                    .map_err(|_| Invalid("invalid inode index leaf"))?;
+                    reference.validate(leaf.records().map(|inode| Key {
+                        number: inode.number,
+                        name: &[],
+                    }))?;
+                }
+                Index::Directory => {
+                    let leaf = DirectoryLeaf::decode(
+                        page,
+                        reference.address,
+                        geometry.start,
+                        geometry.capacity,
+                    )
+                    .map_err(|_| Invalid("invalid directory index leaf"))?;
+                    reference.validate(leaf.records().map(|entry| Key {
+                        number: entry.parent,
+                        name: entry.name,
+                    }))?;
+                }
+            }
+            visit(reference.address, Some(page))?;
+        }
+        Ok(())
+    }
+    if root != 0 {
+        descend(
+            Reference {
+                address: root,
+                level: None,
+                lower: None,
+                upper: None,
+            },
+            index,
+            geometry,
+            scratch,
+            &mut read,
+            &mut visit,
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::directory_page::DirectoryRecord;
+
+    #[test]
+    fn branches_walk_ordered_leaves_and_reject_mismatched_separators() {
+        let start = 8192;
+        let root = start + 2 * PAGE_SIZE as u64;
+        let capacity = root + PAGE_SIZE as u64;
+        let geometry = Geometry::new(start, capacity, 0).unwrap();
+        let mut pages = [[0; PAGE_SIZE]; 3];
+        for (index, name) in [b"alpha".as_slice(), b"beta"].into_iter().enumerate() {
+            let address = start + index as u64 * PAGE_SIZE as u64;
+            DirectoryLeaf::encode(
+                &mut pages[index],
+                address,
+                start,
+                capacity,
+                &[DirectoryRecord {
+                    parent: 1,
+                    name,
+                    inode: index as u64 + 2,
+                }],
+            )
+            .unwrap();
+        }
+        let mut children = [
+            Child {
+                lower: Key {
+                    number: 1,
+                    name: b"alpha",
+                },
+                address: start,
+            },
+            Child {
+                lower: Key {
+                    number: 1,
+                    name: b"beta",
+                },
+                address: start + PAGE_SIZE as u64,
+            },
+        ];
+        let run = |pages: &[Page; 3]| {
+            let mut nodes = Vec::new();
+            walk(
+                root,
+                Index::Directory,
+                geometry,
+                &mut [[0; PAGE_SIZE]; 3],
+                |address, page| {
+                    *page = pages[((address - start) / PAGE_SIZE as u64) as usize];
+                    Ok::<_, Invalid>(())
+                },
+                |address, leaf| {
+                    nodes.push((address, leaf.is_some()));
+                    Ok(())
+                },
+            )?;
+            Ok::<_, Invalid>(nodes)
+        };
+        Branch::encode(
+            &mut pages[2],
+            Index::Directory,
+            geometry,
+            root,
+            1,
+            &children,
+        )
+        .unwrap();
+        assert_eq!(
+            run(&pages).unwrap(),
+            [
+                (root, false),
+                (start, true),
+                (start + PAGE_SIZE as u64, true)
+            ]
+        );
+        Branch::encode(
+            &mut pages[2],
+            Index::Directory,
+            geometry,
+            root,
+            2,
+            &children,
+        )
+        .unwrap();
+        assert!(run(&pages).is_err());
+        children[1].lower.name = b"b";
+        Branch::encode(
+            &mut pages[2],
+            Index::Directory,
+            geometry,
+            root,
+            1,
+            &children,
+        )
+        .unwrap();
+        assert!(run(&pages).is_err());
+    }
+}

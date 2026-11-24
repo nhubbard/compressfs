@@ -19,6 +19,8 @@ pub mod indexed_checkpoint;
 mod indexed_image;
 #[path = "../format/inode_page.rs"]
 pub mod inode_page;
+#[path = "../format/namespace_tree.rs"]
+mod namespace_tree;
 pub mod paged_checkpoint;
 mod paged_image;
 #[path = "../format/paged_checkpoint.rs"]
