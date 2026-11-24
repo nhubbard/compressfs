@@ -4047,6 +4047,27 @@ static void partition_file_commands(void)
 	run_partition_command(extract);
 }
 
+static void verify_partition_sticky_directory(bool writable)
+{
+	struct stat info;
+	int status;
+
+	check(stat(ROOT "/work/sticky", &info) == 0 && (info.st_mode & 07777) == 01777,
+	      "indexed sticky directory mode");
+	if (!writable)
+		return;
+	pid_t child = fork();
+
+	check(child >= 0, "fork a sticky directory visitor");
+	if (!child) {
+		if (setgid(2345) || setuid(1234))
+			_exit(1);
+		_exit(unlink(ROOT "/work/sticky/owned") < 0 && errno == EPERM ? 0 : 1);
+	}
+	check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+	      WEXITSTATUS(status) == 0, "sticky directory prevents another user from unlinking");
+}
+
 static void verify_partition_archive_file(void)
 {
 	unsigned char actual[4096], expected[4096];
@@ -4302,6 +4323,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 		      "recovery restores the earlier root permissions");
 		verify_partition_archive_file();
 		verify_partition_sparse_file();
+		verify_partition_sticky_directory(false);
 		verify_indexed_punched_file();
 		int cold = open_file(ROOT "/work/cold");
 		unsigned char expected[8192];
@@ -4399,6 +4421,15 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 
 	partition_namespace_churn(device);
 	partition_sparse_copy();
+	check(mkdir(ROOT "/work/sticky", 01777) == 0 &&
+	      stat(ROOT "/work/sticky", &dir) == 0 && (dir.st_mode & S_ISVTX) &&
+	      chmod(ROOT "/work/sticky", 0777) == 0 &&
+	      chmod(ROOT "/work/sticky", 01777) == 0,
+	      "create and update an indexed sticky directory");
+	fd = open(ROOT "/work/sticky/owned", O_CREAT | O_EXCL | O_WRONLY, 0644);
+	check(fd >= 0 && fchmod(fd, 01644) < 0 && errno == EOPNOTSUPP &&
+	      close(fd) == 0, "reject the sticky bit on a regular indexed file");
+	verify_partition_sticky_directory(true);
 	partition_file_commands();
 	punch_indexed_fixture();
 	check(mkdir(ROOT "/work/empty", 0755) == 0 &&
@@ -4464,6 +4495,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	verify_indexed_partition_file(0600);
 	verify_partition_archive_file();
 	verify_partition_sparse_file();
+	verify_partition_sticky_directory(false);
 	verify_indexed_punched_file();
 	check(umount(ROOT) == 0, "unmount the checked NVMe partition");
 }

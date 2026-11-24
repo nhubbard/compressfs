@@ -1584,7 +1584,7 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	bool set_mtime = attr->ia_valid & ATTR_MTIME;
 	s64 atime_ns, mtime_ns, ctime_ns;
 	unsigned int nofs;
-	u16 mode;
+	u16 mode, permitted_mode = 0777 | (S_ISDIR(inode->i_mode) ? S_ISVTX : 0);
 	uid_t uid;
 	gid_t gid;
 	u32 failure_stage = 0;
@@ -1600,12 +1600,12 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 		return cfs_paged_update(inode, attr->ia_size, NULL, 0, 0);
 	}
 	if (!(attr->ia_valid & changes) || (attr->ia_valid & ~allowed) ||
-	    ((attr->ia_valid & ATTR_MODE) && (attr->ia_mode & (S_ISUID | S_ISGID | S_ISVTX))))
+	    ((attr->ia_valid & ATTR_MODE) && (attr->ia_mode & S_IALLUGO & ~permitted_mode)))
 		return -EOPNOTSUPP;
 	ret = setattr_prepare(idmap, dentry, attr);
 	if (ret)
 		return ret;
-	mode = (attr->ia_valid & ATTR_MODE ? attr->ia_mode : inode->i_mode) & 0777;
+	mode = (attr->ia_valid & ATTR_MODE ? attr->ia_mode : inode->i_mode) & permitted_mode;
 	uid = attr->ia_valid & ATTR_UID ?
 		from_kuid(i_user_ns(inode), from_vfsuid(idmap, i_user_ns(inode), attr->ia_vfsuid)) :
 		i_uid_read(inode);
@@ -2288,7 +2288,7 @@ static int cfs_indexed_create_node(struct mnt_idmap *idmap, struct inode *dir,
 
 	if (entry.len > s->info.name_max)
 		return -ENAMETOOLONG;
-	if (entry.mode & ~0777)
+	if (entry.mode & ~(0777 | (directory ? S_ISVTX : 0)))
 		return -EOPNOTSUPP;
 	nofs = memalloc_nofs_save();
 	cfs_lock_checkpoint(s);

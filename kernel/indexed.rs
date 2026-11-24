@@ -660,7 +660,7 @@ unsafe extern "C" fn cfs_set_indexed_attrs(
         let atime_ns = if set_atime { atime_ns } else { inode.atime_ns };
         let mtime_ns = if set_mtime { mtime_ns } else { inode.mtime_ns };
         let mode_or_owner_changed =
-            inode.mode & 0o777 != mode || inode.uid != uid || inode.gid != gid;
+            inode.mode & 0o1777 != mode || inode.uid != uid || inode.gid != gid;
         if !mode_or_owner_changed && !set_atime && !set_mtime {
             return Ok(0);
         }
@@ -676,7 +676,7 @@ unsafe extern "C" fn cfs_set_indexed_attrs(
         let mut free = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
         let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
         let edit = |inode: &mut InodeRecord| {
-            inode.mode = (inode.mode & !0o777) | mode;
+            inode.mode = (inode.mode & !0o1777) | mode;
             inode.uid = uid;
             inode.gid = gid;
             inode.atime_ns = atime_ns;
@@ -1761,7 +1761,7 @@ unsafe extern "C" fn cfs_add_indexed_name(
     let result = (|| -> Result {
         // SAFETY: The caller holds the snapshot lock and pins the input entry.
         let (mount, entry) = unsafe { (&mut *metadata.cast::<IndexedMount>(), &*entry) };
-        if !(1..=directory_page::NAME_MAX).contains(&entry.len) || entry.mode & !0o777 != 0 {
+        if !(1..=directory_page::NAME_MAX).contains(&entry.len) || entry.mode & !(if entry.directory { 0o1777 } else { 0o777 }) != 0 {
             return Err(EINVAL);
         }
         // SAFETY: A live VFS qstr owns the entry name for the whole transaction.
@@ -2260,7 +2260,7 @@ unsafe extern "C" fn cfs_indexed_entry(
             ctime_ns: inode.ctime_ns as u64,
             index: (number as usize).saturating_sub(2),
             directory: is_dir,
-            mode: inode.mode & 0o777,
+            mode: inode.mode & 0o1777,
             uid: inode.uid,
             gid: inode.gid,
             parent: 0,

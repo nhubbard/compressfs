@@ -333,14 +333,14 @@ pub(crate) fn update_inode_mode<E: From<Invalid>>(
     reserve: impl FnMut() -> Result<u64, E>,
     write: impl FnMut(u64, &Page) -> Result<(), E>,
 ) -> Result<Option<u64>, E> {
-    if mode & !0o777 != 0 {
+    if mode & !0o1777 != 0 {
         return Err(Invalid("invalid inode permissions").into());
     }
     update_inode(
         root,
         geometry,
         number,
-        |inode| inode.mode = (inode.mode & !0o777) | mode,
+        |inode| inode.mode = (inode.mode & !0o1777) | mode,
         scratch,
         read,
         reserve,
