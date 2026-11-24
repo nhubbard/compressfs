@@ -2947,8 +2947,21 @@ static void compare_sequential_nvme_folios(const char *device, dev_t dev)
 	};
 	unsigned char *data = malloc(size);
 	unsigned int most_paired = 0, fewest_unpaired = 0;
+	unsigned int expected_crc;
+	uint32_t table[256];
+	FILE *crc_file = fopen("/fixtures/nvme-file0.crc", "r");
 
 	check(data != NULL, "allocate sequential NVMe output");
+	check(crc_file && fscanf(crc_file, "%x", &expected_crc) == 1,
+	      "read sequential NVMe reference CRC");
+	fclose(crc_file);
+	for (unsigned int i = 0; i < 256; i++) {
+		uint32_t crc = i;
+
+		for (int bit = 0; bit < 8; bit++)
+			crc = (crc >> 1) ^ (0xedb88320u & -(crc & 1));
+		table[i] = crc;
+	}
 	for (size_t pass = 0; pass < sizeof(passes) / sizeof(passes[0]); pass++) {
 		unsigned int order = passes[pass].order;
 		bool paired = passes[pass].paired;
@@ -2977,14 +2990,11 @@ static void compare_sequential_nvme_folios(const char *device, dev_t dev)
 		elapsed = monotonic_ns() - start;
 		trace_setting("/trace/tracing_on", "0");
 		sectors = nvme_sectors_read() - sectors;
-		for (unsigned int chunk = 0; chunk < 128; chunk++) {
-			const unsigned char *bytes = data + chunk * CHUNK;
+		uint32_t crc = UINT32_MAX;
 
-			for (size_t i = 0; i < CHUNK; i++) {
-				if (i < 4096 || i >= 4096 + 65536)
-					check(bytes[i] == chunk, "verify sequential NVMe chunk markers");
-			}
-		}
+		for (size_t i = 0; i < size; i++)
+			crc = (crc >> 8) ^ table[(crc ^ data[i]) & 0xff];
+		check(~crc == expected_crc, "verify all sequential NVMe bytes against source CRC");
 		large_folios = io_metric(root, "large_read_folios");
 		check(io_metric(root, "max_folio_order") == order && (order || !large_folios),
 		      "sequential NVMe folio cap is active");

@@ -133,6 +133,14 @@ for chunk in range(128):
         sys.stdout.buffer.write(fill * 131072)' "$i" "$nvme_payload" > "$work/file$i"
     args+=(--file "file$i" "$work/file$i")
   done
+  if [[ "$nvme_payload" == wide ]]; then
+    python3 -c 'import sys, zlib
+with open(sys.argv[1], "rb") as source:
+    crc = 0
+    while chunk := source.read(131072):
+        crc = zlib.crc32(chunk, crc)
+print(f"{crc:08x}")' "$work/file0" > "$work/root/fixtures/nvme-file0.crc"
+  fi
   if [[ "$mode" == --concurrent-rw ]]; then
     "$mkfs" --v2 format "$work/powercut.cfs" $((72 * 1024 * 1024)) \
       1f43bf7fc46843c0a82cfca781a438cc file{0..3} writer writer2
