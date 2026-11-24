@@ -103,6 +103,7 @@ struct IndexedOrphans {
 struct IndexedMount {
     checkpoint: IndexedCheckpoint,
     inodes: KVVec<MountedInode>,
+    inode_height: u8,
     entries: KVVec<Name>,
     directory_branches: [KVVec<DirectoryBranch>; namespace_tree::MAX_LEVEL as usize],
     names: KVVec<u8>,
@@ -375,6 +376,7 @@ fn load_namespace(
     let mut mount = IndexedMount {
         checkpoint,
         inodes: KVVec::new(),
+        inode_height: 0,
         entries: KVVec::new(),
         directory_branches: core::array::from_fn(|_| KVVec::new()),
         names: KVVec::new(),
@@ -392,13 +394,17 @@ fn load_namespace(
         // SAFETY: The block device and exclusive scratch remain live through I/O.
         kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
     };
-    namespace_tree::walk(
+    namespace_tree::walk_nodes(
         checkpoint.inode_root,
         Index::Inode,
         geometry,
         pages,
         read,
-        |address, page| {
+        |address, level, page| {
+            // The root is visited first and its level determines every leaf depth.
+            if mount.inode_height == 0 {
+                mount.inode_height = level + 1;
+            }
             if verify {
                 claims.sorted.push(
                     PagedClaim {
@@ -1023,10 +1029,14 @@ unsafe extern "C" fn cfs_write_indexed(
         let mut payload = Buffer::new(disk_v2::blocks(format::MAX_STORED as u64) as usize)?;
         let raw_bytes = disk_v2::blocks(visible as u64);
         let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
-        let inode_path_budget = u64::from(namespace_tree::MAX_LEVEL) + 1;
+        let fits_timestamps = mount.inodes[mount.inode_index(number)?].fits_timestamps;
+        // A normal update copies exactly one page per inode level.
+        // Legacy repacking always changes at least the leaf containing this inode.
+        let inode_pages = if fits_timestamps { u64::from(mount.inode_height) } else { 1 };
+        let metadata_pages = path.required() as u64 + inode_pages;
         let defer = raw_bytes > PAGE as u64
-            && mount.inodes[mount.inode_index(number)?].fits_timestamps
-            && raw_bytes / PAGE as u64 + path.required() as u64 + inode_path_budget <= raw_budget
+            && fits_timestamps
+            && raw_bytes / PAGE as u64 + metadata_pages <= raw_budget
             && mount.space.largest_free_range >= raw_bytes;
         let packed = if !defer && raw_bytes > PAGE as u64 {
             // SAFETY: The pinned device covers I/O accounting for this encode.
@@ -1056,7 +1066,7 @@ unsafe extern "C" fn cfs_write_indexed(
             (visible, raw_bytes, disk_v2::RAW)
         };
         if blocks > mount.space.largest_free_range
-            || blocks + path.required() as u64 * PAGE as u64 > mount.space.free_bytes
+            || blocks + metadata_pages * PAGE as u64 > mount.space.free_bytes
         {
             return Err(ENOSPC);
         }

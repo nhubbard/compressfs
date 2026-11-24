@@ -4219,8 +4219,11 @@ static void verify_indexed_cold_write(const char *device)
 
 	check(data && fd >= 0 && filler >= 0, "prepare indexed cold-write fixture");
 	check(fstatfs(root, &space) == 0, "measure free space before filling");
-	while (space.f_bavail > 82) {
-		size_t bytes = (space.f_bavail - 82) * 4096;
+	/* A single inode leaf needs one page for the next checkpoint.
+	 * Leave less than the former nine-page worst-case inode reservation.
+	 */
+	while (space.f_bavail > 74) {
+		size_t bytes = (space.f_bavail - 74) * 4096;
 
 		if (bytes > CHUNK)
 			bytes = CHUNK;
