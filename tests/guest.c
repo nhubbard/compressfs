@@ -561,7 +561,8 @@ static void race_readahead(int writer, unsigned char *expected, size_t size)
 
 static void verify_nowait_read(int fd, int root, off_t offset, unsigned char expected)
 {
-	unsigned char byte;
+	unsigned char byte, edge, pair[2] = { 0, 0xa5 };
+	long page = sysconf(_SC_PAGESIZE);
 	struct iovec iov = { .iov_base = &byte, .iov_len = 1 };
 	unsigned long long windows = io_metric(root, "read_windows");
 
@@ -572,6 +573,14 @@ static void verify_nowait_read(int fd, int root, off_t offset, unsigned char exp
 	windows = io_metric(root, "read_windows");
 	check(preadv2(fd, &iov, 1, offset, RWF_NOWAIT) == 1 && byte == expected &&
 	      io_metric(root, "read_windows") == windows, "resident NOWAIT read uses page cache");
+	check(page > 0 && offset % page == 0, "NOWAIT test offset is page aligned");
+	check(pread(fd, &edge, 1, offset + page - 1) == 1 &&
+	      io_metric(root, "read_windows") == windows, "read last byte of the resident page");
+	iov.iov_base = pair;
+	iov.iov_len = sizeof(pair);
+	check(preadv2(fd, &iov, 1, offset + page - 1, RWF_NOWAIT) == 1 &&
+	      pair[0] == edge && pair[1] == 0xa5 && io_metric(root, "read_windows") == windows,
+	      "NOWAIT returns the resident prefix without waiting for the cold page");
 }
 
 static void verify_v2_writes(const char *image, const char *options)
