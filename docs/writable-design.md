@@ -270,3 +270,14 @@ streams the input records and retains only node references between
 levels. It refuses payloads overlapping that reservation. The caller
 must withhold checkpoint publication until the complete image has
 been written and verified.
+
+The prototype locates an extent root through either of two 4 KiB
+checkpoint slots at offsets 0 and 4096. The checkpoint uses magic
+`CFSPG001`, a 16-byte UUID at byte 8, and 64-bit little-endian
+capacity, sequence, and extent root fields at bytes 24, 32, and 40.
+Bytes 48 through 4091 are zero. The last four bytes hold the IEEE
+CRC-32 of the preceding bytes. The sequence modulo two selects
+the slot, and zero denotes an empty extent tree. Allocations start
+at byte 8192. This experimental record currently carries only the
+extent root. Inode, directory, and allocation roots remain to be
+added before publishing mountable images.

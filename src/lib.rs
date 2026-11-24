@@ -9,6 +9,7 @@ pub mod extent_tree;
 #[cfg_attr(not(test), allow(dead_code, reason = "kernel-only read helpers"))]
 #[path = "../format/v1.rs"]
 mod format;
+pub mod paged_checkpoint;
 mod writable;
 #[path = "../format/zstd.rs"]
 mod zstd_frame;
