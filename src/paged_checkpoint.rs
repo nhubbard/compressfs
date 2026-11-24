@@ -152,18 +152,13 @@ impl CheckpointSet {
                 checkpoint.capacity,
             )
         };
-        let mut allocated = [0u64; 2];
         let validate_inode = |index: usize, key: Key, extent: Extent| {
             let checkpoint = if index == 0 {
                 self.previous.unwrap_or(self.current)
             } else {
                 self.current
             };
-            checkpoint.validate_extent(key, extent)?;
-            allocated[index] = allocated[index]
-                .checked_add(crate::disk_v2::blocks(u64::from(extent.stored)))
-                .ok_or_else(|| invalid("paged allocation count overflow"))?;
-            Ok(())
+            Ok::<_, io::Error>(checkpoint.validate_extent(key, extent)?)
         };
         let current = root(self.current);
         let result = if let Some(previous) = self.previous {
@@ -183,11 +178,16 @@ impl CheckpointSet {
                 verify_payload,
             )
         }?;
-        for (checkpoint, actual) in self.previous.iter().chain([&self.current]).zip(allocated) {
+        for (checkpoint, actual) in self
+            .previous
+            .iter()
+            .chain([&self.current])
+            .zip(result.payload_per_root)
+        {
             if checkpoint
                 .inode
                 .and_then(|inode| inode.allocated_bytes)
-                .is_some_and(|expected| expected != actual)
+                .is_some_and(|expected| expected != actual.allocated)
             {
                 return Err(invalid(
                     "paged inode allocation total does not match extent tree",

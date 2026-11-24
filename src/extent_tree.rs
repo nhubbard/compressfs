@@ -143,6 +143,7 @@ pub(crate) struct AllocationUsage {
     pub payloads: u64,
     pub payload_bytes: u64,
     pub nodes_per_root: [u64; 2],
+    pub payload_per_root: [crate::extent_wire::PayloadTotals; 2],
     occupied: BTreeMap<u64, Allocation>,
 }
 
@@ -205,6 +206,8 @@ pub(crate) fn verify_root_allocations(
                     }
                     Item::Payload(key, extent) => {
                         verify_record(root_index, key, extent)?;
+                        usage.payload_per_root[root_index]
+                            .add(crate::extent_wire::PayloadTotals::from_extent(extent))?;
                         (
                             extent.offset,
                             u64::from(extent.stored).next_multiple_of(PAGE_SIZE as u64),

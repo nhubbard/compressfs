@@ -128,9 +128,21 @@ fn inspect(image: &Path) -> io::Result<()> {
         current.capacity,
         usage.payload_bytes,
     );
+    let payload = usage.payload_per_root[usize::from(checkpoints.previous().is_some())];
+    let logical = current.inode.map_or(0, |inode| inode.size);
+    println!(
+        "logical_bytes={logical}\nmapped_bytes={}\nstored_bytes={}\nallocated_bytes={}\nraw_extents={}\nzstd_extents={}\nretained_only_bytes={}",
+        payload.mapped, payload.stored, payload.allocated, payload.raw, payload.zstd,
+        usage.payload_bytes - payload.allocated,
+    );
     if !checkpoints.degraded() {
         let free = current.capacity - DATA_START - metadata_bytes - usage.payload_bytes;
-        println!("free_data_bytes={free}");
+        let (ranges, largest) = usage
+            .free_ranges(DATA_START, current.capacity)
+            .fold((0, 0), |(count, largest), gap| {
+                (count + 1, largest.max(gap.end - gap.start))
+            });
+        println!("free_data_bytes={free}\nfree_data_ranges={ranges}\nlargest_free_data_range_bytes={largest}");
     }
     Ok(())
 }

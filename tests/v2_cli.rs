@@ -928,6 +928,10 @@ fn paged_formatter_produces_deterministic_images_checked_by_fsck() {
     assert!(report.contains("extent_metadata_bytes=12288\n"));
     assert!(report.contains("retained_payload_bytes=348160\n"));
     assert!(report.contains("free_data_bytes=155648\n"));
+    assert!(report.contains("logical_bytes=11010055\nmapped_bytes=11010055\n"));
+    assert!(report.contains("allocated_bytes=348160\nraw_extents=1\nzstd_extents=84\n"));
+    assert!(report.contains("retained_only_bytes=0\n"));
+    assert!(report.contains("free_data_ranges=1\nlargest_free_data_range_bytes=155648\n"));
     assert_eq!(scratch.fsck(&["-n", "empty"]).status.code(), Some(0));
     let read_chunk = |index| {
         Command::new(env!("CARGO_BIN_EXE_mkcompressfs"))
@@ -1042,6 +1046,12 @@ fn paged_overwrites_rotate_checkpoints_and_reuse_retired_blocks() {
         assert_eq!(read.stdout, data);
         assert_eq!(scratch.fsck(&["-n", "image"]).status.code(), Some(0));
     }
+    let report = run(&["inspect", "image"]);
+    assert!(report.status.success());
+    let totals = String::from_utf8(report.stdout).unwrap();
+    assert!(totals.contains("mapped_bytes=3\nstored_bytes=3\nallocated_bytes=4096\n"));
+    assert!(totals.contains("retained_payload_bytes=8192\n"));
+    assert!(totals.contains("retained_only_bytes=4096\nfree_data_bytes=8192\n"));
     assert!(!run(&["overwrite-chunk", "full", "input", "0", "replace"])
         .status
         .success());

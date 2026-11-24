@@ -26,6 +26,69 @@ pub struct Extent {
     pub crc: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PayloadTotals {
+    pub(crate) allocated: u64,
+    pub(crate) mapped: u64,
+    pub(crate) stored: u64,
+    pub(crate) raw: u64,
+    pub(crate) zstd: u64,
+}
+
+impl PayloadTotals {
+    pub(crate) fn from_extent(extent: Extent) -> Self {
+        Self {
+            allocated: u64::from(extent.stored).next_multiple_of(PAGE_SIZE as u64),
+            mapped: u64::from(extent.visible),
+            stored: u64::from(extent.stored),
+            raw: u64::from(extent.codec == 0),
+            zstd: u64::from(extent.codec == 1),
+        }
+    }
+
+    pub(crate) fn add(&mut self, other: Self) -> Result<(), Invalid> {
+        let add = |total: u64, amount: u64| {
+            total
+                .checked_add(amount)
+                .ok_or(Invalid("paged payload accounting overflow"))
+        };
+        *self = Self {
+            allocated: add(self.allocated, other.allocated)?,
+            mapped: add(self.mapped, other.mapped)?,
+            stored: add(self.stored, other.stored)?,
+            raw: add(self.raw, other.raw)?,
+            zstd: add(self.zstd, other.zstd)?,
+        };
+        Ok(())
+    }
+
+    #[allow(dead_code, reason = "used by native accounting")]
+    pub(crate) fn remove(&mut self, other: Self) -> Result<(), Invalid> {
+        self.allocated = self
+            .allocated
+            .checked_sub(other.allocated)
+            .ok_or(Invalid("invalid paged payload accounting"))?;
+        self.mapped = self
+            .mapped
+            .checked_sub(other.mapped)
+            .ok_or(Invalid("invalid paged payload accounting"))?;
+        self.stored = self
+            .stored
+            .checked_sub(other.stored)
+            .ok_or(Invalid("invalid paged payload accounting"))?;
+        self.raw = self
+            .raw
+            .checked_sub(other.raw)
+            .ok_or(Invalid("invalid paged payload accounting"))?;
+        self.zstd = self
+            .zstd
+            .checked_sub(other.zstd)
+            .ok_or(Invalid("invalid paged payload accounting"))?;
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Invalid(pub(crate) &'static str);
 

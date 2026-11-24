@@ -454,52 +454,12 @@ impl PagedClaim {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct PagedPayloadStats {
-    allocated: u64,
-    mapped: u64,
-    stored: u64,
-    raw: u64,
-    zstd: u64,
-}
-
-impl PagedPayloadStats {
-    fn from_claim(claim: PagedClaim) -> Self {
-        let Some((_, extent)) = claim.payload else { return Self::default(); };
-        Self {
-            allocated: claim.end - claim.offset,
-            mapped: u64::from(extent.visible),
-            stored: u64::from(extent.stored),
-            raw: u64::from(extent.codec == disk_v2::RAW),
-            zstd: u64::from(extent.codec == disk_v2::ZSTD),
-        }
-    }
-
-    fn add(&mut self, other: Self) {
-        self.allocated += other.allocated;
-        self.mapped += other.mapped;
-        self.stored += other.stored;
-        self.raw += other.raw;
-        self.zstd += other.zstd;
-    }
-
-    fn remove(&mut self, other: Self) -> Result {
-        self.allocated = self.allocated.checked_sub(other.allocated).ok_or(EUCLEAN)?;
-        self.mapped = self.mapped.checked_sub(other.mapped).ok_or(EUCLEAN)?;
-        self.stored = self.stored.checked_sub(other.stored).ok_or(EUCLEAN)?;
-        self.raw = self.raw.checked_sub(other.raw).ok_or(EUCLEAN)?;
-        self.zstd = self.zstd.checked_sub(other.zstd).ok_or(EUCLEAN)?;
-        Ok(())
-    }
-}
-
 type PagedGaps = KVVec<core::ops::Range<u64>>;
 
 #[derive(Default)]
 struct PagedClaims {
     sorted: KVVec<PagedClaim>,
-    payload: PagedPayloadStats,
+    payload: extent_wire::PayloadTotals,
 }
 
 struct PagedIndex {
@@ -518,7 +478,7 @@ struct PagedMount {
 #[repr(C)]
 #[derive(Default)]
 struct PagedSpace {
-    payload: PagedPayloadStats,
+    payload: extent_wire::PayloadTotals,
     free_bytes: u64,
     free_ranges: u64,
     largest_free_range: u64,
@@ -562,7 +522,7 @@ fn paged_claims(sb: *mut c_void, checkpoint: &paged_wire::Checkpoint) -> Result<
                 extent_wire::Item::Payload(key, extent) => {
                     checkpoint.validate_extent(key, extent)?;
                     let claim = PagedClaim::payload(key, extent);
-                    claims.payload.add(PagedPayloadStats::from_claim(claim));
+                    claims.payload.add(extent_wire::PayloadTotals::from_extent(extent))?;
                     claim
                 }
             };
@@ -627,10 +587,11 @@ fn replace_paged_claims(
     sort_paged_claims(added);
 
     let mut updated = PagedClaims { payload: previous.payload, ..PagedClaims::default() };
-    if let Some(claim) = replaced {
-        updated.payload.remove(PagedPayloadStats::from_claim(claim))?;
+    if let Some((_, extent)) = replaced.and_then(|claim| claim.payload) {
+        updated.payload.remove(extent_wire::PayloadTotals::from_extent(extent))?;
     }
-    updated.payload.add(PagedPayloadStats::from_claim(payload));
+    let (_, extent) = payload.payload.ok_or(EUCLEAN)?;
+    updated.payload.add(extent_wire::PayloadTotals::from_extent(extent))?;
     let mut added = added.iter().copied().peekable();
     let mut removed = 0;
     for &claim in previous.sorted.iter() {

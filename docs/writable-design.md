@@ -356,7 +356,12 @@ extent keys to skip unmapped chunks and checks visible lengths for
 partial chunks. Finding the end of a dense run can visit multiple leaves.
 
 `mkcompressfs --paged inspect IMAGE` walks the retained extent trees
-and reports the volume UUID and unique metadata and payload allocations.
+and reports the volume UUID, compression totals for the current
+inode, bytes held only by the older checkpoint, and unique metadata
+and payload allocations across both checkpoints. When both checkpoints
+can be accounted for, it also reports the free range count and largest
+free range. The offline and mounted reports use the same definitions
+for mapped, stored, and allocated payload bytes.
 The mounted volume exposes the same UUID through `FS_IOC_GETFSUUID`.
 Mounted paged images expose their known logical and allocated totals
 in `system.compressfs.stats`, with format value 5. The report includes
