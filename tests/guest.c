@@ -2279,6 +2279,9 @@ static void powercut(int inject_error, int reclaim_error, int failed_flush)
 		int root = open_file(ROOT);
 
 		uint64_t stage = report_metric(root, STATS_XATTR, "checkpoint_error_stage");
+		check(io_metric(root, "file_prepare_calls") == 1 &&
+		      io_metric(root, "checkpoint_io_calls") == 1,
+		      "account for deferred preparation and failed publication");
 
 		check(report_metric(root, STATS_XATTR, "checkpoint_error") == EIO,
 		      "checkpoint diagnostics retain the original errno");
@@ -2861,6 +2864,11 @@ static void io_probe(const char *mode)
 		      io_metric(root, "flush_calls") == 2 &&
 		      io_metric(root, "write_ns") > 0 && io_metric(root, "flush_ns") > 0 &&
 		      !io_metric(root, "write_errors"), "write and flush counters");
+		check(io_metric(root, "file_prepare_calls") == 1 &&
+		      io_metric(root, "file_prepare_ns") > 0 &&
+		      io_metric(root, "checkpoint_io_calls") == 1 &&
+		      io_metric(root, "checkpoint_io_ns") >= io_metric(root, "flush_ns"),
+		      "one preparation and one I/O publication for the batched write");
 	} else {
 		check(io_metric(root, "read_bytes") >= initial_read_bytes + CHUNK &&
 		      io_metric(root, "read_windows") > 0 &&

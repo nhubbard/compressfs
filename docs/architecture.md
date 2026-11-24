@@ -222,6 +222,11 @@ operations can contain values from slightly different instants.
 - `read_ns`, `write_ns`, and `flush_ns` sum elapsed operation time.
   `flush_calls` counts filesystem block flush attempts. The three
   `*_errors` counters count failed windows or flushes.
+- `file_prepare_calls` and `file_prepare_ns` cover checkpoint preparation
+  for writes, truncates, and hole punches. Timing starts after acquiring
+  the snapshot lock and includes old payload reads required by the change.
+  `checkpoint_io_calls` and `checkpoint_io_ns` cover the device I/O phase
+  for all synchronous and deferred publications, including failed attempts.
 - `read_lock_contentions` counts contended acquisitions of the workspace
   mutex and, on mounts opened writable, the shared snapshot lock.
   `read_lock_wait_ns` sums the wait time for those acquisitions. Warm

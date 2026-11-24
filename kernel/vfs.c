@@ -62,6 +62,10 @@ enum cfs_metric {
 	CFS_FLUSH_CALLS,
 	CFS_FLUSH_NS,
 	CFS_FLUSH_ERRORS,
+	CFS_FILE_PREPARE_CALLS,
+	CFS_FILE_PREPARE_NS,
+	CFS_CHECKPOINT_IO_CALLS,
+	CFS_CHECKPOINT_IO_NS,
 	CFS_DISCARD_CALLS,
 	CFS_DISCARD_BYTES,
 	CFS_DISCARD_NS,
@@ -178,6 +182,16 @@ static void cfs_checkpoint_failed(struct cfs_sb *s, int error, u32 stage)
 			   s->read.sb->s_id, s->commit.sequence, stage, error);
 }
 
+static int cfs_write_checkpoint(struct cfs_sb *s, struct cfs_prepared *prepared, u32 *stage)
+{
+	u64 start = ktime_get_ns();
+	int ret = cfs_write_pending(s->read.sb, &s->commit, prepared, stage);
+
+	atomic64_inc(&s->metrics[CFS_CHECKPOINT_IO_CALLS]);
+	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_CHECKPOINT_IO_NS]);
+	return ret;
+}
+
 /* Keep the prepared update private until both flushes have completed. */
 static int cfs_publish_checkpoint(struct cfs_sb *s, struct cfs_prepared *prepared)
 {
@@ -186,7 +200,7 @@ static int cfs_publish_checkpoint(struct cfs_sb *s, struct cfs_prepared *prepare
 
 	WRITE_ONCE(s->private_checkpoint, true);
 	up_write(&s->snapshot_lock);
-	ret = cfs_write_pending(s->read.sb, &s->commit, prepared, &stage);
+	ret = cfs_write_checkpoint(s, prepared, &stage);
 	down_write(&s->snapshot_lock);
 	if (!ret)
 		ret = cfs_apply_pending(&s->commit, &s->metadata, &s->length, prepared,
@@ -690,7 +704,7 @@ static void cfs_writeback_work(struct work_struct *work)
 		 * publishers. Readers may use the immutable overlay during I/O.
 		 */
 		up_write(&s->snapshot_lock);
-		ret = cfs_write_pending(sb, &s->commit, s->pending, &stage);
+		ret = cfs_write_checkpoint(s, s->pending, &stage);
 		down_write(&s->snapshot_lock);
 		if (!ret)
 			ret = cfs_apply_pending(&s->commit, &s->metadata, &s->length,
@@ -993,6 +1007,7 @@ static ssize_t cfs_update_inode(struct inode *inode, u64 offset, const u8 *input
 	struct timespec64 stamp;
 	loff_t old_size = i_size_read(inode);
 	unsigned int nofs;
+	u64 start;
 	ssize_t ret;
 
 	/*
@@ -1019,10 +1034,13 @@ static ssize_t cfs_update_inode(struct inode *inode, u64 offset, const u8 *input
 		ret = -EROFS;
 		goto unlock_commit;
 	}
+	start = ktime_get_ns();
 	ret = cfs_prepare_file(&s->read, &s->commit, s->info.image_len,
 			       s->metadata, s->length, inode->i_ino - CFS_FIRST_INO,
 			       offset, input, len, hole_end, timespec64_to_ns(&stamp), &written,
 			       &prepared);
+	atomic64_inc(&s->metrics[CFS_FILE_PREPARE_CALLS]);
+	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_FILE_PREPARE_NS]);
 	if (!ret && !deferred)
 		ret = cfs_publish_checkpoint(s, prepared);
 	if (!ret) {
@@ -1852,6 +1870,10 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_FLUSH_CALLS] = "flush_calls",
 		[CFS_FLUSH_NS] = "flush_ns",
 		[CFS_FLUSH_ERRORS] = "flush_errors",
+		[CFS_FILE_PREPARE_CALLS] = "file_prepare_calls",
+		[CFS_FILE_PREPARE_NS] = "file_prepare_ns",
+		[CFS_CHECKPOINT_IO_CALLS] = "checkpoint_io_calls",
+		[CFS_CHECKPOINT_IO_NS] = "checkpoint_io_ns",
 		[CFS_DISCARD_CALLS] = "discard_calls",
 		[CFS_DISCARD_BYTES] = "discard_bytes",
 		[CFS_DISCARD_NS] = "discard_ns",
