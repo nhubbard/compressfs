@@ -56,6 +56,10 @@ vm-paged-namespace-fault: tools module
 	VM_LOG="$${VM_LOG_PREFIX:-build/vm-paged}-create-final-flush-fault.log" ./tests/run-vm.sh --paged-create-final-flush-fault
 	VM_LOG="$${VM_LOG_PREFIX:-build/vm-paged}-rename-final-flush-fault.log" ./tests/run-vm.sh --paged-rename-final-flush-fault
 
+.PHONY: vm-nvme-paged-powercut
+vm-nvme-paged-powercut: tools module
+	VM_LOG="$${VM_LOG:-build/vm-nvme-paged-powercut.log}" ./tests/run-vm.sh --nvme-paged-power-cut
+
 .PHONY: vm-nvme-paged-flush-fault
 vm-nvme-paged-flush-fault: tools module
 	VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme-paged}-preflush-fault.log" ./tests/run-vm.sh --nvme-paged-preflush-fault
@@ -101,7 +105,7 @@ check-full: test vm-fsck-block vm-powercut vm-writeback-fault vm-flush-fault vm-
 	vm-io-trace vm-write-io-trace vm-read-fault vm-checkpoint-read-fault vm-paged-checkpoint-read-fault vm-paged-flush-fault vm-paged-namespace-fault vm-paged-slot-fault \
 	vm-payload-write-fault vm-punch-fault vm-reclaim-fault vm-v4-limit \
 	vm-orphan-recovery-fault vm-create-fault vm-rename-fault \
-	vm-nvme vm-nvme-paged-flush-fault vm-nvme-concurrent vm-nvme-wide vm-nvme-concurrent-rw vm-nvme-trim vm-nvme-fitrim vm-nvme-paged-fitrim
+	vm-nvme vm-nvme-paged-powercut vm-nvme-paged-flush-fault vm-nvme-concurrent vm-nvme-wide vm-nvme-concurrent-rw vm-nvme-trim vm-nvme-fitrim vm-nvme-paged-fitrim
 
 clean:
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" clean

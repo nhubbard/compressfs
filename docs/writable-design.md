@@ -515,6 +515,11 @@ generation in a new guest. The guest then remounts writable, publishes
 another checkpoint, and unmounts so the runner can compare the bytes
 and verify the new checkpoint pair offline.
 
+`vm-nvme-paged-powercut` stops QEMU immediately after a raw paged
+write has synced. The host verifies the raw generation with fsck and
+a full byte comparison. A fresh NVMe guest mounts that generation,
+compresses it when cold, and leaves a verified compressed successor.
+
 `vm-paged-slot-fault` injects an error writing the alternate slot
 and checks that the mount reports stage 5. A failed final flush reports
 stage 6. The first flush can fail before the slot is touched, leaving

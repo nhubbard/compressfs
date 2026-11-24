@@ -15,6 +15,7 @@ case "$mode" in
   --nvme-fitrim) nvme=1; mode=--fitrim ;;
   --nvme-trim) nvme=1; mode=--trim ;;
   --nvme-write) nvme=1; mode=--write-io-trace ;;
+  --nvme-paged-power-cut) nvme=1; mode=--paged-power-cut ;;
   --nvme-power-cut) nvme=1; mode=--power-cut ;;
   --nvme-flush-fault) nvme=1; mode=--flush-fault ;;
   --nvme-final-flush-fault) nvme=1; mode=--final-flush-fault ;;
@@ -24,14 +25,14 @@ case "$mode" in
   --nvme-sync-final-flush-fault) nvme=1; mode=--sync-final-flush-fault ;;
 esac
 case "$mode" in
-  ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--paged-preflush-fault|--paged-final-flush-fault|--paged-slot-fault|--paged-create-final-flush-fault|--paged-rename-final-flush-fault|--v4-limit|--trim|--fitrim|--paged-fitrim) ;;
+  ''|--concurrent|--concurrent-rw|--power-cut|--paged-power-cut|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--paged-preflush-fault|--paged-final-flush-fault|--paged-slot-fault|--paged-create-final-flush-fault|--paged-rename-final-flush-fault|--v4-limit|--trim|--fitrim|--paged-fitrim) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
 paged_flush=0
 case "$mode" in
   --paged*-preflush-fault|--paged*-final-flush-fault|--paged-slot-fault) paged_flush=1 ;;
 esac
-if [[ ( "$mode" == --concurrent* || "$mode" == --trim || "$mode" == --fitrim || "$mode" == --paged-fitrim ) && "$nvme" == 0 ]]; then
+if [[ ( "$mode" == --concurrent* || "$mode" == --trim || "$mode" == --fitrim || "$mode" == --paged-fitrim || "$mode" == --paged-power-cut ) && "$nvme" == 0 ]]; then
   printf 'This probe requires the --nvme variant\n' >&2
   exit 2
 fi
@@ -191,6 +192,9 @@ elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
     "$mkfs" --v3 write "$work/powercut.cfs" sample 0 "$work/expected"
   done
   before_trim=$(stat -c %b "$work/powercut.cfs")
+elif [[ "$mode" == --paged-power-cut ]]; then
+  : > "$work/sample"
+  "$mkfs" --paged format "$work/powercut.cfs" 524288 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/sample"
 elif (( paged_flush )); then
   source=()
   if [[ "$mode" != --paged-create-final-flush-fault ]]; then
@@ -311,6 +315,31 @@ if [[ ( -z "$mode" || "$mode" == --checkpoint-read-fault || "$mode" == --read-fa
   cmdline+=" compressfs_fsck=1"
 fi
 faults='COMPRESSFS_VM_FAIL|BUG:|Oops:|WARNING:|Kernel panic|general protection fault|KASAN:|UBSAN:'
+if [[ "$mode" == --paged-power-cut ]]; then
+  drive=$work/powercut.cfs
+  attach_nvme "$drive"
+  python3 tests/powercut.py "${VM_TIMEOUT:-180}" COMPRESSFS_PAGED_RAW_CUT "${qemu_args[@]}" \
+    -append "$cmdline compressfs_powercut=paged-raw" 2>&1 | tee "$log"
+  if rg -n "$faults" "$log"; then exit 1; fi
+  python3 -c 'import sys; sys.stdout.buffer.write(b"H" * 131072)' > "$work/expected"
+  "$mkfs" --paged read "$drive" sample 0 131073 > "$work/recovered"
+  cmp "$work/expected" "$work/recovered"
+  "$mkfs" --paged inspect "$drive" > "$work/inspect"
+  rg -qx 'sequence=1' "$work/inspect"
+  rg -qx 'raw_extents=1' "$work/inspect"
+  "$fsck" -n "$drive" | tee -a "$log"
+  timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
+    -append "$cmdline compressfs_io_probe=paged-cold-after-cut" 2>&1 | tee -a "$log"
+  rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"
+  if rg -n "$faults" "$log"; then exit 1; fi
+  "$mkfs" --paged inspect "$drive" > "$work/inspect"
+  rg -qx 'sequence=2' "$work/inspect"
+  rg -qx 'zstd_extents=1' "$work/inspect"
+  "$mkfs" --paged read "$drive" sample 0 131073 > "$work/recovered"
+  cmp "$work/expected" "$work/recovered"
+  "$fsck" -n "$drive" | tee -a "$log"
+  exit
+fi
 if (( paged_flush )); then
   drive=$work/powercut.cfs
   if [[ "$mode" == --paged-slot-fault ]]; then
