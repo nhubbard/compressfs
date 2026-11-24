@@ -443,18 +443,13 @@ unsafe extern "C" fn cfs_load_paged(
             paged_wire::Checkpoint::decode_wire(buffer.bytes().try_into().map_err(|_| EUCLEAN)?,
                                                 slot, capacity).map_err(kernel::error::Error::from)
         };
-        let (newest, older) = match (decode(&left, 0), decode(&right, 1)) {
-            (Ok(a), Ok(b)) => {
-                let (old, new) = if a.sequence < b.sequence { (a, b) } else { (b, a) };
-                if old.uuid != new.uuid || old.sequence.checked_add(1) != Some(new.sequence)
-                    || old.capacity > new.capacity {
-                    return Err(EUCLEAN);
-                }
-                (new, Some(old))
-            }
-            (Ok(checkpoint), Err(_)) | (Err(_), Ok(checkpoint)) => (checkpoint, None),
-            (Err(_), Err(_)) => return Err(EUCLEAN),
-        };
+        let retained = paged_wire::Retained::select(
+            decode(&left, 0).ok(),
+            decode(&right, 1).ok(),
+            alternate_blank,
+        )?;
+        let newest = retained.current;
+        let older = retained.previous;
         let scratch: &mut extent_wire::Page = left.bytes_mut().try_into().map_err(|_| EUCLEAN)?;
         let mut validate_root = |checkpoint: &paged_wire::Checkpoint| -> Result {
             if checkpoint.extent_root == 0 {
@@ -518,8 +513,7 @@ unsafe extern "C" fn cfs_load_paged(
             uuid.write(checkpoint.uuid);
             sequence.write(checkpoint.sequence);
             degraded.write(
-                checkpoint.sequence != newest.sequence
-                    || (older.is_none() && !(alternate_blank && checkpoint.sequence == 0)),
+                checkpoint.sequence != newest.sequence || retained.degraded,
             );
         }
         Ok(())

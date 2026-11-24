@@ -54,6 +54,48 @@ pub struct Checkpoint {
     pub extent_pages: Option<u64>,
 }
 
+/// Header selection alone does not establish tree or allocation integrity.
+pub(crate) struct Retained {
+    pub(crate) current: Checkpoint,
+    pub(crate) previous: Option<Checkpoint>,
+    pub(crate) degraded: bool,
+}
+
+impl Retained {
+    pub(crate) fn select(
+        left: Option<Checkpoint>,
+        right: Option<Checkpoint>,
+        right_blank: bool,
+    ) -> Result<Self, Invalid> {
+        match (left, right) {
+            (Some(left), Some(right)) => {
+                let (previous, current) = if left.sequence < right.sequence {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                if previous.uuid != current.uuid
+                    || previous.sequence.checked_add(1) != Some(current.sequence)
+                    || previous.capacity > current.capacity
+                {
+                    return Err(Invalid("conflicting paged checkpoints"));
+                }
+                Ok(Self {
+                    current,
+                    previous: Some(previous),
+                    degraded: false,
+                })
+            }
+            (Some(current), None) | (None, Some(current)) => Ok(Self {
+                current,
+                previous: None,
+                degraded: current.sequence != 0 || !right_blank,
+            }),
+            (None, None) => Err(Invalid("no valid paged checkpoint")),
+        }
+    }
+}
+
 impl Checkpoint {
     pub fn slot(&self) -> u64 {
         self.sequence % 2

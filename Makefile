@@ -51,6 +51,7 @@ vm-read-fault: tools module
 vm-checkpoint-read-fault: tools module
 	VM_LOG="$${VM_LOG:-build/vm-checkpoint-read-fault.log}" ./tests/run-vm.sh --checkpoint-read-fault
 
+vm-paged-checkpoint-read-fault: override export GUEST_FSCK := 1
 vm-paged-checkpoint-read-fault: tools module
 	VM_LOG="$${VM_LOG:-build/vm-paged-checkpoint-read-fault.log}" ./tests/run-vm.sh --paged-checkpoint-read-fault
 

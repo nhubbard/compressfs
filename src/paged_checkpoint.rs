@@ -107,34 +107,15 @@ impl CheckpointSet {
         };
         let (left, _) = read_slot(0)?;
         let (right, right_blank) = read_slot(1)?;
-        let result = match (left, right) {
-            (Some(left), Some(right)) => {
-                let (previous, current) = if left.sequence < right.sequence {
-                    (left, right)
-                } else {
-                    (right, left)
-                };
-                if previous.uuid != current.uuid
-                    || previous.sequence.checked_add(1) != Some(current.sequence)
-                    || previous.capacity > current.capacity
-                {
-                    return Err(invalid("conflicting paged checkpoints"));
-                }
-                Self {
-                    current,
-                    previous: Some(previous),
-                    degraded: false,
-                }
-            }
-            (Some(current), None) | (None, Some(current)) => Self {
-                current,
-                previous: None,
-                degraded: current.sequence != 0 || !right_blank,
-            },
-            (None, None) => {
-                return Err(unreadable
-                    .map_or_else(|| invalid("no valid paged checkpoint"), |(_, error)| error));
-            }
+        let selected = crate::paged_wire::Retained::select(left, right, right_blank);
+        let selected = match selected {
+            Ok(selected) => selected,
+            Err(error) => return Err(unreadable.map_or_else(|| error.into(), |(_, error)| error)),
+        };
+        let result = Self {
+            current: selected.current,
+            previous: selected.previous,
+            degraded: selected.degraded,
         };
         Ok((result, unreadable.map(|(slot, _)| slot)))
     }
@@ -229,6 +210,51 @@ impl CheckpointSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_slots_require_adjacent_generations_and_consistent_identity() {
+        let old = Checkpoint {
+            uuid: [1; 16],
+            capacity: 16384,
+            sequence: 1,
+            extent_root: 0,
+            inode: None,
+            extent_pages: None,
+        };
+        let next = Checkpoint {
+            capacity: 20480,
+            sequence: 2,
+            ..old
+        };
+        let open = |left: Checkpoint| {
+            CheckpointSet::open(20480, |offset, page| {
+                *page = if offset == 0 { left } else { old }.encode()?;
+                Ok(())
+            })
+        };
+        let selected = open(next).unwrap();
+        assert_eq!(selected.current(), &next);
+        assert_eq!(selected.previous(), Some(&old));
+        for invalid in [
+            Checkpoint {
+                uuid: [2; 16],
+                ..next
+            },
+            Checkpoint {
+                sequence: 4,
+                ..next
+            },
+            Checkpoint {
+                capacity: 12288,
+                ..next
+            },
+        ] {
+            assert_eq!(
+                open(invalid).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
 
     #[test]
     fn publication_never_exposes_a_checkpoint_before_its_payload_is_durable() {
