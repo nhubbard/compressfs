@@ -4300,6 +4300,23 @@ static void verify_indexed_cold_write(const char *device)
 		check_window(fd, data, CHUNK, offset, 8192);
 	check(mount(device, ROOT, "compressfs", MS_REMOUNT, "recompress=0") == 0,
 	      "pause indexed cold recompression");
+	candidates = report_metric(root, STATS_XATTR, "recompress_candidates");
+	random = open_file("/dev/urandom");
+	int orphan = open(ROOT "/work/candidate", O_CREAT | O_EXCL | O_WRONLY, 0600);
+
+	check(orphan >= 0 && read(random, data, 8192) == 8192 &&
+	      write(orphan, data, 8192) == 8192 && fsync(orphan) == 0 &&
+	      report_metric(root, STATS_XATTR, "recompress_candidates") == candidates + 1,
+	      "add a temporary recompression candidate");
+	check(rename(ROOT "/work/candidate", ROOT "/work/new-candidate") == 0 &&
+	      report_metric(root, STATS_XATTR, "recompress_candidates") == candidates + 1,
+	      "retain the recompression candidate after rename");
+	check(unlink(ROOT "/work/new-candidate") == 0 &&
+	      report_metric(root, STATS_XATTR, "recompress_candidates") == candidates &&
+	      report_metric(root, STATS_XATTR, "orphan_allocated_bytes") >= 8192,
+	      "exclude the open orphan from recompression candidates");
+	close(orphan);
+	close(random);
 	close(fd);
 	close(root);
 	free(data);

@@ -116,7 +116,7 @@ struct IndexedMount {
     space: PagedSpace,
     totals: Option<(u64, u64)>,
     orphans: IndexedOrphans,
-    recompressible_offsets: KVVec<u64>,
+    recompressible_offsets: Option<KVVec<u64>>,
     roots: u32,
     allocator: Option<(PagedClaims, PagedGaps)>,
     encoder: super::zstd::Encoder,
@@ -133,6 +133,13 @@ impl IndexedMount {
                     allocated.checked_add(inode.record.allocated)?,
                 ))
             });
+    }
+
+    fn orphan_numbers(&self) -> impl Iterator<Item = u64> + '_ {
+        self.inodes
+            .iter()
+            .filter(|inode| inode.links == 0)
+            .map(|inode| inode.record.number)
     }
 
     fn inode_index(&self, number: u64) -> Result<usize> {
@@ -378,7 +385,7 @@ fn load_namespace(
     checkpoint: IndexedCheckpoint,
     verify: bool,
     track_recompression: bool,
-    verified_extents: Option<&PagedClaims>,
+    verified_mount: Option<&IndexedMount>,
 ) -> Result<(IndexedMount, PagedClaims)> {
     let mut claims = PagedClaims::default();
     let mut mount = IndexedMount {
@@ -391,7 +398,7 @@ fn load_namespace(
         space: PagedSpace::default(),
         totals: None,
         orphans: IndexedOrphans::default(),
-        recompressible_offsets: KVVec::new(),
+        recompressible_offsets: None,
         roots: 1,
         allocator: None,
         encoder: super::zstd::Encoder::default(),
@@ -487,7 +494,18 @@ fn load_namespace(
         },
     )?;
     mount.verify_namespace()?;
+    // The same extent root and orphan set imply the same eligible offsets.
+    let reuse_candidates = verified_mount.is_some_and(|previous| {
+        previous.orphans.inodes == mount.orphans.inodes
+            && (mount.orphans.inodes == 0 || previous.orphan_numbers().eq(mount.orphan_numbers()))
+    });
+    if track_recompression && !reuse_candidates {
+        mount.recompressible_offsets = Some(KVVec::new());
+    }
     if verify {
+        let verified_extents = verified_mount
+            .map(|previous| previous.allocator.as_ref().map(|(claims, _)| claims).ok_or(EUCLEAN))
+            .transpose()?;
         let namespace = verified_extents.map(|_| {
             let mut sorted = core::mem::take(&mut claims.sorted);
             sort_paged_claims(&mut sorted);
@@ -502,8 +520,10 @@ fn load_namespace(
                     return Err(EUCLEAN);
                 }
                 let totals = extent_wire::PayloadTotals::from_extent(extent);
-                if track_recompression && inode.links != 0 && totals.allocated > PAGE as u64 {
-                    mount.recompressible_offsets.push(claim.offset, GFP_KERNEL)?;
+                if let Some(candidates) = &mut mount.recompressible_offsets {
+                    if inode.links != 0 && totals.allocated > PAGE as u64 {
+                        candidates.push(claim.offset, GFP_KERNEL)?;
+                    }
                 }
                 inode.payload.add(totals)?;
                 claims.payload.add(totals)?;
@@ -882,10 +902,10 @@ unsafe fn finish_indexed(
     let checked = (|| -> Result<IndexedMount> {
         // A shared root still owns the same immutable extent pages. Recheck
         // every payload against the staged inodes before publishing.
-        let verified_extents = (next.extent_root == current.extent_root
+        let verified_mount = (next.extent_root == current.extent_root
             && next.capacity == current.capacity)
-            .then_some(current_claims);
-        let (mut updated, claims) = load_namespace(sb, next, true, true, verified_extents)?;
+            .then_some(&*mount);
+        let (mut updated, claims) = load_namespace(sb, next, true, true, verified_mount)?;
         let mut gaps = PagedGaps::new();
         updated.space =
             merge_paged_claims(&claims, &current_claims.sorted, next.capacity, |gap| {
@@ -903,6 +923,9 @@ unsafe fn finish_indexed(
     // SAFETY: C pins the device and serializes publication.
     unsafe { publish_indexed_checkpoint(sb, current, next, scratch, failure_stage)? };
     updated.encoder = core::mem::take(&mut mount.encoder);
+    if updated.recompressible_offsets.is_none() {
+        updated.recompressible_offsets = mount.recompressible_offsets.take();
+    }
     *mount = updated;
     Ok(())
 }
@@ -2245,7 +2268,10 @@ unsafe extern "C" fn cfs_indexed_totals(
             stats.write(space);
             report.write(IndexedReport {
                 orphans: if number == 1 { mount.orphans } else { IndexedOrphans::default() },
-                recompress_candidates: mount.recompressible_offsets.len() as u64,
+                recompress_candidates: mount
+                    .recompressible_offsets
+                    .as_ref()
+                    .map_or(0, |offsets| offsets.len() as u64),
             });
         }
         Ok(mount.roots)
@@ -2510,7 +2536,7 @@ unsafe extern "C" fn cfs_recompress_pick_indexed(
         // Even a one-block result needs an extent page, its inode path,
         // and the final free data block reserved by the worker.
         let minimum = (u64::from(mount.inode_height) + 3) * PAGE as u64;
-        let candidates = &mount.recompressible_offsets;
+        let candidates = mount.recompressible_offsets.as_ref().ok_or(EUCLEAN)?;
         if candidates.is_empty() || mount.space.free_bytes < minimum {
             return Ok(false);
         }
