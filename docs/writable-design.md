@@ -192,3 +192,52 @@ writes or model flush completion. A graceful reboot or a QEMU exit
 alone does not establish those semantics. Use VM-only fixtures and a
 fault-injection backend before exposing any v2 write mount outside the
 test environment.
+
+## Scaling beyond the v4 snapshot
+
+A volume with 700 GB of fully mapped data needs at least 5,340,577
+128 KiB chunks. Separate file tails can raise the count. At 48 bytes
+per extent, the extent rows alone occupy about 244 MiB per generation.
+Raising the v4 limit would retain several such buffers and physical
+indexes per mount and keep validation proportional to the volume on
+each write. The 256 inode slots and the persisted 16-bit parent keys
+also constrain namespace scaling independently of the extent count.
+
+A successor format should keep the two fixed checkpoint slots and
+replace each flat snapshot with roots of checksummed, 4 KiB metadata
+trees. Start with an extent tree keyed by inode and logical chunk and
+separate inode and directory indexes. Use 64-bit inode keys for both
+inodes and parents. As a lower bound, packing 84 v4-sized extent rows
+in each 4 KiB leaf with a 64-byte node header would take 63,579 leaves.
+Wider keys and partially filled leaves increase that count. Internal nodes
+would route lookups without loading every leaf on mount. Publish
+complete root pointers and the sequence in each checkpoint slot.
+The metadata cache and recompression scan should use bounded memory
+independent of the formatted extent capacity.
+
+An update should reserve data and metadata blocks, write the payload
+and changed tree paths, flush, publish the alternate checkpoint, then
+flush again before reporting a durable result. Maintain an on-disk
+physical allocation index as part of the same commit so normal
+allocation avoids walking logical extents. Defer reuse of retired
+data and metadata blocks until neither retained root can reach them.
+On abort, only unpublished reservations can be released immediately.
+An ambiguous slot write or flush freezes mutation until reopen.
+Reserve enough metadata space to complete deletion and checkpoint
+rotation when the allocator can no longer accept new payloads.
+
+Before adding writable mounts, implement a userspace reader and
+checker for the new roots. Validate node identity, checksum, bounds,
+level, key ordering, and parent key ranges. Detect repeated references
+and cycles during a full walk, and reconcile live data and metadata
+with the allocation index across both roots. Use a separate output
+image for migration and compare the source and destination namespace,
+logical bytes, holes, and retained generations before publication.
+
+The acceptance workload should include a sparse-backed fixture with
+over 5.34 million mapped chunks and more than 256 inode slots. Verify
+bounded mount memory, random reads in distant leaves, and a small
+overwrite whose metadata writes scale with tree height. Inject
+failures before and after each checkpoint flush and verify both
+recovery and space reuse. The current v4 limit test remains the
+regression gate for the existing format.
