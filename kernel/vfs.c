@@ -146,11 +146,13 @@ static void cfs_note_access(struct inode *inode)
 bool cfs_recompress_cold(struct super_block *sb, u32 index, u32 level)
 {
 	struct cfs_sb *s = sb->s_fs_info;
-	u32 seconds = level == 10 ? min(s->cold_seconds, 5U) : s->cold_seconds;
+	u32 seconds = READ_ONCE(s->cold_seconds);
 	u64 touched;
 
 	if (index >= s->info.entries || !s->last_touch || s->pending || atomic_read(&s->foreground))
 		return false;
+	if (level == 10)
+		seconds = min(seconds, 5U);
 	touched = atomic64_read(&s->last_touch[index]);
 	return time_after_eq64(get_jiffies_64(), touched + (u64)seconds * HZ);
 }
@@ -1109,7 +1111,7 @@ static int cfs_rw_getattr(struct mnt_idmap *idmap, const struct path *path, stru
 
 	down_read(&s->snapshot_lock);
 	generic_fillattr(idmap, request_mask, inode, stat);
-	if (s->cold_seconds && s->pending_inode != inode) {
+	if (READ_ONCE(s->cold_seconds) && s->pending_inode != inode) {
 		ret = cfs_entry(s->commit.version, s->metadata, s->length, inode->i_ino - CFS_FIRST_INO,
 				0, NULL, &entry);
 		if (ret > 0)
@@ -1598,11 +1600,12 @@ static int cfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 static int cfs_show_options(struct seq_file *seq, struct dentry *root)
 {
 	struct cfs_sb *s = root->d_sb->s_fs_info;
+	u32 seconds = READ_ONCE(s->cold_seconds);
 
 	if (s->writeback)
 		seq_puts(seq, ",writeback");
-	if (s->cold_seconds)
-		seq_printf(seq, ",recompress=%u", s->cold_seconds);
+	if (seconds)
+		seq_printf(seq, ",recompress=%u", seconds);
 	return 0;
 }
 
@@ -1983,7 +1986,7 @@ static int cfs_get_tree(struct fs_context *fc)
 	if (ret || !opts)
 		return ret;
 	s = fc->root->d_sb->s_fs_info;
-	if ((opts->recompress_set && s->cold_seconds != opts->cold_seconds) ||
+	if ((opts->recompress_set && READ_ONCE(s->cold_seconds) != opts->cold_seconds) ||
 	    (opts->writeback && !s->writeback))
 		return -EBUSY;
 	return 0;
@@ -2029,12 +2032,19 @@ static int cfs_reconfigure(struct fs_context *fc)
 	const struct cfs_mount_options *opts = fc->fs_private;
 	struct super_block *sb = fc->root->d_sb;
 	struct cfs_sb *s = sb->s_fs_info;
+	bool change_ro = (fc->sb_flags_mask & SB_RDONLY) &&
+			 !!(fc->sb_flags & SB_RDONLY) != sb_rdonly(sb);
 
-	if (opts && ((opts->recompress_set && opts->cold_seconds != s->cold_seconds) ||
-		     (opts->writeback && !s->writeback)))
+	if (opts && opts->writeback && !s->writeback)
 		return -EOPNOTSUPP;
-	if (!(fc->sb_flags_mask & SB_RDONLY) ||
-	    !!(fc->sb_flags & SB_RDONLY) == sb_rdonly(sb))
+	if (opts && opts->recompress_set && opts->cold_seconds != s->cold_seconds) {
+		if (change_ro || sb_rdonly(sb) || !s->recompress_wq || !opts->cold_seconds)
+			return -EOPNOTSUPP;
+		down_write(&s->snapshot_lock);
+		WRITE_ONCE(s->cold_seconds, opts->cold_seconds);
+		up_write(&s->snapshot_lock);
+	}
+	if (!change_ro)
 		return 0;
 	if (!(fc->sb_flags & SB_RDONLY))
 		return -EROFS;

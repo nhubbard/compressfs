@@ -1277,19 +1277,21 @@ static void verify_readonly_remount(void)
 	      "mount for read-only transition");
 	check(mkdir("/proc", 0700) == 0 && mount("proc", "/proc", "proc", 0, NULL) == 0,
 	      "mount proc for mount options");
+	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT, "recompress=2") == 0,
+	      "retune an enabled recompression policy");
+	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT, "recompress=0") < 0 &&
+	      errno == EOPNOTSUPP, "reject disabling recompression through remount");
 	mountinfo = fopen("/proc/self/mountinfo", "r");
 	check(mountinfo != NULL, "open mountinfo");
 	while (getline(&line, &capacity, mountinfo) >= 0)
-		if (strstr(line, " /mnt ") && strstr(line, ",writeback,recompress=1"))
+		if (strstr(line, " /mnt ") && strstr(line, ",writeback,recompress=2"))
 			found = 1;
 	check(!ferror(mountinfo) && found, "mountinfo lists CompressFS options");
 	free(line);
 	fclose(mountinfo);
 	check(umount("/proc") == 0, "unmount proc");
-	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT, "writeback,recompress=1") == 0,
+	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT, "writeback,recompress=2") == 0,
 	      "idempotent remount options");
-	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT, "recompress=2") < 0 &&
-	      errno == EOPNOTSUPP, "reject changing recompression policy");
 
 	fd = open(ROOT "/sample", O_RDWR);
 	check(fd >= 0, "open writable file before remount");
@@ -1298,7 +1300,7 @@ static void verify_readonly_remount(void)
 	check(write(fd, payload, CHUNK) == CHUNK && close(fd) == 0,
 	      "stage data without an explicit fsync");
 	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT | MS_RDONLY,
-		    "writeback,recompress=1") == 0, "read-only remount drains writes");
+		    "writeback,recompress=2") == 0, "read-only remount drains writes");
 	check(open(ROOT "/sample", O_WRONLY) < 0 && errno == EROFS, "write open after remount");
 	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT, NULL) < 0 && errno == EROFS,
 	      "read-only remount cannot resume writes");
