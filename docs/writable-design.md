@@ -338,7 +338,9 @@ within the requested inode's logical size. Indexed files expose FIEMAP
 records for visible extents. A Zstd record carries `FIEMAP_EXTENT_ENCODED`.
 The kernel stages at most 1024 records per call before releasing its
 snapshot lock and copying results to userspace. Count-only requests
-count the whole requested range. A resumed query starts at the chunk
+count the whole requested range. On allocation-verified mounts,
+`statx` advertises `STATX_ATTR_COMPRESSED` for regular files and sets it
+when at least one current extent stores Zstd data. A resumed query starts at the chunk
 containing its requested offset and skips earlier extent leaves. Indexed mounts opened
 writable require `verify_allocations` and currently support permission
 changes and synchronous buffered writes to existing regular files.

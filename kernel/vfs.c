@@ -1538,6 +1538,12 @@ static int cfs_rw_getattr(struct mnt_idmap *idmap, const struct path *path, stru
 
 	down_read(&s->snapshot_lock);
 	generic_fillattr(idmap, request_mask, inode, stat);
+	if (s->commit.version == CFS_INDEXED_VERSION && s->verify_allocations &&
+	    S_ISREG(inode->i_mode)) {
+		stat->attributes_mask |= STATX_ATTR_COMPRESSED;
+		if (cfs_indexed_is_compressed(s->metadata, inode->i_ino))
+			stat->attributes |= STATX_ATTR_COMPRESSED;
+	}
 	up_read(&s->snapshot_lock);
 	return 0;
 }

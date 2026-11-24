@@ -1886,6 +1886,15 @@ unsafe extern "C" fn cfs_reap_indexed(
 }
 
 #[no_mangle]
+unsafe extern "C" fn cfs_indexed_is_compressed(bytes: *const u8, number: u64) -> bool {
+    // SAFETY: The caller pins the verified snapshot for the lookup.
+    let mount = unsafe { &*bytes.cast::<IndexedMount>() };
+    mount
+        .inode_index(number)
+        .is_ok_and(|index| mount.inodes[index].payload.zstd != 0)
+}
+
+#[no_mangle]
 unsafe extern "C" fn cfs_indexed_totals(
     bytes: *const u8,
     number: u64,

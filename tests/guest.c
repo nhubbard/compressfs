@@ -2275,6 +2275,16 @@ static void verify_indexed_level19(void)
 	puts("VM: indexed level-19 recompression saves blocks and survives remount");
 }
 
+static void verify_indexed_compression_attribute(int fd, bool compressed)
+{
+	struct statx info;
+
+	check(syscall(SYS_statx, fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS, &info) == 0 &&
+	      (info.stx_attributes_mask & STATX_ATTR_COMPRESSED) &&
+	      !!(info.stx_attributes & STATX_ATTR_COMPRESSED) == compressed,
+	      "statx reports the indexed compression state");
+}
+
 static void verify_indexed_fiemap(int fd)
 {
 	struct fiemap *map = calloc(1, sizeof(*map) + 3 * sizeof(struct fiemap_extent));
@@ -2329,6 +2339,8 @@ static void verify_indexed(void)
 	      "indexed readahead skips a hole after a short extent");
 	close(sparse_root);
 	nested = open_file(ROOT "/empty-dir/sample");
+	verify_indexed_compression_attribute(fd, true);
+	verify_indexed_compression_attribute(nested, false);
 	check(fstat(fd, &left) == 0 && fstat(nested, &right) == 0 &&
 	      left.st_ino != right.st_ino && left.st_size == 3 * CHUNK + 3 &&
 	      (left.st_mode & 0777) == 0640 && right.st_size == 6,
@@ -3955,6 +3967,7 @@ static void verify_indexed_cold_write(const char *device)
 	      io_metric(root, "indexed_raw_deferrals") == 1 &&
 	      io_metric(root, "indexed_raw_deferred_bytes") == CHUNK,
 	      "indexed hot write accounts for one committed raw deferral");
+	verify_indexed_compression_attribute(fd, false);
 	check(fstatfs(root, &space) == 0 && space.f_bavail <= 64,
 	      "hot raw extent takes the volume below the background reclaim threshold");
 	raw_free = space.f_bavail;
@@ -3975,6 +3988,7 @@ static void verify_indexed_cold_write(const char *device)
 	      after.st_ctim.tv_sec == before.st_ctim.tv_sec &&
 	      after.st_ctim.tv_nsec == before.st_ctim.tv_nsec,
 	      "indexed cold recompression saves blocks and preserves inode timestamps");
+	verify_indexed_compression_attribute(fd, true);
 	for (unsigned int attempt = 0; attempt < 100 && !io_metric(root, "recompress_reclaims"); attempt++)
 		usleep(100000);
 	check(io_metric(root, "recompress_reclaims") == 1 &&

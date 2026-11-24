@@ -268,6 +268,7 @@ int cfs_name_paged(struct super_block *sb, u8 *state, const u8 *name, size_t len
 int cfs_truncate_paged(struct super_block *sb, u8 *state, u64 size,
 		       struct cfs_paged_space *verified_space, u32 *failure_stage);
 u32 cfs_paged_totals(const u8 *state, u64 *logical, u64 *allocated);
+bool cfs_indexed_is_compressed(const u8 *state, u64 number);
 int cfs_indexed_totals(const u8 *state, u64 number, u64 *logical, u64 *allocated,
 		       struct cfs_paged_space *space);
 s64 cfs_seek_paged(struct super_block *sb, const u8 *state, u64 offset, bool data);
