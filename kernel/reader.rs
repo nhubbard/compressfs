@@ -585,15 +585,19 @@ fn paged_claims(sb: *mut c_void, checkpoint: &paged_wire::Checkpoint) -> Result<
 // Core's quicksort can use several KiB per recursive frame for a claim.
 // Heap sort keeps kernel stack use constant even for fragmented images.
 fn sort_paged_claims(claims: &mut [PagedClaim]) {
-    fn sift(claims: &mut [PagedClaim], mut parent: usize) {
+    sort_physical_offsets(claims, |claim| claim.offset);
+}
+
+fn sort_physical_offsets<T: Copy>(claims: &mut [T], offset: impl Fn(&T) -> u64) {
+    fn sift<T: Copy>(claims: &mut [T], mut parent: usize, offset: &impl Fn(&T) -> u64) {
         // Move each child up once, then fill the final slot with the held claim.
         let value = claims[parent];
         while parent < claims.len() / 2 {
             let mut child = 2 * parent + 1;
-            if child + 1 < claims.len() && claims[child].offset < claims[child + 1].offset {
+            if child + 1 < claims.len() && offset(&claims[child]) < offset(&claims[child + 1]) {
                 child += 1;
             }
-            if value.offset >= claims[child].offset {
+            if offset(&value) >= offset(&claims[child]) {
                 break;
             }
             claims[parent] = claims[child];
@@ -602,15 +606,15 @@ fn sort_paged_claims(claims: &mut [PagedClaim]) {
         claims[parent] = value;
     }
 
-    if claims.is_sorted_by_key(|claim| claim.offset) {
+    if claims.is_sorted_by_key(&offset) {
         return;
     }
     for parent in (0..claims.len() / 2).rev() {
-        sift(claims, parent);
+        sift(claims, parent, &offset);
     }
     for end in (1..claims.len()).rev() {
         claims.swap(0, end);
-        sift(&mut claims[..end], 0);
+        sift(&mut claims[..end], 0, &offset);
     }
 }
 

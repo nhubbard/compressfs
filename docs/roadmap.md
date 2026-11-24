@@ -104,6 +104,11 @@ extents, one QEMU run mounted in 13.25 s, compared with 41.98 s in the
 preceding run that sorted the combined list.
 Set `VM_INDEXED_WIDE_LAYOUT=permuted` to exercise the sort when logical
 and physical payload order differ. This works with both payload modes.
+Large out-of-order payload sets sort compact offset and source-index
+pairs and then permute the claims in place. If allocation of the
+temporary pairs fails, the sort operates directly on the claims.
+A million-extent permuted run mounted in 3.48 s with the compact sort,
+compared with 5.29 s in an earlier run.
 The sparse fixture has one visible byte in each mapped 128 KiB chunk.
 Set `VM_INDEXED_WIDE_PAYLOAD=compressed` to use full RLE chunks. In that
 mode, a 32 MiB sequential read reports successful Rust decodes and

@@ -506,11 +506,49 @@ impl IndexedExtentEdit {
     }
 }
 
+fn sort_payload_claims(payload: &mut [PagedClaim]) -> Result {
+    const MIN_COMPACT_SORT_CLAIMS: usize = 4096;
+    if payload.is_sorted_by_key(|claim| claim.offset) {
+        return Ok(());
+    }
+    // Keep small sorts and allocation failures on the constant-space path.
+    let order = (payload.len() >= MIN_COMPACT_SORT_CLAIMS)
+        .then(|| KVVec::with_capacity(payload.len(), GFP_KERNEL))
+        .and_then(core::result::Result::ok);
+    let Some(mut order) = order else {
+        sort_paged_claims(payload);
+        return Ok(());
+    };
+    for (index, claim) in payload.iter().enumerate() {
+        order.push((claim.offset, index), GFP_KERNEL)?;
+    }
+    super::sort_physical_offsets(&mut order, |entry| entry.0);
+    // Each source index occurs once. Resolve nontrivial cycles in place,
+    // marking each destination as settled by replacing its source index.
+    for start in 0..order.len() {
+        if order[start].1 == start {
+            continue;
+        }
+        let held = payload[start];
+        let mut dest = start;
+        loop {
+            let source = core::mem::replace(&mut order[dest].1, dest);
+            if source == start {
+                payload[dest] = held;
+                break;
+            }
+            payload[dest] = payload[source];
+            dest = source;
+        }
+    }
+    Ok(())
+}
+
 fn sort_indexed_claims(
     payload: &mut KVVec<PagedClaim>,
     metadata: &mut [PagedClaim],
 ) -> Result {
-    sort_paged_claims(payload);
+    sort_payload_claims(payload)?;
     sort_paged_claims(metadata);
     let Some(last_metadata) = metadata.last() else { return Ok(()) };
     if payload.last().is_none_or(|claim| claim.offset <= metadata[0].offset) {
@@ -522,7 +560,12 @@ fn sort_indexed_claims(
     let total = first.checked_add(second).ok_or(EOVERFLOW)?;
     payload.resize(total, *last_metadata, GFP_KERNEL)?;
     if last_metadata.offset <= payload[0].offset {
-        payload.copy_within(..first, second);
+        // Shift backward in disjoint slices, each no longer than the shift.
+        for begin in (0..first).step_by(second).rev() {
+            let end = first.min(begin + second);
+            let (source, destination) = payload.split_at_mut(begin + second);
+            destination[..end - begin].copy_from_slice(&source[begin..end]);
+        }
         payload[..second].copy_from_slice(metadata);
         return Ok(());
     }
