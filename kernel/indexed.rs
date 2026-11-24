@@ -1221,6 +1221,7 @@ unsafe extern "C" fn cfs_write_indexed(
     result.map_or_else(|error| error.to_errno(), |()| 0)
 }
 
+const INDEXED_METADATA_BATCH_PAGES: usize = 8;
 const INDEXED_BATCH_PAGES: usize =
     extent_wire::MAX_UPDATE_PAGES + namespace_tree::MAX_LEVEL as usize + 1;
 
@@ -1250,6 +1251,28 @@ impl<'a> IndexedWriteBatch<'a> {
         buffer.copy_from_slice(page);
         self.offsets[self.count] = offset;
         self.count += 1;
+        Ok(())
+    }
+
+    // SAFETY: The caller pins the device and reserves every page outside both roots.
+    unsafe fn queue_metadata(
+        &mut self,
+        sb: *mut c_void,
+        offset: u64,
+        page: &extent_wire::Page,
+    ) -> Result {
+        if self.count == self.staged.bytes().len() / PAGE {
+            // SAFETY: The caller pins the device and owns each reservation.
+            unsafe { self.flush_metadata(sb)? };
+        }
+        self.push(offset, page)
+    }
+
+    // SAFETY: The caller pins the device until the reserved pages have been written.
+    unsafe fn flush_metadata(&mut self, sb: *mut c_void) -> Result {
+        // SAFETY: The device and all reserved buffers remain live through I/O.
+        unsafe { self.submit(sb)? };
+        self.count = 0;
         Ok(())
     }
 
@@ -1346,10 +1369,7 @@ unsafe extern "C" fn cfs_resize_indexed(
             // SAFETY: C pins sb and the walker lends one writable page at a time.
             kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
         };
-        let put = |offset, page: &extent_wire::Page| {
-            // SAFETY: All replacement pages are reserved outside the retained roots.
-            unsafe { super::write_blocks(sb, offset, page) }
-        };
+        let mut batch = IndexedWriteBatch::new(INDEXED_METADATA_BATCH_PAGES, None)?;
         let punch_end = punch_end.min(inode.size);
         let mut replacements = [None; 2];
         if punch_end != 0 {
@@ -1391,7 +1411,8 @@ unsafe extern "C" fn cfs_resize_indexed(
             let relocate = |page: &mut extent_wire::Page| {
                 let address = free.next().ok_or(ENOSPC)?;
                 extent_wire::write_relocated_page(page, address, &mut |offset, page| {
-                    put(offset, page)
+                    // SAFETY: The locked allocator owns all staged pages.
+                    unsafe { batch.queue_metadata(sb, offset, page) }
                 })?;
                 Ok::<_, kernel::error::Error>(address)
             };
@@ -1420,6 +1441,9 @@ unsafe extern "C" fn cfs_resize_indexed(
                 )?
             };
             if extent_root != current.extent_root {
+                // SAFETY: All extent pages are reserved. Complete their writes
+                // before walking the replacement tree to reconcile allocation.
+                unsafe { batch.flush_metadata(sb)? };
                 total = 0;
                 let updated_geometry =
                     extent_wire::Geometry::new(START, current.capacity, sequence)?;
@@ -1452,8 +1476,13 @@ unsafe extern "C" fn cfs_resize_indexed(
             pages,
             read,
             || free.next().ok_or(ENOSPC),
-            put,
+            |offset, page| {
+                // SAFETY: The locked allocator owns all staged pages.
+                unsafe { batch.queue_metadata(sb, offset, page) }
+            },
         )?;
+        // SAFETY: The device and the inode page reservations remain live.
+        unsafe { batch.flush_metadata(sb)? };
         let next = IndexedCheckpoint {
             sequence,
             inode_root,
@@ -1867,11 +1896,10 @@ unsafe fn stage_namespace(
     inodes: &[InodeRecord],
     entries: &[DirectoryRecord<'_>],
 ) -> Result<(u64, u64, Buffer)> {
-    const NAMESPACE_BATCH_PAGES: usize = 8;
     let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
     let mut free = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
     let mut scratch = Buffer::new(PAGE)?;
-    let mut batch = IndexedWriteBatch::new(NAMESPACE_BATCH_PAGES, None)?;
+    let mut batch = IndexedWriteBatch::new(INDEXED_METADATA_BATCH_PAGES, None)?;
     let current = mount.checkpoint;
     let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
     let (inode_root, directory_root) = pack_namespace(
@@ -1886,13 +1914,8 @@ unsafe fn stage_namespace(
         },
         || free.next().ok_or(ENOSPC),
         |offset, page| {
-            batch.push(offset, page)?;
-            if batch.count == NAMESPACE_BATCH_PAGES {
-                // SAFETY: All pages are reserved outside the retained roots.
-                unsafe { batch.submit(sb)? };
-                batch.count = 0;
-            }
-            Ok(())
+            // SAFETY: Every page is reserved outside the retained roots.
+            unsafe { batch.queue_metadata(sb, offset, page) }
         },
     )?;
     // SAFETY: The device and all reserved buffers remain live through I/O.
