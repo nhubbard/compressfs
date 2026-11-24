@@ -96,25 +96,25 @@ impl Encoder {
         self.workspace.as_ref().map_or(0, |buffer| buffer.len)
     }
 
-    pub(crate) fn encode_chunk(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize> {
+    pub(crate) fn encode_chunk(&mut self, src: &[u8], dst: &mut [u8]) -> Result<(usize, bool)> {
         self.encode(src, dst, 10)
     }
 
-    fn encode(&mut self, src: &[u8], dst: &mut [u8], level: u32) -> Result<usize> {
+    fn encode(&mut self, src: &[u8], dst: &mut [u8], level: u32) -> Result<(usize, bool)> {
         if src.is_empty() || src.len() > crate::format::CHUNK || !matches!(level, 10 | 19) {
-            return Ok(0);
+            return Ok((0, false));
         }
         if let Some((frame, stored)) = zstd_frame::encode_rle(src) {
             let Some(output) = dst.get_mut(..stored) else {
-                return Ok(0);
+                return Ok((0, false));
             };
             output.copy_from_slice(&frame[..stored]);
-            return Ok(stored);
+            return Ok((stored, true));
         }
         // SAFETY: The capacity query takes validated scalar parameters.
         let required = unsafe { cfs_zstd_encoder_capacity(src.len(), level) };
         if required == 0 {
-            return Ok(0);
+            return Ok((0, false));
         }
         if self
             .workspace
@@ -138,13 +138,10 @@ impl Encoder {
             )
         };
         let Some(frame) = dst.get(..stored) else {
-            return Ok(0);
+            return Ok((0, false));
         };
-        Ok(if !frame.is_empty() && zstd_frame::valid(frame, src.len()) {
-            stored
-        } else {
-            0
-        })
+        let stored = if zstd_frame::valid(frame, src.len()) { stored } else { 0 };
+        Ok((stored, false))
     }
 }
 
@@ -184,6 +181,7 @@ unsafe extern "C" fn cfs_encode_frame(
     dst_len: usize,
     level: u32,
     workspace_bytes: *mut usize,
+    simple: *mut bool,
 ) -> isize {
     // SAFETY: The single worker lends initialized input and zero-allocated,
     // exclusive output scratch buffers for the duration of the call.
@@ -195,7 +193,10 @@ unsafe extern "C" fn cfs_encode_frame(
         )
     };
     let result = encoder.encode(src, dst, level);
-    // SAFETY: The worker lends a distinct output slot for the current capacity.
-    unsafe { workspace_bytes.write(encoder.workspace_bytes()) };
-    result.map_or_else(|e| e.to_errno() as isize, |n| n as isize)
+    // SAFETY: The worker lends distinct output slots for both accounting values.
+    unsafe {
+        workspace_bytes.write(encoder.workspace_bytes());
+        simple.write(matches!(&result, Ok((_, true))));
+    }
+    result.map_or_else(|e| e.to_errno() as isize, |(n, _)| n as isize)
 }

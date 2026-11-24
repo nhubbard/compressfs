@@ -955,6 +955,9 @@ static void verify_online_recompression(void)
 	      io_metric(root, "encode_ns") > 0 &&
 	      io_metric(root, "level10_commits") >= 8 &&
 	      io_metric(root, "level19_commits") >= 1, "background compression counters");
+	check(io_metric(root, "encode_simple_successes") >= 8 &&
+	      io_metric(root, "encode_simple_ns") <= io_metric(root, "encode_ns"),
+	      "account native frame encoding during cold recompression");
 	check(io_metric(root, "encode_workspace_bytes") > 0 &&
 	      io_metric(root, "encode_workspace_bytes") <= 32 * 1024 * 1024 &&
 	      io_metric(root, "encode_workspace_allocs") > 0 &&
@@ -3197,7 +3200,9 @@ static void verify_paged(void)
 	      "paged overwrite reads its leaf and parent once each");
 	check(io_metric(root, "write_windows") - write_windows == 2,
 	      "paged overwrite batches payload and metadata before a separate slot write");
-	check(io_metric(root, "encode_workspace_allocs") == 0,
+	check(io_metric(root, "encode_workspace_allocs") == 0 &&
+	      io_metric(root, "encode_simple_successes") == 1 &&
+	      io_metric(root, "encode_simple_ns") == io_metric(root, "encode_ns"),
 	      "overwrite with three long runs encodes without codec scratch");
 	check(pread(fd, cross, 2, CHUNK / 4 - 1) == 2 && !memcmp(cross, "ZY", 2),
 	      "read across the boundary between encoded runs");
@@ -3207,6 +3212,7 @@ static void verify_paged(void)
 	      "patch bytes near the end of a paged compressed chunk");
 	root = open_file(ROOT);
 	check(io_metric(root, "encode_attempts") == 2 &&
+	      io_metric(root, "encode_simple_successes") == 1 &&
 	      io_metric(root, "encode_workspace_allocs") == 1 &&
 	      io_metric(root, "encode_workspace_bytes") > 0,
 	      "nonuniform patch uses the fallback encoder and one-block inputs skip encoding");
@@ -4398,6 +4404,7 @@ static void verify_indexed_cold_write(const char *device)
 	uint64_t filler_extents = report_metric(filler, STATS_XATTR, "raw_extents");
 	uint64_t candidates = report_metric(root, STATS_XATTR, "recompress_candidates");
 	uint64_t foreground_attempts = io_metric(root, "encode_attempts");
+	unsigned long long simple_before = io_metric(root, "encode_simple_successes");
 	close(filler);
 	record_volume_sample("/cold.sqlite");
 	check(mount(device, ROOT, "compressfs", MS_REMOUNT, "recompress=1") == 0,
@@ -4463,8 +4470,11 @@ static void verify_indexed_cold_write(const char *device)
 	      "indexed worker bounds attempts on unchanged incompressible chunks");
 	char *record[] = {"/cfsstat", "--record", "/cold.sqlite", ROOT, NULL};
 	char *line = NULL;
+	char simple_total[64];
 	size_t line_capacity = 0;
 
+	snprintf(simple_total, sizeof(simple_total), "\"encode_simple_successes\":\"%llu\"",
+		 simple_before + 1);
 	run_partition_command(record);
 	export_stats("/cold.sqlite", "/cold.jsonl", false);
 	FILE *history = fopen("/cold.jsonl", "r");
@@ -4477,6 +4487,7 @@ static void verify_indexed_cold_write(const char *device)
 	      strstr(line, "\"indexed_raw_deferred_bytes\":\"131072\"") &&
 	      strstr(line, "\"recompress_foreground_deferrals\":\"") &&
 	      strstr(line, "\"level10_commits\":\"1\"") &&
+	      strstr(line, simple_total) &&
 	      strstr(line, "\"recompress_reclaims\":\"1\""),
 	      "indexed compression accounting survives SQLite export");
 	fclose(history);
@@ -4485,6 +4496,7 @@ static void verify_indexed_cold_write(const char *device)
 	check(history && getline(&line, &line_capacity, history) > 0 &&
 	      strstr(line, "\"io_delta\":{") && strstr(line, "\"level10_commits\":\"1\"") &&
 	      strstr(line, "\"indexed_raw_deferrals\":\"1\"") &&
+	      strstr(line, "\"encode_simple_successes\":\"1\"") &&
 	      strstr(line, "\"recompress_reclaims\":\"1\""),
 	      "SQLite samples give exact cold recompression counter deltas");
 	free(line);

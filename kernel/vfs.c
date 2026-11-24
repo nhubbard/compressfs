@@ -105,6 +105,8 @@ enum cfs_metric {
 	CFS_ENCODE_ATTEMPTS,
 	CFS_ENCODE_INPUT_BYTES,
 	CFS_ENCODE_NS,
+	CFS_ENCODE_SIMPLE_SUCCESSES,
+	CFS_ENCODE_SIMPLE_NS,
 	CFS_ENCODE_WORKSPACE_BYTES,
 	CFS_ENCODE_WORKSPACE_ALLOCS,
 	CFS_LEVEL10_COMMITS,
@@ -375,6 +377,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	unsigned int nofs;
 	ssize_t stored;
 	size_t workspace_bytes;
+	bool simple;
 	u64 start;
 	bool reclaim;
 	bool paged = s->commit.version == CFS_PAGED_VERSION;
@@ -430,8 +433,9 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	/* No device extent or filesystem lock is pinned during CPU work. */
 	start = ktime_get_ns();
 	stored = cfs_encode_frame(s->encoder, s->recompress_read.decoded, candidate.visible, s->compress_output,
-				  s->info.max_stored, candidate.level, &workspace_bytes);
-	cfs_account_encode(sb, candidate.visible, s->recompress_workspace_bytes, workspace_bytes, start);
+				  s->info.max_stored, candidate.level, &workspace_bytes, &simple);
+	cfs_account_encode(sb, candidate.visible, s->recompress_workspace_bytes, workspace_bytes, start,
+			   simple);
 	s->recompress_workspace_bytes = workspace_bytes;
 	if (stored < 0) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_ERRORS]);
@@ -643,9 +647,10 @@ void cfs_account_indexed_raw_deferral(struct super_block *sb, size_t bytes)
 }
 
 void cfs_account_encode(struct super_block *sb, size_t bytes, size_t old_workspace,
-			size_t workspace, u64 start)
+			size_t workspace, u64 start, bool simple)
 {
 	struct cfs_sb *s = sb->s_fs_info;
+	u64 elapsed = ktime_get_ns() - start;
 
 	if (workspace > old_workspace) {
 		atomic64_add(workspace - old_workspace, &s->metrics[CFS_ENCODE_WORKSPACE_BYTES]);
@@ -653,7 +658,11 @@ void cfs_account_encode(struct super_block *sb, size_t bytes, size_t old_workspa
 	}
 	atomic64_inc(&s->metrics[CFS_ENCODE_ATTEMPTS]);
 	atomic64_add(bytes, &s->metrics[CFS_ENCODE_INPUT_BYTES]);
-	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_ENCODE_NS]);
+	atomic64_add(elapsed, &s->metrics[CFS_ENCODE_NS]);
+	if (simple) {
+		atomic64_inc(&s->metrics[CFS_ENCODE_SIMPLE_SUCCESSES]);
+		atomic64_add(elapsed, &s->metrics[CFS_ENCODE_SIMPLE_NS]);
+	}
 }
 
 u8 *cfs_alloc_zeroed(size_t len, bool nofs)
@@ -3258,6 +3267,8 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_ENCODE_ATTEMPTS] = "encode_attempts",
 		[CFS_ENCODE_INPUT_BYTES] = "encode_input_bytes",
 		[CFS_ENCODE_NS] = "encode_ns",
+		[CFS_ENCODE_SIMPLE_SUCCESSES] = "encode_simple_successes",
+		[CFS_ENCODE_SIMPLE_NS] = "encode_simple_ns",
 		[CFS_ENCODE_WORKSPACE_BYTES] = "encode_workspace_bytes",
 		[CFS_ENCODE_WORKSPACE_ALLOCS] = "encode_workspace_allocs",
 		[CFS_LEVEL10_COMMITS] = "level10_commits",

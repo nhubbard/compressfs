@@ -85,7 +85,10 @@ unsafe extern "C" {
     fn cfs_read_bytes(sb: *mut c_void, offset: u64, dst: *mut u8, len: usize) -> i32;
     fn cfs_account_chunk_cache(sb: *mut c_void, hit: bool);
     fn cfs_measure_start() -> u64;
-    fn cfs_account_encode(sb: *mut c_void, bytes: usize, old_workspace: usize, workspace: usize, start: u64);
+    fn cfs_account_encode(
+        sb: *mut c_void, bytes: usize, old_workspace: usize, workspace: usize, start: u64,
+        simple: bool,
+    );
     fn cfs_account_paged_raw_deferral(sb: *mut c_void, bytes: usize);
     fn cfs_account_indexed_raw_deferral(sb: *mut c_void, bytes: usize);
     fn cfs_account_indexed_checkpoint(sb: *mut c_void, start: u64, validation: bool);
@@ -788,8 +791,13 @@ unsafe extern "C" fn cfs_overwrite_paged(
             let old_workspace = mount.encoder.workspace_bytes();
             let result = mount.encoder.encode_chunk(input, packed.bytes_mut());
             // SAFETY: The same caller keeps sb alive for the accounting update.
-            unsafe { cfs_account_encode(sb, input.len(), old_workspace, mount.encoder.workspace_bytes(), start) };
-            result?
+            unsafe {
+                cfs_account_encode(
+                    sb, input.len(), old_workspace, mount.encoder.workspace_bytes(), start,
+                    matches!(&result, Ok((_, true))),
+                )
+            };
+            result?.0
         } else {
             0
         };

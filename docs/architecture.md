@@ -389,6 +389,9 @@ a volume sample.
   `encode_workspace_allocs` counts successful initial allocations and
   growth. Comparing it with encoding attempts shows how often the
   worker reused the workspace.
+- `encode_simple_successes` and `encode_simple_ns` count successfully
+  encoded Rust RLE frames and their encoder time, including foreground
+  writes and background recompression. Publication has separate counters.
 - `encode_attempts`, `encode_input_bytes`, and `encode_ns` cover
   background Zstd encoding, including attempts that produce no committed
   replacement. `level10_commits` and `level19_commits` count published

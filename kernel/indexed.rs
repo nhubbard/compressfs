@@ -1384,8 +1384,13 @@ unsafe fn encode_indexed_payload(
     let workspace = encoder.workspace_bytes();
     let result = encoder.encode_chunk(data, buffer.bytes_mut());
     // SAFETY: The caller pins sb until accounting completes.
-    unsafe { super::cfs_account_encode(sb, data.len(), workspace, encoder.workspace_bytes(), started) };
-    let stored = result?;
+    unsafe {
+        super::cfs_account_encode(
+            sb, data.len(), workspace, encoder.workspace_bytes(), started,
+            matches!(&result, Ok((_, true))),
+        )
+    };
+    let (stored, _) = result?;
     let blocks = disk_v2::blocks(stored as u64);
     if stored == 0 || blocks >= disk_v2::blocks(data.len() as u64) {
         return Ok(None);

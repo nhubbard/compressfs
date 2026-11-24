@@ -192,7 +192,7 @@ int cfs_write_segments(struct super_block *sb, const struct cfs_write_segment *s
 void cfs_account_paged_raw_deferral(struct super_block *sb, size_t bytes);
 void cfs_account_indexed_raw_deferral(struct super_block *sb, size_t bytes);
 void cfs_account_encode(struct super_block *sb, size_t bytes, size_t old_workspace,
-			size_t workspace, u64 start);
+			size_t workspace, u64 start, bool simple);
 int cfs_flush(struct super_block *sb, bool final);
 struct cfs_decoder *cfs_decoder_create(void);
 void cfs_decoder_destroy(struct cfs_decoder *decoder);
@@ -200,7 +200,7 @@ struct cfs_encoder;
 struct cfs_encoder *cfs_encoder_create(void);
 void cfs_encoder_destroy(struct cfs_encoder *encoder);
 ssize_t cfs_encode_frame(struct cfs_encoder *encoder, const u8 *src, size_t src_len,
-			 u8 *dst, size_t dst_len, u32 level, size_t *workspace_bytes);
+			 u8 *dst, size_t dst_len, u32 level, size_t *workspace_bytes, bool *simple);
 size_t cfs_zstd_decoder_capacity(void);
 int cfs_zstd_decode(void *workspace, size_t workspace_len, const u8 *src,
 		    size_t src_len, u8 *dst, size_t dst_len);
