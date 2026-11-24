@@ -1609,6 +1609,7 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	loff_t old_size = i_size_read(inode);
 	bool indexed = s->commit.version == CFS_INDEXED_VERSION;
+	struct timespec64 now;
 	u64 logical, allocated;
 	u32 failure_stage = 0;
 	unsigned int nofs;
@@ -1631,14 +1632,18 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 	else if (s->commit.frozen)
 		ret = -EIO;
 	else if (indexed) {
+		s64 now_ns;
+
+		now = current_time(inode);
+		now_ns = timespec64_to_ns(&now);
 		if (input) {
 			ret = cfs_write_indexed(&s->read, s->metadata, inode->i_ino, offset,
-						input, len, &s->info.free_blocks,
+						input, len, now_ns, &s->info.free_blocks,
 						&logical, &allocated, &failure_stage);
 		} else {
 			logical = offset;
 			ret = cfs_truncate_indexed(inode->i_sb, s->metadata, inode->i_ino, offset,
-						   &s->info.free_blocks, &allocated, &failure_stage);
+						   now_ns, &s->info.free_blocks, &allocated, &failure_stage);
 		}
 	} else if (input) {
 		u64 reserve = s->info.chunk_size / CFS_BLOCK + 1;
@@ -1656,6 +1661,8 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 			cfs_paged_totals(s->metadata, &logical, &allocated);
 	} else if (!ret) {
 		s->commit.sequence++;
+		inode_set_mtime_to_ts(inode, now);
+		inode_set_ctime_to_ts(inode, now);
 	} else if (failure_stage) {
 		cfs_checkpoint_failed(s, ret, failure_stage);
 		mapping_set_error(inode->i_mapping, ret);

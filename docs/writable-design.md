@@ -416,8 +416,9 @@ remain attached to the same inode numbers. Creation initializes atime,
 mtime, and ctime in the transaction that publishes the new inode and
 name. Create, link, rename, unlink, and rmdir update the affected parent
 directories' mtime and ctime in the namespace checkpoint. Link, rename,
-and unlink also update the affected inode's ctime. Automatic timestamp
-updates on reads and writes are pending.
+and unlink also update the affected inode's ctime. Writes and truncates
+persist mtime and ctime with the inode and extent changes. Automatic
+atime persistence on reads is pending.
 
 Header selection accepts an older readable slot when its alternate
 has invalid metadata. An I/O error is returned to the caller because

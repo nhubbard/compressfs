@@ -473,53 +473,25 @@ unsafe extern "C" fn cfs_set_indexed_attrs(
             inode.mtime_ns = mtime_ns;
             inode.ctime_ns = ctime_ns;
         };
-        let inode_root = if update_times && !mounted_inode.fits_timestamps {
-            // A full legacy leaf cannot grow in place to the wider row layout.
-            let mut inodes = KVVec::new();
-            for inode in &mount.inodes {
-                let mut record = inode.record;
-                if record.number == number {
-                    edit(&mut record);
-                }
-                inodes.push(record, GFP_KERNEL)?;
-            }
-            let page = scratch
-                .bytes_mut()
-                .as_chunks_mut::<PAGE>()
-                .0
-                .first_mut()
-                .ok_or(EUCLEAN)?;
-            pack_inodes(
-                geometry,
-                &inodes,
-                page,
-                || free.next().ok_or(ENOSPC),
-                |offset, page| {
-                    // SAFETY: The allocator reserved this page outside the retained roots.
-                    unsafe { super::write_blocks(sb, offset, page) }
-                },
-            )?
-        } else {
-            namespace_tree::update_inode(
-                current.inode_root,
-                geometry,
-                number,
-                edit,
-                scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
-                |offset, page| {
-                    // SAFETY: The pinned device and exclusive scratch cover the read.
-                    kernel::error::to_result(unsafe {
-                        cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE)
-                    })
-                },
-                || free.next().ok_or(ENOSPC),
-                |offset, page| {
-                    // SAFETY: The allocator reserved this aligned page outside both roots.
-                    unsafe { super::write_blocks(sb, offset, page) }
-                },
-            )?
-            .ok_or(ENXIO)?
-        };
+        let inode_root = edit_inode_tree(
+            mount,
+            geometry,
+            number,
+            update_times,
+            edit,
+            scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
+            |offset, page| {
+                // SAFETY: The pinned device and exclusive scratch cover the read.
+                kernel::error::to_result(unsafe {
+                    cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE)
+                })
+            },
+            || free.next().ok_or(ENOSPC),
+            |offset, page| {
+                // SAFETY: The allocator reserved the page outside the retained roots.
+                unsafe { super::write_blocks(sb, offset, page) }
+            },
+        )?;
         let next = IndexedCheckpoint {
             sequence,
             inode_root,
@@ -601,6 +573,7 @@ unsafe extern "C" fn cfs_write_indexed(
     offset: u64,
     input: *const u8,
     length: usize,
+    now_ns: i64,
     free_blocks: *mut u64,
     logical: *mut u64,
     allocated: *mut u64,
@@ -732,20 +705,22 @@ unsafe extern "C" fn cfs_write_indexed(
                 !plan.metadata().contains(address)
                     && !(plan.payload..plan.payload + blocks).contains(address)
             });
-        let inode_root = namespace_tree::update_inode(
-            current.inode_root,
+        let inode_root = edit_inode_tree(
+            mount,
             geometry,
             number,
+            true,
             |inode| {
                 inode.size = size;
                 inode.allocated = total;
+                inode.mtime_ns = now_ns;
+                inode.ctime_ns = now_ns;
             },
             scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
             read,
             || free.next().ok_or(ENOSPC),
             put,
-        )?
-        .ok_or(ENXIO)?;
+        )?;
         // SAFETY: The reservation protects the aligned payload until publication.
         unsafe {
             super::write_blocks(sb, plan.payload, &payload.bytes()[..blocks as usize])?;
@@ -777,6 +752,7 @@ unsafe extern "C" fn cfs_truncate_indexed(
     metadata: *mut u8,
     number: u64,
     size: u64,
+    now_ns: i64,
     free_blocks: *mut u64,
     allocated: *mut u64,
     failure_stage: *mut u32,
@@ -838,20 +814,22 @@ unsafe extern "C" fn cfs_truncate_indexed(
                 })?;
             }
         }
-        let inode_root = namespace_tree::update_inode(
-            current.inode_root,
+        let inode_root = edit_inode_tree(
+            mount,
             geometry,
             number,
+            true,
             |inode| {
                 inode.size = size;
                 inode.allocated = total;
+                inode.mtime_ns = now_ns;
+                inode.ctime_ns = now_ns;
             },
             pages,
             read,
             || free.next().ok_or(ENOSPC),
             put,
-        )?
-        .ok_or(ENXIO)?;
+        )?;
         let next = IndexedCheckpoint {
             sequence,
             inode_root,
@@ -870,6 +848,49 @@ unsafe extern "C" fn cfs_truncate_indexed(
         Ok(())
     })();
     result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+fn edit_inode_tree(
+    mount: &IndexedMount,
+    geometry: extent_wire::Geometry,
+    number: u64,
+    timestamps: bool,
+    mut edit: impl FnMut(&mut InodeRecord),
+    pages: &mut [extent_wire::Page],
+    read: impl FnMut(u64, &mut extent_wire::Page) -> Result,
+    reserve: impl FnMut() -> Result<u64>,
+    put: impl FnMut(u64, &extent_wire::Page) -> Result,
+) -> Result<u64> {
+    let inode = &mount.inodes[mount.inode_index(number)?];
+    if !timestamps || inode.fits_timestamps {
+        return namespace_tree::update_inode(
+            mount.checkpoint.inode_root,
+            geometry,
+            number,
+            edit,
+            pages,
+            read,
+            reserve,
+            put,
+        )?
+        .ok_or(ENXIO);
+    }
+    // A full legacy leaf needs more than one timestamp-capable replacement.
+    let mut inodes = KVVec::new();
+    for inode in &mount.inodes {
+        let mut record = inode.record;
+        if record.number == number {
+            edit(&mut record);
+        }
+        inodes.push(record, GFP_KERNEL)?;
+    }
+    pack_inodes(
+        geometry,
+        &inodes,
+        pages.first_mut().ok_or(EUCLEAN)?,
+        reserve,
+        put,
+    )
 }
 
 fn pack_branches(

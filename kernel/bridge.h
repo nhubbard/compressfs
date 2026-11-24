@@ -229,10 +229,10 @@ int cfs_overwrite_paged(struct cfs_read_state *read, u8 *state, u64 offset,
 			const u8 *input, size_t length, u64 raw_budget,
 			struct cfs_paged_space *verified_space, u32 *failure_stage);
 int cfs_write_indexed(struct cfs_read_state *read, u8 *state, u64 number,
-		       u64 offset, const u8 *input, size_t length,
+		       u64 offset, const u8 *input, size_t length, s64 now_ns,
 		       u64 *free_blocks, u64 *logical, u64 *allocated, u32 *failure_stage);
 int cfs_truncate_indexed(struct super_block *sb, u8 *state, u64 number, u64 size,
-			  u64 *free_blocks, u64 *allocated, u32 *failure_stage);
+			  s64 now_ns, u64 *free_blocks, u64 *allocated, u32 *failure_stage);
 int cfs_retire_paged_orphan(struct super_block *sb, u8 *metadata,
 			   struct cfs_paged_space *verified_space, u32 *failure_stage);
 int cfs_unlink_paged(struct super_block *sb, u8 *metadata,

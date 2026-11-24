@@ -3841,8 +3841,13 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	      stat(ROOT "/work", &dir) == 0 && dir.st_mtim.tv_sec > 0,
 	      "rmdir updates the parent directory time");
 	fd = open(ROOT "/work/input", O_CREAT | O_EXCL | O_WRONLY, 0644);
-	check(fd >= 0 && write(fd, "persist", 7) == 7 && fsync(fd) == 0,
-	      "create, write and sync a file on the NVMe partition");
+	check(fd >= 0 && futimens(fd, epoch) == 0 && write(fd, "persist", 7) == 7 &&
+	      fsync(fd) == 0 && fstat(fd, &source) == 0 && source.st_mtim.tv_sec > 0 &&
+	      source.st_ctim.tv_sec > 0, "write updates the file timestamps");
+	check(ftruncate(fd, 8) == 0 && futimens(fd, epoch) == 0 &&
+	      ftruncate(fd, 7) == 0 && fstat(fd, &source) == 0 &&
+	      source.st_mtim.tv_sec > 0 && source.st_ctim.tv_sec > 0,
+	      "truncate updates the file timestamps");
 	close(fd);
 	check(utimensat(AT_FDCWD, ROOT "/work", epoch, 0) == 0 &&
 	      rename(ROOT "/work/input", ROOT "/work/output") == 0 &&
