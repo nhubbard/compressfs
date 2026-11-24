@@ -258,9 +258,10 @@ offset, 64-bit generation, and five 32-bit fields for stored length,
 logical length, visible length, codec, and payload CRC. The lookup
 checks every row on the selected path and uses one page of scratch.
 The offline walker checks every subtree, rejects repeated metadata
-addresses, and streams extents in key order. A complete checker must
-also reconcile payload ownership with the inode and physical
-allocation indexes.
+addresses, and streams extents in key order. Its allocation check
+rejects overlaps between tree nodes and block-rounded payloads within
+one extent root. A complete checker must also reconcile the inode and
+physical allocation indexes and account for both retained checkpoints.
 
 The userspace builder consumes extent records in key order and writes
 leaves followed by parent levels to a reserved metadata range. It

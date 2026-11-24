@@ -3,7 +3,10 @@
 //! Experimental on-disk extent index reader.
 
 use crate::format::{crc32, CHUNK, MAX_STORED};
-use std::io;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+};
 
 pub const PAGE_SIZE: usize = 4096;
 const HEADER: usize = 64;
@@ -243,27 +246,50 @@ pub fn walk(
     start: u64,
     capacity: u64,
     sequence: u64,
-    mut read: impl FnMut(u64, &mut Page) -> io::Result<()>,
+    read: impl FnMut(u64, &mut Page) -> io::Result<()>,
     mut visit: impl FnMut(Key, Extent) -> io::Result<()>,
+) -> io::Result<()> {
+    walk_items(
+        root,
+        Geometry::new(start, capacity, sequence)?,
+        read,
+        |item| match item {
+            Item::Node(_) => Ok(()),
+            Item::Payload(key, extent) => visit(key, extent),
+        },
+    )
+}
+
+enum Item {
+    Node(u64),
+    Payload(Key, Extent),
+}
+
+fn walk_items(
+    root: u64,
+    geometry: Geometry,
+    mut read: impl FnMut(u64, &mut Page) -> io::Result<()>,
+    mut visit: impl FnMut(Item) -> io::Result<()>,
 ) -> io::Result<()> {
     fn descend(
         reference: NodeRef,
         geometry: Geometry,
-        seen: &mut std::collections::BTreeSet<u64>,
+        seen: &mut BTreeSet<u64>,
         read: &mut impl FnMut(u64, &mut Page) -> io::Result<()>,
-        visit: &mut impl FnMut(Key, Extent) -> io::Result<()>,
+        visit: &mut impl FnMut(Item) -> io::Result<()>,
     ) -> io::Result<()> {
         if !seen.insert(reference.offset) {
             return Err(invalid("repeated extent node address"));
         }
         let mut page = [0; PAGE_SIZE];
         let node = read_node(&mut page, reference, geometry, read)?;
+        visit(Item::Node(reference.offset))?;
         if node.level == 0 {
             for row in node.rows() {
-                visit(
+                visit(Item::Payload(
                     key(row),
                     extent(row, geometry.start, geometry.capacity, geometry.sequence)?,
-                )?;
+                ))?;
             }
         } else {
             for child in node.children(reference.upper) {
@@ -273,7 +299,6 @@ pub fn walk(
         Ok(())
     }
 
-    let geometry = Geometry::new(start, capacity, sequence)?;
     if root != 0 {
         descend(
             NodeRef {
@@ -281,12 +306,57 @@ pub fn walk(
                 ..NodeRef::default()
             },
             geometry,
-            &mut std::collections::BTreeSet::new(),
+            &mut BTreeSet::new(),
             &mut read,
             &mut visit,
         )?;
     }
     Ok(())
+}
+
+/// Verify that metadata and payload allocations reached by one extent root
+/// are pairwise disjoint. Returns the number of metadata pages and payloads.
+pub fn verify_allocations(
+    root: u64,
+    start: u64,
+    capacity: u64,
+    sequence: u64,
+    read: impl FnMut(u64, &mut Page) -> io::Result<()>,
+) -> io::Result<(u64, u64)> {
+    let mut occupied = BTreeMap::new();
+    let (mut nodes, mut payloads) = (0, 0);
+    walk_items(
+        root,
+        Geometry::new(start, capacity, sequence)?,
+        read,
+        |item| {
+            let (offset, length) = match item {
+                Item::Node(offset) => {
+                    nodes += 1;
+                    (offset, PAGE_SIZE as u64)
+                }
+                Item::Payload(_, extent) => {
+                    payloads += 1;
+                    (
+                        extent.offset,
+                        u64::from(extent.stored).next_multiple_of(PAGE_SIZE as u64),
+                    )
+                }
+            };
+            // The parser checked volume bounds before emitting this allocation.
+            let end = offset + length;
+            if occupied
+                .range(..end)
+                .next_back()
+                .is_some_and(|(_, previous_end)| *previous_end > offset)
+            {
+                return Err(invalid("overlapping extent tree allocations"));
+            }
+            occupied.insert(offset, end);
+            Ok(())
+        },
+    )?;
+    Ok((nodes, payloads))
 }
 
 /// Write a tree from records in strictly increasing key order.
@@ -589,5 +659,30 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "repeated extent node address");
+    }
+
+    #[test]
+    fn allocation_checker_rejects_payload_aliases_and_metadata_overlap() {
+        let root = page(4096, 1, &[((5, 0), 8192), ((5, 1), 12288)]);
+        let verify = |left_payload, right_payload| {
+            let left = page(8192, 0, &[((5, 0), left_payload)]);
+            let right = page(12288, 0, &[((5, 1), right_payload)]);
+            verify_allocations(4096, 4096, 24576, 1, |offset, dest| {
+                *dest = match offset {
+                    4096 => root,
+                    8192 => left,
+                    12288 => right,
+                    _ => panic!("unexpected node address"),
+                };
+                Ok(())
+            })
+        };
+        assert_eq!(verify(16384, 20480).unwrap(), (3, 2));
+        for (left, right) in [(16384, 16384), (4096, 20480), (12288, 20480)] {
+            assert_eq!(
+                verify(left, right).unwrap_err().to_string(),
+                "overlapping extent tree allocations"
+            );
+        }
     }
 }
