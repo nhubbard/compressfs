@@ -638,7 +638,7 @@ impl<'a> AllocationScan<'a> {
         start: u64,
     ) -> Self {
         Self {
-            remaining: [current, previous],
+            remaining: after_offset([current, previous], start),
             cursor: start,
             capacity,
             minimum: 0,
@@ -686,7 +686,7 @@ pub(crate) fn allocate<const N: usize>(
 ) -> Option<u64> {
     let length = blocks(length);
     let mut cursor = start;
-    for range in merged(roots) {
+    for range in merged(after_offset(roots, start)) {
         if range.extent.offset.saturating_sub(cursor) >= length {
             break;
         }
@@ -695,24 +695,31 @@ pub(crate) fn allocate<const N: usize>(
     (capacity.saturating_sub(cursor) >= length).then_some(cursor)
 }
 
-#[allow(dead_code, reason = "native statfs")]
-pub(crate) fn free_blocks(current: &[Range], previous: &[Range], capacity: u64, start: u64) -> u64 {
-    free_range_lengths(current, previous, capacity, start).sum::<u64>() / BLOCK
+fn after_offset<const N: usize>(roots: [&[Range]; N], start: u64) -> [&[Range]; N] {
+    roots.map(|root| &root[root.partition_point(|range| range.extent.end() <= start)..])
 }
 
-pub(crate) fn free_range_lengths<'a>(
+#[allow(dead_code, reason = "native statfs")]
+pub(crate) fn free_blocks(current: &[Range], previous: &[Range], capacity: u64, start: u64) -> u64 {
+    free_ranges(current, previous, capacity, start)
+        .map(|(_, length)| length)
+        .sum::<u64>()
+        / BLOCK
+}
+
+pub(crate) fn free_ranges<'a>(
     current: &'a [Range],
     previous: &'a [Range],
     capacity: u64,
     start: u64,
-) -> impl Iterator<Item = u64> + 'a {
+) -> impl Iterator<Item = (u64, u64)> + 'a {
     let mut cursor = start;
     merged([current, previous])
         .map(|range| (range.extent.offset, range.extent.end()))
         .chain([(capacity, capacity)])
         .filter_map(move |(next, end)| {
-            let length = next.saturating_sub(cursor);
+            let gap = (cursor, next.saturating_sub(cursor));
             cursor = cursor.max(end);
-            (length != 0).then_some(length)
+            (gap.1 != 0).then_some(gap)
         })
 }

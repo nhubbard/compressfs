@@ -776,6 +776,12 @@ unsafe extern "C" fn cfs_load_v2(
     let result = (|| -> Result {
         let (mut root, mut previous, degraded) = select_v2(sb, device, readonly)?;
         let capacity = root.checkpoint.capacity;
+        let (allocation_start, free_blocks) = allocation_space(
+            root.sorted.ranges(),
+            previous.as_mut().map_or(&[], |root| root.sorted.ranges()),
+            capacity,
+            root.checkpoint.version,
+        );
         let view = View::tables(
             root.data.bytes(),
             capacity,
@@ -787,12 +793,7 @@ unsafe extern "C" fn cfs_load_v2(
             image_len: capacity,
             max_file_size: disk_v2::MAX_SIZE,
             max_extents: disk_v2::max_extents(root.checkpoint.version),
-            free_blocks: disk_v2::free_blocks(
-                root.sorted.ranges(),
-                previous.as_mut().map_or(&[], |root| root.sorted.ranges()),
-                capacity,
-                disk_v2::data_start(root.checkpoint.version),
-            ),
+            free_blocks,
             entries: view.files as u32,
             file_slots: if root.checkpoint.version >= 3 {
                 disk_v2::MAX_FILES as u32
@@ -811,6 +812,7 @@ unsafe extern "C" fn cfs_load_v2(
         let mut retained = CommitState {
             uuid: root.checkpoint.uuid,
             sequence: root.checkpoint.sequence,
+            allocation_start,
             previous: core::ptr::null_mut(),
             previous_len: 0,
             inactive: core::ptr::null_mut(),
@@ -876,6 +878,7 @@ impl RangeIndex {
 struct CommitState {
     uuid: [u8; 16],
     sequence: u64,
+    allocation_start: u64,
     previous: *mut u8,
     previous_len: usize,
     inactive: *mut u8,
@@ -1095,7 +1098,15 @@ struct Prepared {
     snapshot: Option<Buffer>,
     ranges: Option<Buffer>,
     payloads: Payloads,
+    allocation_start: u64,
     written: WriteResult,
+}
+
+fn allocation_space(current: &[Range], previous: &[Range], capacity: u64, version: u32) -> (u64, u64) {
+    let mut gaps = disk_v2::free_ranges(current, previous, capacity, disk_v2::data_start(version));
+    let (start, first_length) = gaps.next().unwrap_or((capacity, 0));
+    let free_bytes = first_length + gaps.map(|(_, length)| length).sum::<u64>();
+    (start, free_bytes / disk_v2::BLOCK)
 }
 
 fn prepare_snapshot(
@@ -1127,11 +1138,11 @@ fn prepare_snapshot(
     candidate
         .validate(commit.version, ranges.ranges())
         .map_err(|_| EUCLEAN)?;
-    let free_blocks = disk_v2::free_blocks(
+    let (allocation_start, free_blocks) = allocation_space(
         ranges.ranges(),
         commit.current_ranges.ranges(),
         capacity,
-        disk_v2::data_start(commit.version),
+        commit.version,
     );
     let blocks = ranges
         .ranges()
@@ -1150,6 +1161,7 @@ fn prepare_snapshot(
         snapshot: Some(snapshot),
         ranges: Some(ranges),
         payloads,
+        allocation_start,
         written: WriteResult {
             size,
             blocks,
@@ -1253,6 +1265,7 @@ unsafe fn install_prepared(
     }
     commit.previous_ranges = core::mem::replace(&mut commit.current_ranges, current_ranges);
     commit.sequence = checkpoint.sequence;
+    commit.allocation_start = prepared.allocation_start;
     commit.frozen = false;
     commit.degraded = false;
     Ok(())
@@ -1812,8 +1825,8 @@ unsafe fn build_write(
         .min(MAX_BATCH_CHUNKS);
     let current = commit.current_ranges.ranges();
     let previous = commit.previous_ranges.ranges();
-    let data_start = disk_v2::data_start(commit.version);
-    let mut scan = disk_v2::AllocationScan::new(current, previous, capacity, data_start);
+    let allocation_start = commit.allocation_start;
+    let mut scan = disk_v2::AllocationScan::new(current, previous, capacity, allocation_start);
     let mut reserved = [Range::default(); MAX_BATCH_CHUNKS];
     let mut payloads = Payloads::with_capacity(chunks, GFP_KERNEL)?;
     let mut accepted = 0;
@@ -1849,7 +1862,7 @@ unsafe fn build_write(
                 [current, previous, &reserved[..reserved_len]],
                 capacity,
                 length,
-                data_start,
+                allocation_start,
             )
         };
         let Some(physical) = placement else {
@@ -2017,7 +2030,7 @@ fn build_punch(
                 ],
                 capacity,
                 visible,
-                disk_v2::data_start(commit.version),
+                commit.allocation_start,
             )
             .ok_or(ENOSPC)?;
             let mut payload = Buffer::new(disk_v2::blocks(visible) as usize)?;
@@ -2257,7 +2270,7 @@ unsafe extern "C" fn cfs_prepare_recompress(
             ],
             capacity,
             stored as u64,
-            disk_v2::data_start(commit.version),
+            commit.allocation_start,
         )
         .ok_or(ENOSPC)?;
         let mut payload = Buffer::new(disk_v2::blocks(stored as u64) as usize)?;
@@ -2450,7 +2463,7 @@ unsafe extern "C" fn cfs_space_stats(
         Ok(mut stats) => {
             if version >= 2 && index.is_none() {
                 let start = disk_v2::data_start(version);
-                for length in disk_v2::free_range_lengths(
+                for (_, length) in disk_v2::free_ranges(
                     commit.current_ranges.ranges(),
                     commit.previous_ranges.ranges(),
                     capacity,

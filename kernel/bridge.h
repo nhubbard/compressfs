@@ -47,6 +47,7 @@ struct cfs_range_index {
 struct cfs_commit_state {
 	u8 uuid[16];
 	u64 sequence;
+	u64 allocation_start;
 	u8 *previous;
 	size_t previous_len;
 	u8 *inactive;

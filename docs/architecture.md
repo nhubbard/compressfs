@@ -255,7 +255,10 @@ validation. Successful publication rotates the indexes with the metadata
 after the final device flush. Failed publication leaves the in-memory
 indexes in place and freezes mutation.
 
-The writer scans both sorted indexes once for consecutive full-chunk
+Mount and checkpoint preparation record the first free byte while
+counting free blocks. Allocation can then seek past a fully occupied
+prefix in both indexes before starting first-fit. The writer scans both
+sorted indexes once for consecutive full-chunk
 reservations in a batch. A shorter final allocation can backfill an
 earlier gap, so it uses a fresh first-fit scan that includes reservations
 already staged in the batch. The write path avoids sorting retained
