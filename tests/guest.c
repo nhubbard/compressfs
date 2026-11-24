@@ -2930,20 +2930,22 @@ static void verify_contended_nvme_readahead(int root, int stride)
 static void compare_sequential_nvme_folios(const char *device)
 {
 	const size_t size = 128 * CHUNK;
-	const unsigned int orders[] = { 0, 2, 2, 0 };
+	const unsigned int orders[] = { 0, 2, 2, 2, 2, 0 };
 	unsigned char *data = malloc(size);
 
 	check(data != NULL, "allocate sequential NVMe output");
 	for (size_t pass = 0; pass < sizeof(orders) / sizeof(orders[0]); pass++) {
 		unsigned int order = orders[pass];
-		char options[32];
+		bool paired = pass != 2 && pass != 3;
+		char options[64];
 		unsigned long long sectors, large_folios;
 		uint64_t start, elapsed;
 		int block = open_file(device);
 
 		check(ioctl(block, BLKFLSBUF, 0) == 0, "drop detached NVMe cache for folio comparison");
 		close(block);
-		snprintf(options, sizeof(options), "max_folio_order=%u", order);
+		snprintf(options, sizeof(options), "max_folio_order=%u%s", order,
+			 paired ? "" : ",no_pair_readahead");
 		check(mount(device, ROOT, "compressfs", MS_RDONLY, options) == 0,
 		      "mount sequential NVMe fixture");
 		int root = open_file(ROOT);
@@ -2970,8 +2972,10 @@ static void compare_sequential_nvme_folios(const char *device)
 		      "sequential NVMe folio cap is active");
 		check(io_metric(root, "decode_attempts") == 128 && sectors * 512 >= size / 2,
 		      "sequential NVMe pass decodes each cold chunk once");
-		printf("VM: sequential NVMe order %u, %llu large folios, %llu device bytes, %llu ns elapsed\n",
-		       order, large_folios, sectors * 512, (unsigned long long)elapsed);
+		check(paired || (!io_metric(root, "readahead_pairs") && !io_metric(root, "readahead_pair_ns")),
+		      "disabled paired readahead submits no pairs");
+		printf("VM: sequential NVMe order %u, pairs %s, %llu large folios, %llu device bytes, %llu ns elapsed\n",
+		       order, paired ? "on" : "off", large_folios, sectors * 512, (unsigned long long)elapsed);
 		printf("VM: sequential NVMe order %u, %llu backing pairs, %llu backing windows, %llu ns backing reads, "
 		       "%llu ns payload checksums, %llu ns decoding\n",
 		       order, io_metric(root, "readahead_pairs"), io_metric(root, "read_windows") - windows_start,

@@ -195,7 +195,8 @@ tracefs block request issue and completion events and the NVMe command
 setup event. It reconciles traced sectors with device statistics,
 verifies that concurrent reads overlap, and reports read commands per
 NVMe submission queue. This target defaults to four guest CPUs and
-compares sequential reads with folio order limits 0 and 2. The guest
+compares sequential reads with folio order limits 0 and 2, including
+order 2 with paired readahead disabled. The guest
 clears its backing-device cache before each sequential pass.
 
 `make vm-nvme-trim` runs offline discard on an emulated NVMe namespace.
@@ -223,6 +224,8 @@ space plus its Zstd decoder workspace.
 `max_folio_order=N` caps page-cache folio size at `2^N` base pages.
 The default is 2. Use 0 to compare against base-page-only caching.
 The option requires a fresh mount and is reported by `cfsstat --io`.
+Use `no_pair_readahead` on a fresh read-only mount to disable submitting
+adjacent backing extents together while retaining VFS readahead.
 
 ## Compression accounting
 

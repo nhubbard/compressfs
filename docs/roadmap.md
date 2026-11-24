@@ -165,6 +165,10 @@ different allocation and metadata costs.
   each pass. Synchronous backing-window time was 21–47 ms. That counter
   excludes initial speculative submission time, so compare elapsed
   time and block traces when evaluating the full cost.
+  With the folio cap held at order two, one guest run took 134 and
+  178 ms with paired submission enabled and 127 and 132 ms with it
+  disabled. All passes fetched 8,396,800 bytes. This sample shows no
+  repeatable advantage for paired submission on this emulated fixture.
 - Evaluate direct multi-page bios and bounded in-flight chunks against the
   existing plugged read batches. Preserve buffer-cache coherence and use
   multiple bios for parallelism when the underlying queue can use them. Keep sleeping decode
