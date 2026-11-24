@@ -476,9 +476,15 @@ writable mounts, so create rejects ownership or permission requests
 that it cannot preserve. Creation and renaming within the root
 directory publish metadata-only checkpoints.
 Its inode and extent root stay stable, which preserves open file
-descriptors. Additional namespace operations, background writeback
-and recompression, and a persistent allocation index remain pending
-for the paged format.
+descriptors. On a writable paged mount, `recompress=SECONDS` enables
+the cold-data worker. It tries level 10 for raw extents and level 19
+for older compressed extents that occupy more than one block.
+Compression runs outside the snapshot lock. Publication checks that
+the candidate is still unchanged and cold, and reserves both data
+and metadata while leaving foreground space. The attempt cache has
+4096 slots and can retry candidates after collisions. Additional
+namespace operations, background writeback, and a persistent
+allocation index remain pending for the paged format.
 Writable paged mounts support `FITRIM` using the cached free ranges.
 Each discard batch pins the checkpoint slot until submission completes,
 so a writer cannot allocate a range while discard is in flight.

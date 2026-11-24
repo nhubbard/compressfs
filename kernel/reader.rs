@@ -705,11 +705,6 @@ unsafe extern "C" fn cfs_overwrite_paged(
                 cfs_read_bytes(sb, offset, page.as_mut_ptr(), page.len())
             })
         };
-        let write = |offset, bytes: &[u8]| {
-            // SAFETY: The device is pinned and offsets and lengths passed
-            // here are aligned reservations or validated checkpoint slots.
-            unsafe { write_blocks(sb, offset, bytes) }
-        };
         let geometry = extent_wire::Geometry::new(
             paged_wire::DATA_START, current.capacity, current.sequence,
         )?;
@@ -765,42 +760,75 @@ unsafe extern "C" fn cfs_overwrite_paged(
             (new_visible, raw_bytes, disk_v2::RAW)
         };
         packed.bytes_mut()[stored..payload_bytes as usize].fill(0);
-        let plan = extent_wire::Reservation::plan(mount.index.gaps.iter().cloned(), payload_bytes, path.required())
-            .ok_or(ENOSPC)?;
         let payload = &packed.bytes()[..payload_bytes as usize];
+        inode.size = inode.size.max(end);
         let replacement = extent_wire::Extent {
-            offset: plan.payload, generation: sequence,
+            offset: 0, generation: sequence,
             stored: stored as u32, logical: new_visible as u32, visible: new_visible as u32,
             codec, crc: kernel_crc32(&payload[..stored]),
         };
-        let mut obsolete = [0; extent_wire::MAX_LEVEL as usize + 1];
-        let mut obsolete_count = 0;
-        let extent_root = path.replace(
-            replacement, plan.metadata(), sibling, read, |offset, page| write(offset, page),
-            |offset| {
-                obsolete[obsolete_count] = offset;
-                obsolete_count += 1;
-            },
-        )?;
-        write(plan.payload, payload)?;
-        let mut updated = current;
-        updated.extent_root = extent_root;
-        updated.sequence = sequence;
-        updated.extent_pages = None;
-        inode.size = inode.size.max(end);
-        updated.inode = Some(inode);
-        let claims = replace_paged_claims(
-            &mount.index.current_claims, &obsolete[..obsolete_count], plan.metadata(),
-            old.map(|extent| PagedClaim::payload(key, extent)), PagedClaim::payload(key, replacement),
-        )?;
-        // SAFETY: C pins the device and serializes publication, and the
-        // uncertainty output is exclusively borrowed.
-        let space = unsafe { finish_paged(sb, &mut mount.index, updated, Some(claims), page, failure_stage)? };
+        // SAFETY: C pins the device and serializes publication.
+        let space = unsafe {
+            publish_paged_extent(sb, &mut mount.index, path, sibling, key, replacement,
+                                 inode, payload, failure_stage)?
+        };
         // SAFETY: The caller lends the accounting output exclusively.
         unsafe { verified_space.write(space) };
         Ok(())
     })();
     result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+// SAFETY: The caller pins the device and serializes publication. The payload
+// is block padded, and failure_stage is an exclusive output slot.
+unsafe fn publish_paged_extent(
+    sb: *mut c_void,
+    index: &mut PagedIndex,
+    path: extent_wire::UpdatePath<'_>,
+    sibling: &mut extent_wire::Page,
+    key: extent_wire::Key,
+    mut replacement: extent_wire::Extent,
+    inode: paged_wire::Inode,
+    payload: &[u8],
+    failure_stage: *mut u32,
+) -> Result<PagedSpace> {
+    let old = path.old();
+    let current = index.retained.current;
+    let plan = extent_wire::Reservation::plan(
+        index.gaps.iter().cloned(), payload.len() as u64, path.required(),
+    ).ok_or(ENOSPC)?;
+    replacement.offset = plan.payload;
+    let mut obsolete = [0; extent_wire::MAX_LEVEL as usize + 1];
+    let mut obsolete_count = 0;
+    let extent_root = path.replace(
+        replacement, plan.metadata(), sibling,
+        |offset, page| {
+            // SAFETY: The caller keeps the live device pinned and page writable.
+            kernel::error::to_result(unsafe {
+                cfs_read_bytes(sb, offset, page.as_mut_ptr(), page.len())
+            })
+        },
+        |offset, page| {
+            // SAFETY: Rust validated the reserved page and its alignment.
+            unsafe { write_blocks(sb, offset, page) }
+        },
+        |offset| {
+            obsolete[obsolete_count] = offset;
+            obsolete_count += 1;
+        },
+    )?;
+    // SAFETY: The reservation is aligned and the payload is block padded.
+    unsafe { write_blocks(sb, plan.payload, payload)? };
+    let updated = paged_wire::Checkpoint {
+        extent_root, sequence: replacement.generation, extent_pages: None,
+        inode: Some(inode), ..current
+    };
+    let claims = replace_paged_claims(
+        &index.current_claims, &obsolete[..obsolete_count], plan.metadata(),
+        old.map(|extent| PagedClaim::payload(key, extent)), PagedClaim::payload(key, replacement),
+    )?;
+    // SAFETY: The same lock and device pin cover publication and installation.
+    unsafe { finish_paged(sb, index, updated, Some(claims), sibling, failure_stage) }
 }
 
 // SAFETY: The caller pins the block device and serializes publication.
@@ -1107,7 +1135,7 @@ unsafe extern "C" fn cfs_load_paged(
                 max_file_size: disk_v2::MAX_SIZE,
                 max_extents: 0,
                 entries,
-                file_slots: entries,
+                file_slots: 1,
                 subdirs: 0,
                 max_stored: format::MAX_STORED,
                 chunk_size: CHUNK,
@@ -3114,6 +3142,131 @@ unsafe extern "C" fn cfs_recompress_pick(
         Ok(false)
     })();
     result.map_or_else(|e| e.to_errno(), i32::from)
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_recompress_pick_paged(
+    state: *mut ReadState,
+    metadata: *const u8,
+    attempts: *mut RecompressAttempt,
+    attempt_count: usize,
+    cursor: *mut usize,
+    candidate: *mut RecompressCandidate,
+) -> i32 {
+    // SAFETY: The snapshot lock pins mount state. Only the worker owns the
+    // other inputs, scratch, and output.
+    let (state, mount, attempts, cursor) = unsafe {
+        (&mut *state, &*metadata.cast::<PagedMount>(),
+         slice::from_raw_parts_mut(attempts, attempt_count), &mut *cursor)
+    };
+    let result = (|| -> Result<bool> {
+        let claims = &mount.index.current_claims.sorted;
+        let Some(inode) = mount.index.retained.current.inode else { return Ok(false); };
+        if attempts.is_empty() {
+            return Err(EUCLEAN);
+        }
+        for _ in 0..claims.len().min(256) {
+            let position = *cursor % claims.len();
+            *cursor = position + 1;
+            let Some(((1, chunk), extent)) = claims[position].payload else { continue; };
+            if disk_v2::blocks(u64::from(extent.stored)) <= disk_v2::BLOCK {
+                continue;
+            }
+            let slot = chunk as usize % attempts.len();
+            let attempt = &mut attempts[slot];
+            if (attempt.id, attempt.chunk) != (extent.generation, chunk) {
+                *attempt = RecompressAttempt { id: extent.generation, index: 0, chunk, levels: 0 };
+            }
+            let (level, bit) = if extent.codec == disk_v2::RAW && attempt.levels & 1 == 0 {
+                (10, 1)
+            } else {
+                (19, 2)
+            };
+            // SAFETY: The caller pins the superblock and the single file slot.
+            if attempt.levels & bit != 0 || !unsafe { cfs_recompress_cold(state.sb, 0, level) } {
+                continue;
+            }
+            // SAFETY: Worker scratch is exclusive and the claim was validated.
+            unsafe { fill_paged_chunk(state, extent)? };
+            attempt.levels |= bit;
+            // SAFETY: C lends the result slot exclusively.
+            unsafe { candidate.write(RecompressCandidate {
+                id: extent.generation, size: inode.size, index: 0, chunk,
+                visible: extent.visible, stored: extent.stored, level,
+                attempt_slot: slot as u32,
+            }) };
+            return Ok(true);
+        }
+        Ok(false)
+    })();
+    result.map_or_else(|error| error.to_errno(), i32::from)
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_recompress_publish_paged(
+    sb: *mut c_void,
+    metadata: *mut u8,
+    candidate: *const RecompressCandidate,
+    encoded: *const u8,
+    stored: usize,
+    budget: u64,
+    verified_space: *mut PagedSpace,
+    failure_stage: *mut u32,
+) -> i32 {
+    // SAFETY: The exclusive snapshot lock pins the mount. The worker owns
+    // the encoded prefix, candidate, and output slots.
+    let (mount, candidate, encoded) = unsafe {
+        (&mut *metadata.cast::<PagedMount>(), &*candidate, slice::from_raw_parts(encoded, stored))
+    };
+    let result = (|| -> Result<bool> {
+        let current = mount.index.retained.current;
+        let inode = current.inode.ok_or(EAGAIN)?;
+        if inode.size != candidate.size {
+            return Err(EAGAIN);
+        }
+        // SAFETY: C pins the mount and the only file slot.
+        if !unsafe { cfs_recompress_cold(sb, 0, candidate.level) } {
+            return Err(EAGAIN);
+        }
+        let bytes = disk_v2::blocks(stored as u64);
+        if bytes >= disk_v2::blocks(u64::from(candidate.stored)) {
+            return Ok(false);
+        }
+        let mut scratch = Buffer::new(2 * extent_wire::PAGE_SIZE)?;
+        let (pages, _) = scratch.bytes_mut().as_chunks_mut::<{ extent_wire::PAGE_SIZE }>();
+        let [page, sibling] = pages else { return Err(EUCLEAN); };
+        let key = (1, candidate.chunk);
+        let geometry = extent_wire::Geometry::new(paged_wire::DATA_START, current.capacity, current.sequence)?;
+        let path = extent_wire::update_path(current.extent_root, geometry, key, false, page, &mut [],
+            |offset, page| {
+                // SAFETY: The mount and writable scratch page are live.
+                kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), page.len()) })
+            },
+        ).map_err(|error: kernel::error::Error| if error == ENXIO { EAGAIN } else { error })?;
+        if bytes / disk_v2::BLOCK + path.required() as u64 > budget {
+            return Err(ENOSPC);
+        }
+        let old = path.old().ok_or(EAGAIN)?;
+        if (old.generation, old.visible, old.stored) != (candidate.id, candidate.visible, candidate.stored) {
+            return Err(EAGAIN);
+        }
+        let mut packed = Buffer::new(bytes as usize)?;
+        packed.bytes_mut()[..stored].copy_from_slice(encoded);
+        let replacement = extent_wire::Extent {
+            offset: 0, generation: current.sequence.checked_add(1).ok_or(ENOSPC)?,
+            stored: stored as u32, logical: old.visible, visible: old.visible,
+            codec: disk_v2::ZSTD, crc: kernel_crc32(encoded),
+        };
+        // SAFETY: C pins the mount and serializes the transaction.
+        let space = unsafe {
+            publish_paged_extent(sb, &mut mount.index, path, sibling, key, replacement,
+                                 inode, packed.bytes(), failure_stage)?
+        };
+        // SAFETY: The caller lends a distinct accounting result.
+        unsafe { verified_space.write(space) };
+        Ok(true)
+    })();
+    result.map_or_else(|error| error.to_errno(), i32::from)
 }
 
 #[no_mangle]

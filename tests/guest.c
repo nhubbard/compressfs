@@ -2328,6 +2328,31 @@ static void verify_paged(void)
 	free(expected);
 	puts("VM: native paged reads verify level-19 recompression and retained raw fallback");
 
+	loop = attach("paged-cold-raw", 1);
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations,recompress=1") == 0,
+	      "mount a paged volume with cold recompression enabled");
+	fd = open_file(ROOT "/sample");
+	root = open_file(ROOT);
+	check(fstat(fd, &st) == 0 && st.st_blocks == CHUNK / 512,
+	      "paged recompression starts with the raw allocation");
+	for (int i = 0; i < 100 && !io_metric(root, "level10_commits"); i++)
+		usleep(100000);
+	check(io_metric(root, "level10_commits") == 1 &&
+	      report_metric(fd, STATS_XATTR, "sequence") == 1 &&
+	      report_metric(fd, STATS_XATTR, "zstd_extents") == 1 &&
+	      fstat(fd, &st) == 0 && st.st_blocks == 8,
+	      "cold paged recompression publishes a smaller allocation");
+	check(pread(fd, cross, sizeof(cross), CHUNK - 16) == sizeof(cross) &&
+	      !memcmp(cross, "RR\0\0\0\0\0\0\0\0\0\0\0\0\0\0", sizeof(cross)),
+	      "cold paged recompression preserves data and the hidden suffix");
+	close(root);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount after paged cold recompression");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 0);
+	detach(loop);
+	puts("VM: paged cold recompression commits a smaller extent");
+
 	loop = attach("paged-reclaimed", 1);
 	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
 	      "mount the reclaimed paged image");

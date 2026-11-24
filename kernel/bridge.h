@@ -189,6 +189,13 @@ int cfs_load_paged(struct super_block *sb, u64 device, u8 **metadata,
 		   size_t *length, struct cfs_mount_info *info, u8 *uuid, u64 *sequence,
 		   bool *degraded, struct cfs_paged_space *verified_space, bool writable);
 void cfs_drop_paged(u8 *state);
+int cfs_recompress_pick_paged(struct cfs_read_state *state, const u8 *metadata,
+			      struct cfs_recompress_attempt *attempts, size_t attempt_count,
+			      size_t *cursor, struct cfs_recompress_candidate *candidate);
+int cfs_recompress_publish_paged(struct super_block *sb, u8 *metadata,
+				 const struct cfs_recompress_candidate *candidate,
+				 const u8 *encoded, size_t stored, u64 budget, struct cfs_paged_space *space,
+				 u32 *failure_stage);
 u64 cfs_find_paged_trim_range(const u8 *state, u64 start, u64 length, u64 minlen,
 			     u64 resume, u64 *offset);
 int cfs_overwrite_paged(struct cfs_read_state *read, u8 *state, u64 offset,
