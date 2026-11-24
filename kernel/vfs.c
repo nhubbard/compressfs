@@ -52,6 +52,7 @@
 #define CFS_ORPHAN_SLOTS 256
 #define CFS_READ_WORKSPACES_DEFAULT 4
 #define CFS_READ_WORKSPACES_MAX 32
+#define CFS_MAX_FOLIO_ORDER 2
 
 enum cfs_metric {
 	CFS_READ_WINDOWS,
@@ -120,6 +121,7 @@ struct cfs_sb {
 	struct cfs_read_state read;
 	struct cfs_read_workspace *parallel_reads;
 	u32 read_workspaces;
+	u32 max_folio_order;
 	struct rw_semaphore snapshot_lock;
 	wait_queue_head_t checkpoint_wait;
 	bool private_checkpoint;
@@ -158,7 +160,9 @@ struct cfs_sb {
 struct cfs_mount_options {
 	u32 cold_seconds;
 	u32 read_workspaces;
+	u32 max_folio_order;
 	bool recompress_set;
+	bool folio_order_set;
 	bool writeback;
 };
 
@@ -1431,7 +1435,8 @@ static struct inode *cfs_iget(struct super_block *sb, unsigned long ino,
 		inode->i_mapping->a_ops = &cfs_aops;
 		/* Aligned folios must fit within one compression chunk. */
 		mapping_set_folio_order_range(inode->i_mapping, 0,
-					     min_t(unsigned int, 2, get_order(s->info.chunk_size)));
+					     min_t(unsigned int, s->max_folio_order,
+						   get_order(s->info.chunk_size)));
 	}
 	unlock_new_inode(inode);
 	return inode;
@@ -1852,6 +1857,7 @@ static int cfs_show_options(struct seq_file *seq, struct dentry *root)
 	if (READ_ONCE(s->last_touch))
 		seq_printf(seq, ",recompress=%u", seconds);
 	seq_printf(seq, ",read_workspaces=%u", s->read_workspaces);
+	seq_printf(seq, ",max_folio_order=%u", s->max_folio_order);
 	return 0;
 }
 
@@ -2026,8 +2032,10 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 
 	if (inode->i_ino != CFS_ROOT_INO)
 		return -ENODATA;
-	len = scnprintf(header, sizeof(header), "version=1\nmount_id_hi=%llu\nmount_id_lo=%llu\nread_workspaces=%u\n",
-			s->mount_id[0], s->mount_id[1], s->read_workspaces);
+	len = scnprintf(header, sizeof(header),
+			"version=1\nmount_id_hi=%llu\nmount_id_lo=%llu\n"
+			"read_workspaces=%u\nmax_folio_order=%u\n",
+			s->mount_id[0], s->mount_id[1], s->read_workspaces, s->max_folio_order);
 	if (buffer) {
 		if (size < len)
 			return -ERANGE;
@@ -2165,6 +2173,8 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	}
 	s->read_workspaces = opts && opts->read_workspaces ? opts->read_workspaces :
 			     CFS_READ_WORKSPACES_DEFAULT;
+	s->max_folio_order = opts && opts->folio_order_set ? opts->max_folio_order :
+							CFS_MAX_FOLIO_ORDER;
 	s->parallel_reads = kcalloc(s->read_workspaces, sizeof(*s->parallel_reads), GFP_KERNEL);
 	if (!s->parallel_reads)
 		return -ENOMEM;
@@ -2285,7 +2295,8 @@ static int cfs_get_tree(struct fs_context *fc)
 	s = fc->root->d_sb->s_fs_info;
 	if ((opts->recompress_set && READ_ONCE(s->cold_seconds) != opts->cold_seconds) ||
 	    (opts->writeback && !s->writeback) ||
-	    (opts->read_workspaces && opts->read_workspaces != s->read_workspaces))
+	    (opts->read_workspaces && opts->read_workspaces != s->read_workspaces) ||
+	    (opts->folio_order_set && opts->max_folio_order != s->max_folio_order))
 		return -EBUSY;
 	return 0;
 }
@@ -2294,12 +2305,14 @@ enum cfs_parameter {
 	Opt_recompress,
 	Opt_writeback,
 	Opt_read_workspaces,
+	Opt_max_folio_order,
 };
 
 static const struct fs_parameter_spec cfs_parameters[] = {
 	fsparam_u32("recompress", Opt_recompress),
 	fsparam_flag("writeback", Opt_writeback),
 	fsparam_u32("read_workspaces", Opt_read_workspaces),
+	fsparam_u32("max_folio_order", Opt_max_folio_order),
 	{}
 };
 
@@ -2319,6 +2332,13 @@ static int cfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		if (!is_power_of_2(result.uint_32) || result.uint_32 > CFS_READ_WORKSPACES_MAX)
 			return -EINVAL;
 		opts->read_workspaces = result.uint_32;
+		return 0;
+	}
+	if (ret == Opt_max_folio_order) {
+		if (result.uint_32 > CFS_MAX_FOLIO_ORDER)
+			return -EINVAL;
+		opts->max_folio_order = result.uint_32;
+		opts->folio_order_set = true;
 		return 0;
 	}
 	if (result.uint_32 > CFS_RECOMPRESS_MAX_DELAY)
@@ -2391,7 +2411,8 @@ static int cfs_reconfigure(struct fs_context *fc)
 			 !!(fc->sb_flags & SB_RDONLY) != sb_rdonly(sb);
 
 	if (opts && ((opts->writeback && !s->writeback) ||
-		     (opts->read_workspaces && opts->read_workspaces != s->read_workspaces)))
+		     (opts->read_workspaces && opts->read_workspaces != s->read_workspaces) ||
+		     (opts->folio_order_set && opts->max_folio_order != s->max_folio_order)))
 		return -EOPNOTSUPP;
 	if (opts && opts->recompress_set && opts->cold_seconds != s->cold_seconds) {
 		if (change_ro || sb_rdonly(sb))

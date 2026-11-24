@@ -2264,8 +2264,11 @@ static void run(void)
 	loop = attach("valid", 1);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "read_workspaces=3") < 0 &&
 	      errno == EINVAL, "reject a non-power-of-two workspace count");
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "max_folio_order=3") < 0 &&
+	      errno == EINVAL, "reject invalid maximum folio order");
 	for (int i = 0; i < 5; i++) {
-		const char *options = i == 0 ? "read_workspaces=1" : i == 1 ? "read_workspaces=8" : NULL;
+		const char *options = i == 0 ? "read_workspaces=1,max_folio_order=0" :
+				      i == 1 ? "read_workspaces=8" : NULL;
 
 		check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, options) == 0, "valid mount");
 		int root = open_file(ROOT);
@@ -2274,6 +2277,12 @@ static void run(void)
 
 		check(io_metric(root, "read_workspaces") == (i == 0 ? 1U : i == 1 ? 8U : 4U),
 		      "report the mounted decode workspace count");
+		check(io_metric(root, "max_folio_order") == (i == 0 ? 0U : 2U),
+		      "report the configured maximum folio order");
+		if (i == 0)
+			check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT | MS_RDONLY,
+				    "max_folio_order=2") < 0 && errno == EOPNOTSUPP,
+			      "folio order remains fixed across remount");
 		if (i == 0)
 			check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT | MS_RDONLY,
 				    "read_workspaces=8") < 0 && errno == EOPNOTSUPP,
@@ -2318,6 +2327,8 @@ static void run(void)
 		concurrent_reads(expected, size, NULL);
 		if (i != 1)
 			verify_sample(expected, size, crc);
+		if (i == 0)
+			check(!io_metric(root, "large_read_folios"), "base-page mode fills no large folios");
 		check(io_metric(root, "mount_id_hi") == mount_hi &&
 		      io_metric(root, "mount_id_lo") == mount_lo, "mount ID survives reads");
 		close(root);

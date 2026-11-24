@@ -218,6 +218,10 @@ Use a power of two from 1 to 32. The default is 4 and a fresh mount is
 required to change it. Each workspace adds about 257 KiB of scratch
 space plus its Zstd decoder workspace.
 
+`max_folio_order=N` caps page-cache folio size at `2^N` base pages.
+The default is 2. Use 0 to compare against base-page-only caching.
+The option requires a fresh mount and is reported by `cfsstat --io`.
+
 ## Compression accounting
 
 Run `cfsstat /path/to/mount` for volume totals or

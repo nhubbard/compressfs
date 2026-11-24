@@ -123,6 +123,9 @@ to four base pages, capped by the compression chunk size. The
 `large_read_folios` counter counts successful fills above the base page
 size. Overwrites and hole punches invalidate overlapping folios under
 the mapping's invalidate lock. Truncate invalidates the mapping.
+The immutable mount option `max_folio_order` accepts 0 through 2 and
+sets the upper bound requested from the VFS. It is a configuration
+gauge in the I/O report. Actual fills depend on VFS allocation.
 
 The shared wire-format CRC-32 implementation uses eight lookup tables
 to process eight bytes per iteration. It preserves the IEEE polynomial
