@@ -4230,7 +4230,7 @@ static void partition_file_commands(void)
 	      "rm removed the copied file");
 	run_partition_command(extract);
 
-	char *copy_link_target[] = {"/bin/cp", ROOT "/work/moved",
+	char *install[] = {"/bin/install", "-m", "0750", ROOT "/work/moved",
 			   ROOT "/work/link-target", NULL};
 	char *link[] = {"/bin/ln", ROOT "/work/link-target", ROOT "/work/linked", NULL};
 	char *chmod[] = {"/bin/chmod", "0770", ROOT "/work/linked", NULL};
@@ -4238,10 +4238,10 @@ static void partition_file_commands(void)
 			 ROOT "/work/linked", NULL};
 	char *cleanup[] = {"/bin/rm", ROOT "/work/link-target", ROOT "/work/linked", NULL};
 
-	run_partition_command(copy_link_target);
+	run_partition_command(install);
 	check(stat(ROOT "/work/link-target", &source) == 0 &&
-	      source.st_size == CHUNK + 4,
-	      "copy the compressed source before linking");
+	      source.st_size == CHUNK + 4 && (source.st_mode & 07777) == 0750,
+	      "install copies the compressed source and sets its mode");
 	run_partition_command(link);
 	run_partition_command(chmod);
 	run_partition_command(touch);

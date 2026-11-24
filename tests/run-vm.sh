@@ -212,7 +212,7 @@ elif [[ "$mode" == --indexed-format ]]; then
   stage_tool "$mkfs" /mkcompressfs
   stage_tool "$fsck" /fsck.compressfs
   stage_tool "${CFSSTAT:-target/release/cfsstat}" /cfsstat
-  for tool in chmod cp ln mv rm tar touch; do
+  for tool in chmod cp install ln mv rm tar touch; do
     if [[ -n "${GUEST_PARTITION_TOOLS:-}" ]]; then
       stage_tool "$GUEST_PARTITION_TOOLS/$tool" "/bin/$tool"
     else

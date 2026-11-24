@@ -72,9 +72,10 @@ preceding checkpoint, and boots the guest again to verify the recovered
 file and permissions on the NVMe partition. The guest also repairs the
 damaged checkpoint directly on the unmounted partition and verifies
 that the checker refuses in-place repair once it is mounted. The guest
-runs `cp`, `mv`, `rm`, `tar`, `ln`, `chmod`, and `touch`.
-It checks that the linked copy retains its data and that mode and
-timestamp changes through a hard link affect the shared inode.
+runs `cp`, `mv`, `rm`, `tar`, `install`, `ln`, `chmod`, and `touch`.
+It checks that `install -m` preserves the data and sets the requested
+mode, and that mode and timestamp changes through a hard link affect
+the shared inode.
 It verifies an open destination stays
 readable and writable after replacement by `mv` and checks the extracted file's data,
 ownership, and modification time after remount and after both repair
@@ -96,7 +97,10 @@ readahead merges the adjacent payload reads. It stages the file tools
 from the host by default. Set
 `GUEST_PARTITION_TOOLS` to a directory containing guest-compatible
 binaries when the host tools require CPU features unavailable in QEMU.
-If using `GUEST_FSCK_RUNTIME`, include the tools' shared libraries there.
+If using `GUEST_FSCK_RUNTIME`, include guest-compatible builds of the
+tools' shared libraries there too. For example, GNU `install -m` calls
+into libacl, which can use unsupported instructions when copied from a
+host built for a newer CPU.
 
 The following commands require a loaded CompressFS module. Set
 `DEVICE` to an unmounted, dedicated test partition with zeroed checkpoint
