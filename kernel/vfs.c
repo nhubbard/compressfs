@@ -566,9 +566,9 @@ static int cfs_sync_fs(struct super_block *sb, int wait)
 	if (!wait || sb_rdonly(sb))
 		return 0;
 	cfs_drain_writeback(s);
-	down_write(&s->snapshot_lock);
+	down_read(&s->snapshot_lock);
 	ret = s->commit.frozen ? -EIO : 0;
-	up_write(&s->snapshot_lock);
+	up_read(&s->snapshot_lock);
 	return ret;
 }
 
@@ -969,11 +969,11 @@ static int cfs_rw_fsync(struct file *file, loff_t start, loff_t end, int datasyn
 
 	inode_lock_shared(inode);
 	cfs_drain_writeback(s);
-	down_write(&s->snapshot_lock);
+	down_read(&s->snapshot_lock);
 	ret = file_check_and_advance_wb_err(file);
 	if (!ret && s->commit.frozen)
 		ret = -EIO;
-	up_write(&s->snapshot_lock);
+	up_read(&s->snapshot_lock);
 	inode_unlock_shared(inode);
 	return ret;
 }
@@ -989,13 +989,13 @@ static loff_t cfs_file_llseek(struct file *file, loff_t offset, int whence)
 	if (offset < 0)
 		return -EINVAL;
 
-	down_write(&s->snapshot_lock);
+	down_read(&s->snapshot_lock);
 	ret = cfs_seek_extent(s->commit.version, s->metadata, s->length,
 			      s->pending_inode == inode ? s->pending : NULL,
 			      inode->i_ino - CFS_FIRST_INO, offset, whence == SEEK_DATA);
 	if (ret >= 0)
 		ret = vfs_setpos(file, ret, inode->i_sb->s_maxbytes);
-	up_write(&s->snapshot_lock);
+	up_read(&s->snapshot_lock);
 	return ret;
 }
 
@@ -1074,12 +1074,12 @@ static struct dentry *cfs_lookup(struct inode *dir, struct dentry *dentry,
 	struct cfs_entry entry;
 	int ret;
 
-	down_write(&s->snapshot_lock);
+	down_read(&s->snapshot_lock);
 	ret = cfs_entry(s->commit.version, s->metadata, s->length, dentry->d_name.len,
 			cfs_parent_key(dir), dentry->d_name.name, &entry);
 	if (ret > 0)
 		inode = cfs_iget(dir->i_sb, entry.index + CFS_FIRST_INO, &entry);
-	up_write(&s->snapshot_lock);
+	up_read(&s->snapshot_lock);
 	if (ret < 0)
 		return ERR_PTR(ret);
 	if (ret && !inode)
@@ -1099,7 +1099,7 @@ static int cfs_iterate(struct file *file, struct dir_context *ctx)
 	if (!dir_emit_dots(file, ctx))
 		return 0;
 	while (true) {
-		down_write(&s->snapshot_lock);
+		down_read(&s->snapshot_lock);
 		ret = cfs_entry(s->commit.version, s->metadata, s->length, ctx->pos - 2, parent, NULL, &entry);
 		if (ret > 0) {
 			if (entry.len > sizeof(name))
@@ -1110,10 +1110,10 @@ static int cfs_iterate(struct file *file, struct dir_context *ctx)
 		if ((ret == 0 || (ret > 0 && (!entry.len || entry.parent != parent))) && ctx->pos - 2 < s->info.entries) {
 			/* A retired v3 key still occupies its directory cookie. */
 			ctx->pos++;
-			up_write(&s->snapshot_lock);
+			up_read(&s->snapshot_lock);
 			continue;
 		}
-		up_write(&s->snapshot_lock);
+		up_read(&s->snapshot_lock);
 		if (ret <= 0)
 			return ret;
 		if (!dir_emit(ctx, name, entry.len, entry.index + CFS_FIRST_INO,
@@ -1338,7 +1338,7 @@ static int cfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	buf->f_bsize = CFS_BLOCK;
 	buf->f_blocks = s->info.image_len / CFS_BLOCK;
 	buf->f_namelen = s->info.name_max;
-	down_write(&s->snapshot_lock);
+	down_read(&s->snapshot_lock);
 	buf->f_files = s->info.entries + 1;
 	if (!sb_rdonly(dentry->d_sb)) {
 		if (s->commit.version >= 3) {
@@ -1353,7 +1353,7 @@ static int cfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 		buf->f_bfree = s->info.free_blocks;
 		buf->f_bavail = s->commit.frozen ? 0 : buf->f_bfree;
 	}
-	up_write(&s->snapshot_lock);
+	up_read(&s->snapshot_lock);
 	return ret;
 }
 
@@ -1374,9 +1374,9 @@ static int cfs_freeze_fs(struct super_block *sb)
 	int ret;
 
 	/* sync_fs has already drained accepted work before this freeze level. */
-	down_write(&s->snapshot_lock);
+	down_read(&s->snapshot_lock);
 	ret = s->pending || s->commit.frozen ? -EIO : 0;
-	up_write(&s->snapshot_lock);
+	up_read(&s->snapshot_lock);
 	return ret;
 }
 
@@ -1394,7 +1394,7 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 
 	if (!root && !S_ISREG(inode->i_mode))
 		return -ENODATA;
-	down_write(&s->snapshot_lock);
+	down_read(&s->snapshot_lock);
 	ret = cfs_space_stats(s->commit.version, s->metadata, s->length, s->info.image_len,
 			      s->commit.sequence, index, &stats);
 	if (!ret)
@@ -1408,7 +1408,7 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 				stats.logical, stats.mapped, stats.stored, stats.allocated,
 				stats.raw_extents, stats.zstd_extents,
 				s->pending && (root || inode == s->pending_inode), s->commit.frozen);
-	up_write(&s->snapshot_lock);
+	up_read(&s->snapshot_lock);
 	if (ret < 0 || !buffer)
 		return ret;
 	if (size < ret)

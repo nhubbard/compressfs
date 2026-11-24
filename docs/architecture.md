@@ -102,6 +102,8 @@ cache keys decoded data by physical offset and immutable extent ID. Metadata
 commits and visible-prefix changes can reuse a cached allocation. A reused
 physical offset receives a new extent ID.
 Writers take the snapshot lock exclusively and use separate scratch buffers.
+Namespace lookup and enumeration, sparse seeks, filesystem statistics, and
+post-writeback status checks also acquire the snapshot lock in shared mode.
 Readahead holds the selected lock for one logical chunk at a time, resolves
 the span once, and copies into each requested folio in order. It uses the
 pending write overlay when applicable. A failed prefetch leaves its folio

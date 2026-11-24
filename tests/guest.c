@@ -449,8 +449,17 @@ static void race_readahead(int writer, unsigned char *expected, size_t size)
 		check(write(ready[1], "r", 1) == 1, "readahead race ready");
 		close(ready[1]);
 		for (int i = 0; i < 80; i++) {
+			struct space_stats stats;
+			struct statfs fs;
+
 			check(posix_fadvise(fd, offset - 4096, 8192, POSIX_FADV_WILLNEED) == 0,
 			      "readahead concurrent with write");
+			stats = space_stats(fd);
+			check(stats.logical == size && stats.mapped <= size && !stats.frozen,
+			      "accounting remains coherent during overwrite");
+			check(fstatfs(fd, &fs) == 0 && fs.f_bavail <= fs.f_blocks,
+			      "filesystem space during overwrite");
+			check(lseek(fd, 0, SEEK_DATA) == 0, "sparse seek during overwrite");
 			usleep(2000);
 		}
 		close(fd);
@@ -1651,7 +1660,7 @@ static void run(void)
 	verify_v2_writes("v2-writeback", "writeback,recompress=60");
 	verify_v2_space("v2-small-writeback", "writeback");
 	puts("VM: asynchronous v2 visibility, freeze, syncfs, unmount and ENOSPC verified");
-	puts("VM: explicit readahead remained coherent with concurrent overwrites");
+	puts("VM: readahead, accounting, and sparse seeks remained coherent during overwrites");
 	verify_batch();
 	verify_online_recompression();
 	verify_readonly_remount();
