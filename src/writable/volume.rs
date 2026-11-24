@@ -141,13 +141,17 @@ fn live_ranges(
 }
 
 fn roots(device: &impl Device, slot: u64, capacity: u64) -> io::Result<(Checkpoint, Snapshot)> {
-    let mut header = [0; BLOCK as usize];
-    device.read(slot * BLOCK, &mut header)?;
-    let checkpoint = Checkpoint::decode(&header, slot, capacity).map_err(|e| corrupt(e.0))?;
+    let checkpoint = read_checkpoint(device, slot, capacity)?;
     let mut metadata = vec![0; checkpoint.length];
     device.read(checkpoint.bank(), &mut metadata)?;
     let root = Snapshot::decode(&metadata, &checkpoint)?;
     Ok((checkpoint, root))
+}
+
+fn read_checkpoint(device: &impl Device, slot: u64, capacity: u64) -> io::Result<Checkpoint> {
+    let mut header = [0; BLOCK as usize];
+    device.read(slot * BLOCK, &mut header)?;
+    Checkpoint::decode(&header, slot, capacity).map_err(|e| corrupt(e.0))
 }
 
 impl<D: Device> Volume<D> {
@@ -681,7 +685,10 @@ impl<D: Device> Volume<D> {
         // These operations leave the already verified payloads in place.
         self.frozen = true;
         let reopened = Volume::open(&mut self.device, self.current.capacity)?;
-        if reopened.current != self.current || reopened.checkpoint_count() != 2 {
+        if reopened.current != self.current
+            || reopened.snapshot != self.snapshot
+            || reopened.previous.as_ref() != self.previous.as_ref()
+        {
             return Err(corrupt("new checkpoint was not recovered from the device"));
         }
         self.frozen = false;
@@ -880,31 +887,41 @@ impl<D: Device> Volume<D> {
             ranges.values().map(|entry| &entry.payload),
             shift,
         )?;
-        let publish = |destination: &mut D, snapshot: &Snapshot, sequence| -> io::Result<()> {
-            if shift == 0 {
-                self.write_root(destination, snapshot, sequence, capacity, version)?;
-            } else {
-                let mut relocated = snapshot.clone();
-                for extent in relocated.extents.values_mut() {
-                    extent.offset = extent
-                        .offset
-                        .checked_add(shift)
-                        .ok_or_else(|| bad_input("relocated payload offset overflows"))?;
+        let publish =
+            |destination: &mut D, snapshot: &Snapshot, sequence| -> io::Result<Checkpoint> {
+                if shift == 0 {
+                    self.write_root(destination, snapshot, sequence, capacity, version)
+                } else {
+                    let mut relocated = snapshot.clone();
+                    for extent in relocated.extents.values_mut() {
+                        extent.offset = extent
+                            .offset
+                            .checked_add(shift)
+                            .ok_or_else(|| bad_input("relocated payload offset overflows"))?;
+                    }
+                    self.write_root(destination, &relocated, sequence, capacity, version)
                 }
-                self.write_root(destination, &relocated, sequence, capacity, version)?;
-            }
-            Ok(())
-        };
-        if let Some(previous) = &self.previous {
-            publish(&mut device, previous, self.current.sequence - 1)?;
-        }
-        publish(&mut device, &self.snapshot, self.current.sequence)?;
+            };
+        let previous = self
+            .previous
+            .as_ref()
+            .map(|snapshot| publish(&mut device, snapshot, self.current.sequence - 1))
+            .transpose()?;
+        let expected = publish(&mut device, &self.snapshot, self.current.sequence)?;
         // Copying checks the stored CRC. Decode the destination so the full
         // verification also checks the bytes that will actually be published.
-        let (sequence, roots, _) = Self::open(device, capacity)?.verify()?;
-        if sequence != self.current.sequence || roots != self.checkpoint_count() {
+        let reopened = Self::open(device, capacity)?;
+        if reopened.current != expected || reopened.checkpoint_count() != self.checkpoint_count() {
             return Err(corrupt("copy did not retain all source checkpoints"));
         }
+        if let Some(previous) = previous {
+            if read_checkpoint(&reopened.device, previous.slot(), capacity)? != previous {
+                return Err(corrupt("copy did not retain the expected older checkpoint"));
+            }
+        } else {
+            reopened.require_retained_roots()?;
+        }
+        reopened.verify()?;
         Ok(())
     }
 

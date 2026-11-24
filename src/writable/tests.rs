@@ -768,6 +768,38 @@ fn offline_copies_reject_silently_lost_checkpoint_writes() {
         );
     }
 
+    for slot in [0, 1] {
+        let mut destination = source.device.crash();
+        let header = (slot * BLOCK) as usize;
+        let mut stale = Checkpoint::decode(
+            destination.visible[header..header + BLOCK as usize]
+                .try_into()
+                .unwrap(),
+            slot,
+            capacity,
+        )
+        .unwrap();
+        let bank = stale.bank() as usize;
+        let mut snapshot =
+            Snapshot::decode(&destination.visible[bank..bank + stale.length], &stale).unwrap();
+        snapshot.files[0].mtime_ns += 1;
+        let bytes = snapshot.encode();
+        stale.snapshot_crc = crc32(&bytes);
+        destination.write(stale.bank(), &bytes).unwrap();
+        destination.write(slot * BLOCK, &stale.encode()).unwrap();
+        destination.flush().unwrap();
+        destination
+            .dropped_writes
+            .extend([slot * BLOCK, stale.bank()]);
+        assert_eq!(
+            source
+                .copy_retained(destination, capacity, 2)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
     let mut destination = Disk::new(capacity);
     destination.dropped_writes.push(0);
     assert_eq!(
