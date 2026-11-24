@@ -163,6 +163,16 @@ the fixture and synced the append, but the guest killed its test process
 under memory pressure later in the probe. The 1.5 and 2 GiB guests
 completed all mutations and the remount, and both images passed offline
 verification.
+When both indexed checkpoints are present and a checkpoint reports at
+least 4 GiB of inode allocations, mount counts the claims from the
+decoded tree before allocating that checkpoint's map. The inode total
+only selects the path. The tree count is bounded by the device geometry,
+and the subsequent walk checks the same ownership and allocation totals
+as before. This trades an extra extent-tree walk for avoiding a large
+temporary vector and spare capacity while the peer's map is resident.
+With this change, the same 1 GiB guest completed the 5,340,577-extent
+permuted probe, including all synced mutations and the verified remount.
+Offline fsck verified both retained checkpoints.
 Single-extent edits also carry forward verified per-inode totals and
 apply the replacement's accounting delta. Edits confined to one-block
 extents can retain the recompression candidate list when the orphan

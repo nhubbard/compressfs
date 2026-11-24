@@ -600,6 +600,7 @@ fn load_namespace(
     track_recompression: bool,
     verified_mount: Option<&IndexedMount>,
     extent_edit: Option<&IndexedExtentEdit>,
+    count_claims: bool,
     pages: &mut [extent_wire::Page],
 ) -> Result<(IndexedMount, PagedClaims)> {
     let mut claims = PagedClaims::default();
@@ -787,6 +788,26 @@ fn load_namespace(
             }
             claims.payload.add(inode.account_extent(key, extent)?)?;
         }
+        if verified_extents.is_none() {
+            // With two large checkpoints, geometric vector growth can
+            // hold three maps at once. Count the verified extent records
+            // before allocating so this walk requires only one map.
+            const COUNT_THRESHOLD: u64 = 4 * 1024 * 1024 * 1024;
+            if count_claims && mount.inodes.iter().fold(0u64, |bytes, inode| {
+                bytes.saturating_add(inode.record.allocated)
+            }) >= COUNT_THRESHOLD {
+                let limit = (checkpoint.capacity - START) / PAGE as u64;
+                let mut count = namespace.len();
+                extent_wire::walk_items(checkpoint.extent_root, geometry, pages, read, |_| {
+                    count = count.checked_add(1).ok_or(EOVERFLOW)?;
+                    if count as u64 > limit {
+                        return Err(EUCLEAN);
+                    }
+                    Ok(())
+                })?;
+                claims.sorted = KVVec::with_capacity(count, GFP_KERNEL)?;
+            }
+        }
         let mut record_claims = |batch: &[PagedClaim]| -> Result {
             if verified_mount.is_some() && mount.recompressible_offsets.is_none() {
                 claims.sorted.extend_from_slice(batch, GFP_KERNEL)?;
@@ -907,11 +928,13 @@ unsafe extern "C" fn cfs_load_indexed(
             return Err(EUCLEAN);
         }
         let recoverable = |error| !writable && (error == EUCLEAN || error == EIO);
-        let (mut mount, claims) = match load_namespace(sb, retained.current, verify, writable, None, None, pages) {
+        let (mut mount, claims) = match load_namespace(
+            sb, retained.current, verify, writable, None, None, retained.previous.is_some(), pages,
+        ) {
             Ok(loaded) => loaded,
             Err(error) if recoverable(error) => {
                 let previous = retained.previous.take().ok_or(error)?;
-                let loaded = load_namespace(sb, previous, verify, false, None, None, pages)?;
+                let loaded = load_namespace(sb, previous, verify, false, None, None, false, pages)?;
                 retained.current = previous;
                 retained.degraded = true;
                 loaded
@@ -922,7 +945,7 @@ unsafe extern "C" fn cfs_load_indexed(
         let previous = if verify {
             match retained
                 .previous
-                .map(|previous| load_namespace(sb, previous, true, false, None, None, pages))
+                .map(|previous| load_namespace(sb, previous, true, false, None, None, true, pages))
                 .transpose()
             {
                 Ok(previous) => previous,
@@ -1242,7 +1265,7 @@ unsafe fn finish_indexed(
         let (mut updated, claims) =
             load_namespace(
                 sb, next, true, true, verified_mount,
-                extent_edit, pages,
+                extent_edit, false, pages,
             )?;
         // SAFETY: The device is pinned for checkpoint validation.
         let (space, gaps) =

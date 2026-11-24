@@ -7281,6 +7281,7 @@ static void verify_indexed_wide(void)
 		      "create a symbolic link on the converted volume");
 	close(root);
 	close(fd);
+	puts("VM: indexed wide synced mutations complete, verifying both roots on remount");
 	check(umount(ROOT) == 0 && mount(device, ROOT, "compressfs", MS_RDONLY,
 					"verify_allocations") == 0, "remount the wide indexed fixture");
 	fd = open_file(compressed ? ROOT "/converted-link" : ROOT "/sample");
