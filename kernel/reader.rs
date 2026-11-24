@@ -1787,7 +1787,10 @@ unsafe fn build_write(
         };
         let mut payload = Buffer::new(disk_v2::blocks(logical as u64) as usize)?;
         if let Some(ext) = old {
-            if within != 0 || count != CHUNK {
+            let preserved = (ext.visible as usize).min(logical);
+            let prefix = within.min(preserved);
+            let suffix = (within + count).min(preserved);
+            if prefix != 0 || suffix < preserved {
                 let chunk = ChunkRead {
                     id: ext.id,
                     offset: ext.offset,
@@ -1798,10 +1801,11 @@ unsafe fn build_write(
                 };
                 // SAFETY: The lock protects scratch and the old committed root.
                 unsafe { fill_chunk(state, chunk)? };
-                let preserved = (ext.visible as usize).min(logical);
                 // SAFETY: The preceding decode initialized the visible prefix.
                 let decoded = unsafe { slice::from_raw_parts(state.decoded, preserved) };
-                payload.bytes_mut()[..preserved].copy_from_slice(decoded);
+                let data = payload.bytes_mut();
+                data[..prefix].copy_from_slice(&decoded[..prefix]);
+                data[suffix..preserved].copy_from_slice(&decoded[suffix..]);
             }
         }
         payload.bytes_mut()[within..within + count]

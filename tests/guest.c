@@ -581,6 +581,12 @@ static void verify_v2_writes(const char *image, const char *options)
 	check_window(fd, expected, size, 4096, 1);
 	check(io_metric(root, "decode_attempts") == decodes,
 	      "unrelated checkpoint preserves decoded allocation");
+	unsigned long long windows = io_metric(root, "read_windows");
+
+	check(pwrite(other, "Y", 1, 0) == 1 && fsync(other) == 0 &&
+	      io_metric(root, "read_windows") == windows,
+	      "replacing a short allocation does not read overwritten bytes");
+	check_window(other, (const unsigned char *)"Y", 1, 0, 1);
 	close(other);
 	close(root);
 	const volatile unsigned char *mapped =
