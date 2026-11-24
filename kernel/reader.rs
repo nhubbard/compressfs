@@ -1594,15 +1594,24 @@ unsafe extern "C" fn cfs_prepare_orphans(
                 out[at + 17] = disk_v2::RETIRED;
             }
         }
-        let mut count = 0;
-        for i in 0..view.extents {
-            let range = view.extent(i).map_err(|_| EUCLEAN)?;
-            if !reap(range.key.0 as usize) {
-                let at = table + count * disk_v2::EXTENT;
-                range.encode(&mut out[at..at + disk_v2::EXTENT]);
-                count += 1;
-            }
+        // Extents are grouped by inode key. Copy surviving byte spans
+        // between reaped owners, including empty or adjacent owners.
+        let owner = |slot| Ok(view.extent(slot)?.key.0);
+        let mut read = table;
+        let mut write = table;
+        for i in (0..view.files).filter(|&i| reap(i)) {
+            let first = find_index(view.extents, i as u32, owner).map_err(|_| EUCLEAN)?;
+            let end = find_index(view.extents, i as u32 + 1, owner).map_err(|_| EUCLEAN)?;
+            let start = table + first * disk_v2::EXTENT;
+            let kept = &bytes[read..start];
+            out[write..write + kept.len()].copy_from_slice(kept);
+            write += kept.len();
+            read = table + end * disk_v2::EXTENT;
         }
+        let tail = &bytes[read..];
+        let len = write + tail.len();
+        out[write..len].copy_from_slice(tail);
+        let count = (len - table) / disk_v2::EXTENT;
         disk_v2::put(
             out,
             4,
@@ -1610,7 +1619,7 @@ unsafe extern "C" fn cfs_prepare_orphans(
         );
         let change = Change {
             snapshot,
-            len: table + count * disk_v2::EXTENT,
+            len,
             size: 0,
             accepted: 0,
             payloads: Payloads::new(),
