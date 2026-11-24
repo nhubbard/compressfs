@@ -146,13 +146,15 @@ and substitute the ID and mountpoint in this example.
 PARTUUID=53c0f501-01 /srv/compressfs compressfs defaults,verify_allocations 0 2
 ```
 
-The last field enables an offline boot-time check through the installed
-`fsck.compressfs` helper on systems that honor the fstab pass number.
+The last field includes the volume in util-linux `fsck -A`, which
+dispatches to the installed `fsck.compressfs` helper. Boot-time dispatch
+depends on the init system.
 Use the explicit filesystem type and the partition ID with stock
 util-linux. The tested libblkid (2.42.4) has no CompressFS superblock
 probe for resolving the filesystem's own `UUID=` or detecting its type.
-The NVMe partition suite exercises `mount -T` with a read-only entry
-and verifies the mounted device and its compressed contents.
+The NVMe partition suite uses the same fstab entry for an offline
+`fsck -A` and a read-only `mount -T`. It checks the mounted device,
+its compressed contents, and refusal of the offline check while mounted.
 
 ## Build an image
 

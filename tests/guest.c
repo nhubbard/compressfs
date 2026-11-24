@@ -3969,7 +3969,7 @@ static void verify_indexed_partition_file(mode_t expected_mode)
 	close(fd);
 }
 
-static void run_partition_command(char *const argv[])
+static void expect_partition_command(char *const argv[], int expected)
 {
 	pid_t child = fork();
 	int status;
@@ -3981,9 +3981,14 @@ static void run_partition_command(char *const argv[])
 		_exit(127);
 	}
 	check(waitpid(child, &status, 0) == child, "wait for partition command");
-	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != expected)
 		fprintf(stderr, "%s failed with wait status %#x\n", argv[0], status);
-	check(WIFEXITED(status) && WEXITSTATUS(status) == 0, argv[0]);
+	check(WIFEXITED(status) && WEXITSTATUS(status) == expected, argv[0]);
+}
+
+static void run_partition_command(char *const argv[])
+{
+	expect_partition_command(argv, 0);
 }
 
 static void partition_namespace_churn(const char *device)
@@ -4752,6 +4757,7 @@ static void mount_indexed_partition_from_fstab(const char *device)
 {
 	static const char entry[] =
 		"PARTUUID=53c0f501-01 " ROOT " compressfs ro,verify_allocations 0 2\n";
+	char *check_cmd[] = {"/bin/fsck", "-A", "-T", "--", "-a", "-f", NULL};
 	char *mount_cmd[] = {"/bin/mount", "-T", "/fstab", ROOT, NULL};
 	struct statfs space;
 	struct stat source, mounted;
@@ -4763,11 +4769,16 @@ static void mount_indexed_partition_from_fstab(const char *device)
 	      "mount procfs for fstab partition lookup");
 	check(mount("sysfs", "/sys", "sysfs", 0, NULL) == 0,
 	      "mount sysfs for fstab partition lookup");
+	check(setenv("FSTAB_FILE", "/fstab", 1) == 0 &&
+	      setenv("PATH", "/sbin:/bin", 1) == 0, "configure the fsck dispatcher");
+	run_partition_command(check_cmd);
 	run_partition_command(mount_cmd);
 	check(stat(device, &source) == 0 && stat(ROOT, &mounted) == 0 &&
 	      mounted.st_dev == source.st_rdev &&
 	      statfs(ROOT, &space) == 0 && (space.f_flags & ST_RDONLY),
 	      "fstab mounts the indexed partition read-only by PARTUUID");
+	expect_partition_command(check_cmd, 8);
+	check(unsetenv("FSTAB_FILE") == 0, "restore the default fstab path");
 	check(umount("/sys") == 0 && umount("/proc") == 0 &&
 	      rmdir("/proc") == 0,
 	      "release fstab lookup mounts");

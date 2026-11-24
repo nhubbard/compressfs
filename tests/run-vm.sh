@@ -210,9 +210,10 @@ elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
   before_trim=$(stat -c %b "$work/powercut.cfs")
 elif [[ "$mode" == --indexed-format ]]; then
   stage_tool "$mkfs" /mkcompressfs
-  stage_tool "$fsck" /fsck.compressfs
+  stage_tool "$fsck" /sbin/fsck.compressfs
+  ln -s /sbin/fsck.compressfs "$work/root/fsck.compressfs"
   stage_tool "${CFSSTAT:-target/release/cfsstat}" /cfsstat
-  for tool in chmod cp install ln modprobe mount mv rm tar touch; do
+  for tool in chmod cp fsck install ln modprobe mount mv rm tar touch; do
     guest_path=/bin/$tool
     if [[ "$tool" == modprobe ]]; then guest_path=/sbin/modprobe; fi
     if [[ -n "${GUEST_PARTITION_TOOLS:-}" ]]; then
