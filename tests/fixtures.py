@@ -416,3 +416,18 @@ for name, frame in frames.items():
     set32(buf, extent + 16, zlib.crc32(frame))
     metadata_crc(buf)
     save(name, buf)
+
+paged_source = out / "sample"
+with paged_source.open("wb") as source:
+    for index in range(84):
+        source.write(bytes([65 + index % 26]) * 131072)
+    source.write(b"raw-end")
+paged_uuid = "1bfb0449885b9ae2ce530fa87a304326"
+subprocess.run([mkfs, "--paged", "format", out / "paged", "524288",
+                paged_uuid, paged_source], check=True)
+paged_source.unlink()
+subprocess.run([mkfs, "--paged", "format", out / "paged-empty", "12288",
+                paged_uuid], check=True)
+paged = bytearray((out / "paged").read_bytes())
+paged[5 * 4096] ^= 1  # Two leaves and one branch follow the checkpoint slots.
+save("paged-bad-payload", paged)

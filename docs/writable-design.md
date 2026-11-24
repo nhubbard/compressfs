@@ -309,3 +309,10 @@ An unmapped chunk returns an error. For images with an inline inode,
 `mkcompressfs --paged read IMAGE NAME OFFSET LENGTH` streams a byte range
 to stdout, stops at the recorded file size, and zero-fills unmapped
 chunks and invisible tails.
+
+The native module can mount this experimental format read-only and
+expose its inline inode at the root. It reads tree pages on demand
+through the block cache and uses the regular folio and Zstd paths.
+It reports the recorded file size. Per-file physical block totals and
+space accounting still require additional metadata. Mount validates
+checkpoint headers. Use offline fsck to validate the entire extent tree.

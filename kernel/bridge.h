@@ -171,6 +171,8 @@ int cfs_validate(const u8 *bytes, size_t length, u64 device,
 int cfs_load_v2(struct super_block *sb, u64 device, bool readonly, u8 **metadata,
 		size_t *length, struct cfs_mount_info *info,
 		struct cfs_commit_state *commit);
+int cfs_load_paged(struct super_block *sb, u64 device, u8 **metadata,
+		   size_t *length, struct cfs_mount_info *info);
 int cfs_retired_slots(u32 version, const u8 *metadata, size_t length, size_t *first);
 int cfs_prepare_name(const struct cfs_commit_state *commit, u64 capacity,
 		     const u8 *metadata, size_t length, const struct cfs_entry *entry,

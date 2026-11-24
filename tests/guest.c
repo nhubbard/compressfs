@@ -2084,6 +2084,44 @@ static void verify_grown_image(void)
 	puts("VM: grown image preserves retained checkpoints and uses added space");
 }
 
+static void verify_paged(void)
+{
+	int loop = attach("paged", 1);
+	unsigned char cross[16];
+	struct stat st;
+
+	check(mount(LOOP, ROOT, "compressfs", 0, NULL) < 0 && errno == EROFS,
+	      "paged images refuse writable mounts");
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "mount paged image");
+	list(ROOT, 1 | 2 | 16);
+	int fd = open_file(ROOT "/sample");
+	check(fstat(fd, &st) == 0 && st.st_size == 84 * CHUNK + 7, "paged file size");
+	check(pread(fd, cross, sizeof(cross), 83 * CHUNK - 8) == sizeof(cross),
+	      "read across paged extent leaves");
+	for (size_t i = 0; i < sizeof(cross); i++)
+		check(cross[i] == (i < 8 ? 'E' : 'F'), "paged compressed bytes");
+	check(pread(fd, cross, sizeof(cross), 84 * CHUNK) == 7 &&
+	      !memcmp(cross, "raw-end", 7), "paged raw tail and EOF");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount paged image");
+	detach(loop);
+
+	loop = attach("paged-empty", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "mount empty paged image");
+	list(ROOT, 1 | 2);
+	check(umount(ROOT) == 0, "unmount empty paged image");
+	detach(loop);
+
+	loop = attach("paged-bad-payload", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "mount paged image with damaged payload");
+	fd = open_file(ROOT "/sample");
+	check(pread(fd, cross, 1, 0) < 0 && errno == EIO, "paged payload CRC failure");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount damaged paged image");
+	detach(loop);
+	puts("VM: native paged mounts, directory entries, transparent reads, and CRC errors verified");
+}
+
 static void verify_upgraded_image(void)
 {
 	int loop = attach("v4-upgraded", 1);
@@ -2419,6 +2457,7 @@ static void run(void)
 	verify_grown_image();
 	verify_large_extent_table();
 	verify_upgraded_image();
+	verify_paged();
 	if (getenv("compressfs_fsck")) {
 		verify_block_fsck();
 		verify_block_format();

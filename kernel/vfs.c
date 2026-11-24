@@ -41,6 +41,7 @@
 #define CFS_WRITE_BATCH_BLOCKS 64
 #define CFS_DISCARD_BATCH_BYTES (64ULL * 1024 * 1024)
 #define CFS_MAGIC 0x5a534643
+#define CFS_PAGED_VERSION 5
 #define CFS_ROOT_INO 1
 #define CFS_FIRST_INO 2
 #define CFS_RECOMPRESS_MAX_DELAY 86400
@@ -2236,6 +2237,11 @@ static const struct xattr_handler * const cfs_xattrs[] = {
 	NULL,
 };
 
+static const struct xattr_handler * const cfs_paged_xattrs[] = {
+	&cfs_io_stats_xattr,
+	NULL,
+};
+
 static const struct super_operations cfs_super_ops = {
 	.statfs = cfs_statfs,
 	.sync_fs = cfs_sync_fs,
@@ -2269,7 +2275,8 @@ static int cfs_init_read_state(struct cfs_sb *s, struct cfs_read_state *state)
 	state->sb = s->read.sb;
 	state->version = s->commit.version;
 	state->decoder = cfs_decoder_create();
-	state->stored = vmalloc(s->info.max_stored);
+	state->stored = s->commit.version == CFS_PAGED_VERSION ?
+			vzalloc(s->info.max_stored) : vmalloc(s->info.max_stored);
 	state->decoded = vmalloc(s->info.chunk_size);
 	return state->decoder && state->stored && state->decoded ? 0 : -ENOMEM;
 }
@@ -2309,9 +2316,14 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		/* A damaged slot zero must not hide a valid slot one. */
 		ret = cfs_load_v2(sb, size, sb_rdonly(sb), &s->metadata, &s->length,
 				  &s->info, &s->commit);
+		s->v2 = !ret;
+		if (ret == -EUCLEAN && size >= 3 * CFS_BLOCK) {
+			ret = cfs_load_paged(sb, size, &s->metadata, &s->length, &s->info);
+			if (!ret)
+				s->commit.version = CFS_PAGED_VERSION;
+		}
 		if (ret == -EUCLEAN && probe_error == -EIO)
 			ret = -EIO;
-		s->v2 = true;
 	}
 	if (ret)
 		return ret;
@@ -2375,8 +2387,8 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 
 	sb->s_magic = CFS_MAGIC;
 	sb->s_op = &cfs_super_ops;
-	sb->s_xattr = cfs_xattrs;
-	sb->s_maxbytes = s->v2 ? s->info.max_file_size : MAX_LFS_FILESIZE;
+	sb->s_xattr = s->commit.version == CFS_PAGED_VERSION ? cfs_paged_xattrs : cfs_xattrs;
+	sb->s_maxbytes = s->commit.version >= 2 ? s->info.max_file_size : MAX_LFS_FILESIZE;
 	sb->s_time_gran = 1;
 	sb->s_flags |= SB_NOATIME;
 	root = cfs_iget(sb, CFS_ROOT_INO, NULL);
