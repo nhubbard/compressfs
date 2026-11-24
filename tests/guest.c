@@ -5401,6 +5401,26 @@ static void indexed_checkpoint_read_fault(bool newest_unreadable)
 	close(fd);
 	close(root);
 	check(umount(ROOT) == 0, "unmount indexed checkpoint fault fixture");
+	expect_offline_check(device, "-n", NULL, 8);
+	expect_offline_check(device, "--repair-copy", "/fixtures/indexed-recovered.cfs", 1);
+	expect_offline_check("/fixtures/indexed-recovered.cfs", "-n", NULL, 0);
+	load("/loop.ko", "max_loop=1");
+	int loop = attach("indexed-recovered.cfs", 0);
+
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "mount the indexed repair copy after a checkpoint I/O error");
+	root = open_file(ROOT);
+	fd = open_file(ROOT "/sample");
+	check(report_metric(root, STATS_XATTR, "checkpoint_roots") == 2 &&
+	      !report_metric(root, STATS_XATTR, "checkpoint_degraded") &&
+	      report_metric(root, STATS_XATTR, "sequence") == (newest_unreadable ? 1 : 2) &&
+	      fstat(fd, &info) == 0 && (info.st_mode & 0777) == (newest_unreadable ? 0644 : 0600),
+	      "offline indexed recovery restores checkpoint redundancy and surviving permissions");
+	check_window(fd, payload, sizeof(payload) - 1, 0, sizeof(payload) - 1);
+	close(fd);
+	close(root);
+	check(umount(ROOT) == 0, "unmount the indexed repair copy");
+	detach(loop);
 	puts("COMPRESSFS_INDEXED_CHECKPOINT_READ_FAULT_PASS");
 }
 

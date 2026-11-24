@@ -40,7 +40,7 @@ if [[ ( "$mode" == --concurrent* || "$mode" == --trim || "$mode" == --fitrim || 
   printf 'This probe requires the --nvme variant\n' >&2
   exit 2
 fi
-if [[ -z "$mode" || "$mode" == --paged-checkpoint-read-fault || "$mode" == --paged-older-root-read-fault || ( "$mode" == --read-fault && "${GUEST_FSCK:-0}" == 1 ) ]]; then
+if [[ -z "$mode" || "$mode" == --indexed-checkpoint-read-fault || "$mode" == --paged-checkpoint-read-fault || "$mode" == --paged-older-root-read-fault || ( "$mode" == --read-fault && "${GUEST_FSCK:-0}" == 1 ) ]]; then
   : "${LOOP_MODULE:?set LOOP_MODULE to the matching loop.ko (or loop.ko.zst/xz/gz)}"
 fi
 if [[ -n "${VM_READ_WORKSPACES:-}" ]]; then
@@ -257,6 +257,8 @@ elif (( paged_flush )); then
   fi
   "$mkfs" --paged format "$work/powercut.cfs" 65536 829e2b2fcbcd49d7a1dfbd492dfb4320 "${source[@]}"
 elif [[ "$mode" == --indexed-checkpoint-read-fault ]]; then
+  stage_module "$LOOP_MODULE" "$work/root/loop.ko"
+  stage_tool "$fsck" /fsck.compressfs
   mkdir "$work/tree"
   printf 'indexed recovery payload' > "$work/tree/sample"
   "$mkfs" --indexed format "$work/powercut.cfs" 65536 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/tree"
