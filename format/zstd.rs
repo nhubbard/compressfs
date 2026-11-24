@@ -168,7 +168,7 @@ fn frame(mut input: &[u8], decoded: usize) -> Option<Option<SimpleFrame<'_>>> {
         if size as u64 > window {
             return None;
         }
-        if kind == 2 || size == 0 {
+        if kind == 2 {
             simple = false;
         } else {
             logical = logical.checked_add(size as u64)?;

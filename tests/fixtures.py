@@ -495,6 +495,7 @@ frames = {
     "codec-rle": valid_rle,
     "codec-mixed": magic_zstd + bytes([0x20, 13]) + bytes.fromhex("18 00 00") + b"xxx"
     + bytes.fromhex("53 00 00") + b"x",
+    "codec-empty-blocks": valid_rle[:6] + bytes.fromhex("00 00 00 6a 00 00 78 03 00 00 79"),
     "codec-length-mismatch": magic_zstd + bytes([0x20, 13]) + bytes.fromhex("63 00 00") + b"x",
     # XXH64 low 32 bits of b"x" * 13, in little-endian order.
     "codec-checked-rle": magic_zstd + bytes([0x24, 13]) + rle + bytes.fromhex("bc b1 49 a3"),

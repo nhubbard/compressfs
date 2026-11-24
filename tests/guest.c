@@ -1150,7 +1150,9 @@ static void verify_codec(void)
 		"codec-length-mismatch",
 	};
 	const unsigned char expected[] = "xxxxxxxxxxxxx";
-	const char *const accepted[] = { "codec-rle", "codec-checked-rle", "codec-mixed" };
+	const char *const accepted[] = {
+		"codec-rle", "codec-checked-rle", "codec-mixed", "codec-empty-blocks",
+	};
 	int loop, fd;
 
 	for (size_t i = 0; i < sizeof(accepted) / sizeof(accepted[0]); i++) {

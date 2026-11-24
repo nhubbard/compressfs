@@ -122,6 +122,23 @@ mod tests {
     }
 
     #[test]
+    fn simple_frames_accept_empty_literal_and_rle_blocks() {
+        let mut frame = [
+            0x28, 0xb5, 0x2f, 0xfd, 0x20, 13, 0, 0, 0, 0x6a, 0, 0, b'x', 3, 0, 0, b'y',
+        ];
+        let mut reference = [0; 13];
+        decode(&frame, &mut reference).unwrap();
+        assert_eq!(reference, [b'x'; 13]);
+        let mut native = [std::mem::MaybeUninit::uninit(); 13];
+        assert!(matches!(
+            zstd_frame::decode_simple(&frame, &mut native),
+            Some(zstd_frame::SimpleDecode::Decoded { checksum: None })
+        ));
+        frame[9] = 0x62;
+        assert!(!zstd_frame::valid(&frame, 13));
+    }
+
+    #[test]
     fn rejects_malformed_envelopes() {
         let frame = encode(b"abc", 10).unwrap();
         let mut concatenated = frame.clone();
