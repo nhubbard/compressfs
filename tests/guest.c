@@ -394,6 +394,7 @@ static void verify_v2(const char *name, const char *fixture, size_t tail_mapped)
 	if (size > 2 * CHUNK + tail_mapped)
 		check(lseek(fd, 2 * CHUNK + tail_mapped, SEEK_DATA) < 0 && errno == ENXIO,
 		      "trailing hole has no mapped data");
+	concurrent_reads(expected, size, NULL);
 	for (size_t offset = 0; offset < size; offset += 4093)
 		check_window(fd, expected, size, offset, 4099);
 	check_window(fd, expected, size, CHUNK - 11, 41);

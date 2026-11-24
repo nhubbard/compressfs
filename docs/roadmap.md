@@ -27,13 +27,16 @@ throughput, latency, and concurrent queue utilization remain to be measured.
 
 The `vm-nvme-concurrent` probe measures 256 cold file-cache pages on two
 QEMU vCPUs. Each page comes from a different 128 KiB Zstd chunk, with
-readahead disabled. In one run, a single reader took 32.3 ms with no
+readahead disabled. With the original mount-wide lock, a single reader took 32.3 ms with no
 mount-lock contention. Four readers took 43.7 ms with 91 contended
 acquisitions and 38.2 ms of cumulative lock wait. The two passes use
 disjoint file offsets. The fixture compresses repeated bytes, so packed
 payloads can share backing blocks and hit the block-device cache.
 The timings establish a baseline for mount-lock contention under
-emulation.
+emulation. With four workspaces on initially read-only mounts, one run
+took 30.5 ms with a single reader and 34.1 ms with four readers. The
+four readers recorded 39 contended acquisitions and 23.1 ms of
+cumulative wait.
 
 - The current VFS readahead groups locked folios by logical chunk and
   decodes each requested span once with a synchronous demand fallback.
@@ -45,7 +48,7 @@ emulation.
   multiple bios for parallelism when the underlying queue can use them. Keep sleeping decode
   work out of bio completion context. Measure physical read amplification,
   decode cycles, queue occupancy, and tail latency.
-- Replace the single-mount scratch lock with bounded worker-local contexts
+- Replace the writable mount’s shared scratch lock with bounded worker-local contexts
   plus a small shared in-flight map when measurements warrant it. Evaluate
   CPU affinity, NUMA locality, workqueue scheduling, and memory pressure
   before choosing per-CPU workspace counts. Track chunk-cache eviction,

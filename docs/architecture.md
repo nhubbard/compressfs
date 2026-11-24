@@ -82,8 +82,8 @@ container-image filesystem with a different metadata and storage model.
    Rust maps a logical span of at most one chunk and verifies its stored
    checksum. The block adapter reads from the mounted device, including
    a file-backed loop device.
-4. Rust invokes the bounded Zstd adapter on a miss in the per-mount decoded
-   chunk cache. A mutex protects the reusable scratch buffers and cache until
+4. Rust invokes the bounded Zstd adapter on a miss in the selected workspace’s
+   decoded chunk cache. Its mutex protects the scratch buffers and cache until
    C has copied the requested bytes into the folio. C zeroes the EOF tail,
    marks successful folios uptodate, and unlocks on either outcome.
 5. Unmount shuts down VFS inodes and mappings through `kill_block_super`
@@ -92,10 +92,14 @@ container-image filesystem with a different metadata and storage model.
 
 The 128 KiB logical chunk decodes up to 32 4 KiB pages with a single frame
 decode and keeps the scratch allocation and random-read amplification bounded.
-A one-entry decoded cache amortizes nearby page misses. Cold reads at
-unrelated offsets can each decode an entire chunk, and crossing files or
-chunks can evict that cache entry. A mount-wide mutex serializes this work.
-Readahead holds the mount mutex for one logical chunk at a time, resolves
+Each workspace caches one decoded chunk to amortize nearby page misses.
+Initially read-only mounts allocate four workspaces and select one by
+inode number and logical chunk index. Metadata is immutable for these
+mounts. Distinct workspaces can read and decode simultaneously, while
+the same chunk always uses the same lock and cache entry. Mounts opened
+writable share one workspace under the mount mutex to keep reads coherent
+with staged and published snapshots, including after a read-only remount.
+Readahead holds the selected lock for one logical chunk at a time, resolves
 the span once, and copies into each requested folio in order. It uses the
 pending write overlay when applicable. A failed prefetch leaves its folio
 non-uptodate for demand retry. Block I/O and decoding are synchronous in
@@ -192,10 +196,10 @@ operations can contain values from slightly different instants.
   `flush_calls` counts filesystem block flush attempts. The three
   `*_errors` counters count failed windows or flushes.
 - `read_lock_contentions` counts demand and readahead callbacks that find
-  the mount mutex held. `read_lock_wait_ns` sums the time those callbacks
+  their workspace lock held. `read_lock_wait_ns` sums the time those callbacks
   spend acquiring it. Warm page-cache reads bypass these callbacks.
 - `chunk_cache_hits` and `chunk_cache_misses` count lookups in the
-  mount's single decoded-chunk buffer. They include reads, writes that
+  mount's decoded-chunk workspaces. They include reads, writes that
   preserve old bytes, and recompression. Page-cache hits and sparse
   reads that need no backing extent do not consult that buffer.
 - `decode_attempts`, `decode_input_bytes`, `decode_ns`, and

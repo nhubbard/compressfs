@@ -10,6 +10,7 @@
 #include <linux/highmem.h>
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pagemap.h>
@@ -33,6 +34,7 @@
 #define CFS_WRITEBACK_DELAY_MS 25
 #define CFS_ORPHAN_DELAY_MS 100
 #define CFS_ORPHAN_SLOTS 256
+#define CFS_READ_WORKSPACES 4
 
 enum cfs_metric {
 	CFS_READ_WINDOWS,
@@ -62,9 +64,15 @@ enum cfs_metric {
 	CFS_METRICS,
 };
 
+struct cfs_read_workspace {
+	struct mutex lock;
+	struct cfs_read_state state;
+};
+
 struct cfs_sb {
 	atomic64_t metrics[CFS_METRICS];
 	struct cfs_read_state read;
+	struct cfs_read_workspace *parallel_reads;
 	struct mutex lock;
 	u8 *metadata;
 	size_t length;
@@ -563,17 +571,18 @@ static int cfs_sync_fs(struct super_block *sb, int wait)
 	return ret;
 }
 
-/* The mount mutex pins the decoded span until the caller finishes copying. */
-static ssize_t cfs_read_span_locked(struct cfs_sb *s, struct inode *inode,
+/* The selected mutex pins the decoded span until the caller finishes copying. */
+static ssize_t cfs_read_span_locked(struct cfs_sb *s, struct cfs_read_state *state,
+				   struct inode *inode,
 				   loff_t offset, size_t length, const u8 **data)
 {
 	size_t index = inode->i_ino - CFS_FIRST_INO;
 	ssize_t len = -1;
 
-	if (s->pending && s->pending_inode == inode)
+	if (!s->parallel_reads && s->pending && s->pending_inode == inode)
 		len = cfs_pending_span(s->pending, index, offset, length, data);
 	if (len == -1)
-		len = cfs_read_span(s->v2, &s->read, s->metadata, s->length,
+		len = cfs_read_span(s->v2, state, s->metadata, s->length,
 				    index, offset, length, data);
 	return len;
 }
@@ -586,17 +595,38 @@ static void cfs_fill_folio(struct folio *folio, const u8 *data, size_t len)
 	folio_mark_uptodate(folio);
 }
 
-static void cfs_lock_read_span(struct cfs_sb *s)
+static void cfs_lock_read_span(struct cfs_sb *s, struct mutex *lock)
 {
 	u64 start;
 
-	if (mutex_trylock(&s->lock))
+	if (mutex_trylock(lock))
 		return;
 
 	start = ktime_get_ns();
-	mutex_lock(&s->lock);
+	mutex_lock(lock);
 	atomic64_inc(&s->metrics[CFS_READ_LOCK_CONTENTIONS]);
 	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_READ_LOCK_WAIT_NS]);
+}
+
+/*
+ * An initially read-only mount cannot become writable. Its metadata remains
+ * immutable, and the selected workspace owns the decoded span until unlock.
+ */
+static struct cfs_read_state *cfs_begin_read(struct cfs_sb *s, struct inode *inode,
+					     loff_t offset, struct mutex **lock)
+{
+	if (s->parallel_reads) {
+		struct cfs_read_workspace *workspace;
+		u64 chunk = div_u64(offset, s->info.chunk_size);
+
+		workspace = &s->parallel_reads[(inode->i_ino + chunk) % CFS_READ_WORKSPACES];
+		*lock = &workspace->lock;
+		cfs_lock_read_span(s, *lock);
+		return &workspace->state;
+	}
+	*lock = &s->lock;
+	cfs_lock_read_span(s, *lock);
+	return &s->read;
 }
 
 static int cfs_read_folio(struct file *file, struct folio *folio)
@@ -604,13 +634,15 @@ static int cfs_read_folio(struct file *file, struct folio *folio)
 	struct inode *inode = folio->mapping->host;
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	const u8 *data = NULL;
+	struct cfs_read_state *state;
+	struct mutex *lock;
 	ssize_t len;
 
-	cfs_lock_read_span(s);
-	len = cfs_read_span_locked(s, inode, folio_pos(folio), folio_size(folio), &data);
+	state = cfs_begin_read(s, inode, folio_pos(folio), &lock);
+	len = cfs_read_span_locked(s, state, inode, folio_pos(folio), folio_size(folio), &data);
 	if (len >= 0)
 		cfs_fill_folio(folio, data, len);
-	mutex_unlock(&s->lock);
+	mutex_unlock(lock);
 	folio_unlock(folio);
 	return len < 0 ? len : 0;
 }
@@ -627,12 +659,14 @@ static void cfs_readahead(struct readahead_control *ractl)
 		loff_t start = folio_pos(folio);
 		size_t span = s->info.chunk_size - (start % s->info.chunk_size);
 		const u8 *data = NULL;
+		struct cfs_read_state *state;
+		struct mutex *lock;
 		ssize_t len;
 
-		cfs_lock_read_span(s);
-		len = cfs_read_span_locked(s, inode, start, span, &data);
+		state = cfs_begin_read(s, inode, start, &lock);
+		len = cfs_read_span_locked(s, state, inode, start, span, &data);
 		if (len < 0) {
-			mutex_unlock(&s->lock);
+			mutex_unlock(lock);
 			/* Leave this folio non-uptodate for the demand-read retry. */
 			folio_unlock(folio);
 			return;
@@ -646,7 +680,7 @@ static void cfs_readahead(struct readahead_control *ractl)
 			folio_unlock(folio);
 			folio = readahead_folio(ractl);
 		} while (folio && folio_pos(folio) - start < span);
-		mutex_unlock(&s->lock);
+		mutex_unlock(lock);
 	}
 }
 
@@ -1468,6 +1502,23 @@ static int cfs_load_v1(struct super_block *sb, struct cfs_sb *s, u64 size)
 	return cfs_validate(s->metadata, s->length, size, &s->info);
 }
 
+static int cfs_init_read_state(struct cfs_sb *s, struct cfs_read_state *state)
+{
+	state->sb = s->read.sb;
+	state->version = s->commit.version;
+	state->decoder = cfs_decoder_create();
+	state->stored = vmalloc(s->info.max_stored);
+	state->decoded = vmalloc(s->info.chunk_size);
+	return state->decoder && state->stored && state->decoded ? 0 : -ENOMEM;
+}
+
+static void cfs_free_read_state(struct cfs_read_state *state)
+{
+	vfree(state->decoded);
+	vfree(state->stored);
+	cfs_decoder_destroy(state->decoder);
+}
+
 static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 {
 	const struct cfs_mount_options *opts = fc->fs_private;
@@ -1508,16 +1559,28 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	s->mounted_writable = !sb_rdonly(sb);
 	atomic_set(&s->foreground, 0);
 	s->read.sb = sb;
-	s->read.version = s->commit.version;
 	if (opts && opts->writeback) {
 		INIT_DELAYED_WORK(&s->writeback_work, cfs_writeback_work);
 		s->writeback = true;
 	}
-	s->read.decoder = cfs_decoder_create();
-	s->read.stored = vmalloc(s->info.max_stored);
-	s->read.decoded = vmalloc(s->info.chunk_size);
-	if (!s->read.decoder || !s->read.stored || !s->read.decoded)
-		return -ENOMEM;
+	if (s->mounted_writable) {
+		ret = cfs_init_read_state(s, &s->read);
+		if (ret)
+			return ret;
+	} else {
+		s->parallel_reads = kcalloc(CFS_READ_WORKSPACES, sizeof(*s->parallel_reads),
+					    GFP_KERNEL);
+		if (!s->parallel_reads)
+			return -ENOMEM;
+		for (unsigned int i = 0; i < CFS_READ_WORKSPACES; i++) {
+			struct cfs_read_workspace *workspace = &s->parallel_reads[i];
+
+			mutex_init(&workspace->lock);
+			ret = cfs_init_read_state(s, &workspace->state);
+			if (ret)
+				return ret;
+		}
+	}
 
 	if (s->mounted_writable && s->commit.version >= 3) {
 		unsigned int nofs = memalloc_nofs_save();
@@ -1588,9 +1651,12 @@ static void cfs_kill_super(struct super_block *sb)
 		vfree(s->compress_input);
 		kvfree(s->attempts);
 		kvfree(s->last_touch);
-		vfree(s->read.decoded);
-		vfree(s->read.stored);
-		cfs_decoder_destroy(s->read.decoder);
+		if (s->parallel_reads) {
+			for (unsigned int i = 0; i < CFS_READ_WORKSPACES; i++)
+				cfs_free_read_state(&s->parallel_reads[i].state);
+			kfree(s->parallel_reads);
+		}
+		cfs_free_read_state(&s->read);
 		kvfree(s->metadata);
 		kvfree(s->commit.previous);
 		kvfree(s->commit.inactive);

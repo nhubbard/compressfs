@@ -524,7 +524,7 @@ unsafe fn fill_chunk(state: &mut ReadState, ext: ChunkRead) -> Result {
         unsafe { core::ptr::copy_nonoverlapping(state.stored, state.decoded, ext.logical) };
     } else {
         // SAFETY: The mount owns the decoder and output scratch, which are
-        // disjoint from stored and exclusively borrowed under the mount mutex.
+        // disjoint from stored and exclusively borrowed under the workspace mutex.
         let (decoder, output) = unsafe {
             (
                 &mut *state.decoder,
