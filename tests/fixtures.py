@@ -502,6 +502,8 @@ try:
                     "sample", "84", paged_source], check=True)
 finally:
     paged_source.unlink()
+subprocess.run([mkfs, "--paged", "grow-copy", out / "paged-overwritten",
+                out / "paged-grown", "1048576"], check=True)
 paged = bytearray((out / "paged-overwritten").read_bytes())
 paged[4096] ^= 1
 save("paged-overwrite-fallback", paged)

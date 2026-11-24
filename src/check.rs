@@ -158,6 +158,40 @@ fn verify_or_copy_paged(
         .map(|usage| (usage.nodes, usage.payloads))
 }
 
+/// Copy only verified reachable pages and payloads, then publish the supplied
+/// checkpoint set into a new regular image.
+pub(super) fn publish_paged_copy(
+    file: &File,
+    source: &paged_checkpoint::CheckpointSet,
+    output: &Path,
+    previous: Option<paged_checkpoint::Checkpoint>,
+    current: paged_checkpoint::Checkpoint,
+) -> io::Result<()> {
+    crate::publish(output, |destination| {
+        destination.set_len(current.capacity)?;
+        verify_or_copy_paged(file, source, Some(destination))?;
+        destination.sync_all()?;
+        for checkpoint in previous.iter().chain([&current]) {
+            destination
+                .write_all_at(&checkpoint.encode()?, checkpoint.slot() * PAGE_SIZE as u64)?;
+            destination.sync_all()?;
+        }
+        let reopened = paged_checkpoint::CheckpointSet::open(current.capacity, |offset, page| {
+            destination.read_exact_at(page, offset)
+        })?;
+        if reopened.degraded()
+            || reopened.current() != &current
+            || reopened.previous() != previous.as_ref()
+        {
+            return Err(invalid(
+                "paged copy did not retain the supplied checkpoints",
+            ));
+        }
+        verify_paged(destination, &reopened)?;
+        Ok(())
+    })
+}
+
 fn repair_paged_copy(file: &File, capacity: u64, output: &Path) -> io::Result<u8> {
     use paged_checkpoint::{Checkpoint, CheckpointSet};
     let (checkpoints, unreadable) =
@@ -198,27 +232,13 @@ fn repair_paged_copy(file: &File, capacity: u64, output: &Path) -> io::Result<u8
         extent_pages: None,
         ..selected
     };
-    crate::publish(output, |destination| {
-        destination.set_len(selected.capacity)?;
-        verify_or_copy_paged(file, &CheckpointSet::single(selected), Some(destination))?;
-        destination.sync_all()?;
-        for checkpoint in [selected, latest] {
-            destination
-                .write_all_at(&checkpoint.encode()?, checkpoint.slot() * PAGE_SIZE as u64)?;
-            destination.sync_all()?;
-        }
-        let reopened = CheckpointSet::open(selected.capacity, |offset, page| {
-            destination.read_exact_at(page, offset)
-        })?;
-        if reopened.current() != &latest || reopened.previous() != Some(&selected) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "paged copy did not retain the selected checkpoint",
-            ));
-        }
-        verify_paged(destination, &reopened)?;
-        Ok(())
-    })?;
+    publish_paged_copy(
+        file,
+        &CheckpointSet::single(selected),
+        output,
+        Some(selected),
+        latest,
+    )?;
     println!(
         "Published a repaired paged copy from sequence {}",
         selected.sequence

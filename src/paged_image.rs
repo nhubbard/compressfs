@@ -23,7 +23,7 @@ use std::{
     path::Path,
 };
 
-const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged inspect IMAGE\n       mkcompressfs --paged read IMAGE NAME OFFSET LENGTH\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK\n       mkcompressfs --paged overwrite-chunk IMAGE NAME CHUNK SOURCE";
+const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged inspect IMAGE\n       mkcompressfs --paged grow-copy IMAGE OUTPUT CAPACITY\n       mkcompressfs --paged read IMAGE NAME OFFSET LENGTH\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK\n       mkcompressfs --paged overwrite-chunk IMAGE NAME CHUNK SOURCE";
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
@@ -34,6 +34,11 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     if let [command, image] = args.as_slice() {
         if command == "inspect" {
             return inspect(Path::new(image));
+        }
+    }
+    if let [command, image, output, capacity] = args.as_slice() {
+        if command == "grow-copy" {
+            return grow_copy(Path::new(image), Path::new(output), number(capacity)?);
         }
     }
     if let [command, image, name, chunk, source] = args.as_slice() {
@@ -106,6 +111,34 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         })?;
         Ok(())
     })
+}
+
+fn grow_copy(image: &Path, output: &Path, new_capacity: u64) -> io::Result<()> {
+    let (file, capacity) = crate::check::open_source(image, false)?;
+    let checkpoints =
+        CheckpointSet::open(capacity, |offset, page| file.read_exact_at(page, offset))?;
+    if checkpoints.degraded() {
+        return Err(invalid("repair paged checkpoints before growing"));
+    }
+    let current = *checkpoints.current();
+    if new_capacity <= current.capacity || !new_capacity.is_multiple_of(PAGE_SIZE as u64) {
+        return Err(invalid(
+            "new capacity must be larger and aligned to 4096 bytes",
+        ));
+    }
+    crate::check::publish_paged_copy(
+        &file,
+        &checkpoints,
+        output,
+        checkpoints.previous().map(|previous| Checkpoint {
+            capacity: new_capacity,
+            ..*previous
+        }),
+        Checkpoint {
+            capacity: new_capacity,
+            ..current
+        },
+    )
 }
 
 fn inspect(image: &Path) -> io::Result<()> {

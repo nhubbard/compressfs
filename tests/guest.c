@@ -2302,6 +2302,22 @@ static void verify_paged(void)
 		fclose(history);
 	}
 
+	loop = attach("paged-grown", 1);
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount the enlarged paged copy for writing");
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0 && fstatfs(fd, &space) == 0 && space.f_blocks == 256 &&
+	      space.f_bfree == 163 && report_metric(fd, STATS_XATTR, "sequence") == 1 &&
+	      pread(fd, cross, 7, 84 * CHUNK) == 7 && !memcmp(cross, "new-end", 7),
+	      "enlarged paged mount preserves data and exposes added capacity");
+	check(pwrite(fd, "grown!!", 7, 84 * CHUNK) == 7 && fsync(fd) == 0,
+	      "publish a new checkpoint on the enlarged paged copy");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount enlarged paged copy");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 0);
+	detach(loop);
+
 	loop = attach("paged-overwritten", 1);
 	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
 	      "mount paged image for verified synchronous overwrites");

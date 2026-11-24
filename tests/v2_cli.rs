@@ -1057,6 +1057,42 @@ fn paged_overwrites_rotate_checkpoints_and_reuse_retired_blocks() {
         .success());
     assert_eq!(fs::read(scratch.0.join("full")).unwrap(), full_before);
 
+    let original = fs::read(scratch.0.join("image")).unwrap();
+    assert!(run(&["grow-copy", "image", "grown", "65536"])
+        .status
+        .success());
+    let grown = run(&["inspect", "grown"]);
+    assert!(grown.status.success());
+    let totals = String::from_utf8(grown.stdout).unwrap();
+    assert!(totals.contains("sequence=3\ncheckpoint_roots=2\ncheckpoint_degraded=0\n"));
+    assert!(totals.contains("filesystem_bytes=65536\n"));
+    assert!(totals.contains("free_data_bytes=40960\n"));
+    assert_eq!(scratch.fsck(&["-n", "grown"]).status.code(), Some(0));
+    assert_eq!(run(&["read", "grown", "input", "0", "3"]).stdout, b"new");
+    let grown = OpenOptions::new()
+        .write(true)
+        .open(scratch.0.join("grown"))
+        .unwrap();
+    grown.write_all_at(b"!", 4096).unwrap();
+    assert_eq!(run(&["read", "grown", "input", "0", "3"]).stdout, b"two");
+    assert_eq!(fs::read(scratch.0.join("image")).unwrap(), original);
+    assert!(!run(&["grow-copy", "image", "too-small", "24576"])
+        .status
+        .success());
+    assert!(!scratch.0.join("too-small").exists());
+    assert!(run(&["grow-copy", "full", "grown-full", "32768"])
+        .status
+        .success());
+    assert!(
+        run(&["overwrite-chunk", "grown-full", "input", "0", "replace"])
+            .status
+            .success()
+    );
+    assert_eq!(
+        run(&["read", "grown-full", "input", "0", "3"]).stdout,
+        b"new"
+    );
+
     let image = OpenOptions::new()
         .write(true)
         .open(scratch.0.join("image"))
