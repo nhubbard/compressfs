@@ -316,7 +316,7 @@ static struct space_stats space_stats(int fd)
 
 static unsigned long long io_metric(int root, const char *key)
 {
-	char report[768];
+	char report[1024];
 	char *line, *next;
 	size_t name_len = strlen(key);
 	ssize_t len = fgetxattr(root, "system.compressfs.io_stats", report, sizeof(report) - 1);
@@ -366,6 +366,16 @@ static void verify_v2(const char *name, const char *fixture, size_t tail_mapped)
 	total = space_stats(root);
 	check(fgetxattr(root, STATS_XATTR, &small, 1) < 0 && errno == ERANGE,
 	      "short statistics xattr buffer");
+	check(posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM) == 0, "disable speculative reads");
+	check_window(fd, expected, size, 0, 1);
+	check_window(fd, expected, size, 4096, 1);
+	check_window(fd, expected, size, 0, 1);
+	check(io_metric(root, "chunk_cache_misses") == 1 &&
+	      io_metric(root, "chunk_cache_hits") == 1 &&
+	      io_metric(root, "decode_attempts") == 1 &&
+	      io_metric(root, "decode_input_bytes") > 0 &&
+	      io_metric(root, "decode_ns") > 0 && !io_metric(root, "decode_errors"),
+	      "decode once for two cold pages, then serve a warm page");
 	close(root);
 	check(stats.format == 2 && stats.logical == size && stats.mapped == CHUNK + tail_mapped &&
 	      stats.stored < stats.allocated && stats.allocated == 8192 &&
@@ -1919,6 +1929,8 @@ static void io_probe(const char *mode)
 		check(io_metric(root, "read_bytes") >= initial_read_bytes + CHUNK &&
 		      io_metric(root, "read_windows") > 0 &&
 		      io_metric(root, "read_ns") > 0, "read window counters");
+		check(io_metric(root, "chunk_cache_misses") > 0 &&
+		      !io_metric(root, "decode_attempts"), "raw I/O uses chunk cache without Zstd");
 	}
 	close(root);
 	close(fd);

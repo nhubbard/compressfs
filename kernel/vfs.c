@@ -51,6 +51,12 @@ enum cfs_metric {
 	CFS_ENCODE_NS,
 	CFS_LEVEL10_COMMITS,
 	CFS_LEVEL19_COMMITS,
+	CFS_CHUNK_CACHE_HITS,
+	CFS_CHUNK_CACHE_MISSES,
+	CFS_DECODE_ATTEMPTS,
+	CFS_DECODE_INPUT_BYTES,
+	CFS_DECODE_NS,
+	CFS_DECODE_ERRORS,
 	CFS_METRICS,
 };
 
@@ -315,6 +321,29 @@ int cfs_read_bytes(struct super_block *sb, u64 offset, u8 *dst, size_t len)
 		len -= count;
 	}
 	return 0;
+}
+
+void cfs_account_chunk_cache(struct super_block *sb, bool hit)
+{
+	struct cfs_sb *s = sb->s_fs_info;
+
+	atomic64_inc(&s->metrics[hit ? CFS_CHUNK_CACHE_HITS : CFS_CHUNK_CACHE_MISSES]);
+}
+
+u64 cfs_decode_start(void)
+{
+	return ktime_get_ns();
+}
+
+void cfs_account_decode(struct super_block *sb, u64 start, size_t len, bool failed)
+{
+	struct cfs_sb *s = sb->s_fs_info;
+
+	atomic64_inc(&s->metrics[CFS_DECODE_ATTEMPTS]);
+	atomic64_add(len, &s->metrics[CFS_DECODE_INPUT_BYTES]);
+	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_DECODE_NS]);
+	if (failed)
+		atomic64_inc(&s->metrics[CFS_DECODE_ERRORS]);
 }
 
 static int cfs_submit_write_window(struct buffer_head **buffers, const u8 **sources,
@@ -1357,9 +1386,15 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_ENCODE_NS] = "encode_ns",
 		[CFS_LEVEL10_COMMITS] = "level10_commits",
 		[CFS_LEVEL19_COMMITS] = "level19_commits",
+		[CFS_CHUNK_CACHE_HITS] = "chunk_cache_hits",
+		[CFS_CHUNK_CACHE_MISSES] = "chunk_cache_misses",
+		[CFS_DECODE_ATTEMPTS] = "decode_attempts",
+		[CFS_DECODE_INPUT_BYTES] = "decode_input_bytes",
+		[CFS_DECODE_NS] = "decode_ns",
+		[CFS_DECODE_ERRORS] = "decode_errors",
 	};
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
-	char value[768];
+	char value[1024];
 	unsigned int i;
 	size_t len;
 

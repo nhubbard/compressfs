@@ -59,7 +59,9 @@ unsafe extern "C" {
     fn cfs_flush(sb: *mut c_void) -> i32;
     fn cfs_recompress_cold(sb: *mut c_void, index: u32, level: u32) -> bool;
     fn cfs_read_bytes(sb: *mut c_void, offset: u64, dst: *mut u8, len: usize) -> i32;
-
+    fn cfs_account_chunk_cache(sb: *mut c_void, hit: bool);
+    fn cfs_decode_start() -> u64;
+    fn cfs_account_decode(sb: *mut c_void, start: u64, len: usize, failed: bool);
 }
 
 #[repr(C)]
@@ -501,7 +503,10 @@ struct ChunkRead {
 // SAFETY: The state must own live disjoint scratch allocations. The extent
 // must have been validated to fit them and a raw extent has equal lengths.
 unsafe fn fill_chunk(state: &mut ReadState, ext: ChunkRead) -> Result {
-    if state.cached == ext.key + 1 {
+    let hit = state.cached == ext.key + 1;
+    // SAFETY: The mount and its atomic counters are live.
+    unsafe { cfs_account_chunk_cache(state.sb, hit) };
+    if hit {
         return Ok(());
     }
     state.cached = 0;
@@ -526,7 +531,12 @@ unsafe fn fill_chunk(state: &mut ReadState, ext: ChunkRead) -> Result {
                 slice::from_raw_parts_mut(state.decoded.cast::<MaybeUninit<u8>>(), ext.logical),
             )
         };
-        decoder.decode(stored, output)?;
+        // SAFETY: The clock helper takes no arguments and has no lifetime requirements.
+        let start = unsafe { cfs_decode_start() };
+        let decoded = decoder.decode(stored, output);
+        // SAFETY: The mount is live and start came from the matching clock.
+        unsafe { cfs_account_decode(state.sb, start, stored.len(), decoded.is_err()) };
+        decoded?;
     }
     state.cached = ext.key + 1;
     Ok(())

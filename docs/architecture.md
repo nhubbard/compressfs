@@ -191,6 +191,14 @@ operations can contain values from slightly different instants.
 - `read_ns`, `write_ns`, and `flush_ns` sum elapsed operation time.
   `flush_calls` counts filesystem block flush attempts. The three
   `*_errors` counters count failed windows or flushes.
+- `chunk_cache_hits` and `chunk_cache_misses` count lookups in the
+  mount's single decoded-chunk buffer. They include reads, writes that
+  preserve old bytes, and recompression. Page-cache hits and sparse
+  reads that need no backing extent do not consult that buffer.
+- `decode_attempts`, `decode_input_bytes`, `decode_ns`, and
+  `decode_errors` count Zstd decoder calls, their compressed input bytes,
+  time spent in the decoder, and decoder failures. Raw copies and failures
+  detected before the decoder, such as payload CRC mismatches, are excluded.
 - `encode_attempts`, `encode_input_bytes`, and `encode_ns` cover
   background Zstd encoding, including attempts that produce no committed
   replacement. `level10_commits` and `level19_commits` count published

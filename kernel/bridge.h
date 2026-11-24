@@ -120,6 +120,9 @@ void cfs_unregister(void);
 u8 *cfs_alloc_zeroed(size_t len);
 void cfs_free(u8 *ptr);
 int cfs_read_bytes(struct super_block *sb, u64 offset, u8 *dst, size_t len);
+void cfs_account_chunk_cache(struct super_block *sb, bool hit);
+u64 cfs_decode_start(void);
+void cfs_account_decode(struct super_block *sb, u64 start, size_t len, bool failed);
 struct cfs_write_segment {
 	u64 offset;
 	const u8 *src;

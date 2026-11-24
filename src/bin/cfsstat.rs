@@ -98,7 +98,7 @@ fn open_target(path: &std::ffi::OsStr) -> io::Result<File> {
 }
 
 fn report(file: &File, name: &CStr) -> io::Result<Vec<u8>> {
-    let mut value = vec![0; 768];
+    let mut value = vec![0; 1024];
     // SAFETY: The descriptor and NUL-terminated attribute name are live.
     // The output buffer is writable for the supplied length.
     let len = unsafe {
