@@ -1799,6 +1799,9 @@ fn fsck_checks_indexed_namespace_and_extents_together() {
     let older = run(&["read-chunk", "indexed", "3", "0", "--previous"]);
     assert!(older.status.success(), "{:?}", older.stderr);
     assert_eq!(older.stdout, raw.stdout);
+    let damaged_recompression = run(&["recompress", "indexed", "3", "0", "19"]);
+    assert!(!damaged_recompression.status.success());
+    assert!(String::from_utf8_lossy(&damaged_recompression.stderr).contains("checksum mismatch"));
     image.write_all_at(&frame_byte, replacement.offset).unwrap();
     assert_eq!(scratch.fsck(&["-n", "indexed"]).status.code(), Some(4));
     image.write_all_at(b"x", payload + 8192).unwrap();
@@ -1817,6 +1820,9 @@ fn fsck_checks_indexed_namespace_and_extents_together() {
     let before = fs::read(scratch.0.join("indexed")).unwrap();
     let repeated = run(&["recompress", "indexed", "3", "0", "19"]);
     assert!(repeated.status.success(), "{:?}", repeated.stderr);
+    assert!(
+        String::from_utf8_lossy(&repeated.stdout).contains("already occupies one allocation block")
+    );
     assert_eq!(fs::read(scratch.0.join("indexed")).unwrap(), before);
 
     entries[2].inode = 5;

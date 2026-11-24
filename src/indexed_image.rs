@@ -738,9 +738,13 @@ fn recompress(source: &Path, number: u64, chunk: u32, level: i32) -> io::Result<
     let mut packed = vec![0; MAX_STORED];
     let mut bytes = vec![0; CHUNK];
     crate::check::read_paged_payload(&file, old, &mut packed, &mut bytes)?;
+    let old_blocks = crate::disk_v2::blocks(u64::from(old.stored));
+    if old_blocks == PAGE_SIZE as u64 {
+        println!("Indexed extent already occupies one allocation block");
+        return Ok(());
+    }
     let stored = crate::codec::encode_into(&bytes[..old.visible as usize], &mut packed, level)?;
     let new_blocks = crate::disk_v2::blocks(stored as u64);
-    let old_blocks = crate::disk_v2::blocks(u64::from(old.stored));
     if new_blocks >= old_blocks {
         println!("Indexed recompression would not free an allocation block");
         return Ok(());
