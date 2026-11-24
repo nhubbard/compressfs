@@ -148,6 +148,17 @@ damaged_payload = bytearray(repair.read_bytes())
 damaged_payload[794624 + 4096] ^= 1
 repair.write_bytes(damaged_payload)
 
+grow_source = out / "v2-grow-source"
+v2("format", grow_source, 794624 + 2 * 4096,
+   "b93852baf1d94827a156478c160bb451", "sample", "extra")
+source.write_bytes(b"old")
+v2("write", grow_source, "sample", 0, source)
+source.write_bytes(b"new")
+v2("write", grow_source, "sample", 0, source)
+source.unlink()
+v2("grow-copy", grow_source, out / "v2-grown", 794624 + 3 * 4096)
+grow_source.unlink()
+
 expected = sample[:chunk] + bytes(chunk + 17) + b"tail data" + bytes(74)
 save("v2-expected", expected)
 save("v2-fallback-expected", expected[: 2 * chunk + 26])

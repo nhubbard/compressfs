@@ -76,6 +76,7 @@ fn publish(output: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    let parent_dir = File::open(parent)?;
     let new_path = CString::new(output.as_os_str().as_bytes())?;
     match output.symlink_metadata() {
         Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
@@ -113,7 +114,13 @@ fn publish(output: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io
     {
         return Err(io::Error::last_os_error());
     }
-    Ok(())
+    drop(stage);
+    parent_dir.sync_all().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("published output but could not sync its directory: {error}"),
+        )
+    })
 }
 
 fn create(output: PathBuf, mut inputs: Vec<Input>) -> io::Result<()> {

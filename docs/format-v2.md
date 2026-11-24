@@ -138,6 +138,17 @@ from an older retained root are included. A fresh or recovered image may
 have one valid root. The verifier treats a valid surviving root as a
 successful verification.
 
+## Grow a detached image
+
+`mkcompressfs --v2 grow-copy IMAGE OUTPUT CAPACITY` creates a new
+sparse image with a larger capacity in bytes, aligned to 4096.
+Use `--v3` for a v3 image. The copy preserves the source UUID, both
+retained checkpoint sequences when present, and all payloads referenced
+by those checkpoints. The tool verifies source and destination before
+publishing the new image. A degraded source requires repair first.
+The source image and any existing destination are preserved. The
+filesystem's inode and extent count limits still apply after growth.
+
 ## Native writable baseline
 
 A v2 read-write mount can transition to read-only with a filesystem

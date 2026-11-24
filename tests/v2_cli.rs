@@ -237,3 +237,49 @@ fn fsck_repairs_from_whichever_checkpoint_has_complete_payloads() {
         assert_eq!(fs::read(source).unwrap(), damaged);
     }
 }
+
+#[test]
+fn grow_copy_preserves_checkpoints_and_refuses_invalid_destinations() {
+    let scratch = Scratch::create();
+    scratch.expect(&[
+        "format",
+        "source",
+        "802816",
+        "a9707dedcdf5462d9006e74319bc23da",
+        "sample",
+    ]);
+    for bytes in [b"old", b"new"] {
+        fs::write(scratch.0.join("input"), bytes).unwrap();
+        scratch.expect(&["write", "source", "sample", "0", "input"]);
+    }
+    let source = scratch.0.join("source");
+    let original = fs::read(&source).unwrap();
+    for invalid_size in ["798720", "802816", "802817"] {
+        assert!(!scratch
+            .run(&["grow-copy", "source", "invalid", invalid_size])
+            .status
+            .success());
+        assert!(!scratch.0.join("invalid").exists());
+    }
+    let command = ["grow-copy", "source", "grown", "806912"];
+    scratch.expect(&command);
+    assert!(!scratch.run(&command).status.success());
+    assert_eq!(fs::read(&source).unwrap(), original);
+    assert_eq!(fs::metadata(scratch.0.join("grown")).unwrap().len(), 806912);
+    assert_eq!(scratch.expect(&["read", "grown", "sample"]), b"new");
+    let verification = scratch.expect(&["verify", "grown"]);
+    assert!(String::from_utf8_lossy(&verification)
+        .contains("sequence 2, 2 valid checkpoint(s), 2 unique payload(s)"));
+
+    let grown = OpenOptions::new()
+        .write(true)
+        .open(scratch.0.join("grown"))
+        .unwrap();
+    grown.write_all_at(b"X", 0).unwrap();
+    assert_eq!(scratch.expect(&["read", "grown", "sample"]), b"old");
+    assert!(!scratch
+        .run(&["grow-copy", "grown", "degraded", "811008"])
+        .status
+        .success());
+    assert!(!scratch.0.join("degraded").exists());
+}

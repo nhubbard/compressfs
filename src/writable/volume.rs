@@ -444,31 +444,79 @@ impl<D: Device> Volume<D> {
                 .filter(|_| self.current.sequence.checked_sub(1) == Some(sequence))
                 .ok_or_else(|| bad_input("invalid repair checkpoint sequence"))?
         };
-        let mut payload = vec![0; MAX_STORED as usize];
-        for extent in snapshot.extents.values() {
-            let bytes = &mut payload[..extent.stored as usize];
-            self.device.read(extent.offset, bytes)?;
-            if crc32(bytes) != extent.crc {
-                return Err(corrupt("payload changed during repair"));
-            }
-            device.write(extent.offset, bytes)?;
-        }
-        let metadata = snapshot.encode();
-        let current = Checkpoint {
-            sequence,
-            length: metadata.len(),
-            snapshot_crc: crc32(&metadata),
-            ..self.current.clone()
-        };
-        device.write(current.bank(), &metadata)?;
-        device.flush()?;
-        device.write(current.slot() * BLOCK, &current.encode())?;
-        device.flush()?;
+        self.copy_payloads(&mut device, snapshot.extents.values())?;
+        let current = self.write_root(&mut device, snapshot, sequence, self.current.capacity)?;
         let mut copy = Self::open(device, current.capacity)?;
         let transaction = copy.transaction()?;
         copy.commit(transaction)?;
         copy.verify()?;
         Ok(())
+    }
+
+    pub fn grow_copy(&self, mut device: D, capacity: u64) -> io::Result<()> {
+        if capacity <= self.current.capacity || !capacity.is_multiple_of(BLOCK) {
+            return Err(bad_input(
+                "new capacity must be larger and aligned to 4096 bytes",
+            ));
+        }
+        if self.previous.is_none() {
+            let mut alternate = [0; BLOCK as usize];
+            self.device
+                .read((1 - self.current.slot()) * BLOCK, &mut alternate)?;
+            if self.current.sequence != 0 || alternate.iter().any(|&byte| byte != 0) {
+                return Err(bad_input(
+                    "repair degraded checkpoints before making a grow copy",
+                ));
+            }
+        }
+        self.verify()?;
+        let ranges = live_ranges(&self.snapshot, self.previous.as_ref())?;
+        self.copy_payloads(&mut device, ranges.values().map(|entry| &entry.payload))?;
+        if let Some(previous) = &self.previous {
+            self.write_root(&mut device, previous, self.current.sequence - 1, capacity)?;
+        }
+        self.write_root(&mut device, &self.snapshot, self.current.sequence, capacity)?;
+        Self::open(device, capacity)?.verify()?;
+        Ok(())
+    }
+
+    fn copy_payloads<'a>(
+        &self,
+        destination: &mut D,
+        extents: impl IntoIterator<Item = &'a Extent>,
+    ) -> io::Result<()> {
+        let mut payload = vec![0; MAX_STORED as usize];
+        for extent in extents {
+            let bytes = &mut payload[..extent.stored as usize];
+            self.device.read(extent.offset, bytes)?;
+            if crc32(bytes) != extent.crc {
+                return Err(corrupt("payload changed during copy"));
+            }
+            destination.write(extent.offset, bytes)?;
+        }
+        Ok(())
+    }
+
+    fn write_root(
+        &self,
+        destination: &mut D,
+        snapshot: &Snapshot,
+        sequence: u64,
+        capacity: u64,
+    ) -> io::Result<Checkpoint> {
+        let metadata = snapshot.encode();
+        let checkpoint = Checkpoint {
+            sequence,
+            capacity,
+            length: metadata.len(),
+            snapshot_crc: crc32(&metadata),
+            ..self.current.clone()
+        };
+        destination.write(checkpoint.bank(), &metadata)?;
+        destination.flush()?;
+        destination.write(checkpoint.slot() * BLOCK, &checkpoint.encode())?;
+        destination.flush()?;
+        Ok(checkpoint)
     }
 
     pub fn read(&self, file: u32, offset: u64, output: &mut [u8]) -> io::Result<usize> {

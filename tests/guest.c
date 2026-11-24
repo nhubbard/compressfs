@@ -1345,6 +1345,29 @@ static void verify_payload_repair(void)
 	puts("VM: fsck recovers a complete older checkpoint after payload damage");
 }
 
+static void verify_grown_image(void)
+{
+	int loop = attach("v2-grown", 1);
+	int fd;
+	struct statfs space;
+
+	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "mount grown image");
+	check(checkpoint_sequence(loop) == 2, "grow preserves latest generation");
+	check(statfs(ROOT, &space) == 0 && space.f_bavail == 1,
+	      "grow preserves both roots and adds one free block");
+	fd = open_file(ROOT "/sample");
+	check_window(fd, (const unsigned char *)"new", 3, 0, 3);
+	close(fd);
+	fd = open(ROOT "/extra", O_RDWR);
+	check(fd >= 0 && write(fd, "added", 5) == 5 && fsync(fd) == 0,
+	      "write to the newly added block");
+	check_window(fd, (const unsigned char *)"added", 5, 0, 5);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount grown image");
+	detach(loop);
+	puts("VM: grown image preserves retained checkpoints and uses added space");
+}
+
 static void run(void)
 {
 	struct stat st;
@@ -1419,6 +1442,7 @@ static void run(void)
 	verify_v2("v2-repaired-bad-slot-zero", "/fixtures/v2-slot-one-expected", 44);
 	verify_v2_faults();
 	verify_payload_repair();
+	verify_grown_image();
 	if (getenv("compressfs_fsck"))
 		verify_block_fsck();
 	verify_v2_writes("v2", NULL);
