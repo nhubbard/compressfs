@@ -163,12 +163,12 @@ error.
 If neither checkpoint has a complete set of readable payloads,
 `fsck.compressfs --salvage-copy OUTPUT SOURCE` can use the newest
 structurally valid checkpoint. It preserves the namespace and logical
-file sizes and replaces damaged extents with sparse holes. The command
+file sizes and replaces corrupt or unreadable (`EIO`) extents with sparse holes. The command
 reports each lost logical byte range with its quoted, escaped path
 and zero-based inode slot. Unlinked inodes have only a slot identifier.
 The checker publishes a verified copy under an unused name. A successful salvage
-returns 1. Conflicting checkpoint metadata and operational payload read errors
-still require separate recovery. `--repair-copy` preserves complete
+returns 1. Conflicting checkpoint metadata and other operational errors still
+require separate recovery. `--repair-copy` preserves complete
 payloads when a fully readable checkpoint is available.
 
 `fsck.compressfs --repair-in-place SOURCE` restores checkpoint

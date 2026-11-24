@@ -93,7 +93,8 @@ The optional `make vm-io-trace` target needs built-in virtio block and guest
 tracefs block events. It uses `block_rq_issue` to count requests for one
 cold 128 KiB extent. `make vm-read-fault` injects a block read error inside
 that extent and checks that the next extent remains readable. Both use
-disposable guest image files.
+disposable guest image files. Set `GUEST_FSCK=1` to verify salvage of
+readable data after the injected payload error.
 `make vm-checkpoint-read-fault` fails the newest metadata-bank read and
 verifies that a read-only mount can still recover data from the older
 checkpoint. Set `GUEST_FSCK=1` to also verify copy-only recovery from

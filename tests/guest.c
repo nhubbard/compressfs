@@ -2323,21 +2323,22 @@ static void concurrent_nvme_probe(int writable)
 	puts("COMPRESSFS_CONCURRENT_NVME_PASS");
 }
 
-static void expect_checkpoint_copy(const char *device, const char *output, int expected)
+static void expect_offline_check(const char *device, const char *option,
+				 const char *output, int expected)
 {
 	int status;
 	pid_t child = fork();
 
-	check(child >= 0, "fork checkpoint copy checker");
+	check(child >= 0, "fork offline checker");
 	if (!child) {
 		if (output)
-			execl("/fsck.compressfs", "fsck.compressfs", "--repair-copy", output, device, NULL);
+			execl("/fsck.compressfs", "fsck.compressfs", option, output, device, NULL);
 		else
-			execl("/fsck.compressfs", "fsck.compressfs", "-n", device, NULL);
+			execl("/fsck.compressfs", "fsck.compressfs", option, device, NULL);
 		_exit(127);
 	}
 	check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
-	      WEXITSTATUS(status) == expected, "checkpoint copy checker status");
+	      WEXITSTATUS(status) == expected, "offline checker status");
 }
 
 static void checkpoint_read_fault(void)
@@ -2362,9 +2363,9 @@ static void checkpoint_read_fault(void)
 	close(root);
 	check(umount(ROOT) == 0, "unmount checkpoint read fault fixture");
 	if (getenv("compressfs_fsck")) {
-		expect_checkpoint_copy(device, NULL, 8);
-		expect_checkpoint_copy(device, "/recovered.cfs", 1);
-		expect_checkpoint_copy("/recovered.cfs", NULL, 0);
+		expect_offline_check(device, "-n", NULL, 8);
+		expect_offline_check(device, "--repair-copy", "/recovered.cfs", 1);
+		expect_offline_check("/recovered.cfs", "-n", NULL, 0);
 	}
 	puts("COMPRESSFS_CHECKPOINT_READ_FAULT_PASS");
 }
@@ -2435,6 +2436,11 @@ static void io_probe(const char *mode)
 	close(root);
 	close(fd);
 	check(umount(ROOT) == 0, "I/O probe unmount");
+	if (inject_error && getenv("compressfs_fsck")) {
+		expect_offline_check(device, "--repair-copy", "/repair.cfs", 8);
+		expect_offline_check(device, "--salvage-copy", "/salvaged.cfs", 1);
+		expect_offline_check("/salvaged.cfs", "-n", NULL, 0);
+	}
 }
 
 int main(void)

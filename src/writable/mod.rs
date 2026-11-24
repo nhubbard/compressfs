@@ -285,12 +285,12 @@ pub(super) fn check_image(file: &File, capacity: u64, repair: Repair<'_>) -> io:
             damaged = volume.salvage_copy(ImageFile(destination))?;
             Ok(())
         })?;
-        for range in &damaged {
+        for (range, error) in &damaged {
             let (inode, chunk) = range.key;
             let offset = u64::from(chunk) * crate::format::CHUNK as u64;
             let path = display_path(volume.inode_path(volume.current.sequence, inode));
             eprintln!(
-                "fsck.compressfs: replaced inode slot {inode} logical byte range {offset}..{} with a hole in {path} (payload at image offset {})",
+                "fsck.compressfs: replaced inode slot {inode} logical byte range {offset}..{} with a hole in {path} (payload at image offset {}): {error}",
                 offset + u64::from(range.extent.visible),
                 range.extent.offset
             );

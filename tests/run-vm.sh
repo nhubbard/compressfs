@@ -109,10 +109,10 @@ elif [[ -n "$mode" ]]; then
     python3 -c 'import sys; sys.stdout.buffer.write(b"P" * (3 * 131072))' > "$work/before-punch"
     "$mkfs" "$format" write "$work/powercut.cfs" sample 0 "$work/before-punch"
   fi
+  if [[ ( "$mode" == --checkpoint-read-fault || "$mode" == --read-fault ) && "${GUEST_FSCK:-0}" == 1 ]]; then
+    stage_tool "$fsck" /fsck.compressfs
+  fi
   if [[ "$mode" == --checkpoint-read-fault ]]; then
-    if [[ "${GUEST_FSCK:-0}" == 1 ]]; then
-      stage_tool "$fsck" /fsck.compressfs
-    fi
     printf 'old' > "$work/input"
     "$mkfs" --v2 write "$work/powercut.cfs" sample 0 "$work/input"
     printf 'new' > "$work/input"
@@ -167,7 +167,7 @@ if (( nvme )); then
   )
   cmdline+=" compressfs_nvme=1"
 fi
-if [[ ( -z "$mode" || "$mode" == --checkpoint-read-fault ) && "${GUEST_FSCK:-0}" == 1 ]]; then
+if [[ ( -z "$mode" || "$mode" == --checkpoint-read-fault || "$mode" == --read-fault ) && "${GUEST_FSCK:-0}" == 1 ]]; then
   cmdline+=" compressfs_fsck=1"
 fi
 faults='COMPRESSFS_VM_FAIL|BUG:|Oops:|WARNING:|Kernel panic|general protection fault|KASAN:|UBSAN:'

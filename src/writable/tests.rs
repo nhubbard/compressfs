@@ -779,3 +779,30 @@ fn copy_recovery_uses_a_readable_root_without_writing_the_source() {
     assert_eq!(recovered.verify().unwrap().1, 2);
     assert_eq!(bytes(&recovered, 0), b"older");
 }
+
+#[test]
+fn salvage_skips_unreadable_payloads_without_changing_the_source() {
+    let mut seed = volume(8);
+    seed.write(0, 0, b"unreadable", 1).unwrap();
+    seed.write(0, CHUNK as u64, b"intact", 2).unwrap();
+    let capacity = seed.current.capacity;
+    let mut disk = seed.device.crash();
+    disk.unreadable = Some(seed.snapshot.extents[&(0, 0)].offset);
+    let volume = Volume::open(&mut disk, capacity).unwrap();
+    assert_eq!(
+        volume.repair_sequence().unwrap_err().kind(),
+        io::Error::from_raw_os_error(libc::EIO).kind()
+    );
+    let mut destination = Disk::new(capacity);
+    let damaged = volume.salvage_copy(&mut destination).unwrap();
+    assert_eq!(damaged.len(), 1);
+    assert_eq!(damaged[0].0.key, (0, 0));
+    assert_eq!(damaged[0].1.raw_os_error(), Some(libc::EIO));
+    assert_eq!(disk.operation, 0);
+
+    let recovered = Volume::open(destination, capacity).unwrap();
+    assert_eq!(recovered.verify().unwrap().1, 2);
+    let mut expected = vec![0; CHUNK];
+    expected.extend_from_slice(b"intact");
+    assert_eq!(bytes(&recovered, 0), expected);
+}

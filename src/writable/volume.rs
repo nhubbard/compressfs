@@ -611,7 +611,7 @@ impl<D: Device> Volume<D> {
         self.copy_verified_snapshot(device, snapshot, sequence)
     }
 
-    pub fn salvage_copy(&self, device: D) -> io::Result<Vec<Range>> {
+    pub fn salvage_copy(&self, device: D) -> io::Result<Vec<(Range, io::Error)>> {
         let mut snapshot = self.snapshot.clone();
         let mut damaged = Vec::new();
         let mut packed = vec![0; MAX_STORED as usize];
@@ -619,9 +619,12 @@ impl<D: Device> Volume<D> {
         for (&key, &extent) in &self.snapshot.extents {
             match self.decode_extent(&extent, &mut packed, &mut decoded) {
                 Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                Err(error)
+                    if error.kind() == io::ErrorKind::InvalidData
+                        || error.raw_os_error() == Some(libc::EIO) =>
+                {
                     snapshot.extents.remove(&key);
-                    damaged.push(Range { key, extent });
+                    damaged.push((Range { key, extent }, error));
                 }
                 Err(error) => return Err(error),
             }
