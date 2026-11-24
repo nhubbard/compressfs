@@ -284,7 +284,22 @@ pub(crate) fn verify_layout(
 
 pub(crate) fn check(file: &File, capacity: u64) -> io::Result<u8> {
     let retained = load(file, capacity)?;
-    let (totals, usage) = verify(file, &retained)?;
+    let (totals, usage) = match verify(file, &retained) {
+        Ok(verified) => verified,
+        Err(error) if retained.previous.is_some() && recoverable(&error) => {
+            let checkpoint = match repair_candidate(file, &retained) {
+                Ok((checkpoint, _)) => checkpoint,
+                Err(candidate_error) if recoverable(&candidate_error) => return Err(error),
+                Err(candidate_error) => return Err(candidate_error),
+            };
+            eprintln!(
+                "fsck.compressfs: indexed checkpoint set failed verification ({error}); repair can use verified sequence {}",
+                checkpoint.sequence
+            );
+            return Ok(4);
+        }
+        Err(error) => return Err(error),
+    };
     let inodes = totals.inodes;
     let sequence = retained.current.sequence;
     if retained.degraded {
@@ -349,6 +364,21 @@ pub(crate) fn readable_layout(
     }
 }
 
+fn repair_candidate(
+    file: &File,
+    retained: &IndexedCheckpoints,
+) -> io::Result<(IndexedCheckpoint, extent_tree::AllocationUsage)> {
+    match verify(file, &surviving(retained.current)) {
+        Ok((_, usage)) => Ok((retained.current, usage)),
+        Err(error) if recoverable(&error) => {
+            let older = retained.previous.ok_or(error)?;
+            let (_, usage) = verify(file, &surviving(older))?;
+            Ok((older, usage))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn repair(
     file: &File,
     capacity: u64,
@@ -366,15 +396,7 @@ pub(crate) fn repair(
             Err(error) => return Err(error),
         }
     }
-    let (checkpoint, usage) = match verify(file, &surviving(retained.current)) {
-        Ok((_, usage)) => (retained.current, usage),
-        Err(error) if recoverable(&error) => {
-            let older = retained.previous.ok_or(error)?;
-            let (_, usage) = verify(file, &surviving(older))?;
-            (older, usage)
-        }
-        Err(error) => return Err(error),
-    };
+    let (checkpoint, usage) = repair_candidate(file, &retained)?;
     let current = IndexedCheckpoint {
         sequence: checkpoint
             .sequence

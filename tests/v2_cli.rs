@@ -1945,7 +1945,13 @@ fn fsck_repairs_indexed_from_either_surviving_checkpoint() {
         file.write_all_at(b"bad root", checkpoint.inode_root)
             .unwrap();
         let before = fs::read(&source).unwrap();
-        assert_eq!(scratch.fsck(&["-n", "damaged"]).status.code(), Some(4));
+        let check = scratch.fsck(&["-n", "damaged"]);
+        assert_eq!(check.status.code(), Some(4));
+        assert!(String::from_utf8_lossy(&check.stderr).contains(&format!(
+            "repair can use verified sequence {}",
+            1 - damaged_sequence
+        )));
+        assert_eq!(fs::read(&source).unwrap(), before);
 
         let output = format!("repaired-{damaged_sequence}");
         let inspection = run(&["inspect", "damaged"]);

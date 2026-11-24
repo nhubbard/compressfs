@@ -113,6 +113,9 @@ reporting success.
 Use `mkcompressfs --indexed inspect DEVICE_OR_IMAGE` to report checkpoint,
 namespace, compression, and free-space totals for an unmounted indexed
 volume. It checks metadata. Use `fsck.compressfs -n` to verify payloads.
+If the indexed checkpoint set fails verification and a complete
+checkpoint survives, the checker reports the sequence that repair can
+use. The read-only check still returns status 4.
 
 Use `mkcompressfs --v4 inspect DEVICE_OR_IMAGE` on a detached volume to
 read its UUID, checkpoint sequence, committed and backing sizes, and
