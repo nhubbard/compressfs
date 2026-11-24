@@ -1456,6 +1456,9 @@ fn fsck_checks_indexed_namespace_and_extents_together() {
         gid: 0,
         links: 3,
         mode: 0o040755,
+        atime_ns: 0,
+        mtime_ns: 0,
+        ctime_ns: 0,
     };
     let subdir = InodeRecord {
         number: 2,
@@ -1688,6 +1691,9 @@ fn indexed_trim_preserves_namespace_pages_from_the_previous_checkpoint() {
         gid: 0,
         links: 2,
         mode: 0o040755,
+        atime_ns: 0,
+        mtime_ns: 0,
+        ctime_ns: 0,
     };
     InodeLeaf::encode(&mut page, next.inode_root, 8192, 65536, &[root]).unwrap();
     file.write_all_at(&page, next.inode_root).unwrap();

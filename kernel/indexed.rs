@@ -432,6 +432,11 @@ unsafe extern "C" fn cfs_set_indexed_attrs(
     mode: u16,
     uid: u32,
     gid: u32,
+    set_atime: bool,
+    set_mtime: bool,
+    atime_ns: i64,
+    mtime_ns: i64,
+    ctime_ns: i64,
     free_blocks: *mut u64,
     failure_stage: *mut u32,
 ) -> i32 {
@@ -439,7 +444,16 @@ unsafe extern "C" fn cfs_set_indexed_attrs(
         // SAFETY: The caller pins the mount and holds the snapshot lock for write.
         let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
         let inode = mount.inode(number)?;
-        if inode.mode & 0o777 == mode && inode.uid == uid && inode.gid == gid {
+        let atime_ns = if set_atime { atime_ns } else { inode.atime_ns };
+        let mtime_ns = if set_mtime { mtime_ns } else { inode.mtime_ns };
+        let ctime_ns = if set_atime || set_mtime {
+            ctime_ns
+        } else {
+            inode.ctime_ns
+        };
+        let update_times =
+            inode.atime_ns != atime_ns || inode.mtime_ns != mtime_ns || inode.ctime_ns != ctime_ns;
+        if inode.mode & 0o777 == mode && inode.uid == uid && inode.gid == gid && !update_times {
             return Ok(0);
         }
         let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
@@ -447,29 +461,62 @@ unsafe extern "C" fn cfs_set_indexed_attrs(
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
         let mut scratch = Buffer::new(PAGE * (usize::from(namespace_tree::MAX_LEVEL) + 1))?;
         let mut free = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
-        let inode_root = namespace_tree::update_inode(
-            current.inode_root,
-            extent_wire::Geometry::new(START, current.capacity, current.sequence)?,
-            number,
-            |inode| {
-                inode.mode = (inode.mode & !0o777) | mode;
-                inode.uid = uid;
-                inode.gid = gid;
-            },
-            scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
-            |offset, page| {
-                // SAFETY: The pinned device and exclusive scratch cover the read.
-                kernel::error::to_result(unsafe {
-                    cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE)
-                })
-            },
-            || free.next().ok_or(ENOSPC),
-            |offset, page| {
-                // SAFETY: The allocator reserved this aligned page outside both roots.
-                unsafe { super::write_blocks(sb, offset, page) }
-            },
-        )?
-        .ok_or(ENXIO)?;
+        let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+        let edit = |inode: &mut InodeRecord| {
+            inode.mode = (inode.mode & !0o777) | mode;
+            inode.uid = uid;
+            inode.gid = gid;
+            inode.atime_ns = atime_ns;
+            inode.mtime_ns = mtime_ns;
+            inode.ctime_ns = ctime_ns;
+        };
+        let inode_root = if update_times {
+            // A full legacy leaf cannot grow in place to the wider row layout.
+            let mut inodes = KVVec::new();
+            for inode in &mount.inodes {
+                let mut record = inode.record;
+                if record.number == number {
+                    edit(&mut record);
+                }
+                inodes.push(record, GFP_KERNEL)?;
+            }
+            let page = scratch
+                .bytes_mut()
+                .as_chunks_mut::<PAGE>()
+                .0
+                .first_mut()
+                .ok_or(EUCLEAN)?;
+            pack_inodes(
+                geometry,
+                &inodes,
+                page,
+                || free.next().ok_or(ENOSPC),
+                |offset, page| {
+                    // SAFETY: The allocator reserved this page outside the retained roots.
+                    unsafe { super::write_blocks(sb, offset, page) }
+                },
+            )?
+        } else {
+            namespace_tree::update_inode(
+                current.inode_root,
+                geometry,
+                number,
+                edit,
+                scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
+                |offset, page| {
+                    // SAFETY: The pinned device and exclusive scratch cover the read.
+                    kernel::error::to_result(unsafe {
+                        cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE)
+                    })
+                },
+                || free.next().ok_or(ENOSPC),
+                |offset, page| {
+                    // SAFETY: The allocator reserved this aligned page outside both roots.
+                    unsafe { super::write_blocks(sb, offset, page) }
+                },
+            )?
+            .ok_or(ENXIO)?
+        };
         let next = IndexedCheckpoint {
             sequence,
             inode_root,
@@ -1050,6 +1097,9 @@ unsafe extern "C" fn cfs_add_indexed_name(
                     links: if entry.directory { 2 } else { 1 },
                     size: 0,
                     allocated: 0,
+                    atime_ns: 0,
+                    mtime_ns: 0,
+                    ctime_ns: 0,
                 },
                 GFP_KERNEL,
             )?;
@@ -1469,9 +1519,9 @@ unsafe extern "C" fn cfs_indexed_entry(
             len: label.len(),
             size: inode.size,
             blocks: inode.allocated / 512,
-            mtime_ns: 0,
-            atime_ns: 0,
-            ctime_ns: 0,
+            mtime_ns: inode.mtime_ns as u64,
+            atime_ns: inode.atime_ns as u64,
+            ctime_ns: inode.ctime_ns as u64,
             index: (number as usize).saturating_sub(2),
             directory: is_dir,
             mode: inode.mode & 0o777,

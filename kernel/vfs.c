@@ -1498,9 +1498,14 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 {
 	struct inode *inode = d_inode(dentry);
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
-	const unsigned int changes = ATTR_MODE | ATTR_UID | ATTR_GID;
+	const unsigned int changes = ATTR_MODE | ATTR_UID | ATTR_GID | ATTR_ATIME | ATTR_MTIME;
 	const unsigned int allowed = changes | ATTR_CTIME | ATTR_FORCE | ATTR_KILL_PRIV |
-				     ATTR_KILL_SUID | ATTR_KILL_SGID;
+				     ATTR_KILL_SUID | ATTR_KILL_SGID | ATTR_ATIME_SET |
+				     ATTR_MTIME_SET | ATTR_TIMES_SET | ATTR_TOUCH;
+	struct timespec64 atime, mtime, ctime, roundtrip;
+	bool set_atime = attr->ia_valid & ATTR_ATIME;
+	bool set_mtime = attr->ia_valid & ATTR_MTIME;
+	s64 atime_ns, mtime_ns, ctime_ns;
 	unsigned int nofs;
 	u16 mode;
 	uid_t uid;
@@ -1533,6 +1538,19 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	if (uid == (uid_t)-1 || gid == (gid_t)-1)
 		return -EOVERFLOW;
 
+	atime = set_atime ? attr->ia_atime : (struct timespec64){};
+	mtime = set_mtime ? attr->ia_mtime : (struct timespec64){};
+	ctime = current_time(inode);
+	atime_ns = timespec64_to_ns(&atime);
+	mtime_ns = timespec64_to_ns(&mtime);
+	ctime_ns = timespec64_to_ns(&ctime);
+	roundtrip = ns_to_timespec64(atime_ns);
+	if (!timespec64_equal(&atime, &roundtrip))
+		return -EOVERFLOW;
+	roundtrip = ns_to_timespec64(mtime_ns);
+	if (!timespec64_equal(&mtime, &roundtrip))
+		return -EOVERFLOW;
+
 	nofs = memalloc_nofs_save();
 	cfs_lock_checkpoint(s);
 	if (s->remounting_ro || sb_rdonly(inode->i_sb))
@@ -1541,12 +1559,20 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 		ret = -EIO;
 	else
 		ret = cfs_set_indexed_attrs(inode->i_sb, s->metadata, inode->i_ino,
-					mode, uid, gid, &s->info.free_blocks, &failure_stage);
+					mode, uid, gid, set_atime, set_mtime,
+					    atime_ns, mtime_ns, ctime_ns,
+					    &s->info.free_blocks, &failure_stage);
 	if (ret > 0) {
 		s->commit.sequence++;
 		i_uid_write(inode, uid);
 		i_gid_write(inode, gid);
 		WRITE_ONCE(inode->i_mode, (inode->i_mode & S_IFMT) | mode);
+		if (set_atime)
+			inode_set_atime_to_ts(inode, atime);
+		if (set_mtime)
+			inode_set_mtime_to_ts(inode, mtime);
+		if (set_atime || set_mtime)
+			inode_set_ctime_to_ts(inode, ctime);
 		ret = 0;
 	} else if (ret < 0 && failure_stage) {
 		cfs_checkpoint_failed(s, ret, failure_stage);
@@ -1835,18 +1861,24 @@ static struct inode *cfs_iget(struct super_block *sb, unsigned long ino,
 		return inode;
 	i_uid_write(inode, entry && s->commit.version >= 3 ? entry->uid : 0);
 	i_gid_write(inode, entry && s->commit.version >= 3 ? entry->gid : 0);
-	inode_set_atime_to_ts(inode, (struct timespec64) {
-		.tv_sec = entry ? entry->atime_ns / NSEC_PER_SEC : 0,
-		.tv_nsec = entry ? entry->atime_ns % NSEC_PER_SEC : 0,
-	});
-	inode_set_mtime_to_ts(inode, (struct timespec64) {
-		.tv_sec = entry ? entry->mtime_ns / NSEC_PER_SEC : 0,
-		.tv_nsec = entry ? entry->mtime_ns % NSEC_PER_SEC : 0,
-	});
-	inode_set_ctime_to_ts(inode, (struct timespec64) {
-		.tv_sec = entry ? entry->ctime_ns / NSEC_PER_SEC : 0,
-		.tv_nsec = entry ? entry->ctime_ns % NSEC_PER_SEC : 0,
-	});
+	if (entry && s->commit.version == CFS_INDEXED_VERSION) {
+		inode_set_atime_to_ts(inode, ns_to_timespec64((s64)entry->atime_ns));
+		inode_set_mtime_to_ts(inode, ns_to_timespec64((s64)entry->mtime_ns));
+		inode_set_ctime_to_ts(inode, ns_to_timespec64((s64)entry->ctime_ns));
+	} else {
+		inode_set_atime_to_ts(inode, (struct timespec64) {
+			.tv_sec = entry ? entry->atime_ns / NSEC_PER_SEC : 0,
+			.tv_nsec = entry ? entry->atime_ns % NSEC_PER_SEC : 0,
+		});
+		inode_set_mtime_to_ts(inode, (struct timespec64) {
+			.tv_sec = entry ? entry->mtime_ns / NSEC_PER_SEC : 0,
+			.tv_nsec = entry ? entry->mtime_ns % NSEC_PER_SEC : 0,
+		});
+		inode_set_ctime_to_ts(inode, (struct timespec64) {
+			.tv_sec = entry ? entry->ctime_ns / NSEC_PER_SEC : 0,
+			.tv_nsec = entry ? entry->ctime_ns % NSEC_PER_SEC : 0,
+		});
+	}
 	if (!entry || entry->directory) {
 		inode->i_mode = S_IFDIR | (!entry && s->commit.version >= 3 ? 0755 : 0555);
 		if (entry && s->commit.version >= 3)

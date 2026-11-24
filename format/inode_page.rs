@@ -4,9 +4,11 @@
 
 use crate::{extent_wire::PAGE_SIZE, format::crc32};
 
-const MAGIC: &[u8; 8] = b"CFSINO01";
+const LEGACY_MAGIC: &[u8; 8] = b"CFSINO01";
+const MAGIC: &[u8; 8] = b"CFSINO02";
 const HEADER: usize = 32;
-const ROW: usize = 48;
+const LEGACY_ROW: usize = 48;
+const ROW: usize = 64;
 const CRC: usize = PAGE_SIZE - 4;
 pub const MAX_RECORDS: usize = (CRC - HEADER) / ROW;
 
@@ -19,6 +21,9 @@ pub struct InodeRecord {
     pub gid: u32,
     pub links: u32,
     pub mode: u16,
+    pub atime_ns: i64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,7 +54,14 @@ fn u32_at(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
 
-fn record(row: &[u8; ROW]) -> InodeRecord {
+fn record(row: &[u8]) -> InodeRecord {
+    let timestamp = |offset| {
+        if row.len() == ROW {
+            u64_at(row, offset) as i64
+        } else {
+            0
+        }
+    };
     InodeRecord {
         number: u64_at(row, 0),
         size: u64_at(row, 8),
@@ -58,11 +70,15 @@ fn record(row: &[u8; ROW]) -> InodeRecord {
         gid: u32_at(row, 28),
         links: u32_at(row, 32),
         mode: u16::from_le_bytes([row[36], row[37]]),
+        atime_ns: timestamp(40),
+        mtime_ns: timestamp(48),
+        ctime_ns: timestamp(56),
     }
 }
 
 pub struct InodeLeaf<'a> {
-    rows: &'a [[u8; ROW]],
+    rows: &'a [u8],
+    row_size: usize,
 }
 
 impl<'a> InodeLeaf<'a> {
@@ -73,8 +89,12 @@ impl<'a> InodeLeaf<'a> {
         capacity: u64,
     ) -> Result<Self, InvalidInodePage> {
         let count = u32_at(page, 16) as usize;
-        if &page[..8] != MAGIC
-            || u64_at(page, 8) != address
+        let row_size = match &page[..8] {
+            bytes if bytes == LEGACY_MAGIC => LEGACY_ROW,
+            bytes if bytes == MAGIC => ROW,
+            _ => return Err(InvalidInodePage),
+        };
+        if u64_at(page, 8) != address
             || data_start < PAGE_SIZE as u64
             || !data_start.is_multiple_of(PAGE_SIZE as u64)
             || address < data_start
@@ -82,12 +102,12 @@ impl<'a> InodeLeaf<'a> {
             || address
                 .checked_add(PAGE_SIZE as u64)
                 .is_none_or(|end| end > capacity)
-            || !(1..=MAX_RECORDS).contains(&count)
+            || !(1..=(CRC - HEADER) / row_size).contains(&count)
             || u32_at(page, CRC) != crc32(&page[..CRC])
         {
             return Err(InvalidInodePage);
         }
-        let end = HEADER + count * ROW;
+        let end = HEADER + count * row_size;
         if page[20..HEADER]
             .iter()
             .chain(&page[end..CRC])
@@ -95,31 +115,52 @@ impl<'a> InodeLeaf<'a> {
         {
             return Err(InvalidInodePage);
         }
-        let (rows, _) = page[HEADER..end].as_chunks::<ROW>();
+        let rows = &page[HEADER..end];
         let mut previous = 0;
-        for row in rows {
+        for row in rows.chunks_exact(row_size) {
             let inode = record(row);
             if inode.number <= previous
                 || !inode.valid()
                 || inode.allocated > capacity - data_start
-                || row[38..].iter().any(|&byte| byte != 0)
+                || row[38..if row_size == ROW { 40 } else { LEGACY_ROW }]
+                    .iter()
+                    .any(|&byte| byte != 0)
             {
                 return Err(InvalidInodePage);
             }
             previous = inode.number;
         }
-        Ok(Self { rows })
+        Ok(Self { rows, row_size })
     }
 
     pub fn lookup(&self, number: u64) -> Option<InodeRecord> {
-        self.rows
-            .binary_search_by_key(&number, |row| u64_at(row, 0))
-            .ok()
-            .map(|index| record(&self.rows[index]))
+        let index = self.find(number).ok()?;
+        Some(record(self.row(index)))
+    }
+
+    fn row(&self, index: usize) -> &[u8] {
+        let start = index * self.row_size;
+        &self.rows[start..start + self.row_size]
+    }
+
+    fn find(&self, number: u64) -> Result<usize, ()> {
+        let key = |row: &[u8]| u64_at(row, 0);
+        if self.row_size == ROW {
+            self.rows
+                .as_chunks::<ROW>()
+                .0
+                .binary_search_by_key(&number, |row| key(row))
+        } else {
+            self.rows
+                .as_chunks::<LEGACY_ROW>()
+                .0
+                .binary_search_by_key(&number, |row| key(row))
+        }
+        .map_err(|_| ())
     }
 
     pub fn records(&self) -> impl ExactSizeIterator<Item = InodeRecord> + '_ {
-        self.rows.iter().map(record)
+        self.rows.chunks_exact(self.row_size).map(record)
     }
 
     pub fn encode(
@@ -133,10 +174,18 @@ impl<'a> InodeLeaf<'a> {
             return Err(InvalidInodePage);
         }
         page.fill(0);
-        page[..8].copy_from_slice(MAGIC);
+        let timestamps = records
+            .iter()
+            .any(|inode| inode.atime_ns != 0 || inode.mtime_ns != 0 || inode.ctime_ns != 0);
+        let (magic, row_size) = if timestamps {
+            (MAGIC, ROW)
+        } else {
+            (LEGACY_MAGIC, LEGACY_ROW)
+        };
+        page[..8].copy_from_slice(magic);
         page[8..16].copy_from_slice(&address.to_le_bytes());
         page[16..20].copy_from_slice(&(records.len() as u32).to_le_bytes());
-        for (row, inode) in page[HEADER..CRC].chunks_exact_mut(ROW).zip(records) {
+        for (row, inode) in page[HEADER..CRC].chunks_exact_mut(row_size).zip(records) {
             encode_record(row, *inode);
         }
         let checksum = crc32(&page[..CRC]);
@@ -154,6 +203,11 @@ fn encode_record(row: &mut [u8], inode: InodeRecord) {
     row[28..32].copy_from_slice(&inode.gid.to_le_bytes());
     row[32..36].copy_from_slice(&inode.links.to_le_bytes());
     row[36..38].copy_from_slice(&inode.mode.to_le_bytes());
+    if row.len() == ROW {
+        row[40..48].copy_from_slice(&inode.atime_ns.to_le_bytes());
+        row[48..56].copy_from_slice(&inode.mtime_ns.to_le_bytes());
+        row[56..64].copy_from_slice(&inode.ctime_ns.to_le_bytes());
+    }
 }
 
 pub(crate) fn update_record(
@@ -165,19 +219,22 @@ pub(crate) fn update_record(
     edit: &mut impl FnMut(&mut InodeRecord),
 ) -> Result<bool, InvalidInodePage> {
     let leaf = InodeLeaf::decode(page, address, start, capacity)?;
-    let Ok(index) = leaf
-        .rows
-        .binary_search_by_key(&number, |row| u64_at(row, 0))
-    else {
+    let Ok(index) = leaf.find(number) else {
         return Ok(false);
     };
-    let mut inode = record(&leaf.rows[index]);
+    let mut inode = record(leaf.row(index));
     edit(&mut inode);
-    if inode.number != number || !inode.valid() || inode.allocated > capacity - start {
+    let row_size = leaf.row_size;
+    if inode.number != number
+        || !inode.valid()
+        || inode.allocated > capacity - start
+        || (row_size == LEGACY_ROW
+            && (inode.atime_ns != 0 || inode.mtime_ns != 0 || inode.ctime_ns != 0))
+    {
         return Err(InvalidInodePage);
     }
-    let offset = HEADER + index * ROW;
-    encode_record(&mut page[offset..offset + ROW], inode);
+    let offset = HEADER + index * row_size;
+    encode_record(&mut page[offset..offset + row_size], inode);
     Ok(true)
 }
 
@@ -195,6 +252,9 @@ mod tests {
         gid: 456,
         links: 1,
         mode: 0o100644,
+        atime_ns: 0,
+        mtime_ns: 0,
+        ctime_ns: 0,
     };
 
     #[test]
@@ -210,6 +270,58 @@ mod tests {
         assert_eq!(leaf.records().collect::<Vec<_>>(), [FILE, orphan]);
         assert_eq!(leaf.lookup(orphan.number), Some(orphan));
         assert_eq!(leaf.lookup(3), None);
+    }
+
+    #[test]
+    fn timestamp_rows_round_trip_and_allow_metadata_path_updates() {
+        let stamped = InodeRecord {
+            atime_ns: -42_000_000_001,
+            mtime_ns: 123_456_789,
+            ctime_ns: i64::MAX,
+            ..FILE
+        };
+        let mut page = [0; PAGE_SIZE];
+        InodeLeaf::encode(&mut page, START, START, SIZE, &[stamped]).unwrap();
+        assert_eq!(&page[..8], MAGIC);
+        assert!(
+            update_record(&mut page, START, START, SIZE, FILE.number, &mut |inode| {
+                inode.uid = 900;
+            })
+            .unwrap()
+        );
+        let checksum = crc32(&page[..CRC]);
+        page[CRC..].copy_from_slice(&checksum.to_le_bytes());
+        let leaf = InodeLeaf::decode(&page, START, START, SIZE).unwrap();
+        assert_eq!(
+            leaf.lookup(FILE.number),
+            Some(InodeRecord {
+                uid: 900,
+                ..stamped
+            })
+        );
+    }
+
+    #[test]
+    fn legacy_leaf_still_accepts_its_original_maximum_record_count() {
+        let mut page = [0; PAGE_SIZE];
+        let count = (CRC - HEADER) / LEGACY_ROW;
+        page[..8].copy_from_slice(LEGACY_MAGIC);
+        page[8..16].copy_from_slice(&START.to_le_bytes());
+        page[16..20].copy_from_slice(&(count as u32).to_le_bytes());
+        for (index, row) in page[HEADER..CRC].chunks_exact_mut(LEGACY_ROW).enumerate() {
+            encode_record(
+                row,
+                InodeRecord {
+                    number: index as u64 + 2,
+                    ..FILE
+                },
+            );
+        }
+        let checksum = crc32(&page[..CRC]);
+        page[CRC..].copy_from_slice(&checksum.to_le_bytes());
+        let leaf = InodeLeaf::decode(&page, START, START, SIZE).unwrap();
+        assert_eq!(leaf.records().len(), 84);
+        assert_eq!(leaf.lookup(count as u64 + 1).unwrap().mtime_ns, 0);
     }
 
     #[test]

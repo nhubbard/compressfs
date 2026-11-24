@@ -300,6 +300,13 @@ hold size, allocated bytes, owner, group, link count, and type and
 permissions. Inode 1 is reserved for the root directory. A regular
 inode with zero links can retain data while open. The codec checks
 addresses, record bounds, ordering, reserved bytes, and page CRC.
+A `CFSINO02` leaf holds up to 63 records of 64 bytes. It adds signed
+little-endian nanosecond atime, mtime, and ctime at row offsets 40, 48,
+and 56. Legacy rows read back as epoch timestamps. The current
+module and checker read both leaf types, including mixed trees.
+Earlier builds cannot read timestamp-bearing leaves and may select
+an older checkpoint. Use matching updated tools and module after
+a timestamp update.
 The `CFSDIR01` directory leaf codec stores a 16-bit slot offset
 for each record, followed by packed records ordered by parent inode
 number and raw filename bytes. Each record carries a parent, target
@@ -401,7 +408,11 @@ proposed roots, and publishes the new inode root with ordered flushes.
 Mounted permission and ownership changes use the same path-copy
 logic and update the live inode after the final flush. Indexed
 inodes store numeric owners and groups and nine basic mode bits.
-The inode wire format has no timestamps yet.
+Explicit access and modification time changes are persisted with ctime.
+They repack the inode index so a full legacy leaf can be replaced by
+multiple timestamp-bearing leaves. Directory entries and file extents
+remain attached to the same inode numbers. Automatic timestamp
+persistence for ordinary reads, writes, and namespace operations is pending.
 
 Header selection accepts an older readable slot when its alternate
 has invalid metadata. An I/O error is returned to the caller because

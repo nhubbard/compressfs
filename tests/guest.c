@@ -3708,7 +3708,7 @@ static void partition_file_commands(void)
 	char *move[] = {"/bin/mv", ROOT "/work/copied", ROOT "/work/moved", NULL};
 	char *archive[] = {"/bin/tar", "-cf", "/archive.tar", "-C", ROOT "/work", "moved", NULL};
 	char *remove[] = {"/bin/rm", ROOT "/work/moved", NULL};
-	char *extract[] = {"/bin/tar", "-xf", "/archive.tar", "--touch",
+	char *extract[] = {"/bin/tar", "-xf", "/archive.tar",
 			   "-C", ROOT "/work", NULL};
 
 	run_partition_command(copy);
@@ -3725,6 +3725,12 @@ static void partition_file_commands(void)
 	}
 	check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
 	      WEXITSTATUS(status) == 0, "file owner cannot assign ownership to another user");
+	struct timespec stamp[] = {{-42, 0}, {123456789, 0}};
+	struct stat info;
+
+	check(utimensat(AT_FDCWD, ROOT "/work/moved", stamp, 0) == 0 &&
+	      stat(ROOT "/work/moved", &info) == 0 && info.st_atim.tv_sec == -42 &&
+	      info.st_mtim.tv_sec == 123456789, "set indexed access and modification times");
 	run_partition_command(archive);
 	run_partition_command(remove);
 	check(access(ROOT "/work/moved", F_OK) < 0 && errno == ENOENT,
@@ -3742,6 +3748,8 @@ static void verify_partition_archive_file(void)
 
 	check(fstat(fd, &info) == 0 && info.st_uid == 1234 && info.st_gid == 2345,
 	      "archive extraction preserved file ownership");
+	check(info.st_mtim.tv_sec == 123456789 && !info.st_mtim.tv_nsec,
+	      "archive extraction preserved modification time");
 
 	do {
 		count = read(source, expected, sizeof(expected));

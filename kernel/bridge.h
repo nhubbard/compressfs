@@ -49,7 +49,8 @@ int cfs_indexed_entry(const u8 *metadata, u64 parent, size_t selector,
 s64 cfs_seek_indexed(struct super_block *sb, const u8 *metadata, u64 number,
 		      u64 offset, bool data);
 int cfs_set_indexed_attrs(struct super_block *sb, u8 *metadata, u64 number,
-		      u16 mode, u32 uid, u32 gid, u64 *free_blocks, u32 *failure_stage);
+		      u16 mode, u32 uid, u32 gid, bool set_atime, bool set_mtime,
+			  s64 atime_ns, s64 mtime_ns, s64 ctime_ns, u64 *free_blocks, u32 *failure_stage);
 int cfs_indexed_next_inode(const u8 *metadata, u64 *number);
 int cfs_add_indexed_name(struct super_block *sb, u8 *metadata, u64 parent,
 			 const struct cfs_entry *entry, bool link,

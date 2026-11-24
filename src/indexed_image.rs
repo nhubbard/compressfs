@@ -94,6 +94,9 @@ impl SourceTree {
             links: if directory { 2 } else { 1 },
             size: if directory { 0 } else { metadata.len() },
             allocated: 0,
+            atime_ns: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
         };
         let source = if directory {
             None
