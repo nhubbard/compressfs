@@ -3819,6 +3819,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	close(fd);
 	expect_format_device_at(device, "--indexed", "/tree", 1);
 	expect_device_maintenance_format(device, "trim-device", "--indexed", "--force", 1);
+	expect_device_maintenance_format(device, "reclaim", "--indexed", NULL, 1);
 	check(umount(ROOT) == 0, "unmount indexed NVMe partition");
 	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
 	      "mount the NVMe partition writable");
@@ -3879,6 +3880,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 		after_attrs.st_ctim.tv_nsec > before_attrs.st_ctim.tv_nsec)),
 	      "chown advances indexed ctime");
 	check(umount(ROOT) == 0, "unmount the written NVMe partition");
+	expect_device_maintenance_format(device, "reclaim", "--indexed", NULL, 0);
 	expect_device_maintenance_format(device, "trim-device", "--indexed", "--force", 0);
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "remount the written NVMe partition");

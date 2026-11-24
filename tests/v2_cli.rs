@@ -1591,10 +1591,13 @@ fn indexed_formatter_builds_deterministic_nested_images() {
     let path = scratch.0.join("two");
     let mut damaged = fs::read(&path).unwrap();
     damaged[4096] = 1;
-    fs::write(path, damaged).unwrap();
+    fs::write(path, &damaged).unwrap();
     let report = inspect("two");
     assert!(report.lines().any(|line| line == "checkpoint_degraded=1"));
     assert!(!report.contains("free_data_bytes="));
+    let refused = scratch.run_version("--indexed", &["reclaim", "two"]);
+    assert!(!refused.status.success());
+    assert_eq!(fs::read(scratch.0.join("two")).unwrap(), damaged);
 
     let output = scratch.run_version(
         "--indexed",
@@ -1738,6 +1741,20 @@ fn indexed_trim_preserves_namespace_pages_from_the_previous_checkpoint() {
     let after = fs::read(&path).unwrap();
     assert_eq!(&after[..16384], &before[..16384]);
     assert_eq!(&after[16384..20480], &[0; 4096]);
+    assert_eq!(scratch.fsck(&["-n", "index"]).status.code(), Some(0));
+    let reclaim = run(&["reclaim", "index"]);
+    assert!(reclaim.status.success(), "{:?}", reclaim.stderr);
+    assert!(String::from_utf8_lossy(&reclaim.stdout).contains("Reclaimed 4096 bytes"));
+    let rotated = fs::read(&path).unwrap();
+    assert_eq!(&rotated[4096..16384], &after[4096..16384]);
+    let repeated = run(&["reclaim", "index"]);
+    assert!(repeated.status.success());
+    assert!(String::from_utf8_lossy(&repeated.stdout).contains("Reclaimed 0 bytes"));
+    assert_eq!(fs::read(&path).unwrap(), rotated);
+    assert!(run(&["trim-image", "index"]).status.success());
+    let released = fs::read(&path).unwrap();
+    assert_eq!(&released[8192..12288], &[0; 4096]);
+    assert_eq!(&released[12288..16384], &rotated[12288..16384]);
     assert_eq!(scratch.fsck(&["-n", "index"]).status.code(), Some(0));
 }
 

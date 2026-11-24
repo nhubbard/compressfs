@@ -396,6 +396,11 @@ checkpoint. It can overwrite bytes beyond the checkpoint slots.
 the backing image or unmounted device's size. It verifies both roots,
 flushes before and after publishing the alternate slot, and verifies
 the resulting pair. The older generation retains its original capacity.
+`mkcompressfs --indexed reclaim SOURCE` verifies both generations and
+publishes the current roots over the older slot with ordered flushes.
+It releases only allocations pinned exclusively by that older slot.
+The operation skips publication when there are no such allocations.
+Use trim separately to discard the resulting free ranges.
 `mkcompressfs --indexed trim-image IMAGE` and
 `mkcompressfs --indexed trim-device DEVICE --force` punch or discard
 verified free ranges within the committed capacity. Both retain every

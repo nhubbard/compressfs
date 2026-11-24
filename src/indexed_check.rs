@@ -160,6 +160,7 @@ pub(crate) struct NamespaceTotals {
     pub inodes: usize,
     pub orphan_inodes: usize,
     pub logical_bytes: Option<u64>,
+    pub retained_only_bytes: u64,
 }
 
 pub(crate) fn verify(
@@ -224,6 +225,15 @@ pub(crate) fn verify_layout(
         },
         verify_payload,
     )?;
+    let current_index = usize::from(retained.previous.is_some());
+    let retained_namespace_pages = metadata
+        .values()
+        .filter(|(_, sequence)| *sequence != retained.current.sequence)
+        .count() as u64;
+    let retained_only_bytes = (retained_namespace_pages + usage.nodes
+        - usage.nodes_per_root[current_index])
+        * PAGE_SIZE as u64
+        + (usage.payload_bytes - usage.payload_per_root[current_index].allocated);
     for address in metadata.into_keys() {
         usage.claim_namespace_page(address)?;
     }
@@ -241,6 +251,7 @@ pub(crate) fn verify_layout(
         .ok_or_else(|| malformed("missing indexed namespace"))?;
     let totals = NamespaceTotals {
         inodes: current.len(),
+        retained_only_bytes,
         orphan_inodes: current
             .values()
             .filter(|inode| inode.record.links == 0)

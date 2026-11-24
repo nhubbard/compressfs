@@ -29,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed inspect SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed inspect SOURCE\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
 
 struct Input {
     inode: InodeRecord,
@@ -298,6 +298,31 @@ fn grow(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn reclaim(path: &Path) -> io::Result<()> {
+    let (file, capacity) = crate::check::open_source(path, true)?;
+    let retained = indexed_check::load(&file, capacity)?;
+    if retained.degraded {
+        return Err(invalid("repair indexed checkpoints before reclaiming"));
+    }
+    let (totals, _) = indexed_check::verify(&file, &retained)?;
+    if totals.retained_only_bytes != 0 {
+        let current = retained.current;
+        let next = IndexedCheckpoint {
+            sequence: current
+                .sequence
+                .checked_add(1)
+                .ok_or_else(|| invalid("indexed checkpoint sequence exhausted"))?,
+            ..current
+        };
+        publish_update(&file, capacity, current, next)?;
+    }
+    println!(
+        "Reclaimed {} bytes from the older indexed checkpoint",
+        totals.retained_only_bytes
+    );
+    Ok(())
+}
+
 fn publish_update(
     file: &File,
     capacity: u64,
@@ -429,6 +454,7 @@ fn inspect(source: &Path) -> io::Result<()> {
         payload.mapped, payload.stored, payload.allocated, payload.raw, payload.zstd,
     );
     if !retained.degraded {
+        println!("retained_only_bytes={}", totals.retained_only_bytes);
         let (free, ranges, largest) = usage.free_ranges(DATA_START, current.capacity).fold(
             (0, 0, 0),
             |(free, count, largest), gap| {
@@ -450,6 +476,9 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     if let [command, target] = args.as_slice() {
         if command == "inspect" {
             return inspect(Path::new(target));
+        }
+        if command == "reclaim" {
+            return reclaim(Path::new(target));
         }
         if command == "grow" {
             return grow(Path::new(target));
