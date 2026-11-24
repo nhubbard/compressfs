@@ -4,6 +4,7 @@
 #include <endian.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <linux/loop.h>
 #include <linux/fs.h>
 #include <linux/fiemap.h>
@@ -4060,13 +4061,17 @@ static void verify_partition_shared_directory(bool writable)
 
 		check(child >= 0, "fork a shared directory visitor");
 		if (!child) {
-			if (setgid(2345) || setuid(1234) ||
+			if (setgroups(0, NULL) || setgid(2345) || setuid(1234) ||
 			    unlink(ROOT "/work/sticky/owned") == 0 || errno != EPERM)
 				_exit(1);
 			int fd = open(ROOT "/work/sticky/member", O_CREAT | O_EXCL | O_WRONLY, 0644);
 
 			if (fd < 0 || close(fd) || mkdir(ROOT "/work/sticky/nested", 0755))
 				_exit(1);
+			if (mkdir(ROOT "/work/sticky/restricted", 0755) ||
+			    chmod(ROOT "/work/sticky/restricted", 0755) ||
+			    chmod(ROOT "/work/sticky/restricted", 02755))
+				_exit(2);
 			_exit(0);
 		}
 		check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
@@ -4079,6 +4084,10 @@ static void verify_partition_shared_directory(bool writable)
 	check(stat(ROOT "/work/sticky/nested", &info) == 0 &&
 	      info.st_uid == 1234 && info.st_gid == 3456 && (info.st_mode & S_ISGID),
 	      "new subdirectory inherits the group and setgid bit");
+	check(stat(ROOT "/work/sticky/restricted", &info) == 0 &&
+	      info.st_uid == 1234 && info.st_gid == 3456 &&
+	      (info.st_mode & 07777) == 0755,
+	      "owner outside the directory group cannot restore setgid with chmod");
 }
 
 static void verify_partition_archive_file(void)
