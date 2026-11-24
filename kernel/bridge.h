@@ -112,12 +112,12 @@ int cfs_apply_pending(struct cfs_read_state *state, struct cfs_commit_state *com
 		      u8 **metadata, size_t *length, struct cfs_prepared *pending,
 		      u64 *free_blocks);
 void cfs_drop_pending(struct cfs_prepared *pending);
-ssize_t cfs_pending_page(const struct cfs_prepared *pending, size_t index,
-			 u64 offset, size_t page_len, const u8 **out);
+ssize_t cfs_pending_span(const struct cfs_prepared *pending, size_t index,
+			 u64 offset, size_t span_len, const u8 **out);
 int cfs_entry(bool v2, const u8 *bytes, size_t length, size_t selector,
 	      const u8 *name, struct cfs_entry *out);
-ssize_t cfs_read_page(bool v2, struct cfs_read_state *state, const u8 *bytes,
-		      size_t length, size_t index, u64 offset, size_t page_len,
+ssize_t cfs_read_span(bool v2, struct cfs_read_state *state, const u8 *bytes,
+		      size_t length, size_t index, u64 offset, size_t span_len,
 		      const u8 **out);
 
 #endif

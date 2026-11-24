@@ -183,6 +183,27 @@ static void concurrent_reads(const unsigned char *expected, size_t size,
 	}
 }
 
+static void verify_readahead(const unsigned char *expected, size_t size)
+{
+	size_t page = sysconf(_SC_PAGESIZE);
+	off_t start = CHUNK - page;
+	size_t length = 3 * page;
+	unsigned char resident[3];
+	int fd = open_file(ROOT "/sample");
+	void *map;
+
+	check(size >= start + length, "readahead range fits file");
+	map = mmap(NULL, length, PROT_READ, MAP_PRIVATE, fd, start);
+	check(map != MAP_FAILED, "map readahead probe");
+	check(posix_fadvise(fd, start, length, POSIX_FADV_WILLNEED) == 0, "prefetch advice");
+	check(mincore(map, length, resident) == 0, "prefetch residency");
+	for (size_t i = 0; i < sizeof(resident); i++)
+		check(resident[i] & 1, "requested folio was prefetched");
+	check(memcmp(map, expected + start, length) == 0, "prefetched bytes across chunk boundary");
+	check(munmap(map, length) == 0, "unmap readahead probe");
+	close(fd);
+}
+
 static void verify_sample(const unsigned char *expected, size_t size, unsigned int crc)
 {
 	int fd = open_file(ROOT "/sample");
@@ -318,6 +339,45 @@ static void verify_v2_faults(void)
 	reject_mount("v2-overlapping-roots", MS_RDONLY, EUCLEAN);
 }
 
+static void race_readahead(int writer, unsigned char *expected, size_t size)
+{
+	const off_t offset = CHUNK - 2;
+	int ready[2], status;
+	pid_t child;
+	char byte;
+
+	check(pipe(ready) == 0, "readahead race pipe");
+	child = fork();
+	check(child >= 0, "fork explicit readahead");
+	if (!child) {
+		int fd = open_file(ROOT "/sample");
+
+		close(ready[0]);
+		check(write(ready[1], "r", 1) == 1, "readahead race ready");
+		close(ready[1]);
+		for (int i = 0; i < 80; i++) {
+			check(posix_fadvise(fd, offset - 4096, 8192, POSIX_FADV_WILLNEED) == 0,
+			      "readahead concurrent with write");
+			usleep(2000);
+		}
+		close(fd);
+		_exit(0);
+	}
+	close(ready[1]);
+	check(read(ready[0], &byte, 1) == 1, "wait for explicit readahead");
+	close(ready[0]);
+	for (int i = 0; i < 24; i++) {
+		unsigned char bytes[6];
+
+		memset(bytes, i + 'a', sizeof(bytes));
+		check(pwrite(writer, bytes, sizeof(bytes), offset) == sizeof(bytes), "overwrite prefetched range");
+		memcpy(expected + offset, bytes, sizeof(bytes));
+		check_window(writer, expected, size, offset - 2, 14);
+	}
+	check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	      "explicit readahead child completed");
+}
+
 static void verify_v2_writes(const char *image, const char *options)
 {
 	int loop = attach(image, 1);
@@ -383,6 +443,7 @@ static void verify_v2_writes(const char *image, const char *options)
 	if (options) {
 		fd = open(ROOT "/sample", O_RDWR);
 		check(fd >= 0, "open buffered for freeze");
+		race_readahead(fd, expected, capacity);
 		check(pwrite(fd, "freeze", 6, 2 * CHUNK + 40) == 6, "buffer before freeze");
 		memcpy(expected + 2 * CHUNK + 40, "freeze", 6);
 		check_window(fd, expected, capacity, 2 * CHUNK + 35, 20);
@@ -692,6 +753,7 @@ static void run(void)
 		check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "valid mount");
 		list(ROOT, 31);
 		verify_empty();
+		verify_readahead(expected, size);
 		concurrent_reads(expected, size, NULL);
 		verify_sample(expected, size, crc);
 		check(umount(ROOT) == 0, "valid unmount");
@@ -707,6 +769,7 @@ static void run(void)
 	verify_v2_writes("v2-writeback", "writeback,recompress=60");
 	verify_v2_space("v2-small-writeback", "writeback");
 	puts("VM: asynchronous v2 visibility, freeze, syncfs, unmount and ENOSPC verified");
+	puts("VM: explicit readahead remained coherent with concurrent overwrites");
 	verify_batch();
 	verify_online_recompression();
 	puts("VM: v2 native writes, append, truncate, fsync, remount and ENOSPC verified");
@@ -714,7 +777,7 @@ static void run(void)
 	munmap((void *)expected, size);
 	check(syscall(SYS_delete_module, "compressfs", O_NONBLOCK) == 0, "module unload");
 	check(syscall(SYS_delete_module, "loop", O_NONBLOCK) == 0, "loop unload");
-	puts("VM: five mount cycles, concurrent/boundary reads, sequential CRC32, mmap and empty entries verified");
+	puts("VM: five mount cycles, prefetched folios, concurrent/boundary reads, sequential CRC32, mmap and empty entries verified");
 	puts("VM: concurrent reads across two files and module pinning verified");
 }
 

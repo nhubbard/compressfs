@@ -275,14 +275,14 @@ unsafe extern "C" fn cfs_entry(
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_read_page(
+unsafe extern "C" fn cfs_read_span(
     v2: bool,
     state: *mut ReadState,
     bytes: *const u8,
     length: usize,
     index: usize,
     offset: u64,
-    page_len: usize,
+    span_len: usize,
     out: *mut *const u8,
 ) -> isize {
     // SAFETY: C holds the scratch/cache mutex throughout the call and the
@@ -291,9 +291,9 @@ unsafe extern "C" fn cfs_read_page(
     // SAFETY: The mount allocated both disjoint scratch buffers using MountInfo.
     let result = unsafe {
         if v2 {
-            v2_read_page(state, bytes, index, offset, page_len)
+            v2_read_span(state, bytes, index, offset, span_len)
         } else {
-            read_page(state, bytes, index, offset, page_len)
+            read_span(state, bytes, index, offset, span_len)
         }
     };
     match result {
@@ -308,12 +308,12 @@ unsafe extern "C" fn cfs_read_page(
 
 // SAFETY: The state owns live, disjoint scratch buffers and a Zstd workspace.
 // The caller must hold exclusive access until it has consumed the returned range.
-unsafe fn read_page(
+unsafe fn read_span(
     state: &mut ReadState,
     bytes: &[u8],
     index: usize,
     offset: u64,
-    page_len: usize,
+    span_len: usize,
 ) -> Result<(*const u8, usize)> {
     let image = Image::open(bytes, u64::MAX).map_err(|_| EUCLEAN)?;
     let record = image.record(index).map_err(|_| EUCLEAN)?;
@@ -327,7 +327,7 @@ unsafe fn read_page(
     let key = record.first + chunk;
     let ext = image.extent(key).map_err(|_| EUCLEAN)?;
     let within = (offset % CHUNK as u64) as usize;
-    let len = (page_len as u64).min(record.size - offset) as usize;
+    let len = (span_len as u64).min(record.size - offset) as usize;
     if len > ext.logical.saturating_sub(within) {
         return Err(EIO);
     }
@@ -345,12 +345,12 @@ unsafe fn read_page(
     Ok((unsafe { state.decoded.add(within) }, len))
 }
 
-unsafe fn v2_read_page(
+unsafe fn v2_read_span(
     state: &mut ReadState,
     bytes: &[u8],
     index: usize,
     offset: u64,
-    page_len: usize,
+    span_len: usize,
 ) -> Result<(*const u8, usize)> {
     let view = View::tables(bytes, u64::MAX, u64::MAX).map_err(|_| EUCLEAN)?;
     let (_, size, _) = view.file(index).map_err(|_| EUCLEAN)?;
@@ -365,7 +365,7 @@ unsafe fn v2_read_page(
     let range = view.extent(slot).map_err(|_| EUCLEAN)?;
     let ext = range.extent;
     let within = (offset % CHUNK as u64) as usize;
-    let len = page_len.min((ext.visible as usize).saturating_sub(within));
+    let len = span_len.min((ext.visible as usize).saturating_sub(within));
     if range.key != key || len == 0 {
         return Ok((state.decoded, 0));
     }
@@ -901,11 +901,11 @@ unsafe extern "C" fn cfs_drop_pending(pending: *mut Prepared) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_pending_page(
+unsafe extern "C" fn cfs_pending_span(
     pending: *const Prepared,
     index: usize,
     offset: u64,
-    page_len: usize,
+    span_len: usize,
     out: *mut *const u8,
 ) -> isize {
     // SAFETY: The mount lock pins the pending job through the folio copy.
@@ -923,7 +923,7 @@ unsafe extern "C" fn cfs_pending_page(
     };
     let within = (offset % CHUNK as u64) as usize;
     let visible = payload.record.extent.visible as usize;
-    let len = page_len.min(visible.saturating_sub(within));
+    let len = span_len.min(visible.saturating_sub(within));
     // SAFETY: C owns the output slot and the mount lock pins the payload.
     unsafe {
         out.write(

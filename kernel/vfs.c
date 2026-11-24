@@ -275,31 +275,78 @@ static int cfs_sync_fs(struct super_block *sb, int wait)
 	return ret;
 }
 
+/* The mount mutex pins the decoded span until the caller finishes copying. */
+static ssize_t cfs_read_span_locked(struct cfs_sb *s, struct inode *inode,
+				   loff_t offset, size_t length, const u8 **data)
+{
+	size_t index = inode->i_ino - CFS_FIRST_INO;
+	ssize_t len = -1;
+
+	if (s->pending && s->pending_inode == inode)
+		len = cfs_pending_span(s->pending, index, offset, length, data);
+	if (len == -1)
+		len = cfs_read_span(s->v2, &s->read, s->metadata, s->length,
+				    index, offset, length, data);
+	return len;
+}
+
+static void cfs_fill_folio(struct folio *folio, const u8 *data, size_t len)
+{
+	if (len)
+		memcpy_to_folio(folio, 0, data, len);
+	folio_zero_segment(folio, len, folio_size(folio));
+	folio_mark_uptodate(folio);
+}
+
 static int cfs_read_folio(struct file *file, struct folio *folio)
 {
 	struct inode *inode = folio->mapping->host;
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
-	const u8 *data;
+	const u8 *data = NULL;
 	ssize_t len;
 
 	mutex_lock(&s->lock);
-	len = -1;
-	if (s->pending && s->pending_inode == inode)
-		len = cfs_pending_page(s->pending, inode->i_ino - CFS_FIRST_INO,
-				       folio_pos(folio), folio_size(folio), &data);
-	if (len == -1)
-		len = cfs_read_page(s->v2, &s->read, s->metadata, s->length,
-				    inode->i_ino - CFS_FIRST_INO, folio_pos(folio),
-				    folio_size(folio), &data);
-	if (len >= 0) {
-		if (len)
-			memcpy_to_folio(folio, 0, data, len);
-		folio_zero_segment(folio, len, folio_size(folio));
-		folio_mark_uptodate(folio);
-	}
+	len = cfs_read_span_locked(s, inode, folio_pos(folio), folio_size(folio), &data);
+	if (len >= 0)
+		cfs_fill_folio(folio, data, len);
 	mutex_unlock(&s->lock);
 	folio_unlock(folio);
 	return len < 0 ? len : 0;
+}
+
+static void cfs_readahead(struct readahead_control *ractl)
+{
+	struct inode *inode = ractl->mapping->host;
+	struct cfs_sb *s = inode->i_sb->s_fs_info;
+	struct folio *folio = readahead_folio(ractl);
+
+	if (folio)
+		cfs_note_access(inode);
+	while (folio) {
+		loff_t start = folio_pos(folio);
+		size_t span = s->info.chunk_size - (start % s->info.chunk_size);
+		const u8 *data = NULL;
+		ssize_t len;
+
+		mutex_lock(&s->lock);
+		len = cfs_read_span_locked(s, inode, start, span, &data);
+		if (len < 0) {
+			mutex_unlock(&s->lock);
+			/* Leave this folio non-uptodate for the demand-read retry. */
+			folio_unlock(folio);
+			return;
+		}
+
+		do {
+			size_t delta = folio_pos(folio) - start;
+			size_t copy = delta < len ? min(folio_size(folio), len - delta) : 0;
+
+			cfs_fill_folio(folio, copy ? data + delta : NULL, copy);
+			folio_unlock(folio);
+			folio = readahead_folio(ractl);
+		} while (folio && folio_pos(folio) - start < span);
+		mutex_unlock(&s->lock);
+	}
 }
 
 static ssize_t cfs_rw_read(struct kiocb *iocb, struct iov_iter *to)
@@ -328,14 +375,21 @@ static ssize_t cfs_update_inode(struct inode *inode, u64 offset, const u8 *input
 
 	/*
 	 * Shared RW reads hold i_rwsem. Writable mounts expose neither mmap
-	 * nor page-cache splice. Invalidate before taking the mount lock used
-	 * by read_folio.
+	 * nor page-cache splice. Explicit readahead can bypass i_rwsem, so
+	 * also exclude page-cache population until the new view is visible.
+	 * Take invalidate_lock before the mount lock used by read_folio.
 	 */
 	cfs_note_access(inode);
 	atomic_inc(&s->foreground);
-	ret = invalidate_inode_pages2(inode->i_mapping);
+	filemap_invalidate_lock(inode->i_mapping);
+	if (input)
+		ret = invalidate_inode_pages2_range(inode->i_mapping,
+						  offset >> PAGE_SHIFT,
+						  (offset + len - 1) >> PAGE_SHIFT);
+	else
+		ret = invalidate_inode_pages2(inode->i_mapping);
 	if (ret)
-		goto done;
+		goto unlock_mapping;
 
 	stamp = current_time(inode);
 	nofs = memalloc_nofs_save();
@@ -369,7 +423,8 @@ static ssize_t cfs_update_inode(struct inode *inode, u64 offset, const u8 *input
 	}
 	mutex_unlock(&s->lock);
 	memalloc_nofs_restore(nofs);
-done:
+unlock_mapping:
+	filemap_invalidate_unlock(inode->i_mapping);
 	atomic_dec(&s->foreground);
 	return ret;
 }
@@ -484,6 +539,7 @@ static const struct file_operations cfs_rw_fops = {
 
 static const struct address_space_operations cfs_aops = {
 	.read_folio = cfs_read_folio,
+	.readahead = cfs_readahead,
 };
 
 static const struct inode_operations cfs_root_iops;

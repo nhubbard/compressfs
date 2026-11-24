@@ -77,10 +77,11 @@ container-image filesystem with a different metadata and storage model.
    before root creation. The maximum allocation for metadata is 1,933,376
    bytes. Rust provides byte-ordered lookup, inode numbers, compressed block
    counts, and the index-based directory iterator.
-3. Generic file reads and mappings use the normal Linux page cache. A cache
-   miss enters `read_folio` with a locked folio. Rust maps its byte position
-   to one extent and verifies the stored frame's CRC. The block adapter reads
-   from the mounted device even when the device is a file-backed loop.
+3. Generic file reads and mappings use the Linux page cache. VFS supplies
+   locked folios to `readahead` and uses `read_folio` for demand fallback.
+   Rust maps a logical span of at most one chunk and verifies its stored
+   checksum. The block adapter reads from the mounted device, including
+   a file-backed loop device.
 4. Rust invokes the bounded Zstd adapter on a miss in the per-mount decoded
    chunk cache. A mutex protects the reusable scratch buffers and cache until
    C has copied the requested bytes into the folio. C zeroes the EOF tail,
@@ -94,7 +95,11 @@ decode and keeps the scratch allocation and random-read amplification bounded.
 A one-entry decoded cache amortizes nearby page misses. Cold reads at
 unrelated offsets can each decode an entire chunk, and crossing files or
 chunks can evict that cache entry. A mount-wide mutex serializes this work.
-Explicit readahead and async submission are future work. [VFS folio contracts](https://docs.kernel.org/filesystems/vfs.html)
+Readahead holds the mount mutex for one logical chunk at a time, resolves
+the span once, and copies into each requested folio in order. It uses the
+pending write overlay when applicable. A failed prefetch leaves its folio
+non-uptodate for demand retry. Block I/O and decoding are synchronous in
+this callback. This is a correctness baseline for later I/O batching. [VFS folio contracts](https://docs.kernel.org/filesystems/vfs.html)
 
 ## Zstd linkage and codec boundary
 
@@ -184,7 +189,9 @@ new in-memory snapshot only after the final block-device flush has succeeded.
 A failed submission or flush freezes further mutations until recovery.
 
 Writable mounts use the page cache for reads. An inode write lock excludes
-read entry points during cache invalidation and publication. The mount
+read entry points during cache invalidation and publication. The mapping
+invalidation lock also excludes explicit prefetch requests issued outside
+the read path. An overwrite invalidates the affected pages only. The mount
 mutex protects metadata, scratch, and commit ordering. The C shim submits
 whole blocks and asks the block layer to flush before and after the
 checkpoint write. Writes return after durable completion, so `fsync`

@@ -12,11 +12,11 @@ The filesystem is a client of the Linux block layer. The current synchronous
 using a disposable image and controlled storage rather than production paths.
 [Linux blk-mq documentation](https://docs.kernel.org/block/blk-mq.html)
 
-- Implement chunk-aware VFS readahead after measuring cold-cache misses.
-  Group locked folios by extent, coalesce in-flight requests, and decode a
-  frame once into the folios that need it. Keep a bounded synchronous
-  fallback for demand reads. Evaluate larger folios with EOF and cross-chunk
-  cases before enabling them.
+- The current VFS readahead groups locked folios by logical chunk and
+  decodes each requested span once with a synchronous demand fallback.
+  Measure cold-cache misses and contention before adding asynchronous
+  submission or coalescing requests across callbacks. Evaluate larger
+  folios with EOF and cross-chunk cases before enabling them.
 - Submit contiguous physical ranges in bios and bound the number of in-flight
   chunks. Consider plugging adjacent disk reads, then use multiple bios for
   parallelism when the underlying queue can use them. Keep sleeping decode
