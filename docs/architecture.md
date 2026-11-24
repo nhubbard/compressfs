@@ -144,13 +144,16 @@ readahead leaves the folio for demand read and increments
 `readahead_lock_skips`. Block I/O and decoding are synchronous in
 this callback. This is a correctness baseline for later I/O batching. [VFS folio contracts](https://docs.kernel.org/filesystems/vfs.html)
 
-With `pair_readahead` on an initially read-only mount, a request that crosses a
-chunk boundary can submit one physically adjacent pair under a block
-plug before waiting for the first chunk. On checkpointed volumes,
+With `pair_readahead`, a request that crosses a chunk boundary can
+submit a physically adjacent pair under a block plug. Writable paged
+and indexed mounts wait for the backing buffers while the snapshot
+still protects their extents from reuse. On checkpointed volumes,
 both logical chunks must have extents and their allocated ranges
-must be adjacent. `readahead_pairs` counts submission attempts.
-`readahead_pair_bytes` sums the candidate byte ranges, including
-checkpointed alignment gaps and any bytes already cached.
+must be adjacent. `readahead_pairs` counts pairs that staged at least
+one buffer batch. `readahead_pair_bytes` sums the portion of each
+candidate range covered by staged batches, including checkpointed
+alignment gaps and any bytes already cached. Use block tracepoints to
+measure actual device requests.
 `readahead_pair_ns` measures time spent preparing and submitting the
 block reads after extent lookup. The normal read path still checks
 each payload CRC and decodes each compressed frame independently.

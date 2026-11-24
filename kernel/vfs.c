@@ -1339,11 +1339,13 @@ static int cfs_read_folio(struct file *file, struct folio *folio)
 	return len < 0 ? len : 0;
 }
 
-static void cfs_submit_readahead_pair(struct super_block *sb, u64 offset, size_t len, bool wait)
+static size_t cfs_submit_readahead_pair(struct super_block *sb, u64 offset, size_t len, bool wait)
 {
 	struct buffer_head *buffers[CFS_READ_BATCH_BLOCKS];
 	u64 block = offset / CFS_BLOCK;
-	unsigned int remaining = DIV_ROUND_UP(offset % CFS_BLOCK + len, CFS_BLOCK);
+	size_t prefix = offset % CFS_BLOCK;
+	unsigned int blocks = DIV_ROUND_UP(prefix + len, CFS_BLOCK);
+	unsigned int remaining = blocks;
 
 	while (remaining) {
 		struct blk_plug plug;
@@ -1362,6 +1364,9 @@ static void cfs_submit_readahead_pair(struct super_block *sb, u64 offset, size_t
 		block += count;
 		remaining -= count;
 	}
+	if (remaining == blocks)
+		return 0;
+	return min(len, (size_t)(blocks - remaining) * CFS_BLOCK - prefix);
 }
 
 static void cfs_readahead(struct readahead_control *ractl)
@@ -1398,17 +1403,17 @@ static void cfs_readahead(struct readahead_control *ractl)
 
 			if (bytes) {
 				u64 submit_start = ktime_get_ns();
+				size_t staged;
 
-				cfs_submit_readahead_pair(inode->i_sb, physical, bytes, s->mounted_writable);
-				atomic64_inc(&s->metrics[CFS_READAHEAD_PAIRS]);
-				atomic64_add(bytes, &s->metrics[CFS_READAHEAD_PAIR_BYTES]);
-				atomic64_add(ktime_get_ns() - submit_start,
-					     &s->metrics[CFS_READAHEAD_PAIR_NS]);
-				/*
-				 * Keep one successful pair per VFS window. A hole or
-				 * fragmented extent can leave a later pair eligible.
-				 */
-				prefetch_pair = false;
+				staged = cfs_submit_readahead_pair(inode->i_sb, physical, bytes,
+								  s->mounted_writable);
+				if (staged) {
+					atomic64_inc(&s->metrics[CFS_READAHEAD_PAIRS]);
+					atomic64_add(staged, &s->metrics[CFS_READAHEAD_PAIR_BYTES]);
+					atomic64_add(ktime_get_ns() - submit_start,
+						     &s->metrics[CFS_READAHEAD_PAIR_NS]);
+					prefetch_pair = false;
+				}
 			}
 		}
 		len = cfs_read_span_locked(s, &workspace->state, inode, start, span, &data);
