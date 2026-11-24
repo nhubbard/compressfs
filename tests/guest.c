@@ -7233,6 +7233,7 @@ static void verify_indexed_wide(void)
 	uint64_t expected_raw = compressed ? 1 : (uint64_t)count + 1;
 	unsigned long long reads = io_metric(root, "read_windows");
 	unsigned long long validation = io_metric(root, "indexed_validation_ns");
+	unsigned long long merge = io_metric(root, "indexed_retained_merge_ns");
 	unsigned long long checkpoint_io = io_metric(root, "checkpoint_io_ns");
 
 	start = monotonic_ns();
@@ -7243,8 +7244,11 @@ static void verify_indexed_wide(void)
 	       (unsigned long long)((monotonic_ns() - start) / 1000000));
 	reads = io_metric(root, "read_windows") - reads;
 	check(reads <= 32, "wide insertion reads the changed paths and namespace only");
-	printf("VM: indexed wide validation %llu ms, checkpoint I/O %llu ms, %llu read windows\n",
-	       (io_metric(root, "indexed_validation_ns") - validation) / 1000000,
+	validation = io_metric(root, "indexed_validation_ns") - validation;
+	merge = io_metric(root, "indexed_retained_merge_ns") - merge;
+	check(merge > 0 && merge <= validation, "measure retained claims inside staged validation");
+	printf("VM: indexed wide validation %llu ms (%llu ms retained merge), checkpoint I/O %llu ms, %llu read windows\n",
+	       validation / 1000000, merge / 1000000,
 	       (io_metric(root, "checkpoint_io_ns") - checkpoint_io) / 1000000, reads);
 	check(pwrite(fd, "U", 1, tail + 1) == 1 && fsync(fd) == 0 &&
 	      report_metric(root, STATS_XATTR, "raw_extents") == expected_raw &&

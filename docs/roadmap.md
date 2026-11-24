@@ -74,6 +74,9 @@ This uses one visible byte per mapped chunk and measures the cost of
 validating millions of extents. In a QEMU run, mount took 31.2 s and an
 append with fsync took 2.37 s, of which 2.28 s was staged validation.
 The append used seven backing read windows.
+In a separate run at the same scale, validation took 3.41 s, including
+411 ms to merge the retained allocation claims and rebuild free-space
+ranges. The other validation work includes staging the new claim set.
 In one QEMU run at that size, mount took 6.68 s and an extent insertion
 with fsync took 448 ms. Staged validation accounted for 419 ms, and
 the insertion still used six backing read windows.

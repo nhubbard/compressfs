@@ -360,6 +360,9 @@ a volume sample.
   to find a free range. They exclude payload reads and snapshot construction.
   `checkpoint_io_calls` and `checkpoint_io_ns` cover the device I/O phase
   for all synchronous and deferred publications, including failed attempts.
+- `indexed_retained_merge_ns` is the part of `indexed_validation_ns` spent
+  reconciling staged claims with the retained checkpoint and rebuilding
+  the free-space ranges. It covers indexed write and attribute publication.
 - `read_workspace_inits` counts reader slots initialized since mount.
 - `decode_workspace_inits` counts Zstd workspace allocations, including
   work on the writer and background recompression paths.

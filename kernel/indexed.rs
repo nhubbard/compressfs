@@ -955,6 +955,25 @@ unsafe extern "C" fn cfs_set_indexed_attrs(
 }
 
 // SAFETY: The caller pins the device and serializes validation and publication.
+unsafe fn verify_retained_claims(
+    sb: *mut c_void,
+    next: &PagedClaims,
+    current: &PagedClaims,
+    capacity: u64,
+) -> Result<(PagedSpace, PagedGaps)> {
+    let mut gaps = PagedGaps::new();
+    // SAFETY: The clock needs no arguments and the device remains live.
+    let started = unsafe { super::cfs_measure_start() };
+    let space = merge_paged_claims(next, &current.sorted, capacity, |gap| {
+        gaps.push(gap, GFP_KERNEL)?;
+        Ok(())
+    });
+    // SAFETY: The caller keeps the superblock pinned.
+    unsafe { super::cfs_account_indexed_retained_merge(sb, started) };
+    Ok((space?, gaps))
+}
+
+// SAFETY: The caller pins the device and serializes validation and publication.
 unsafe fn finish_indexed_attrs(
     sb: *mut c_void,
     mount: &mut IndexedMount,
@@ -1037,11 +1056,9 @@ unsafe fn finish_indexed_attrs(
         for claim in merge_indexed_claims(inode_pages.iter(), unchanged) {
             claims.sorted.push(*claim, GFP_KERNEL)?;
         }
-        let mut gaps = PagedGaps::new();
-        let space = merge_paged_claims(&claims, &current_claims.sorted, next.capacity, |gap| {
-            gaps.push(gap, GFP_KERNEL)?;
-            Ok(())
-        })?;
+        // SAFETY: The device is pinned for checkpoint validation.
+        let (space, gaps) =
+            unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity) }?;
         Ok((claims, gaps, space))
     })();
     // SAFETY: The caller pins the device until accounting and publication complete.
@@ -1089,12 +1106,10 @@ unsafe fn finish_indexed(
                 sb, next, true, true, verified_mount,
                 extent_edit, pages,
             )?;
-        let mut gaps = PagedGaps::new();
-        updated.space =
-            merge_paged_claims(&claims, &current_claims.sorted, next.capacity, |gap| {
-                gaps.push(gap, GFP_KERNEL)?;
-                Ok(())
-            })?;
+        // SAFETY: The device is pinned for checkpoint validation.
+        let (space, gaps) =
+            unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity) }?;
+        updated.space = space;
         updated.allocator = Some((claims, gaps));
         updated.update_totals();
         updated.roots = 2;
