@@ -10,15 +10,16 @@ case "$mode" in
   --nvme-concurrent) nvme=1; mode=--concurrent ;;
   --nvme-concurrent-rw) nvme=1; mode=--concurrent-rw ;;
   --nvme-read) nvme=1; mode=--io-trace ;;
+  --nvme-fitrim) nvme=1; mode=--fitrim ;;
   --nvme-trim) nvme=1; mode=--trim ;;
   --nvme-write) nvme=1; mode=--write-io-trace ;;
   --nvme-power-cut) nvme=1; mode=--power-cut ;;
 esac
 case "$mode" in
-  ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--flush-fault|--final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--trim) ;;
+  ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--flush-fault|--final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--trim|--fitrim) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
-if [[ ( "$mode" == --concurrent* || "$mode" == --trim ) && "$nvme" == 0 ]]; then
+if [[ ( "$mode" == --concurrent* || "$mode" == --trim || "$mode" == --fitrim ) && "$nvme" == 0 ]]; then
   printf 'This probe requires the --nvme variant\n' >&2
   exit 2
 fi
@@ -106,7 +107,7 @@ elif [[ "$mode" == --orphan-recovery-fault ]]; then
   format=--v3
   python3 tests/fixtures.py "$work" "$mkfs" --orphan-rotation
   mv "$work/v3-orphan-rotation" "$work/powercut.cfs"
-elif [[ "$mode" == --trim ]]; then
+elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
   stage_tool "$mkfs" /mkcompressfs
   stage_tool "$fsck" /fsck.compressfs
   "$mkfs" --v3 format "$work/powercut.cfs" 2097152 829e2b2fcbcd49d7a1dfbd492dfb4320 sample
@@ -176,7 +177,7 @@ qemu_args=(
 cmdline="console=ttyS0 rdinit=/init panic=-1 ${VM_CMDLINE:-}"
 if (( nvme )); then
   discard=ignore
-  if [[ "$mode" == --trim ]]; then discard=unmap; fi
+  if [[ "$mode" == --trim || "$mode" == --fitrim ]]; then discard=unmap; fi
   qemu_args+=(
     -drive "if=none,id=cfs,format=raw,cache=writeback,werror=report,rerror=report,discard=$discard,file=$work/powercut.cfs"
     -device nvme,drive=cfs,serial=compressfs-test
@@ -352,8 +353,8 @@ elif [[ "$mode" == --concurrent ]]; then
 elif [[ "$mode" == --concurrent-rw ]]; then
   cmdline+=" compressfs_io_probe=concurrent-rw"
   probe_marker=COMPRESSFS_CONCURRENT_NVME_PASS
-elif [[ "$mode" == --trim ]]; then
-  cmdline+=" compressfs_io_probe=trim"
+elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
+  cmdline+=" compressfs_io_probe=${mode#--}"
   probe_marker=COMPRESSFS_NVME_TRIM_PASS
 elif [[ "$mode" == --write-io-trace ]]; then
   if (( !nvme )); then
@@ -382,7 +383,7 @@ if [[ -n "$probe_marker" ]] && ! rg -q "^$probe_marker[[:space:]]*$" "$log"; the
   exit 1
 fi
 
-if [[ "$mode" == --trim ]]; then
+if [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
   after_trim=$(stat -c %b "$work/powercut.cfs")
   if (( after_trim >= before_trim )); then
     printf 'NVMe discard did not reduce backing allocation\n' >&2

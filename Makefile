@@ -75,13 +75,13 @@ check-full: test vm-fsck-block vm-powercut vm-writeback-fault vm-flush-fault vm-
 	vm-io-trace vm-write-io-trace vm-read-fault vm-checkpoint-read-fault \
 	vm-payload-write-fault vm-punch-fault vm-reclaim-fault \
 	vm-orphan-recovery-fault vm-create-fault vm-rename-fault \
-	vm-nvme vm-nvme-concurrent vm-nvme-concurrent-rw vm-nvme-trim
+	vm-nvme vm-nvme-concurrent vm-nvme-concurrent-rw vm-nvme-trim vm-nvme-fitrim
 
 clean:
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" clean
 	$(CARGO) clean
 
-.PHONY: vm-nvme vm-nvme-concurrent vm-nvme-concurrent-rw vm-nvme-trim
+.PHONY: vm-nvme vm-nvme-concurrent vm-nvme-concurrent-rw vm-nvme-trim vm-nvme-fitrim
 vm-nvme: tools module
 	VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme}-read.log" ./tests/run-vm.sh --nvme-read
 	VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme}-write.log" ./tests/run-vm.sh --nvme-write
@@ -107,3 +107,7 @@ vm-rename-fault: tools module
 
 vm-nvme-trim: tools module
 	VM_LOG="$${VM_LOG:-build/vm-nvme-trim.log}" ./tests/run-vm.sh --nvme-trim
+
+
+vm-nvme-fitrim: tools module
+	VM_LOG="$${VM_LOG:-build/vm-nvme-fitrim.log}" ./tests/run-vm.sh --nvme-fitrim

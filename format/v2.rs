@@ -607,7 +607,7 @@ pub(crate) fn changed_bank_runs<'a>(
 }
 
 // Each input is sorted by physical offset and was validated independently.
-fn merged<const N: usize>(mut roots: [&[Range]; N]) -> impl Iterator<Item = &Range> {
+pub(crate) fn merged<const N: usize>(mut roots: [&[Range]; N]) -> impl Iterator<Item = &Range> {
     core::iter::from_fn(move || {
         let source = roots
             .iter_mut()

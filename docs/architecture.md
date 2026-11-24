@@ -402,6 +402,18 @@ When the previous root still pins a retired orphan’s blocks, cleanup
 prepares a second checkpoint under the exclusive lock before any other
 publisher can reuse the retired inode slot.
 
+## Mounted discard
+
+`FITRIM` on a directory of a writable checkpointed volume requires
+`CAP_SYS_ADMIN` and a discard-capable device. It drains deferred
+writeback, then pins both retained allocation indexes behind the
+checkpoint gate. Readers can continue while the block layer processes
+discard requests. New publishers wait so they cannot allocate a range
+until discard finishes. The ioctl intersects the requested byte range
+with whole filesystem blocks and uses the device discard granularity
+as a lower bound for the minimum length. Frozen or degraded checkpoint state
+prevents trimming.
+
 ## Bounded asynchronous v2 commits
 
 The writeback worker keeps the installed job and both retained roots

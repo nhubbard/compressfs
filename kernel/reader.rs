@@ -58,6 +58,7 @@ unsafe extern "C" {
     fn cfs_write_segments(sb: *mut c_void, segments: *const WriteSegment, count: usize) -> i32;
     fn cfs_flush(sb: *mut c_void) -> i32;
     fn cfs_recompress_cold(sb: *mut c_void, index: u32, level: u32) -> bool;
+    fn cfs_discard_range(sb: *mut c_void, offset: u64, length: u64) -> i32;
     fn cfs_read_bytes(sb: *mut c_void, offset: u64, dst: *mut u8, len: usize) -> i32;
     fn cfs_account_chunk_cache(sb: *mut c_void, hit: bool);
     fn cfs_decode_start() -> u64;
@@ -2385,4 +2386,49 @@ unsafe extern "C" fn cfs_space_stats(
         }
         Err(error) => error.to_errno(),
     }
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_trim_free(
+    sb: *mut c_void,
+    commit: *const CommitState,
+    capacity: u64,
+    start: u64,
+    length: u64,
+    minlen: u64,
+    trimmed: *mut u64,
+) -> i32 {
+    // SAFETY: C pins both committed roots for the whole discard operation.
+    let commit = unsafe { &*commit };
+    let end = (start.saturating_add(length).min(capacity) / disk_v2::BLOCK) * disk_v2::BLOCK;
+    let mut cursor = start.min(capacity)
+        .next_multiple_of(disk_v2::BLOCK)
+        .max(disk_v2::data_start(commit.version));
+    let result = (|| -> Result<u64> {
+        let mut discarded = 0;
+        let used = disk_v2::merged([commit.current_ranges.ranges(), commit.previous_ranges.ranges()])
+            .map(|range| (range.extent.offset, range.extent.end()));
+        for boundary in Iterator::chain(used, [(end, end)]) {
+            let gap_end = boundary.0.min(end);
+            let bytes = gap_end.saturating_sub(cursor);
+            if bytes >= minlen {
+                // SAFETY: C owns the live device and the gap excludes both roots.
+                kernel::error::to_result(unsafe { cfs_discard_range(sb, cursor, bytes) })?;
+                discarded += bytes;
+            }
+            cursor = cursor.max(boundary.1);
+            if cursor >= end {
+                break;
+            }
+        }
+        Ok(discarded)
+    })();
+    result.map_or_else(
+        |e| e.to_errno(),
+        |bytes| {
+            // SAFETY: C owns the result slot and lends it exclusively.
+            unsafe { trimmed.write(bytes) };
+            0
+        },
+    )
 }

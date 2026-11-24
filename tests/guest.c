@@ -303,13 +303,14 @@ static void verify_multiple_files(const unsigned char *sample, size_t size)
 
 struct space_stats {
 	unsigned int format, pending, frozen;
-	unsigned long long sequence, logical, mapped, stored, allocated, raw, zstd;
+	unsigned long long sequence, logical, mapped, stored, allocated, raw, zstd, retained;
 };
 
 static struct space_stats space_stats(int fd)
 {
-	struct space_stats stats;
+	struct space_stats stats = {};
 	char report[768];
+	const char *retained;
 	ssize_t len = fgetxattr(fd, STATS_XATTR, report, sizeof(report) - 1);
 
 	check(len > 0 && (size_t)len < sizeof(report), "read statistics xattr");
@@ -322,6 +323,10 @@ static struct space_stats space_stats(int fd)
 		    &stats.format, &stats.sequence, &stats.logical, &stats.mapped,
 		    &stats.stored, &stats.allocated, &stats.raw, &stats.zstd,
 		    &stats.pending, &stats.frozen) == 10, "parse statistics report");
+	retained = strstr(report, "\nretained_only_bytes=");
+	if (retained)
+		check(sscanf(retained, "\nretained_only_bytes=%llu", &stats.retained) == 1,
+		      "parse retained payload bytes");
 	return stats;
 }
 
@@ -1539,11 +1544,11 @@ static struct space_stats wait_for_orphan_bytes(int root, unsigned long long log
 
 	for (unsigned int i = 0; i < 100; i++) {
 		stats = space_stats(root);
-		if (stats.logical == logical)
+		if (stats.logical == logical && !stats.retained)
 			return stats;
 		usleep(20000);
 	}
-	check(0, "closed orphans reaped while mounted");
+	check(0, "closed orphans reaped and their blocks released while mounted");
 	return stats;
 }
 
@@ -2644,7 +2649,7 @@ static void checkpoint_read_fault(void)
 	puts("COMPRESSFS_CHECKPOINT_READ_FAULT_PASS");
 }
 
-static void nvme_trim_probe(void)
+static void nvme_trim_probe(int mounted)
 {
 	const char *device;
 	int root, fd;
@@ -2655,8 +2660,27 @@ static void nvme_trim_probe(void)
 	device = probe_device();
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "mount NVMe trim fixture");
 	expect_device_maintenance(device, "trim-device", 1);
-	check(umount(ROOT) == 0, "unmount before NVMe discard");
-	expect_device_maintenance(device, "trim-device", 0);
+	if (mounted) {
+		struct fstrim_range trim = { .len = UINT64_MAX, .minlen = CHUNK };
+		struct fstrim_range live = { .start = 794624 + CHUNK, .len = 2 * CHUNK };
+
+		root = open_file(ROOT);
+		check(ioctl(root, FITRIM, &trim) < 0 && errno == EROFS,
+		      "FITRIM refuses read-only mounts");
+		close(root);
+		check(umount(ROOT) == 0, "unmount read-only FITRIM fixture");
+		check(mount(device, ROOT, "compressfs", 0, "writeback") == 0, "mount writable FITRIM fixture");
+		root = open_file(ROOT);
+		check(ioctl(root, FITRIM, &live) == 0 && !live.len,
+		      "FITRIM skips ranges owned by retained checkpoints");
+		check(ioctl(root, FITRIM, &trim) == 0 && trim.len == 1040384,
+		      "FITRIM reports all eligible free bytes");
+		close(root);
+		check(umount(ROOT) == 0, "unmount after mounted discard");
+	} else {
+		check(umount(ROOT) == 0, "unmount before NVMe discard");
+		expect_device_maintenance(device, "trim-device", 0);
+	}
 	expect_offline_check(device, "-n", NULL, 0);
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "mount after NVMe discard");
 	root = open_file(ROOT);
@@ -2775,8 +2799,8 @@ int main(void)
 		}
 		if (probe && (!strcmp(probe, "concurrent") || !strcmp(probe, "concurrent-rw")))
 			concurrent_nvme_probe(!strcmp(probe, "concurrent-rw"));
-		else if (probe && !strcmp(probe, "trim"))
-			nvme_trim_probe();
+		else if (probe && (!strcmp(probe, "trim") || !strcmp(probe, "fitrim")))
+			nvme_trim_probe(!strcmp(probe, "fitrim"));
 		else if (probe && !strcmp(probe, "checkpoint-error"))
 			checkpoint_read_fault();
 		else if (probe)

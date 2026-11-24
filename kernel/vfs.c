@@ -3,6 +3,7 @@
 #include <linux/atomic.h>
 #include <linux/blkdev.h>
 #include <linux/blk_plug.h>
+#include <linux/capability.h>
 #include <linux/buffer_head.h>
 #include <linux/fs_context.h>
 #include <linux/falloc.h>
@@ -12,6 +13,7 @@
 #include <linux/ktime.h>
 #include <linux/math64.h>
 #include <linux/module.h>
+#include <linux/mount.h>
 #include <linux/mutex.h>
 #include <linux/pagemap.h>
 #include <linux/random.h>
@@ -19,8 +21,10 @@
 #include <linux/slab.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
+#include <linux/sched/signal.h>
 #include <linux/seq_file.h>
 #include <linux/statfs.h>
+#include <linux/uaccess.h>
 #include <linux/uio.h>
 #include <linux/unaligned.h>
 #include <linux/vmalloc.h>
@@ -1598,11 +1602,70 @@ static const struct inode_operations cfs_root_iops = {
 	.lookup = cfs_lookup,
 };
 
+int cfs_discard_range(struct super_block *sb, u64 offset, u64 length)
+{
+	if (fatal_signal_pending(current))
+		return -EINTR;
+	return blkdev_issue_discard(sb->s_bdev, offset >> SECTOR_SHIFT,
+				    length >> SECTOR_SHIFT, GFP_NOFS);
+}
+
+static long cfs_dir_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct super_block *sb = file_inode(file)->i_sb;
+	struct cfs_sb *s = sb->s_fs_info;
+	struct fstrim_range __user *user = (void __user *)arg;
+	struct fstrim_range range;
+	unsigned int nofs;
+	int ret;
+
+	if (cmd != FITRIM)
+		return -ENOTTY;
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!s->v2 || !bdev_max_discard_sectors(sb->s_bdev))
+		return -EOPNOTSUPP;
+	if (copy_from_user(&range, user, sizeof(range)))
+		return -EFAULT;
+	if (range.start >= s->info.image_len || !range.len)
+		return -EINVAL;
+	range.minlen = max_t(u64, range.minlen,
+			     max_t(u32, CFS_BLOCK, bdev_discard_granularity(sb->s_bdev)));
+	ret = mnt_want_write_file(file);
+	if (ret)
+		return ret;
+
+	nofs = memalloc_nofs_save();
+	cfs_lock_checkpoint(s);
+	if (s->commit.frozen || s->commit.degraded) {
+		ret = -EIO;
+	} else if (s->remounting_ro) {
+		ret = -EROFS;
+	} else {
+		/* Readers may use both roots while the gate excludes publishers. */
+		WRITE_ONCE(s->private_checkpoint, true);
+		up_write(&s->snapshot_lock);
+		ret = cfs_trim_free(sb, &s->commit, s->info.image_len, range.start,
+				   range.len, range.minlen, &range.len);
+		down_write(&s->snapshot_lock);
+		WRITE_ONCE(s->private_checkpoint, false);
+		wake_up_all(&s->checkpoint_wait);
+	}
+	up_write(&s->snapshot_lock);
+	memalloc_nofs_restore(nofs);
+	mnt_drop_write_file(file);
+	if (!ret && copy_to_user(user, &range, sizeof(range)))
+		ret = -EFAULT;
+	return ret;
+}
+
 static const struct file_operations cfs_root_fops = {
 	.llseek = generic_file_llseek,
 	.read = generic_read_dir,
 	.iterate_shared = cfs_iterate,
 	.fsync = cfs_rw_fsync,
+	.unlocked_ioctl = cfs_dir_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
 };
 
 static int cfs_statfs(struct dentry *dentry, struct kstatfs *buf)

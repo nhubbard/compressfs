@@ -44,7 +44,8 @@ selector. [Offline growth and compatibility](docs/format-v2.md#grow-a-detached-v
 older checkpoint while the volume is unmounted. Use `trim-image IMAGE` on
 a detached regular image to punch holes in its free data ranges, or
 `trim-device DEVICE --force` to discard free ranges on an unmounted
-block device.
+block device. On a writable mount backed by a discard-capable device,
+`fstrim MOUNT` discards free ranges while readers continue.
 [Offline reclaim](docs/format-v2.md#release-older-checkpoint-allocations) ·
 [Trim detached images](docs/format-v2.md#reclaim-host-space-from-a-detached-image)
 
@@ -155,7 +156,8 @@ then remounts the image to verify both files.
 It verifies that mounted devices are refused, both checkpoints survive,
 and QEMU releases allocation in the disposable backing file. It also
 needs guest-compatible userspace tools and a backing filesystem that
-supports hole punching.
+supports hole punching. `make vm-nvme-fitrim` verifies the same backing
+space recovery through the mounted filesystem’s `FITRIM` ioctl.
 
 Run `make check-full` with the same kernel settings to run the complete
 guest regression matrix. It includes the block-device tools, injected
