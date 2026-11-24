@@ -120,6 +120,10 @@ to process eight bytes per iteration. It preserves the IEEE polynomial
 and the existing on-disk checksums. Kernel and userspace tools use the
 same Rust implementation.
 
+Buffered `RWF_NOWAIT` reads serve resident pages and return `EAGAIN`
+when no data can be returned without I/O or waiting for the inode lock.
+A cache miss in this mode does not initiate readahead.
+
 ## Backing block I/O submission
 
 The C adapter pins up to 64 buffer heads for a byte range, submits missing

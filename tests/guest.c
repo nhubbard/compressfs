@@ -559,6 +559,21 @@ static void race_readahead(int writer, unsigned char *expected, size_t size)
 	      "explicit readahead child completed");
 }
 
+static void verify_nowait_read(int fd, int root, off_t offset, unsigned char expected)
+{
+	unsigned char byte;
+	struct iovec iov = { .iov_base = &byte, .iov_len = 1 };
+	unsigned long long windows = io_metric(root, "read_windows");
+
+	check(posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM) == 0, "isolate NOWAIT read");
+	check(preadv2(fd, &iov, 1, offset, RWF_NOWAIT) < 0 && errno == EAGAIN &&
+	      io_metric(root, "read_windows") == windows, "cold NOWAIT read does no backing I/O");
+	check(pread(fd, &byte, 1, offset) == 1 && byte == expected, "populate NOWAIT page");
+	windows = io_metric(root, "read_windows");
+	check(preadv2(fd, &iov, 1, offset, RWF_NOWAIT) == 1 && byte == expected &&
+	      io_metric(root, "read_windows") == windows, "resident NOWAIT read uses page cache");
+}
+
 static void verify_v2_writes(const char *image, const char *options)
 {
 	int loop = attach(image, 1);
@@ -584,7 +599,7 @@ static void verify_v2_writes(const char *image, const char *options)
 
 	check(other >= 0 && posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM) == 0,
 	      "prepare isolated chunk-cache test");
-	check_window(fd, expected, size, 0, 1);
+	verify_nowait_read(fd, root, 0, expected[0]);
 	decodes = io_metric(root, "decode_attempts");
 	check(decodes == 1 && pwrite(other, "X", 1, 0) == 1 && fsync(other) == 0,
 	      "commit unrelated file after caching a compressed chunk");
@@ -2184,7 +2199,7 @@ static void run(void)
 
 			check(posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM) == 0,
 			      "disable speculative reads for packed frame");
-			check_window(fd, expected, size, CHUNK, 4096);
+			verify_nowait_read(fd, root, CHUNK, expected[CHUNK]);
 			check(io_metric(root, "read_windows") == windows + 1,
 			      "near-incompressible packed frame uses one read window");
 			check(posix_fadvise(fd, CHUNK, CHUNK, POSIX_FADV_DONTNEED) == 0,

@@ -991,20 +991,28 @@ static void cfs_readahead(struct readahead_control *ractl)
 	}
 }
 
-static ssize_t cfs_rw_read(struct kiocb *iocb, struct iov_iter *to)
+static ssize_t cfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
+	bool nowait = iocb->ki_flags & IOCB_NOWAIT;
 	bool track = READ_ONCE(s->last_touch) != NULL;
 	ssize_t ret;
 
-	if (iocb->ki_flags & (IOCB_NOWAIT | IOCB_DIRECT))
+	if (iocb->ki_flags & IOCB_DIRECT)
 		return -EOPNOTSUPP;
+	if (nowait)
+		iocb->ki_flags |= IOCB_NOIO;
+	if (!s->mounted_writable)
+		return generic_file_read_iter(iocb, to);
+	if (nowait && !inode_trylock_shared(inode))
+		return -EAGAIN;
 	if (track) {
 		atomic_inc(&s->foreground);
 		cfs_note_access(inode);
 	}
-	inode_lock_shared(inode);
+	if (!nowait)
+		inode_lock_shared(inode);
 	ret = generic_file_read_iter(iocb, to);
 	inode_unlock_shared(inode);
 	if (track)
@@ -1305,11 +1313,18 @@ static loff_t cfs_file_llseek(struct file *file, loff_t offset, int whence)
 	return ret;
 }
 
+static int cfs_file_open(struct inode *inode, struct file *file)
+{
+	file->f_mode |= FMODE_NOWAIT;
+	return generic_file_open(inode, file);
+}
+
 static struct file_operations cfs_ro_fops;
 
 static const struct file_operations cfs_rw_fops = {
 	.llseek = cfs_file_llseek,
-	.read_iter = cfs_rw_read,
+	.open = cfs_file_open,
+	.read_iter = cfs_file_read_iter,
 	.splice_read = copy_splice_read,
 	.mmap_prepare = generic_file_readonly_mmap_prepare,
 	.write_iter = cfs_rw_write,
@@ -2343,6 +2358,8 @@ int cfs_register(void)
 {
 	cfs_ro_fops = generic_ro_fops;
 	cfs_ro_fops.llseek = cfs_file_llseek;
+	cfs_ro_fops.open = cfs_file_open;
+	cfs_ro_fops.read_iter = cfs_file_read_iter;
 	return register_filesystem(&cfs_type);
 }
 
