@@ -1,63 +1,9 @@
 # Writable operation and I/O roadmap
 
-## Buffered writes and crash consistency
-
-Use a new format version with a sparse logical extent index, mutable inode
-records, and a recoverable free-space map. Keep the 128 KiB logical chunk
-initially so the read path retains the same mapping. Add a raw extent type and
-per-extent encoding flags. Benchmark small and random writes before choosing
-a format that requires rewriting a full compressed chunk for every dirty
-subrange.
-
-1. **Page-cache ownership.** Buffered writes and any eventual mmap write faults
-   use the inode page cache as the source of dirty bytes. On partial writes
-   into an existing chunk, preserve untouched bytes from an earlier committed
-   generation. Use an inode range or chunk lock and an extent generation to
-   order writeback, truncate, holes, and background replacement. Invalidate
-   cached decoded chunks when their generation changes.
-2. **Writeback staging.** Reserve data and metadata space before admitting
-   dirty ranges where feasible. Capture a stable chunk snapshot for each
-   writeback job. Newer writes redirty the folios or advance the generation
-   so the older writeback cannot publish stale data over them. Use bounded
-   worker queues and start with raw or quickly compressed extents. Implement
-   reclaim-safe allocation and mempools before enabling background writeback.
-3. **Copy-on-write commit.** Allocate a new data extent, write its checked
-   payload, and write new metadata that maps it. Persist data and metadata
-   in order with appropriate block flush/FUA semantics. Publish a checksummed,
-   monotonically sequenced checkpoint through alternating slots, with ordering
-   barriers and a validated recovery path. Keep old extents until a durable
-   checkpoint references the replacement, all old mapping readers drop their
-   references, and no retained recovery root needs those extents. Include
-   allocation state in the commit so recovery can reclaim interrupted writes.
-4. **fsync and disk full.** Flush the required dirty data and metadata
-   checkpoint before successful `fsync`. Include file size and the relevant
-   inode updates, with separate directory `fsync` semantics for namespace
-   changes. Propagate I/O and writeback failures via VFS mapping error
-   tracking and handle reservations exhausted with `ENOSPC`. Retain the last
-   readable extent if a replacement fails. Reserve metadata headroom for
-   committing progress at low free space. Crash-inject during every checkpoint
-   stage and exercise short writes, concurrent truncate, hard failures,
-   writeback retries, and watchdog timeouts. [iomap and writeback operations](https://docs.kernel.org/filesystems/iomap/operations.html)
-
-## Adaptive compression
-
-Give foreground writes and fault-driven reads priority. Start with raw or
-fast compression for writeback, then benchmark level 10 as an asynchronous
-first pass and level 19 after a configurable cold interval (60 seconds is a
-workload hypothesis). Use a bounded revisit policy that considers CPU load,
-queue depth, memory pressure, time since access, rewrite rate, and expected
-physical bytes saved. Coalesce repeat work, cap work per mount, and apply
-backpressure before ingest can consume all free space. Work already enqueued
-can be cancelled if a generation changes or a chunk becomes hot.
-
-A recompression job verifies the original generation, stages a replacement
-extent, and publishes it through the same durable copy-on-write path. Revalidate
-the generation under the chunk lock before committing. Recompression only
-changes encoding. The same logical bytes remain usable in resident page-cache
-folios, with invalidation of generation-specific decoded scratch. Cancel
-and drain jobs before freeing a mount. For evaluation, export per-mount
-compression and queue counters plus trace events and aggregate them in
-userspace.
+The [Phase 5 writable design](writable-design.md) specifies the proposed
+v2 format, buffered writeback, copy-on-write checkpoints, recovery,
+sync semantics, and adaptive compression. It also defines the gates
+for introducing each writable feature.
 
 ## NVMe and multiqueue I/O
 

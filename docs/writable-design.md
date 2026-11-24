@@ -1,0 +1,186 @@
+# Phase 5 · Writable CompressFS design
+
+The first writable milestone is buffered append and overwrite of existing
+regular files on disposable v2 images, with sparse extension, shrink, and
+durable file size. The initial namespace comes from mkfs and stays fixed.
+Directory mutations and shared writable mmap follow in separate milestones.
+Direct I/O, DAX, deduplication, and in-place conversion from v1 are outside
+this design. A v1 image keeps its read-only mount path.
+
+## Format and state
+
+- Use a distinct v2 format with two fixed, disjoint, 4 KiB checkpoint slots
+  outside the allocator's usable region. Each slot records its slot ID,
+  filesystem UUID, geometry, version and feature bits, commit sequence, and
+  the location, length, and checksum of its metadata snapshot. Checksum the
+  complete slot with its checksum field cleared. Use monotonically
+  increasing 64-bit commit sequences and refuse mutations before wraparound.
+- Start with one bounded copy-on-write metadata snapshot per transaction.
+  It contains the immutable root directory, inode sizes and timestamps, a
+  sparse index keyed by inode and 128 KiB logical chunk, and allocation
+  state. A missing chunk is a hole. An extent records its physical range,
+  stored and logical lengths, codec, checksum, and persistent extent ID.
+  Use raw and single-frame Zstd codecs. Validate all references and reject
+  overlapping allocations. Align allocations to filesystem blocks and
+  account for padding in reservations and space statistics. Move to
+  copy-on-write metadata trees only when snapshot cost warrants it.
+- Track in-memory dirty epochs separately from durable extent IDs. A dirty
+  epoch identifies a buffered mutation of a chunk. An extent ID identifies
+  a particular committed encoding. Key decoded buffers by inode, chunk,
+  and extent ID. Each in-flight reader or compressor retains its mapping
+  reference until it stops using the physical location.
+- Track free, allocated, and retired ranges. During a transaction reserve
+  new payload and metadata space before I/O. A range referenced by either
+  retained checkpoint or by an in-flight operation stays out of the
+  allocator. The snapshot must carry enough information to reconstruct
+  that exclusion after a crash. Initially, reclaim a retired range only
+  in a later transaction, after checkpoint rotation and reader release.
+  Reserve permanent space for the two checkpoint slots and a separate
+  commit reserve sized for the worst-case metadata snapshot.
+
+## Buffered writes and writeback
+
+Reads and writes share the inode page cache. Before admitting modified
+bytes, reserve worst-case raw data allocation and metadata credits. Partial
+writes initialize untouched bytes from an uptodate folio, the committed
+chunk, or zeroes for holes and bytes beyond EOF. A successful buffered
+write updates the visible size and dirties the copied range. Short copies
+consume only the credits for accepted bytes and preserve the previous bytes
+outside that range. Throttle producers through normal dirty-page accounting
+and bound the writeback queue, outstanding bios, and workspace memory.
+
+Start with base-size folios. Use VFS locked-folio and writeback transitions
+with filesystem-owned compressed-chunk assembly. Evaluate iomap for
+ordinary buffered helpers. A generic block mapping cannot directly
+describe a packed compressed chunk. A staged writeback job pins the
+committed mapping, starts writeback on its selected dirty folios, and copies
+the selected bytes into a stable chunk snapshot. Clean portions come from
+the pinned committed extent or zeroes. Revalidate the chunk epoch after
+collecting the snapshot. Hold no folio lock over compression, bios, or a
+durability flush. Use preallocated bounded staging buffers and reclaim-safe
+allocation for writeback progress. Complete any folio writeback reference
+exactly once, including on retry and cancellation. [Linux iomap operations](https://docs.kernel.org/filesystems/iomap/operations.html)
+
+Use the inode mutation lock to serialize foreground buffered writes,
+size changes, and the initial `fsync` implementation. Workers do not take
+that lock, so foreground operations can wait for them. A separate state
+lock protects per-chunk epochs and mapping references. The mount commit
+mutex serializes checkpoint publication. If both internal locks are
+needed, take the commit mutex before the chunk state lock, and release
+the state lock before I/O. The commit path never waits for folio locks,
+and a folio-locked path never waits for a commit. Verify the concrete
+VFS lock order with lockdep before enabling writes.
+
+A newer write can modify a folio after the worker snapshots it. The
+worker can publish the captured bytes only in commit order, with at
+most one publishing writeback job per chunk and no publication after a
+size-changing operation has invalidated the job. Newer bytes remain
+dirty, and their reservation survives the older completion. Truncate
+takes the inode mutation lock, drains old chunk jobs, and uses VFS
+invalidation for removed folios. A shrink commits the shortened size,
+removed mappings, and any zeroed partial tail together. This prevents
+old bytes from reappearing if the file is extended again. Reads of a
+partial stored chunk extended by an explicit hole synthesize zeroes
+beyond the extent's decoded length, up to the new EOF.
+
+## Commit and recovery
+
+1. Serialize publication and choose the slot that does not hold the
+   current checkpoint. Stage raw or compressed payloads into new
+   allocations. A completed device write alone does not establish
+   durability.
+2. Write the new metadata snapshot and wait for payload and metadata
+   I/O completion. Submit a checkpoint write with `REQ_PREFLUSH | REQ_FUA`
+   so earlier completed writes reach durable storage before the checkpoint
+   and checkpoint completion establishes its durability. A completed
+   explicit device flush before the checkpoint and another after it is an
+   equivalent sequence when required by the chosen I/O API. Keep all
+   referenced old storage allocated during this interval. [Linux block write cache control](https://docs.kernel.org/block/writeback_cache_control.html)
+3. On successful checkpoint completion, publish the durable sequence
+   and mapping to in-memory consumers. Retain replacements and old
+   allocations according to the two-root and reader-reference rules.
+   Complete writeback and release or transfer reservations.
+4. On recovery, check both slots and validate the newest checkpoint's
+   complete metadata snapshot and allocation state. Fall back to the
+   older checkpoint if the newest checkpoint or metadata is torn or
+   invalid. Reject the mount if neither validates. Validate payload
+   checksums on read and report `EIO` on payload corruption. The
+   allocator treats abandoned writes as unreferenced and honors
+   live ranges from both retained checkpoints.
+
+Payload or metadata I/O failure before checkpoint submission leaves the
+current checkpoint authoritative. Record the I/O error and release
+unreferenced allocations after completion. A checkpoint write or flush
+failure can leave its durability uncertain. Fail the transaction, stop
+further publication and allocation reuse on that mount, and require
+recovery to select the authoritative checkpoint. A later operation
+must never infer that an errored commit definitely reached disk or
+definitely failed to reach disk.
+
+## Persistence and space semantics
+
+The initial `fsync` serializes foreground mutations of the inode, captures
+the current write epoch, and waits for relevant dirty folios and required
+metadata to appear in a durable checkpoint. Bound each transaction by
+the available staging memory. An intermediate checkpoint may publish
+a smaller durable size than the current in-memory size. Publish an
+extending size only through a prefix that accounts for accepted
+writes as committed data and genuine gaps as holes. A full-inode flush is
+acceptable initially. `fdatasync` includes size and other metadata required
+to retrieve the committed bytes. Reading a durable file after a crash
+must yield the successful sync's bytes or a later committed version.
+`O_SYNC` and `O_DSYNC` route through the same durability path before reporting
+success. For future directory mutations, sync the directory for durable
+namespace changes. In particular, syncing a new file alone will not be
+specified as persisting its name.
+
+Use `mapping_set_error` for writeback errors and VFS per-file error
+tracking when reporting them through sync. The exact CachyOS headers
+expose `file_write_and_wait_range` and `file_check_and_advance_wb_err`.
+Review which helper consumes the file's error cursor before wiring them
+together. Checkpoint failures must reach any sync waiter whose work
+depended on that commit. [Linux VFS writeback error tracking](https://docs.kernel.org/filesystems/vfs.html)
+
+Return a short write or `ENOSPC` before accepting an unreservable range.
+Reserve the raw worst case even for compressible data. Keep metadata
+headroom and enough space for checkpoint rotation so cleanup can make
+progress when ordinary allocation is exhausted. Background recompression
+uses surplus space only and yields immediately when foreground
+reservations need it.
+
+## Cold recompression
+
+Initially commit raw extents and verify crash recovery. Then allow fast
+compression on writeback, using raw when compression fails to save
+allocated blocks. Add a bounded, low-priority queue to try Zstd level 10
+on stable raw extents, and experiment with level 19 after a configurable
+cold interval. Use 60 seconds as the first experiment. Record access at
+the inode or file-operation level where feasible. A folio miss alone
+is an incomplete signal because cached reads can keep data hot.
+
+Queue at most one candidate per extent ID. Apply per-mount CPU,
+space, and queue-depth budgets and skip small projected savings measured
+in allocated blocks. A worker pins the old extent, verifies its checksum,
+and encodes the same logical bytes. Immediately before adding the new
+mapping to a commit, revalidate the old extent ID, clean epoch, file
+size, and eligibility. Discard stale candidates. Publish an eligible
+replacement through the ordinary checkpoint path. Existing page-cache
+folios remain valid for this encoding-only change. Cancel and drain
+workers at unmount. Track queue latency, bytes saved, skipped jobs,
+compression CPU time, and foreground read tail latency.
+
+## Implementation and acceptance order
+
+| Milestone | Required evidence |
+|---|---|
+| v2 parser and offline image tools | Round-trip metadata, holes, raw extents, and checkpoint selection. Reject bad bounds, same-sequence conflicts, and overlapping allocations. Keep the v1 suite passing. |
+| Userspace commit model | Simulate dropped, reordered, and torn writes at each payload, metadata, flush, and checkpoint boundary. Recover the old or new consistent snapshot and prove that no allocated range is reachable from a retained root after being reused. |
+| VM buffered writes with raw extents | Byte comparisons for partial overwrites, sparse extension, truncate and re-extend, concurrent readers, short copies, and writeback under pressure. Exercise lockdep, I/O errors, forced ENOSPC, flush failure, and remount after injected power loss. |
+| Durable sync and reclamation | After a successful sync, power-cut the guest and verify persisted data and size. Before sync, allow an earlier complete checkpoint. Rotate both slots repeatedly and verify that old extents are reclaimed only when safe. |
+| Compression workers | Race hot writes, truncate, suspend or cancel of queued work, and cold replacement. Inject allocation and I/O failures, compare bytes after recovery, and measure CPU and storage savings under bounded load. |
+
+Power-loss testing needs a disposable backend that can discard volatile
+writes or model flush completion. A graceful reboot or a QEMU exit
+alone does not establish those semantics. Use VM-only fixtures and a
+fault-injection backend before exposing any v2 write mount outside the
+test environment.

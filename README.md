@@ -56,4 +56,4 @@ executable path if your environment needs a wrapper. Use `VM_LOG` to choose a lo
 path. A successful run reports `COMPRESSFS_VM_PASS`. The runner fails if QEMU
 exits with an error, times out, or shuts down without that marker.
 
-[On-disk format](docs/format-v1.md) · [Architecture and verified environment](docs/architecture.md) · [Writable operation and I/O roadmap](docs/roadmap.md) · [GPL-2.0-only](LICENSE)
+[On-disk format](docs/format-v1.md) · [Architecture and verified environment](docs/architecture.md) · [Writable design](docs/writable-design.md) · [I/O roadmap](docs/roadmap.md) · [GPL-2.0-only](LICENSE)
