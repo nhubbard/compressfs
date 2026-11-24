@@ -506,6 +506,40 @@ impl IndexedExtentEdit {
     }
 }
 
+fn sort_indexed_claims(
+    payload: &mut KVVec<PagedClaim>,
+    metadata: &mut [PagedClaim],
+) -> Result {
+    sort_paged_claims(payload);
+    sort_paged_claims(metadata);
+    let Some(last_metadata) = metadata.last() else { return Ok(()) };
+    if payload.last().is_none_or(|claim| claim.offset <= metadata[0].offset) {
+        payload.extend_from_slice(metadata, GFP_KERNEL)?;
+        return Ok(());
+    }
+    let mut first = payload.len();
+    let mut second = metadata.len();
+    let total = first.checked_add(second).ok_or(EOVERFLOW)?;
+    payload.resize(total, *last_metadata, GFP_KERNEL)?;
+    if last_metadata.offset <= payload[0].offset {
+        payload.copy_within(..first, second);
+        payload[..second].copy_from_slice(metadata);
+        return Ok(());
+    }
+    // Merge from the end so an unread payload claim is never overwritten.
+    while second != 0 {
+        let to = first + second - 1;
+        if first != 0 && payload[first - 1].offset > metadata[second - 1].offset {
+            first -= 1;
+            payload[to] = payload[first];
+        } else {
+            second -= 1;
+            payload[to] = metadata[second];
+        }
+    }
+    Ok(())
+}
+
 fn load_namespace(
     sb: *mut c_void,
     checkpoint: IndexedCheckpoint,
@@ -641,12 +675,9 @@ fn load_namespace(
         let verified_extents = verified_mount
             .map(|previous| previous.allocator.as_ref().map(|(claims, _)| claims).ok_or(EUCLEAN))
             .transpose()?;
-        let namespace = (extent_edit.is_some() || verified_extents.is_some()).then(|| {
-            let mut sorted = core::mem::take(&mut claims.sorted);
-            sort_paged_claims(&mut sorted);
-            sorted
-        });
-        if let Some((previous, namespace)) = verified_extents.zip(namespace.as_ref()) {
+        let mut namespace = core::mem::take(&mut claims.sorted);
+        if let Some(previous) = verified_extents {
+            sort_paged_claims(&mut namespace);
             // The previous map includes its namespace and any replaced claims.
             // Counting them gives an upper bound without scanning the map.
             let additions = extent_edit.map_or(0, |edit| edit.reservation.metadata().len() + 1);
@@ -722,23 +753,27 @@ fn load_namespace(
         if let Some(edit) = extent_edit {
             edit.merge_claims(
                 verified_extents.ok_or(EUCLEAN)?,
-                namespace.as_deref().ok_or(EUCLEAN)?,
+                &namespace,
                 record_claims,
             )?;
-        } else if let Some((verified, namespace)) = verified_extents.zip(namespace) {
+        } else if let Some(verified) = verified_extents {
             let extents = verified.sorted.iter().filter(|claim| claim.kind == 0);
             for claim in merge_indexed_claims(namespace.iter(), extents) {
                 record_claims(core::slice::from_ref(claim))?;
             }
         } else {
             extent_wire::walk_items(checkpoint.extent_root, geometry, pages, read, |item| {
-                let claim = match item {
-                    extent_wire::Item::Node(address) => PagedClaim::node(address),
-                    extent_wire::Item::Payload(key, extent) => PagedClaim::payload(key, extent),
-                };
-                record_claims(core::slice::from_ref(&claim))
+                match item {
+                    extent_wire::Item::Node(address) => {
+                        namespace.push(PagedClaim::node(address), GFP_KERNEL)?;
+                        Ok(())
+                    }
+                    extent_wire::Item::Payload(key, extent) => {
+                        record_claims(core::slice::from_ref(&PagedClaim::payload(key, extent)))
+                    }
+                }
             })?;
-            sort_paged_claims(&mut claims.sorted);
+            sort_indexed_claims(&mut claims.sorted, &mut namespace)?;
         }
         // A namespace transaction with a verified predecessor checks every
         // overlap while merging both checkpoints to rebuild free ranges.

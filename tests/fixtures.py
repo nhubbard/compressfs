@@ -727,6 +727,13 @@ inode_root = struct.unpack_from("<Q", indexed, 40)[0]
 struct.pack_into("<Q", indexed, inode_root + 32 + 2 * 48 + 16, 0)
 set32(indexed, inode_root + 4092, zlib.crc32(indexed[inode_root:inode_root + 4092]))
 save("indexed-bad-allocation", indexed)
+indexed = bytearray((out / "indexed").read_bytes())
+inode_root = struct.unpack_from("<Q", indexed, 40)[0]
+extent_root = struct.unpack_from("<Q", indexed, 56)[0]
+# Point a payload at the inode page, retaining a valid extent node CRC.
+struct.pack_into("<Q", indexed, extent_root + 64 + 12, inode_root)
+set32(indexed, extent_root + 4092, zlib.crc32(indexed[extent_root:extent_root + 4092]))
+save("indexed-payload-metadata-overlap", indexed)
 
 with TemporaryDirectory(dir=out) as directory:
     tree = pathlib.Path(directory)

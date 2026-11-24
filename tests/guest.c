@@ -2500,6 +2500,12 @@ static void verify_indexed(void)
 	if (getenv("compressfs_fsck"))
 		expect_fsck_status("-n", 4);
 	detach(loop);
+	loop = attach("indexed-payload-metadata-overlap", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") < 0 &&
+	      errno == EUCLEAN, "reject overlap between sorted payload and metadata claims");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 4);
+	detach(loop);
 	loop = attach("indexed-bad-directory", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) < 0 && errno == EUCLEAN,
 	      "reject a damaged indexed directory page");
