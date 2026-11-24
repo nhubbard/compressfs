@@ -412,6 +412,8 @@ The paged NVMe tests cover direct formatting, recovery of a synced write
 after an abrupt stop, cold recompression, online and offline discard,
 offline reclaim, and growth followed by a verified remount.
 `make vm-nvme-indexed-powercut` checks the indexed cold-write lifecycle.
+It cuts power after an `O_DSYNC` write returns, before any separate
+sync or close, then checks the raw checkpoint and later recompression.
 It abruptly stops QEMU after a raw write is synced, checks the bytes
 offline, then boots a fresh guest to recompress the recovered chunk.
 The runner compares the full chunk again and checks both checkpoints.

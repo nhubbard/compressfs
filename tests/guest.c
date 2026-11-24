@@ -5533,17 +5533,18 @@ static void raw_powercut(bool recovered, bool indexed)
 		    recovered ? "verify_allocations,recompress=1" : "verify_allocations,recompress=60") == 0,
 	      "mount cold-write NVMe power-cut fixture");
 	root = open_file(ROOT);
-	fd = open(ROOT "/sample", O_RDWR);
+	fd = open(ROOT "/sample", O_RDWR | (indexed && !recovered ? O_DSYNC : 0));
 	check(fd >= 0, "open cold-write NVMe power-cut inode");
 	if (!recovered) {
 		check_window(fd, (const unsigned char *)"seed", 4, 0, 4);
-		check(pwrite(fd, expected, CHUNK, 0) == CHUNK && fsync(fd) == 0 &&
+		check(pwrite(fd, expected, CHUNK, 0) == CHUNK &&
+		      (indexed || fsync(fd) == 0) &&
 		      report_metric(fd, STATS_XATTR, "sequence") == 1 &&
 		      report_metric(fd, STATS_XATTR, "raw_extents") == 1 &&
 		      !io_metric(root, "encode_attempts") &&
 		      io_metric(root, indexed ? "indexed_raw_deferrals" : "paged_raw_deferrals") == 1 &&
 		      io_metric(root, indexed ? "indexed_raw_deferred_bytes" : "paged_raw_deferred_bytes") == CHUNK,
-		      "sync and account for a raw write before abrupt stop");
+		      "account for a durable raw write before abrupt stop");
 		puts(indexed ? "COMPRESSFS_INDEXED_RAW_CUT" : "COMPRESSFS_PAGED_RAW_CUT");
 		for (;;)
 			pause();
