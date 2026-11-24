@@ -720,6 +720,46 @@ static void verify_online_recompression(void)
 	puts("VM: hot access kept eight chunks raw, then cold level-10 and level-19 compression persisted");
 }
 
+static void verify_low_space_recompression(void)
+{
+	int loop = attach("v2-recompress-low-space", 1);
+	struct statfs space;
+	struct space_stats stats;
+	unsigned char *data = malloc(2 * CHUNK);
+	int fd;
+
+	check(data != NULL, "allocate low-space compression data");
+	memset(data, 'L', 2 * CHUNK);
+	check(mount(LOOP, ROOT, "compressfs", 0, "recompress=1") == 0,
+	      "mount low-space compression fixture");
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0 && write(fd, data, 2 * CHUNK) == 2 * CHUNK &&
+	      fstatfs(fd, &space) == 0 && space.f_bavail == 3,
+	      "leave less than one raw chunk free");
+	for (int i = 0; i < 80; i++) {
+		stats = space_stats(fd);
+		if (stats.zstd == 2)
+			break;
+		usleep(100000);
+	}
+	check(stats.zstd == 2 && stats.allocated == 2 * 4096 &&
+	      fstatfs(fd, &space) == 0 && space.f_bavail == CHUNK / 4096 + 1,
+	      "low-space compression releases first raw chunk after checkpoint rotation");
+	check(fsync(fd) == 0, "sync low-space compression");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount low-space compression fixture");
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+	      "remount low-space compression fixture");
+	fd = open_file(ROOT "/sample");
+	for (size_t offset = 0; offset < 2 * CHUNK; offset += 4096)
+		check_window(fd, data, 2 * CHUNK, offset, 4096);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount verified low-space compression fixture");
+	detach(loop);
+	free(data);
+	puts("VM: cold recompression reclaimed space below the raw-chunk reserve");
+}
+
 static uint64_t checkpoint_sequence(int fd)
 {
 	unsigned char block[64];
@@ -1786,6 +1826,7 @@ static void run(void)
 	puts("VM: readahead, accounting, and sparse seeks remained coherent during overwrites");
 	verify_batch();
 	verify_online_recompression();
+	verify_low_space_recompression();
 	verify_readonly_remount();
 	verify_v3();
 	verify_retired_inode();

@@ -148,7 +148,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	if (!down_write_trylock(&s->snapshot_lock))
 		goto release;
 	picked = 0;
-	if (!s->commit.frozen && s->info.free_blocks > s->info.chunk_size / CFS_BLOCK)
+	if (!s->commit.frozen && s->info.free_blocks > 1)
 		picked = cfs_recompress_pick(&s->read, &s->commit, s->info.image_len,
 					     s->metadata, s->length, s->attempts,
 					     &s->scan_cursor, s->compress_input, &candidate);
@@ -175,8 +175,11 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	picked = -EAGAIN;
 	if (down_write_trylock(&s->snapshot_lock)) {
 		u64 blocks = DIV_ROUND_UP(stored, CFS_BLOCK);
+		u64 chunk_blocks = s->info.chunk_size / CFS_BLOCK;
+		u64 reserve = s->info.free_blocks > chunk_blocks ? chunk_blocks : 1;
 
-		if (s->info.free_blocks >= s->info.chunk_size / CFS_BLOCK + blocks)
+		/* Below one raw chunk, allow reclamation while leaving a data block. */
+		if (s->info.free_blocks >= reserve + blocks)
 			picked = cfs_recompress_commit(&s->read, &s->commit, s->info.image_len,
 						       &s->metadata, &s->length, &candidate,
 						       s->compress_output, stored, &s->info.free_blocks, s->attempts);

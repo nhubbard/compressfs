@@ -255,7 +255,11 @@ ready work or a contended snapshot lock backs off for one second.
 The worker releases the snapshot lock while encoding and checks the
 current extent identity, visible length, file
 size, and cold eligibility before committing. It keeps a replacement only
-if it saves allocated blocks and leaves space for at least one raw chunk.
+if it saves allocated blocks. With more than one raw chunk free, it
+reserves that much space for foreground allocation. At or below that
+threshold it can still reclaim space, provided it leaves one data block
+free. The replaced allocation stays pinned by the prior checkpoint
+until the next publication.
 An encoding-only commit preserves file bytes, size, and modification time.
 The worker drains before unmount. The cold policy uses one timer per file
 and in-memory attempt history.
