@@ -147,9 +147,12 @@ fn fsck_repairs_a_copy_without_touching_the_source() {
     scratch.expect(&["write", "v2.img", "sample", "0", "input"]);
     let source = scratch.0.join("v2.img");
     let image = OpenOptions::new().write(true).open(&source).unwrap();
-    image.write_all_at(b"X", 0).unwrap();
+    // Slot one can survive even if slot zero starts with valid v1 magic.
+    image.write_all_at(b"CFSZSTD\0", 0).unwrap();
     let before = fs::read(&source).unwrap();
-    assert_eq!(scratch.fsck(&["-n", "v2.img"]).status.code(), Some(4));
+    let degraded = scratch.fsck(&["-n", "v2.img"]);
+    assert_eq!(degraded.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&degraded.stdout).contains("Verified v2 sequence 1"));
     let repair = ["--repair-copy", "repaired", "v2.img"];
     assert_eq!(scratch.fsck(&repair).status.code(), Some(1));
     assert_eq!(scratch.fsck(&repair).status.code(), Some(8));

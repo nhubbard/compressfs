@@ -823,8 +823,9 @@ static void run(void)
 	verify_multiple_files(expected, size);
 	verify_v2("v2", "/fixtures/v2-expected", 26);
 	verify_v2("v2-bad-latest-snapshot", "/fixtures/v2-fallback-expected", 26);
-	verify_v2("v2-repaired", "/fixtures/v2-fallback-expected", 26);
+	verify_v2("v2-repaired-bad-latest-snapshot", "/fixtures/v2-fallback-expected", 26);
 	verify_v2("v2-bad-slot-zero", "/fixtures/v2-slot-one-expected", 44);
+	verify_v2("v2-repaired-bad-slot-zero", "/fixtures/v2-slot-one-expected", 44);
 	verify_v2_faults();
 	verify_v2_writes("v2", NULL);
 	verify_v2_space("v2-small", NULL);

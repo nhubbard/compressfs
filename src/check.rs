@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use crate::{codec, format, invalid, writable};
-use std::{
-    ffi::OsString,
-    fs::File,
-    io::{self, Read, Seek, SeekFrom},
-    os::unix::fs::FileExt,
-    path::Path,
-};
+use std::{ffi::OsString, fs::File, io, os::unix::fs::FileExt, path::Path};
 
 const USAGE: &str = "Usage: fsck.compressfs [-n | --repair-copy OUTPUT] IMAGE";
 
@@ -22,34 +16,46 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         [flag, output, path] if flag == "--repair-copy" => (path, Some(Path::new(output))),
         _ => return Err(invalid(USAGE)),
     };
-    let (mut file, capacity) = writable::open_image(Path::new(path), false)?;
-    let mut magic = [0; 8];
-    file.read_exact_at(&mut magic, 0)?;
-    if &magic == format::MAGIC {
-        if output.is_some() {
-            return Err(invalid("repair is supported only for v2 checkpoints"));
+    let (file, capacity) = writable::open_image(Path::new(path), false)?;
+    let mut header = [0; format::HEADER];
+    file.read_exact_at(&mut header, 0)?;
+    if &header[..format::MAGIC.len()] == format::MAGIC {
+        match load_v1(&file, &header, capacity) {
+            Ok(metadata) => {
+                if output.is_some() {
+                    return Err(invalid("repair is supported only for v2 checkpoints"));
+                }
+                check_v1_payloads(&file, &metadata, capacity)?;
+                return Ok(0);
+            }
+            // A damaged slot zero can still leave a valid v2 slot one.
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {}
+            Err(e) => return Err(e),
         }
-        check_v1(&mut file, capacity)?;
-        return Ok(0);
     }
     writable::check_image(&file, capacity, output)
 }
 
-fn check_v1(file: &mut File, capacity: u64) -> io::Result<()> {
-    let corrupt = |_| io::Error::new(io::ErrorKind::InvalidData, "invalid v1 metadata");
-    let mut header = [0; format::HEADER];
-    file.read_exact(&mut header)?;
-    let header = format::Header::parse(&header, capacity).map_err(corrupt)?;
-    let mut bytes = vec![0; header.metadata_len];
-    file.seek(SeekFrom::Start(0))?;
-    file.read_exact(&mut bytes)?;
-    let image = format::Image::open(&bytes, capacity).map_err(corrupt)?;
-    image.validate().map_err(corrupt)?;
+fn invalid_v1(_: format::Invalid) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid v1 metadata")
+}
 
+fn load_v1(file: &File, header: &[u8], capacity: u64) -> io::Result<Vec<u8>> {
+    let header = format::Header::parse(header, capacity).map_err(invalid_v1)?;
+    let mut bytes = vec![0; header.metadata_len];
+    file.read_exact_at(&mut bytes, 0)?;
+    format::Image::open(&bytes, capacity)
+        .and_then(|image| image.validate())
+        .map_err(invalid_v1)?;
+    Ok(bytes)
+}
+
+fn check_v1_payloads(file: &File, metadata: &[u8], capacity: u64) -> io::Result<()> {
+    let image = format::Image::open(metadata, capacity).map_err(invalid_v1)?;
     let mut packed = vec![0; format::MAX_STORED];
     let mut logical = vec![0; format::CHUNK];
     for index in 0..image.header.extents {
-        let extent = image.extent(index).map_err(corrupt)?;
+        let extent = image.extent(index).map_err(invalid_v1)?;
         let frame = &mut packed[..extent.stored];
         file.read_exact_at(frame, extent.offset)?;
         let result = if format::crc32(frame) == extent.crc {

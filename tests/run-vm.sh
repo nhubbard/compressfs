@@ -57,11 +57,13 @@ if [[ -n "$mode" ]]; then
 else
   stage_module "$LOOP_MODULE" "$work/root/loop.ko"
   python3 tests/fixtures.py "$work/root/fixtures" "$mkfs"
-  result=0
-  "$fsck" --repair-copy "$work/root/fixtures/v2-repaired" \
-    "$work/root/fixtures/v2-bad-latest-snapshot" >> "$log" || result=$?
-  [[ "$result" == 1 ]]
-  "$fsck" -n "$work/root/fixtures/v2-repaired" >> "$log"
+  for damage in bad-latest-snapshot bad-slot-zero; do
+    result=0
+    "$fsck" --repair-copy "$work/root/fixtures/v2-repaired-$damage" \
+      "$work/root/fixtures/v2-$damage" >> "$log" || result=$?
+    [[ "$result" == 1 ]]
+    "$fsck" -n "$work/root/fixtures/v2-repaired-$damage" >> "$log"
+  done
 fi
 (
   cd "$work/root"
