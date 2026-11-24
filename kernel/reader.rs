@@ -69,6 +69,7 @@ struct Entry {
     size: u64,
     blocks: u64,
     mtime_ns: u64,
+    ctime_ns: u64,
     index: usize,
     directory: bool,
     mode: u16,
@@ -178,6 +179,7 @@ fn entry(image: &Image<'_>, index: usize) -> format::Result<Option<Entry>> {
         size: record.size,
         blocks,
         mtime_ns: 0,
+        ctime_ns: 0,
         index,
         directory: record.kind == DIR,
         mode: 0,
@@ -242,6 +244,7 @@ fn v2_entry(
         size,
         blocks,
         mtime_ns,
+        ctime_ns: attrs.ctime_ns,
         index,
         directory: false,
         mode: attrs.mode,
@@ -660,6 +663,7 @@ fn build_snapshot(
     new_extents: usize,
     size: u64,
     mtime_ns: u64,
+    data_changed: bool,
 ) -> Result<(Buffer, usize)> {
     let table = view.file_offset(view.files);
     let len = bytes.len() + new_extents * disk_v2::EXTENT;
@@ -669,11 +673,17 @@ fn build_snapshot(
     disk_v2::put(
         out,
         4,
-        view.extent_count_word(view.extents + new_extents)
-            .to_le_bytes(),
+        disk_v2::extent_count_word(view.file_width, view.extents + new_extents).to_le_bytes(),
     );
     disk_v2::put(out, view.file_offset(index), size.to_le_bytes());
     disk_v2::put(out, view.file_offset(index) + 8, mtime_ns.to_le_bytes());
+    if data_changed && view.file_width == disk_v2::TIMED_FILE {
+        disk_v2::put(
+            out,
+            view.file_offset(index) + disk_v2::OWNED_FILE,
+            mtime_ns.to_le_bytes(),
+        );
+    }
 
     let mut staged = payloads.iter().peekable();
     let mut count = 0;
@@ -920,7 +930,8 @@ fn append_file(bytes: &[u8], view: &View<'_>, name: &[u8], entry: &Entry) -> Res
         return Err(ENOSPC);
     }
     let old_table = view.file_offset(view.files);
-    let new_table = 8 + (view.files + 1) * disk_v2::OWNED_FILE;
+    let width = view.file_width.max(disk_v2::OWNED_FILE);
+    let new_table = 8 + (view.files + 1) * width;
     let len = new_table + bytes.len() - old_table;
     let mut snapshot = Buffer::new(disk_v2::blocks(len as u64) as usize)?;
     let out = snapshot.bytes_mut();
@@ -928,20 +939,20 @@ fn append_file(bytes: &[u8], view: &View<'_>, name: &[u8], entry: &Entry) -> Res
     disk_v2::put(
         out,
         4,
-        (view.extents as u32 | disk_v2::OWNED_RECORDS).to_le_bytes(),
+        disk_v2::extent_count_word(width, view.extents).to_le_bytes(),
     );
     for i in 0..view.files {
         if view.file(i).map_err(|_| EUCLEAN)?.0 == name {
             return Err(EEXIST);
         }
         let old = view.file_offset(i);
-        let at = 8 + i * disk_v2::OWNED_FILE;
+        let at = 8 + i * width;
         out[at..at + view.file_width].copy_from_slice(&bytes[old..old + view.file_width]);
         view.attrs(i)
             .map_err(|_| EUCLEAN)?
-            .encode(&mut out[at..at + disk_v2::OWNED_FILE]);
+            .encode(&mut out[at..at + width]);
     }
-    let at = new_table - disk_v2::OWNED_FILE;
+    let at = new_table - width;
     let row = &mut out[at..new_table];
     disk_v2::put(row, 8, entry.mtime_ns.to_le_bytes());
     row[16] = name.len() as u8;
@@ -950,6 +961,7 @@ fn append_file(bytes: &[u8], view: &View<'_>, name: &[u8], entry: &Entry) -> Res
         mode: entry.mode,
         uid: entry.uid,
         gid: entry.gid,
+        ctime_ns: entry.mtime_ns,
     }
     .encode(row);
     out[new_table..len].copy_from_slice(&bytes[old_table..]);
@@ -1049,6 +1061,79 @@ unsafe extern "C" fn cfs_commit_name(
         };
         let mut prepared = prepare_snapshot(commit, capacity, &view, entry.index, change)?;
         // SAFETY: The mount mutex protects all slots and the result counter.
+        unsafe {
+            publish_prepared(state, commit, metadata, length, &mut prepared)?;
+            free_blocks.write(prepared.written.free_blocks);
+        }
+        Ok(())
+    })();
+    result.map_or_else(|e| e.to_errno(), |()| 0)
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_commit_attrs(
+    state: *mut ReadState,
+    commit: *mut CommitState,
+    capacity: u64,
+    metadata: *mut *mut u8,
+    length: *mut usize,
+    entry: *const Entry,
+    free_blocks: *mut u64,
+) -> i32 {
+    // SAFETY: The mount mutex pins the snapshot and protects the mutable slots.
+    let (state, commit, bytes, entry) = unsafe {
+        (
+            &mut *state,
+            &mut *commit,
+            slice::from_raw_parts(*metadata, *length),
+            &*entry,
+        )
+    };
+    let result = (|| -> Result {
+        if commit.frozen {
+            return Err(EIO);
+        }
+        let view = View::tables(bytes, capacity, commit.sequence).map_err(|_| EUCLEAN)?;
+        let (_, size, _) = view.file(entry.index).map_err(|_| EUCLEAN)?;
+        let old_table = view.file_offset(view.files);
+        let width = disk_v2::TIMED_FILE;
+        let new_table = 8 + view.files * width;
+        let len = bytes.len() - old_table + new_table;
+        let mut snapshot = Buffer::new(disk_v2::blocks(len as u64) as usize)?;
+        let out = snapshot.bytes_mut();
+        out[..4].copy_from_slice(&bytes[..4]);
+        disk_v2::put(
+            out,
+            4,
+            disk_v2::extent_count_word(width, view.extents).to_le_bytes(),
+        );
+        for i in 0..view.files {
+            let old = view.file_offset(i);
+            let at = 8 + i * width;
+            let row = &mut out[at..at + width];
+            row[..disk_v2::FILE].copy_from_slice(&bytes[old..old + disk_v2::FILE]);
+            let attrs = if i == entry.index {
+                disk_v2::FileAttrs {
+                    mode: entry.mode,
+                    uid: entry.uid,
+                    gid: entry.gid,
+                    ctime_ns: entry.ctime_ns,
+                }
+            } else {
+                view.attrs(i).map_err(|_| EUCLEAN)?
+            };
+            attrs.encode(row);
+        }
+        out[new_table..len].copy_from_slice(&bytes[old_table..]);
+        let change = Change {
+            snapshot,
+            len,
+            size,
+            accepted: 0,
+            payloads: Payloads::new(),
+        };
+        let mut prepared = prepare_snapshot(commit, capacity, &view, entry.index, change)?;
+        // SAFETY: The mount mutex protects the output and both checkpoint slots.
         unsafe {
             publish_prepared(state, commit, metadata, length, &mut prepared)?;
             free_blocks.write(prepared.written.free_blocks);
@@ -1235,8 +1320,16 @@ unsafe fn build_write(
         return Err(ENOSPC);
     }
     let size = old_size.max(offset + accepted as u64);
-    let (snapshot, len) =
-        build_snapshot(bytes, view, index, &payloads, new_extents, size, mtime_ns)?;
+    let (snapshot, len) = build_snapshot(
+        bytes,
+        view,
+        index,
+        &payloads,
+        new_extents,
+        size,
+        mtime_ns,
+        true,
+    )?;
     Ok(Change {
         snapshot,
         len,
@@ -1284,6 +1377,13 @@ fn build_resize(
     out[..table].copy_from_slice(&bytes[..table]);
     disk_v2::put(out, view.file_offset(index), size.to_le_bytes());
     disk_v2::put(out, view.file_offset(index) + 8, stamp.to_le_bytes());
+    if view.file_width == disk_v2::TIMED_FILE {
+        disk_v2::put(
+            out,
+            view.file_offset(index) + disk_v2::OWNED_FILE,
+            stamp.to_le_bytes(),
+        );
+    }
     let mut count = 0;
     for i in 0..view.extents {
         let mut record = view.extent(i).map_err(|_| EUCLEAN)?;
@@ -1298,7 +1398,11 @@ fn build_resize(
         record.encode(&mut out[at..at + disk_v2::EXTENT]);
         count += 1;
     }
-    disk_v2::put(out, 4, view.extent_count_word(count).to_le_bytes());
+    disk_v2::put(
+        out,
+        4,
+        disk_v2::extent_count_word(view.file_width, count).to_le_bytes(),
+    );
     Ok((snapshot, table + count * disk_v2::EXTENT))
 }
 
@@ -1505,7 +1609,8 @@ unsafe extern "C" fn cfs_recompress_commit(
                 data: payload,
             })
             .map_err(|_| ENOMEM)?;
-        let (snapshot, len) = build_snapshot(bytes, &view, index, &payloads, 0, size, stamp)?;
+        let (snapshot, len) =
+            build_snapshot(bytes, &view, index, &payloads, 0, size, stamp, false)?;
         let change = Change {
             snapshot,
             len,

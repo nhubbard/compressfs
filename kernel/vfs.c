@@ -545,13 +545,80 @@ unlock_mapping:
 	return ret;
 }
 
+/* Return with the mount lock held after any earlier staged write finishes. */
+static void cfs_lock_namespace(struct cfs_sb *s)
+{
+	mutex_lock(&s->lock);
+	while (s->pending && !s->commit.frozen) {
+		mutex_unlock(&s->lock);
+		cfs_drain_writeback(s);
+		mutex_lock(&s->lock);
+	}
+}
+
+static int cfs_set_file_attrs(struct mnt_idmap *idmap, struct dentry *dentry,
+			      struct iattr *attr)
+{
+	const unsigned int changes = ATTR_MODE | ATTR_UID | ATTR_GID;
+	const unsigned int allowed = changes | ATTR_CTIME | ATTR_FORCE | ATTR_KILL_PRIV |
+				     ATTR_KILL_SUID | ATTR_KILL_SGID;
+	struct inode *inode = d_inode(dentry);
+	struct cfs_sb *s = inode->i_sb->s_fs_info;
+	struct timespec64 now = current_time(inode);
+	struct cfs_entry entry = {
+		.index = inode->i_ino - CFS_FIRST_INO,
+		.ctime_ns = timespec64_to_ns(&now),
+	};
+	unsigned int nofs;
+	int ret;
+
+	if (s->commit.version != 3 || !(attr->ia_valid & changes) ||
+	    (attr->ia_valid & ~allowed))
+		return -EOPNOTSUPP;
+	ret = setattr_prepare(idmap, dentry, attr);
+	if (ret)
+		return ret;
+	entry.uid = attr->ia_valid & ATTR_UID ?
+		from_kuid(i_user_ns(inode), from_vfsuid(idmap, i_user_ns(inode), attr->ia_vfsuid)) :
+		i_uid_read(inode);
+	entry.gid = attr->ia_valid & ATTR_GID ?
+		from_kgid(i_user_ns(inode), from_vfsgid(idmap, i_user_ns(inode), attr->ia_vfsgid)) :
+		i_gid_read(inode);
+	entry.mode = (attr->ia_valid & ATTR_MODE ? attr->ia_mode : inode->i_mode) & S_IALLUGO;
+	if ((attr->ia_valid & ATTR_MODE) && (entry.mode & S_ISGID) &&
+	    !in_group_or_capable(idmap, inode, attr->ia_valid & ATTR_GID ?
+				 attr->ia_vfsgid : i_gid_into_vfsgid(idmap, inode)))
+		entry.mode &= ~S_ISGID;
+	if (entry.uid == (uid_t)-1 || entry.gid == (gid_t)-1)
+		return -EOVERFLOW;
+
+	nofs = memalloc_nofs_save();
+	cfs_lock_namespace(s);
+	if (s->remounting_ro)
+		ret = -EROFS;
+	else
+		ret = cfs_commit_attrs(&s->read, &s->commit, s->info.image_len, &s->metadata,
+				       &s->length, &entry, &s->info.free_blocks);
+	if (!ret) {
+		i_uid_write(inode, entry.uid);
+		i_gid_write(inode, entry.gid);
+		WRITE_ONCE(inode->i_mode, S_IFREG | entry.mode);
+		inode_set_ctime_to_ts(inode, now);
+	}
+	mutex_unlock(&s->lock);
+	memalloc_nofs_restore(nofs);
+	return ret;
+}
+
 static int cfs_rw_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct iattr *attr)
 {
 	const unsigned int allowed = ATTR_SIZE | ATTR_CTIME | ATTR_MTIME | ATTR_FILE | ATTR_OPEN;
 	struct inode *inode = d_inode(dentry);
 	int ret;
 
-	if (!(attr->ia_valid & ATTR_SIZE) || (attr->ia_valid & ~allowed))
+	if (!(attr->ia_valid & ATTR_SIZE))
+		return cfs_set_file_attrs(idmap, dentry, attr);
+	if (attr->ia_valid & ~allowed)
 		return -EOPNOTSUPP;
 	ret = setattr_prepare(idmap, dentry, attr);
 	if (ret)
@@ -614,8 +681,10 @@ static ssize_t cfs_rw_write(struct kiocb *iocb, struct iov_iter *from)
 		goto free;
 	}
 
-	ret = cfs_update_inode(inode, iocb->ki_pos, input, copied,
-			       !(iocb->ki_flags & IOCB_DSYNC));
+	ret = file_remove_privs(iocb->ki_filp);
+	if (!ret)
+		ret = cfs_update_inode(inode, iocb->ki_pos, input, copied,
+				       !(iocb->ki_flags & IOCB_DSYNC));
 	if (ret < 0) {
 		iov_iter_revert(from, copied);
 	} else {
@@ -693,7 +762,10 @@ static struct inode *cfs_iget(struct super_block *sb, unsigned long ino,
 			.tv_nsec = entry->mtime_ns % NSEC_PER_SEC,
 		});
 		inode->i_blocks = entry->blocks;
-		inode_set_ctime_to_ts(inode, inode_get_mtime(inode));
+		inode_set_ctime_to_ts(inode, (struct timespec64) {
+			.tv_sec = entry->ctime_ns / NSEC_PER_SEC,
+			.tv_nsec = entry->ctime_ns % NSEC_PER_SEC,
+		});
 		inode->i_fop = s->mounted_writable ? &cfs_rw_fops : &generic_ro_fops;
 		if (s->mounted_writable)
 			inode->i_op = &cfs_rw_iops;
@@ -758,17 +830,6 @@ static int cfs_dir_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struc
 	return -EOPNOTSUPP;
 }
 
-/* Return with the mount lock held after any earlier staged write finishes. */
-static void cfs_lock_namespace(struct cfs_sb *s)
-{
-	mutex_lock(&s->lock);
-	while (s->pending && !s->commit.frozen) {
-		mutex_unlock(&s->lock);
-		cfs_drain_writeback(s);
-		mutex_lock(&s->lock);
-	}
-}
-
 static int cfs_create(struct mnt_idmap *idmap, struct inode *dir,
 		      struct dentry *dentry, umode_t mode)
 {
@@ -789,6 +850,7 @@ static int cfs_create(struct mnt_idmap *idmap, struct inode *dir,
 	if (entry.len > s->info.name_max)
 		return -ENAMETOOLONG;
 	entry.mtime_ns = timespec64_to_ns(&now);
+	entry.ctime_ns = entry.mtime_ns;
 	nofs = memalloc_nofs_save();
 	cfs_lock_namespace(s);
 	if (s->remounting_ro || s->commit.frozen) {

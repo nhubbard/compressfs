@@ -20,12 +20,24 @@ pub(crate) const MAGIC: &[u8; 8] = b"CFS2COW\0";
 pub(crate) const FILE: usize = 88;
 pub(crate) const OWNED_FILE: usize = 100;
 pub(crate) const OWNED_RECORDS: u32 = 1 << 31;
+pub(crate) const TIMED_RECORDS: u32 = 1 << 30;
+pub(crate) const TIMED_FILE: usize = 108;
+
+pub(crate) fn extent_count_word(width: usize, count: usize) -> u32 {
+    count as u32
+        | match width {
+            TIMED_FILE => OWNED_RECORDS | TIMED_RECORDS,
+            OWNED_FILE => OWNED_RECORDS,
+            _ => 0,
+        }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct FileAttrs {
     pub(crate) uid: u32,
     pub(crate) gid: u32,
     pub(crate) mode: u16,
+    pub(crate) ctime_ns: u64,
 }
 
 impl Default for FileAttrs {
@@ -34,6 +46,7 @@ impl Default for FileAttrs {
             uid: 0,
             gid: 0,
             mode: 0o644,
+            ctime_ns: 0,
         }
     }
 }
@@ -43,6 +56,9 @@ impl FileAttrs {
         put(row, FILE, self.uid.to_le_bytes());
         put(row, FILE + 4, self.gid.to_le_bytes());
         put(row, FILE + 8, self.mode.to_le_bytes());
+        if row.len() == TIMED_FILE {
+            put(row, OWNED_FILE, self.ctime_ns.to_le_bytes());
+        }
     }
 }
 pub(crate) const EXTENT: usize = 48;
@@ -196,11 +212,12 @@ impl<'a> View<'a> {
         }
         let files = n32(bytes, 0) as usize;
         let flags = n32(bytes, 4);
-        let extents = (flags & !OWNED_RECORDS) as usize;
-        let file_width = if flags & OWNED_RECORDS != 0 {
-            OWNED_FILE
-        } else {
-            FILE
+        let extents = (flags & !(OWNED_RECORDS | TIMED_RECORDS)) as usize;
+        let file_width = match flags & (OWNED_RECORDS | TIMED_RECORDS) {
+            0 => FILE,
+            OWNED_RECORDS => OWNED_FILE,
+            bits if bits == OWNED_RECORDS | TIMED_RECORDS => TIMED_FILE,
+            _ => return Err(Invalid("invalid file record flags")),
         };
         if files > MAX_FILES
             || extents > MAX_EXTENTS
@@ -241,22 +258,15 @@ impl<'a> View<'a> {
         8 + index * self.file_width
     }
 
-    #[allow(dead_code, reason = "kernel snapshot mutation")]
-    pub(crate) fn extent_count_word(&self, count: usize) -> u32 {
-        count as u32
-            | if self.file_width == OWNED_FILE {
-                OWNED_RECORDS
-            } else {
-                0
-            }
-    }
-
     pub(crate) fn attrs(&self, index: usize) -> Result<FileAttrs> {
         if index >= self.files {
             return Err(Invalid("invalid inode attributes index"));
         }
         if self.file_width == FILE {
-            return Ok(FileAttrs::default());
+            return Ok(FileAttrs {
+                ctime_ns: self.file(index)?.2,
+                ..FileAttrs::default()
+            });
         }
         let at = self.file_offset(index) + FILE;
         let mode = u16::from_le_bytes(self.bytes[at + 8..at + 10].try_into().unwrap());
@@ -268,7 +278,17 @@ impl<'a> View<'a> {
         if uid == u32::MAX || gid == u32::MAX {
             return Err(Invalid("invalid inode owner"));
         }
-        Ok(FileAttrs { uid, gid, mode })
+        let ctime_ns = if self.file_width == TIMED_FILE {
+            n64(self.bytes, self.file_offset(index) + OWNED_FILE)
+        } else {
+            self.file(index)?.2
+        };
+        Ok(FileAttrs {
+            uid,
+            gid,
+            mode,
+            ctime_ns,
+        })
     }
 
     pub(crate) fn extent(&self, index: usize) -> Result<Range> {

@@ -25,6 +25,13 @@ two bytes are reserved and zero. Original 88-byte v3 records remain
 readable and default to UID 0, GID 0, and mode 0644. Creation converts
 an original snapshot to the extended representation in one checkpoint.
 
+Bit 30 is valid together with bit 31 and selects 108-byte records.
+The u64 at offset 100 holds Unix ctime in nanoseconds. For the
+earlier record widths the reader derives ctime from mtime. The first
+successful permission or ownership change expands records in one
+checkpoint. Subsequent writes and truncation update ctime. Background
+recompression preserves it.
+
 ```sh
 tool=target/release/mkcompressfs
 "$tool" --v3 format build/example-v3.cfs 2097152 f384df0ea30e48a584d13a47c6234aa0 z
@@ -52,6 +59,10 @@ Both name changes are written in the same checkpoint. Inode numbers,
 ownership, and payloads stay with their original files. The detached
 image tool provides `--v3 exchange IMAGE FIRST SECOND`.
 
-Replacement rename, unlink, nested directories, and
-changes to ownership and permissions remain pending. The snapshot
-is limited to 256 files and 4096 extents.
+Writable v3 regular files support `chmod` and `chown`. The changes
+commit before the in-memory attributes are updated. Writes invoke the
+VFS privilege-removal checks before changing file contents.
+
+Replacement rename, unlink, nested directories, and explicit timestamp
+updates remain pending. The snapshot is limited to 256 files and
+4096 extents.

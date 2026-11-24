@@ -853,9 +853,10 @@ static void verify_readonly_remount(void)
 static void verify_v3(void)
 {
 	int loop = attach("v3-appended", 1);
-	struct stat original, appended;
+	struct stat original, appended, attributes;
 	struct space_stats stats;
-	int fd, old, dir, renamed;
+	int fd, old, dir, renamed, status;
+	pid_t writer;
 	struct statfs capacity;
 
 	check(mount(LOOP, ROOT, "compressfs", 0, "writeback,recompress=60") == 0,
@@ -912,6 +913,27 @@ static void verify_v3(void)
 	check(fstat(fd, &original) == 0 && original.st_ino == 2, "exchange first inode");
 	check_window(fd, (const unsigned char *)"original inode", 14, 0, 14);
 	close(fd);
+	fd = open(ROOT "/renamed", O_RDWR);
+	check(fd >= 0, "open file for metadata changes");
+	check(fchown(fd, 1000, 1235) == 0 && fchmod(fd, 04777) == 0,
+	      "commit owner and setuid permissions");
+	check(fstat(fd, &attributes) == 0 && attributes.st_uid == 1000 &&
+	      attributes.st_gid == 1235 && (attributes.st_mode & 07777) == 04777,
+	      "check committed attributes");
+	writer = fork();
+	check(writer >= 0, "fork unprivileged writer");
+	if (!writer) {
+		if (setgid(1001) || setuid(1001) || pwrite(fd, "c", 1, 0) != 1 || fsync(fd))
+			_exit(1);
+		_exit(0);
+	}
+	check(waitpid(writer, &status, 0) == writer && WIFEXITED(status) &&
+	      WEXITSTATUS(status) == 0, "unprivileged write succeeds");
+	check(fstat(fd, &attributes) == 0 && (attributes.st_mode & 07777) == 0777,
+	      "unprivileged write clears setuid");
+	check(fchmod(fd, 0600) == 0 && fstat(fd, &attributes) == 0,
+	      "persist chmod ctime without changing mtime");
+	close(fd);
 	check(umount(ROOT) == 0, "unmount v3");
 	detach(loop);
 
@@ -926,8 +948,13 @@ static void verify_v3(void)
 	check(open(ROOT "/z", O_RDONLY) < 0 && errno == ENOENT, "rename persists on disk");
 	renamed = open_file(ROOT "/renamed");
 	check(fstat(renamed, &appended) == 0 && appended.st_ino == 4 &&
-	      (appended.st_mode & 0777) == 0640 && appended.st_gid == 1234,
-	      "recovered exchanged inode mode, owner and key");
+	      (appended.st_mode & 07777) == 0600 && appended.st_uid == 1000 &&
+	      appended.st_gid == 1235 &&
+	      appended.st_ctim.tv_sec == attributes.st_ctim.tv_sec &&
+	      appended.st_ctim.tv_nsec == attributes.st_ctim.tv_nsec &&
+	      appended.st_mtim.tv_sec == attributes.st_mtim.tv_sec &&
+	      appended.st_mtim.tv_nsec == attributes.st_mtim.tv_nsec,
+	      "recovered exchanged inode mode, owner, ctime, mtime and key");
 	check_window(renamed, (const unsigned char *)"created", 7, 0, 7);
 	close(renamed);
 	check(umount(ROOT) == 0, "unmount reopened v3");

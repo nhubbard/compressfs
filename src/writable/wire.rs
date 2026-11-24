@@ -18,7 +18,7 @@ pub struct FileRecord {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Snapshot {
     pub files: Vec<FileRecord>,
-    pub owned: bool,
+    pub file_width: usize,
     pub extents: BTreeMap<(u32, u32), Extent>,
 }
 
@@ -32,14 +32,13 @@ impl Checkpoint {
 
 impl Snapshot {
     pub fn encode(&self) -> Vec<u8> {
-        let width = if self.owned { OWNED_FILE } else { FILE };
-        let flag = if self.owned { OWNED_RECORDS } else { 0 };
+        let width = self.file_width;
         let mut out = vec![0; 8 + self.files.len() * width + self.extents.len() * EXTENT];
         put(&mut out, 0, (self.files.len() as u32).to_le_bytes());
         put(
             &mut out,
             4,
-            (self.extents.len() as u32 | flag).to_le_bytes(),
+            extent_count_word(width, self.extents.len()).to_le_bytes(),
         );
         for (i, file) in self.files.iter().enumerate() {
             let at = 8 + i * width;
@@ -47,7 +46,7 @@ impl Snapshot {
             put(&mut out, at + 8, file.mtime_ns.to_le_bytes());
             out[at + 16] = file.name.len() as u8;
             out[at + 24..at + 24 + file.name.len()].copy_from_slice(&file.name);
-            if self.owned {
+            if width != FILE {
                 file.attrs.encode(&mut out[at..at + width]);
             }
         }
@@ -68,7 +67,7 @@ impl Snapshot {
         view.validate(checkpoint.version, &mut ranges)
             .map_err(|e| corrupt(e.0))?;
         let mut snapshot = Self {
-            owned: view.file_width == OWNED_FILE,
+            file_width: view.file_width,
             ..Self::default()
         };
         for i in 0..view.files {

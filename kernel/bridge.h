@@ -14,6 +14,7 @@ struct cfs_entry {
 	u64 size;
 	u64 blocks;
 	u64 mtime_ns;
+	u64 ctime_ns;
 	size_t index;
 	bool directory;
 	u16 mode;
@@ -125,6 +126,9 @@ int cfs_commit_name(struct cfs_read_state *state, struct cfs_commit_state *commi
 		    u64 capacity, u8 **metadata, size_t *length, const struct cfs_entry *entry,
 		    size_t other,
 		    u64 *free_blocks);
+int cfs_commit_attrs(struct cfs_read_state *state, struct cfs_commit_state *commit,
+		     u64 capacity, u8 **metadata, size_t *length, const struct cfs_entry *entry,
+		     u64 *free_blocks);
 int cfs_update_file(struct cfs_read_state *state, struct cfs_commit_state *commit,
 		    u64 capacity, u8 **metadata, size_t *length, size_t index,
 		    u64 offset, const u8 *input, size_t len, u64 mtime_ns,

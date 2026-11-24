@@ -103,7 +103,7 @@ impl<D: Device> Volume<D> {
             return Err(bad_input("invalid v2 geometry or file names"));
         }
         let snapshot = Snapshot {
-            owned: version == 3,
+            file_width: if version == 3 { OWNED_FILE } else { FILE },
             files: names
                 .into_iter()
                 .map(|name| FileRecord {
@@ -204,12 +204,15 @@ impl<D: Device> Volume<D> {
             return Err(full());
         }
         let mut transaction = self.transaction()?;
-        transaction.snapshot.owned = true;
+        transaction.snapshot.file_width = transaction.snapshot.file_width.max(OWNED_FILE);
         transaction.snapshot.files.push(FileRecord {
             name: name.to_vec(),
             size: 0,
             mtime_ns,
-            attrs: FileAttrs::default(),
+            attrs: FileAttrs {
+                ctime_ns: mtime_ns,
+                ..FileAttrs::default()
+            },
         });
         self.commit(transaction)
     }
@@ -387,6 +390,7 @@ impl<D: Device> Volume<D> {
         }
         txn.snapshot.files[file as usize].size = size;
         txn.snapshot.files[file as usize].mtime_ns = mtime_ns;
+        txn.snapshot.files[file as usize].attrs.ctime_ns = mtime_ns;
         self.commit(txn)
     }
 
@@ -414,6 +418,7 @@ impl<D: Device> Volume<D> {
         }
         txn.snapshot.files[file as usize].size = size;
         txn.snapshot.files[file as usize].mtime_ns = mtime_ns;
+        txn.snapshot.files[file as usize].attrs.ctime_ns = mtime_ns;
         self.commit(txn)
     }
 
