@@ -1570,9 +1570,15 @@ fn fsck_checks_indexed_namespace_and_extents_together() {
     assert!(hole.stdout.is_empty());
 
     image.write_all_at(b"y", payload + 8192).unwrap();
+    let inspection = run(&["inspect", "indexed"]);
+    assert!(inspection.status.success(), "{:?}", inspection.stderr);
+    assert!(String::from_utf8_lossy(&inspection.stdout).contains("recompress_candidates=1\n"));
     let recompressed = run(&["recompress", "indexed", "3", "0", "19"]);
     assert!(recompressed.status.success(), "{:?}", recompressed.stderr);
     assert!(String::from_utf8_lossy(&recompressed.stdout).contains("4096 bytes"));
+    let inspection = run(&["inspect", "indexed"]);
+    assert!(inspection.status.success(), "{:?}", inspection.stderr);
+    assert!(String::from_utf8_lossy(&inspection.stdout).contains("recompress_candidates=0\n"));
     let decoded = run(&["read-chunk", "indexed", "3", "0"]);
     assert!(decoded.status.success(), "{:?}", decoded.stderr);
     assert_eq!(decoded.stdout, raw.stdout);

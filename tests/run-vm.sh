@@ -462,6 +462,7 @@ if [[ "$mode" == --indexed-unlink-power-cut ]]; then
   report=$("$mkfs" --indexed inspect "$drive")
   rg -qx 'orphan_inodes=1' <<< "$report"
   rg -qx 'orphan_allocated_bytes=4096' <<< "$report"
+  rg -qx 'recompress_candidates=0' <<< "$report"
   for metric in retained_metadata_bytes retained_payload_bytes metadata_allocated_bytes checkpoint_slot_bytes; do
     mounted=$(tr -d '\r' < "$log" | rg "^$metric=[0-9]+$")
     offline=$(rg "^$metric=[0-9]+$" <<< "$report")

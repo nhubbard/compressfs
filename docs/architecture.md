@@ -224,7 +224,8 @@ to `allocated_bytes`, `retained_only_bytes`, and `free_data_bytes`
 reconciles the committed filesystem capacity. Volumes mounted writable
 also report `recompress_candidates`, the number of linked extents that
 occupy more than one block. The count includes warm extents and is
-independent of whether the worker is enabled.
+independent of whether the worker is enabled. The offline indexed
+inspector reports the same count for the selected checkpoint.
 
 The root directory exposes a volume report through
 `system.compressfs.stats`. A regular file exposes its own extent counts and byte totals. One query

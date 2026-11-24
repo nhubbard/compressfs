@@ -196,6 +196,7 @@ pub(crate) struct NamespaceTotals {
     pub inodes: usize,
     pub orphan_inodes: usize,
     pub orphan_allocated_bytes: u64,
+    pub recompress_candidates: u64,
     pub logical_bytes: Option<u64>,
     pub retained_only_bytes: u64,
 }
@@ -241,6 +242,8 @@ pub(crate) fn verify_layout(
             return Err(malformed("indexed inode number was reused"));
         }
     }
+    let current_index = usize::from(retained.previous.is_some());
+    let mut recompress_candidates = 0;
     let mut usage = extent_tree::verify_root_allocations(
         &roots,
         DATA_START,
@@ -254,15 +257,18 @@ pub(crate) fn verify_layout(
             if end > inode.record.size {
                 return Err(malformed("extent lies outside its inode"));
             }
+            let allocated = u64::from(extent.stored).next_multiple_of(PAGE_SIZE as u64);
+            if index == current_index && inode.record.links != 0 && allocated > PAGE_SIZE as u64 {
+                recompress_candidates += 1;
+            }
             inode.allocated = inode
                 .allocated
-                .checked_add(u64::from(extent.stored).next_multiple_of(PAGE_SIZE as u64))
+                .checked_add(allocated)
                 .ok_or_else(|| malformed("inode allocation total overflows"))?;
             Ok(())
         },
         verify_payload,
     )?;
-    let current_index = usize::from(retained.previous.is_some());
     let retained_namespace_pages = metadata
         .values()
         .filter(|(_, sequence)| *sequence != retained.current.sequence)
@@ -290,6 +296,7 @@ pub(crate) fn verify_layout(
     let totals = NamespaceTotals {
         inodes: current.len(),
         retained_only_bytes,
+        recompress_candidates,
         orphan_inodes: orphans.clone().count(),
         orphan_allocated_bytes: orphans.map(|inode| inode.allocated).sum(),
         logical_bytes: current
