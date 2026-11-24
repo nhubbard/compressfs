@@ -4378,7 +4378,7 @@ static void paged_checkpoint_read_fault(void)
 	load("/loop.ko", "max_loop=1");
 	device = probe_device();
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, NULL) < 0 && errno == EIO,
-	      "paged mount propagates an unreadable checkpoint slot");
+	      "paged mount propagates an unreadable checkpoint slot or root");
 	expect_offline_check(device, "-n", NULL, 8);
 	expect_offline_check(device, "--repair-copy", "/fixtures/recovered.cfs", 1);
 	expect_offline_check("/fixtures/recovered.cfs", "-n", NULL, 0);
@@ -4836,7 +4836,8 @@ int main(void)
 			nvme_trim_probe(!strcmp(probe, "fitrim"));
 		else if (probe && !strcmp(probe, "checkpoint-error"))
 			checkpoint_read_fault();
-		else if (probe && !strcmp(probe, "paged-checkpoint-error"))
+		else if (probe && (!strcmp(probe, "paged-checkpoint-error") ||
+				  !strcmp(probe, "paged-older-root-error")))
 			paged_checkpoint_read_fault();
 		else if (probe && !strncmp(probe, "paged-recovered-", sizeof("paged-recovered-") - 1))
 			paged_flush_recovered(probe);

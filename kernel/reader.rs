@@ -1146,13 +1146,14 @@ unsafe extern "C" fn cfs_load_paged(
             Ok(())
         };
         let retained = match validate_root(&newest) {
-            Ok(()) => match older {
-                Some(previous) if validate_root(&previous).is_err() => paged_wire::Retained {
+            Ok(()) => match older.as_ref().map(&mut validate_root).transpose() {
+                Err(error) if error == EUCLEAN => paged_wire::Retained {
                     current: newest,
                     previous: None,
                     degraded: true,
                 },
-                _ => retained,
+                Err(error) => return Err(error),
+                Ok(_) => retained,
             },
             Err(error) if error == EUCLEAN => {
                 let previous = older.ok_or(error)?;

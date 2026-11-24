@@ -25,7 +25,7 @@ case "$mode" in
   --nvme-sync-final-flush-fault) nvme=1; mode=--sync-final-flush-fault ;;
 esac
 case "$mode" in
-  ''|--concurrent|--concurrent-rw|--power-cut|--paged-power-cut|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--paged-preflush-fault|--paged-final-flush-fault|--paged-slot-fault|--paged-batch-fault|--paged-truncate-batch-fault|--paged-create-final-flush-fault|--paged-rename-final-flush-fault|--v4-limit|--trim|--fitrim|--paged-fitrim) ;;
+  ''|--concurrent|--concurrent-rw|--power-cut|--paged-power-cut|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--paged-older-root-read-fault|--paged-preflush-fault|--paged-final-flush-fault|--paged-slot-fault|--paged-batch-fault|--paged-truncate-batch-fault|--paged-create-final-flush-fault|--paged-rename-final-flush-fault|--v4-limit|--trim|--fitrim|--paged-fitrim) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
 paged_flush=0
@@ -36,7 +36,7 @@ if [[ ( "$mode" == --concurrent* || "$mode" == --trim || "$mode" == --fitrim || 
   printf 'This probe requires the --nvme variant\n' >&2
   exit 2
 fi
-if [[ -z "$mode" || "$mode" == --paged-checkpoint-read-fault || ( "$mode" == --read-fault && "${GUEST_FSCK:-0}" == 1 ) ]]; then
+if [[ -z "$mode" || "$mode" == --paged-checkpoint-read-fault || "$mode" == --paged-older-root-read-fault || ( "$mode" == --read-fault && "${GUEST_FSCK:-0}" == 1 ) ]]; then
   : "${LOOP_MODULE:?set LOOP_MODULE to the matching loop.ko (or loop.ko.zst/xz/gz)}"
 fi
 if [[ -n "${VM_READ_WORKSPACES:-}" ]]; then
@@ -202,12 +202,15 @@ elif (( paged_flush )); then
     source=("$work/sample")
   fi
   "$mkfs" --paged format "$work/powercut.cfs" 65536 829e2b2fcbcd49d7a1dfbd492dfb4320 "${source[@]}"
-elif [[ "$mode" == --paged-checkpoint-read-fault ]]; then
+elif [[ "$mode" == --paged-checkpoint-read-fault || "$mode" == --paged-older-root-read-fault ]]; then
   stage_module "$LOOP_MODULE" "$work/root/loop.ko"
   stage_tool "$fsck" /fsck.compressfs
   printf 'paged recovery payload' > "$work/sample"
   "$mkfs" --paged format "$work/powercut.cfs" 65536 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/sample"
-  python3 - "$work/powercut.cfs" <<'PYTHON'
+  if [[ "$mode" == --paged-older-root-read-fault ]]; then
+    "$mkfs" --paged overwrite-chunk "$work/powercut.cfs" sample 0 "$work/sample"
+  else
+    python3 - "$work/powercut.cfs" <<'PYTHON'
 import struct
 import sys
 import zlib
@@ -219,6 +222,7 @@ with open(sys.argv[1], "r+b") as image:
     struct.pack_into("<I", page, 4092, zlib.crc32(page[:4092]))
     image.write(page)
 PYTHON
+  fi
 elif [[ "$mode" == --v4-limit ]]; then
   python3 tests/fixtures.py "$work" "$mkfs" --v4-limit
 elif [[ -n "$mode" ]]; then
@@ -604,15 +608,22 @@ if [[ "$mode" == --v4-limit ]]; then
   qemu_args+=(-drive "if=virtio,format=raw,cache=writeback,werror=report,file=$work/powercut.cfs")
   cmdline+=" compressfs_io_probe=v4-limit"
   probe_marker=COMPRESSFS_V4_LIMIT_PASS
-elif [[ "$mode" == --paged-checkpoint-read-fault ]]; then
-  cat > "$work/blkdebug.conf" <<'RULE'
+elif [[ "$mode" == --paged-checkpoint-read-fault || "$mode" == --paged-older-root-read-fault ]]; then
+  sector=0
+  probe=paged-checkpoint-error
+  if [[ "$mode" == --paged-older-root-read-fault ]]; then
+    # The formatter puts the original leaf immediately after both slots.
+    sector=16
+    probe=paged-older-root-error
+  fi
+  cat > "$work/blkdebug.conf" <<RULE
 [inject-error]
 event = "read_aio"
-sector = "0"
+sector = "$sector"
 errno = "5"
 RULE
   qemu_args+=(-drive "if=virtio,format=raw,rerror=report,file=blkdebug:$work/blkdebug.conf:$work/powercut.cfs")
-  cmdline+=" compressfs_io_probe=paged-checkpoint-error"
+  cmdline+=" compressfs_io_probe=$probe"
   probe_marker=COMPRESSFS_PAGED_CHECKPOINT_READ_FAULT_PASS
 elif [[ "$mode" == --checkpoint-read-fault ]]; then
   # Sequence 2 uses metadata bank 2, beginning at sector 1040.

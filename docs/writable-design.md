@@ -354,8 +354,9 @@ root page. When the root is a leaf, mount also checks each extent
 against the inode size and reconciles any recorded payload and
 metadata allocation totals directly from that page. If the root is
 invalid and an older valid header survives, mount checks and can use
-the older root page. This
-path propagates block I/O errors. Offline fsck validates the entire
+the older root page. A block I/O error reading either retained root
+fails the mount. Explicit copy repair can still recover a readable,
+independently verified checkpoint. Offline fsck validates the entire
 extent tree and checks the recorded metadata page count.
 The mount retains the decoded checkpoint in memory. Inode lookup and
 reads reuse it for the lifetime of the read-only mount. Extent nodes
