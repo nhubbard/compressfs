@@ -109,8 +109,16 @@ remain available after remount. [Accounting fields](docs/architecture.md#compres
 `make tools` builds `target/release/fsck-compressfs`. The
 `make install-tools` target installs it as `fsck.compressfs` and
 supports staging with `DESTDIR`. Run the checker on a detached regular
-image. Use `-n` for a read-only check, or `--repair-copy OUTPUT IMAGE`
+image or an unmounted block device. Use `-n` for a read-only check, or
+`--repair-copy OUTPUT SOURCE`
 to restore redundancy from a verified surviving v2 checkpoint.
 [Recovery behavior and exit statuses](docs/format-v2.md#offline-checking-and-checkpoint-recovery)
+
+`make vm-fsck-block` also runs the checker inside the disposable guest.
+It checks the loop device before mount, confirms the mounted device is
+busy, and checks it again after unmount. The guest must support the
+checker binary and its libraries. Set `GUEST_FSCK_RUNTIME` to a directory
+with compatible copies of the ELF interpreter and libraries when the
+host libraries require CPU features unavailable in the guest.
 
 [On-disk format](docs/format-v1.md) · [Architecture and verified environment](docs/architecture.md) · [Writable design](docs/writable-design.md) · [I/O roadmap](docs/roadmap.md) · [GPL-2.0-only](LICENSE)

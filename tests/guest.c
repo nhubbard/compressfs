@@ -754,6 +754,38 @@ static void verify_codec(void)
 	puts("VM: Zstd frame conformance and checksum failures verified");
 }
 
+static void expect_fsck_status(int expected)
+{
+	int status;
+	pid_t child = fork();
+
+	check(child >= 0, "fork block-device checker");
+	if (!child) {
+		execl("/fsck.compressfs", "fsck.compressfs", "-n", LOOP, NULL);
+		perror("exec guest fsck");
+		_exit(127);
+	}
+	check(waitpid(child, &status, 0) == child, "wait for block-device checker");
+	if (WIFSIGNALED(status))
+		fprintf(stderr, "Guest fsck received signal %d\n", WTERMSIG(status));
+	check(WIFEXITED(status) && WEXITSTATUS(status) == expected,
+	      "block-device checker exit status");
+}
+
+static void verify_block_fsck(void)
+{
+	int loop = attach("v2", 0);
+
+	expect_fsck_status(0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+	      "mount device for checker exclusion");
+	expect_fsck_status(8);
+	check(umount(ROOT) == 0, "unmount device for checker");
+	expect_fsck_status(0);
+	detach(loop);
+	puts("VM: fsck claims unmounted block devices and refuses mounted devices");
+}
+
 static void run(void)
 {
 	struct stat st;
@@ -827,6 +859,8 @@ static void run(void)
 	verify_v2("v2-bad-slot-zero", "/fixtures/v2-slot-one-expected", 44);
 	verify_v2("v2-repaired-bad-slot-zero", "/fixtures/v2-slot-one-expected", 44);
 	verify_v2_faults();
+	if (getenv("compressfs_fsck"))
+		verify_block_fsck();
 	verify_v2_writes("v2", NULL);
 	verify_v2_space("v2-small", NULL);
 	verify_v2_writes("v2-writeback", "writeback,recompress=60");

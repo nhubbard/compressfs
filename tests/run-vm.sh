@@ -56,6 +56,26 @@ if [[ -n "$mode" ]]; then
   fi
 else
   stage_module "$LOOP_MODULE" "$work/root/loop.ko"
+  if [[ "${GUEST_FSCK:-0}" == 1 ]]; then
+    cp -- "$fsck" "$work/root/fsck.compressfs"
+    # The host supplies a userspace runtime compatible with the guest CPU.
+    interpreter=$(LC_ALL=C readelf -lW "$fsck" | sed -n 's/.*Requesting program interpreter: \([^]]*\)].*/\1/p')
+    if [[ -n "$interpreter" ]]; then
+      libraries=$(LC_ALL=C ldd "$fsck")
+      if [[ "$libraries" == *"not found"* ]]; then
+        printf '%s\n' "$libraries" >&2
+        exit 1
+      fi
+      mapfile -t paths < <(awk '$2 == "=>" && $3 ~ /^\// {print $3}' <<< "$libraries")
+      for path in "$interpreter" "${paths[@]}"; do
+        source=$path
+        if [[ -n "${GUEST_FSCK_RUNTIME:-}" ]]; then
+          source=$GUEST_FSCK_RUNTIME/${path##*/}
+        fi
+        install -Dm755 -- "$source" "$work/root$path"
+      done
+    fi
+  fi
   python3 tests/fixtures.py "$work/root/fixtures" "$mkfs"
   for damage in bad-latest-snapshot bad-slot-zero; do
     result=0
@@ -82,6 +102,9 @@ if (( nvme )); then
     -device nvme,drive=cfs,serial=compressfs-test
   )
   cmdline+=" compressfs_nvme=1"
+fi
+if [[ -z "$mode" && "${GUEST_FSCK:-0}" == 1 ]]; then
+  cmdline+=" compressfs_fsck=1"
 fi
 faults='COMPRESSFS_VM_FAIL|BUG:|Oops:|WARNING:|Kernel panic|general protection fault|KASAN:|UBSAN:'
 if [[ "$mode" == --power-cut || "$mode" == --writeback-fault || "$mode" == --payload-write-fault ]]; then

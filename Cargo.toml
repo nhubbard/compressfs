@@ -11,3 +11,6 @@ path = "src/main.rs"
 [[bin]]
 name = "fsck-compressfs"
 path = "src/bin/fsck.rs"
+
+[dependencies]
+libc = "0.2.186"

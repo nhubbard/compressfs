@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use crate::{codec, format, invalid, writable};
-use std::{ffi::OsString, fs::File, io, os::unix::fs::FileExt, path::Path};
+use std::{
+    ffi::OsString,
+    fs::{File, OpenOptions},
+    io::{self, Seek, SeekFrom},
+    os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt},
+    path::Path,
+};
 
-const USAGE: &str = "Usage: fsck.compressfs [-n | --repair-copy OUTPUT] IMAGE";
+const USAGE: &str = "Usage: fsck.compressfs [-n | --repair-copy OUTPUT] SOURCE";
 
 pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     let args: Vec<_> = args.collect();
@@ -16,7 +22,7 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         [flag, output, path] if flag == "--repair-copy" => (path, Some(Path::new(output))),
         _ => return Err(invalid(USAGE)),
     };
-    let (file, capacity) = writable::open_image(Path::new(path), false)?;
+    let (file, capacity) = open_source(Path::new(path))?;
     let mut header = [0; format::HEADER];
     file.read_exact_at(&mut header, 0)?;
     if &header[..format::MAGIC.len()] == format::MAGIC {
@@ -34,6 +40,28 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         }
     }
     writable::check_image(&file, capacity, output)
+}
+
+fn open_source(path: &Path) -> io::Result<(File, u64)> {
+    let kind = path.metadata()?.file_type();
+    if kind.is_file() {
+        return writable::open_image(path, false);
+    }
+    if !kind.is_block_device() {
+        return Err(invalid("checker requires a regular image or block device"));
+    }
+
+    // Linux treats O_EXCL without O_CREAT as a block-device claim. Keep it
+    // for the whole check so a filesystem mount cannot race the reads.
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_EXCL | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.file_type().is_block_device() {
+        return Err(invalid("checker source changed while opening"));
+    }
+    let capacity = file.seek(SeekFrom::End(0))?;
+    Ok((file, capacity))
 }
 
 fn invalid_v1(_: format::Invalid) -> io::Error {
