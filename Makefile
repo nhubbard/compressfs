@@ -3,7 +3,7 @@ LLVM ?= 1
 KERNEL_RUSTC ?= $(or $(RUSTC),rustc)
 CARGO ?= cargo
 
-.PHONY: all module tools test vm-test vm-powercut vm-writeback-fault check clean
+.PHONY: all module tools test vm-test vm-powercut vm-writeback-fault vm-io-trace vm-read-fault check clean
 all: tools module
 
 tools:
@@ -23,6 +23,12 @@ vm-powercut: tools module
 
 vm-writeback-fault: tools module
 	VM_LOG="$${VM_LOG:-build/vm-writeback-fault.log}" ./tests/run-vm.sh --writeback-fault
+
+vm-io-trace: tools module
+	VM_LOG="$${VM_LOG:-build/vm-io-trace.log}" ./tests/run-vm.sh --io-trace
+
+vm-read-fault: tools module
+	VM_LOG="$${VM_LOG:-build/vm-read-fault.log}" ./tests/run-vm.sh --read-fault
 
 check: test vm-test
 

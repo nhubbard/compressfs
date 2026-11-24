@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -827,6 +828,83 @@ static void powercut(int inject_error)
 		pause();
 }
 
+static void trace_setting(const char *path, const char *value)
+{
+	int fd = open(path, O_WRONLY | O_TRUNC);
+
+	check(fd >= 0 && write(fd, value, strlen(value)) == (ssize_t)strlen(value), path);
+	close(fd);
+}
+
+static void verify_block_requests(dev_t device)
+{
+	const unsigned long long first_sector = 794624 / 512;
+	const unsigned int chunk_sectors = CHUNK / 512;
+	unsigned int requests = 0, sectors = 0, largest = 0;
+	FILE *trace = fopen("/trace/trace", "r");
+	size_t capacity = 0;
+	char *line = NULL;
+
+	check(trace != NULL, "open block trace");
+	while (getline(&line, &capacity, trace) > 0) {
+		const char *event = strstr(line, "block_rq_issue:");
+		unsigned int maj, min, bytes, count;
+		unsigned long long start;
+		char rw[16];
+
+		if (!event || sscanf(event, "block_rq_issue: %u,%u %15s %u () %llu + %u",
+				     &maj, &min, rw, &bytes, &start, &count) != 6)
+			continue;
+		if (makedev(maj, min) != device || rw[0] != 'R' ||
+		    start < first_sector || start >= first_sector + chunk_sectors)
+			continue;
+		requests++;
+		sectors += count;
+		if (count > largest)
+			largest = count;
+	}
+	check(!ferror(trace), "read block trace");
+	free(line);
+	fclose(trace);
+	printf("VM: 128 KiB cold raw extent used %u requests (%u sectors total, largest %u)\n",
+	       requests, sectors, largest);
+	check(sectors == chunk_sectors && requests && largest > 8, "adjacent requests merged");
+}
+
+static void io_probe(int inject_error)
+{
+	struct stat st;
+	char byte;
+	int fd;
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "I/O probe devtmpfs");
+	load("/compressfs.ko", "");
+	check(stat("/dev/vda", &st) == 0, "stat I/O probe device");
+	check(mount("/dev/vda", ROOT, "compressfs", MS_RDONLY, NULL) == 0, "I/O probe mount");
+	fd = open_file(ROOT "/sample");
+
+	if (inject_error) {
+		check(pread(fd, &byte, 1, 0) < 0 && errno == EIO, "physical read failure");
+		check(pread(fd, &byte, 1, CHUNK) == 1 && byte == 'y', "intact extent after failed batch");
+		puts("COMPRESSFS_READ_FAULT_PASS");
+	} else {
+		check(mkdir("/trace", 0700) == 0, "create tracefs mount point");
+		check(mount("tracefs", "/trace", "tracefs", 0, NULL) == 0, "tracefs mount");
+		trace_setting("/trace/tracing_on", "0");
+		trace_setting("/trace/trace", "\n");
+		trace_setting("/trace/events/block/block_rq_issue/enable", "1");
+		trace_setting("/trace/tracing_on", "1");
+		check(pread(fd, &byte, 1, 0) == 1 && byte == 'Z', "read cold raw extent");
+		trace_setting("/trace/tracing_on", "0");
+		verify_block_requests(st.st_rdev);
+		trace_setting("/trace/events/block/block_rq_issue/enable", "0");
+		check(umount("/trace") == 0, "tracefs unmount");
+		puts("COMPRESSFS_IO_TRACE_PASS");
+	}
+	close(fd);
+	check(umount(ROOT) == 0, "I/O probe unmount");
+}
+
 int main(void)
 {
 	int status;
@@ -837,10 +915,14 @@ int main(void)
 	check(child >= 0, "fork guest tests");
 	if (!child) {
 		const char *mode = getenv("compressfs_powercut");
+		const char *probe = getenv("compressfs_io_probe");
 
 		if (mode)
 			powercut(strcmp(mode, "error") == 0);
-		run();
+		if (probe)
+			io_probe(strcmp(probe, "error") == 0);
+		else
+			run();
 		_exit(0);
 	}
 	if (waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status))

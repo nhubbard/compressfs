@@ -7,8 +7,9 @@ for introducing each writable feature.
 
 ## NVMe and multiqueue I/O
 
-The filesystem is a client of the Linux block layer. The current synchronous
-4 KiB buffer-head reader establishes a baseline over loop. Evaluate changes
+The filesystem is a client of the Linux block layer. The current reader
+submits up to 32 adjacent 4 KiB buffer heads before waiting. The VM trace
+target observes the requests issued by the block layer. Evaluate changes
 using a disposable image and controlled storage rather than production paths.
 [Linux blk-mq documentation](https://docs.kernel.org/block/blk-mq.html)
 
@@ -17,9 +18,9 @@ using a disposable image and controlled storage rather than production paths.
   Measure cold-cache misses and contention before adding asynchronous
   submission or coalescing requests across callbacks. Evaluate larger
   folios with EOF and cross-chunk cases before enabling them.
-- Submit contiguous physical ranges in bios and bound the number of in-flight
-  chunks. Consider plugging adjacent disk reads, then use multiple bios for
-  parallelism when the underlying queue can use them. Keep sleeping decode
+- Evaluate direct multi-page bios and bounded in-flight chunks against the
+  existing plugged read batches. Preserve buffer-cache coherence and use
+  multiple bios for parallelism when the underlying queue can use them. Keep sleeping decode
   work out of bio completion context. Measure physical read amplification,
   decode cycles, queue occupancy, and tail latency.
 - Replace the single-mount scratch lock with bounded worker-local contexts

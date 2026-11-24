@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 : "${KERNEL_IMAGE:?set KERNEL_IMAGE to a bzImage or vmlinuz matching the module}"
 mode=${1:-}
 case "$mode" in
-  ''|--power-cut|--writeback-fault) ;;
+  ''|--power-cut|--writeback-fault|--io-trace|--read-fault) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
 if [[ -z "$mode" ]]; then
@@ -26,6 +26,10 @@ TMPDIR="$work" "$cc" -static -O2 -Wall -Wextra -Werror tests/guest.c -o "$work/r
 cp "$module" "$work/root/compressfs.ko"
 if [[ -n "$mode" ]]; then
   "$mkfs" --v2 format "$work/powercut.cfs" 2097152 829e2b2fcbcd49d7a1dfbd492dfb4320 sample
+  if [[ "$mode" == --io-trace || "$mode" == --read-fault ]]; then
+    python3 -c 'import sys; sys.stdout.buffer.write(b"Z" * 131072 + b"y" * 131072)' > "$work/input"
+    "$mkfs" --v2 write "$work/powercut.cfs" sample 0 "$work/input"
+  fi
 else
   case "$LOOP_MODULE" in
     *.zst) zstd -qdc -- "$LOOP_MODULE" > "$work/root/loop.ko" ;;
@@ -47,7 +51,7 @@ qemu_args=(
 )
 cmdline="console=ttyS0 rdinit=/init panic=-1 ${VM_CMDLINE:-}"
 faults='COMPRESSFS_VM_FAIL|BUG:|Oops:|WARNING:|Kernel panic|general protection fault|KASAN:|UBSAN:'
-if [[ -n "$mode" ]]; then
+if [[ "$mode" == --power-cut || "$mode" == --writeback-fault ]]; then
   drive=$work/powercut.cfs
   marker=COMPRESSFS_CUT_AFTER_FSYNC
   guest_mode=1
@@ -77,6 +81,27 @@ RULE
   exit
 fi
 
+probe_marker=
+if [[ "$mode" == --io-trace || "$mode" == --read-fault ]]; then
+  drive=$work/powercut.cfs
+  probe=trace
+  probe_marker=COMPRESSFS_IO_TRACE_PASS
+  if [[ "$mode" == --read-fault ]]; then
+    # The first data extent starts at sector 1552. Fail its 14th 4 KiB block.
+    cat > "$work/blkdebug.conf" <<'RULE'
+[inject-error]
+event = "read_aio"
+sector = "1656"
+errno = "5"
+RULE
+    drive=blkdebug:$work/blkdebug.conf:$drive
+    probe=error
+    probe_marker=COMPRESSFS_READ_FAULT_PASS
+  fi
+  qemu_args+=(-drive "if=virtio,format=raw,readonly=on,rerror=report,file=$drive")
+  cmdline+=" compressfs_io_probe=$probe"
+fi
+
 # The ordinary VM receives only the disposable initramfs and no drives.
 if ! timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
   -append "$cmdline" 2>&1 | tee "$log"; then
@@ -88,5 +113,10 @@ if ! rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"; then
   exit 1
 fi
 if rg -n "$faults" "$log"; then
+  exit 1
+fi
+
+if [[ -n "$probe_marker" ]] && ! rg -q "^$probe_marker[[:space:]]*$" "$log"; then
+  printf 'CompressFS I/O probe did not report a pass. See %s\n' "$log" >&2
   exit 1
 fi

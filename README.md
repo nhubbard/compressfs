@@ -75,4 +75,10 @@ write error. It verifies guest error reporting and opens the durable image
 with the offline tool. See `build/vm-powercut.log`,
 `build/vm-writeback-fault.log`, and [native v2 write behavior](docs/format-v2.md).
 
+The optional `make vm-io-trace` target needs built-in virtio block and guest
+tracefs block events. It uses `block_rq_issue` to count requests for one
+cold 128 KiB extent. `make vm-read-fault` injects a block read error inside
+that extent and checks that the next extent remains readable. Both use
+disposable guest image files.
+
 [On-disk format](docs/format-v1.md) · [Architecture and verified environment](docs/architecture.md) · [Writable design](docs/writable-design.md) · [I/O roadmap](docs/roadmap.md) · [GPL-2.0-only](LICENSE)

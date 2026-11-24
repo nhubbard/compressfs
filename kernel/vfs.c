@@ -2,6 +2,7 @@
 
 #include <linux/atomic.h>
 #include <linux/blkdev.h>
+#include <linux/blk_plug.h>
 #include <linux/buffer_head.h>
 #include <linux/fs_context.h>
 #include <linux/fs_parser.h>
@@ -19,6 +20,7 @@
 #include "bridge.h"
 
 #define CFS_BLOCK 4096
+#define CFS_READ_BATCH 32
 #define CFS_MAGIC 0x5a534643
 #define CFS_ROOT_INO 1
 #define CFS_FIRST_INO 2
@@ -165,17 +167,71 @@ void cfs_free(u8 *ptr)
 	kvfree(ptr);
 }
 
+/* Keep one buffer-cache owner for reads and copy-on-write updates. */
+static int cfs_read_window(struct super_block *sb, u64 offset, u8 *dst, size_t len)
+{
+	struct buffer_head *buffers[CFS_READ_BATCH];
+	size_t within = offset % CFS_BLOCK;
+	sector_t block = offset / CFS_BLOCK;
+	unsigned int count = DIV_ROUND_UP(within + len, CFS_BLOCK);
+	unsigned int pinned = 0, i;
+	struct blk_plug plug;
+	int ret = 0;
+
+	while (pinned < count) {
+		struct buffer_head *bh = sb_getblk_gfp(sb, block + pinned,
+						      GFP_NOFS | __GFP_MOVABLE);
+
+		if (!bh) {
+			ret = -ENOMEM;
+			goto release;
+		}
+		buffers[pinned++] = bh;
+		if (!buffer_mapped(bh)) {
+			ret = -EIO;
+			goto release;
+		}
+	}
+
+	/* bh_read_batch submits without waiting; the plug allows request merges. */
+	blk_start_plug(&plug);
+	bh_read_batch(count, buffers);
+	blk_finish_plug(&plug);
+	for (i = 0; i < count; i++) {
+		wait_on_buffer(buffers[i]);
+		if (!buffer_uptodate(buffers[i]))
+			ret = -EIO;
+	}
+	if (ret)
+		goto release;
+
+	for (i = 0; i < count; i++) {
+		size_t copied = min(len, CFS_BLOCK - within);
+
+		memcpy(dst, buffers[i]->b_data + within, copied);
+		len -= copied;
+		dst += copied;
+		within = 0;
+	}
+release:
+	while (pinned)
+		brelse(buffers[--pinned]);
+	return ret;
+}
+
 int cfs_read_bytes(struct super_block *sb, u64 offset, u8 *dst, size_t len)
 {
-	while (len) {
-		size_t within = offset % CFS_BLOCK;
-		size_t count = min(len, CFS_BLOCK - within);
-		struct buffer_head *bh = sb_bread(sb, offset / CFS_BLOCK);
+	u64 capacity = bdev_nr_bytes(sb->s_bdev);
 
-		if (!bh)
-			return -EIO;
-		memcpy(dst, bh->b_data + within, count);
-		brelse(bh);
+	if (offset > capacity || len > capacity - offset)
+		return -EIO;
+	while (len) {
+		size_t limit = CFS_READ_BATCH * CFS_BLOCK - (offset % CFS_BLOCK);
+		size_t count = min(len, limit);
+		int ret = cfs_read_window(sb, offset, dst, count);
+
+		if (ret)
+			return ret;
 		dst += count;
 		offset += count;
 		len -= count;

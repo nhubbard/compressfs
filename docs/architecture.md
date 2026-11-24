@@ -57,7 +57,7 @@ between Rust filesystem policy and C integration.
 | Module lifetime | Kbuild `.rs` rule and Rust `kernel::Module` | Rust `module!` owns registration and unload |
 | Mount and inode | `kernel::fs` exposes `File`, `LocalFile`, and `Kiocb`. Generated metadata has raw `file_system_type` and registration symbols. C headers and exports provide `get_tree_bdev`, `kill_block_super`, `iget_locked`, and VFS operation tables | C provides typed callbacks, constructs VFS objects, and calls Rust for metadata |
 | Page cache | C `include/linux/fs.h`, `pagemap.h`, and `highmem.h` provide `address_space_operations::read_folio`, folio operations, and page copy helpers. Available Rust APIs have no filesystem-facing locked-folio callback contract | C completes folios, Rust resolves and decodes their backing chunk |
-| Block I/O | `kernel::block::mq` exposes driver-side requests, tag sets, and disk registration. Generated metadata includes raw `submit_bio`. `sb_bread` is an inline buffer-head helper over exported functions | C uses the mounted device and buffer heads for 4 KiB reads |
+| Block I/O | `kernel::block::mq` exposes driver-side requests, tag sets, and disk registration. Generated metadata includes raw `submit_bio`. `sb_bread` is an inline buffer-head helper over exported functions | C uses buffer heads and batches up to 32 aligned backing blocks per submission |
 | Zstd | The local `include/linux/zstd.h` and `Module.symvers` expose kernel Zstd operations. The kernel crate has no slice-based Zstd wrapper here | CompressFS validates frame envelopes in Rust and calls the kernel codec through a small C adapter |
 
 The May 2024 VFS RFC demonstrated Rust ext2, tarfs, and PuzzleFS drivers,
@@ -100,6 +100,25 @@ the span once, and copies into each requested folio in order. It uses the
 pending write overlay when applicable. A failed prefetch leaves its folio
 non-uptodate for demand retry. Block I/O and decoding are synchronous in
 this callback. This is a correctness baseline for later I/O batching. [VFS folio contracts](https://docs.kernel.org/filesystems/vfs.html)
+
+## Backing block read submission
+
+The C adapter pins up to 32 buffer heads for a byte range, submits missing
+blocks with `bh_read_batch()` under a block plug, and waits for each
+completion before copying. Short first and last blocks use only the
+requested bytes. Failed batches return `EIO` after releasing every pinned
+buffer. Reads retain the block device's buffer cache, including coherence
+with copy-on-write writes. Submission is batched and consumption remains
+synchronous. [Linux buffer-head implementation](https://github.com/torvalds/linux/blob/master/fs/buffer.c)
+
+The `vm-io-trace` target measures block requests with
+`block:block_rq_issue` on a disposable virtio drive. The tested guest
+issued one 128 KiB request for a cold raw extent. The previous module
+(`5c929f3`) issued 32 requests of 4 KiB each in the same probe. These counts
+describe requests in the QEMU guest. The companion `vm-read-fault` target
+injects a real block read error into the batched request
+and verifies that a different extent remains readable.
+[Linux blk-mq](https://docs.kernel.org/block/blk-mq.html)
 
 ## Zstd linkage and codec boundary
 
