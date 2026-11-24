@@ -36,11 +36,11 @@ damages the newest inode root in an extracted copy, repairs from the
 preceding checkpoint, and boots the guest again to verify the recovered
 file and permissions on the NVMe partition. The guest also repairs the
 damaged checkpoint directly on the unmounted partition and verifies
-that the checker refuses in-place repair once it is mounted. The guest runs `cp`, `mv`,
-`rm`, and `tar` and checks the extracted file byte for byte after remount and
-after both repair paths. Archive extraction uses `--touch --no-same-owner` because
-indexed mounts currently support permission changes and truncate, with
-timestamp and ownership changes still pending.
+that the checker refuses in-place repair once it is mounted. The guest
+runs `cp`, `mv`, `rm`, and `tar` and checks the extracted file's data
+and ownership after remount and after both repair paths. Archive
+extraction uses `--touch` because indexed mounts still lack timestamp
+updates.
 
 The test stages these tools from the host by default. Set
 `GUEST_PARTITION_TOOLS` to a directory containing guest-compatible

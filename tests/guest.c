@@ -3708,11 +3708,23 @@ static void partition_file_commands(void)
 	char *move[] = {"/bin/mv", ROOT "/work/copied", ROOT "/work/moved", NULL};
 	char *archive[] = {"/bin/tar", "-cf", "/archive.tar", "-C", ROOT "/work", "moved", NULL};
 	char *remove[] = {"/bin/rm", ROOT "/work/moved", NULL};
-	char *extract[] = {"/bin/tar", "-xf", "/archive.tar", "--touch", "--no-same-owner",
+	char *extract[] = {"/bin/tar", "-xf", "/archive.tar", "--touch",
 			   "-C", ROOT "/work", NULL};
 
 	run_partition_command(copy);
 	run_partition_command(move);
+	check(chown(ROOT "/work/moved", 1234, 2345) == 0, "set archive source ownership");
+	pid_t child = fork();
+	int status;
+
+	check(child >= 0, "fork unprivileged file owner");
+	if (!child) {
+		if (setgid(2345) || setuid(1234))
+			_exit(1);
+		_exit(chown(ROOT "/work/moved", 5678, (gid_t)-1) < 0 && errno == EPERM ? 0 : 1);
+	}
+	check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+	      WEXITSTATUS(status) == 0, "file owner cannot assign ownership to another user");
 	run_partition_command(archive);
 	run_partition_command(remove);
 	check(access(ROOT "/work/moved", F_OK) < 0 && errno == ENOENT,
@@ -3725,7 +3737,11 @@ static void verify_partition_archive_file(void)
 	unsigned char actual[4096], expected[4096];
 	int fd = open_file(ROOT "/work/moved");
 	int source = open_file("/tree/sample");
+	struct stat info;
 	ssize_t count;
+
+	check(fstat(fd, &info) == 0 && info.st_uid == 1234 && info.st_gid == 2345,
+	      "archive extraction preserved file ownership");
 
 	do {
 		count = read(source, expected, sizeof(expected));

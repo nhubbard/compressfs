@@ -425,18 +425,21 @@ unsafe extern "C" fn cfs_load_indexed(
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_chmod_indexed(
+unsafe extern "C" fn cfs_set_indexed_attrs(
     sb: *mut c_void,
     metadata: *mut u8,
     number: u64,
     mode: u16,
+    uid: u32,
+    gid: u32,
     free_blocks: *mut u64,
     failure_stage: *mut u32,
 ) -> i32 {
     let result = (|| -> Result<i32> {
         // SAFETY: The caller pins the mount and holds the snapshot lock for write.
         let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
-        if mount.inode(number)?.mode & 0o777 == mode {
+        let inode = mount.inode(number)?;
+        if inode.mode & 0o777 == mode && inode.uid == uid && inode.gid == gid {
             return Ok(0);
         }
         let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
@@ -444,11 +447,15 @@ unsafe extern "C" fn cfs_chmod_indexed(
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
         let mut scratch = Buffer::new(PAGE * (usize::from(namespace_tree::MAX_LEVEL) + 1))?;
         let mut free = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
-        let inode_root = namespace_tree::update_inode_mode(
+        let inode_root = namespace_tree::update_inode(
             current.inode_root,
             extent_wire::Geometry::new(START, current.capacity, current.sequence)?,
             number,
-            mode,
+            |inode| {
+                inode.mode = (inode.mode & !0o777) | mode;
+                inode.uid = uid;
+                inode.gid = gid;
+            },
             scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
             |offset, page| {
                 // SAFETY: The pinned device and exclusive scratch cover the read.

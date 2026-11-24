@@ -398,9 +398,10 @@ checkpoint. Device trim holds an exclusive block-device claim.
 permissions on a detached volume. It copies only the inode leaf and
 its ancestors into blocks free under both checkpoints, verifies the
 proposed roots, and publishes the new inode root with ordered flushes.
-Mounted `chmod` uses the same path-copy logic and installs the new
-snapshot after the final flush. Permission changes currently store only
-the nine basic mode bits. The inode wire format has no timestamps yet.
+Mounted permission and ownership changes use the same path-copy
+logic and update the live inode after the final flush. Indexed
+inodes store numeric owners and groups and nine basic mode bits.
+The inode wire format has no timestamps yet.
 
 Header selection accepts an older readable slot when its alternate
 has invalid metadata. An I/O error is returned to the caller because

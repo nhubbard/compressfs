@@ -1498,7 +1498,13 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 {
 	struct inode *inode = d_inode(dentry);
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
+	const unsigned int changes = ATTR_MODE | ATTR_UID | ATTR_GID;
+	const unsigned int allowed = changes | ATTR_CTIME | ATTR_FORCE | ATTR_KILL_PRIV |
+				     ATTR_KILL_SUID | ATTR_KILL_SGID;
 	unsigned int nofs;
+	u16 mode;
+	uid_t uid;
+	gid_t gid;
 	u32 failure_stage = 0;
 	int ret;
 
@@ -1511,12 +1517,22 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 			return ret;
 		return cfs_paged_update(inode, attr->ia_size, NULL, 0);
 	}
-	if (!(attr->ia_valid & ATTR_MODE) || (attr->ia_valid & ~(ATTR_MODE | ATTR_CTIME)) ||
-	    (attr->ia_mode & (S_ISUID | S_ISGID | S_ISVTX)))
+	if (!(attr->ia_valid & changes) || (attr->ia_valid & ~allowed) ||
+	    ((attr->ia_valid & ATTR_MODE) && (attr->ia_mode & (S_ISUID | S_ISGID | S_ISVTX))))
 		return -EOPNOTSUPP;
 	ret = setattr_prepare(idmap, dentry, attr);
 	if (ret)
 		return ret;
+	mode = (attr->ia_valid & ATTR_MODE ? attr->ia_mode : inode->i_mode) & 0777;
+	uid = attr->ia_valid & ATTR_UID ?
+		from_kuid(i_user_ns(inode), from_vfsuid(idmap, i_user_ns(inode), attr->ia_vfsuid)) :
+		i_uid_read(inode);
+	gid = attr->ia_valid & ATTR_GID ?
+		from_kgid(i_user_ns(inode), from_vfsgid(idmap, i_user_ns(inode), attr->ia_vfsgid)) :
+		i_gid_read(inode);
+	if (uid == (uid_t)-1 || gid == (gid_t)-1)
+		return -EOVERFLOW;
+
 	nofs = memalloc_nofs_save();
 	cfs_lock_checkpoint(s);
 	if (s->remounting_ro || sb_rdonly(inode->i_sb))
@@ -1524,11 +1540,13 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	else if (s->commit.frozen)
 		ret = -EIO;
 	else
-		ret = cfs_chmod_indexed(inode->i_sb, s->metadata, inode->i_ino,
-					attr->ia_mode & 0777, &s->info.free_blocks, &failure_stage);
+		ret = cfs_set_indexed_attrs(inode->i_sb, s->metadata, inode->i_ino,
+					mode, uid, gid, &s->info.free_blocks, &failure_stage);
 	if (ret > 0) {
 		s->commit.sequence++;
-		inode->i_mode = (inode->i_mode & S_IFMT) | (attr->ia_mode & 0777);
+		i_uid_write(inode, uid);
+		i_gid_write(inode, gid);
+		WRITE_ONCE(inode->i_mode, (inode->i_mode & S_IFMT) | mode);
 		ret = 0;
 	} else if (ret < 0 && failure_stage) {
 		cfs_checkpoint_failed(s, ret, failure_stage);

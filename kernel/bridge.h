@@ -48,8 +48,8 @@ int cfs_indexed_entry(const u8 *metadata, u64 parent, size_t selector,
 		      const u8 *name, struct cfs_entry *out);
 s64 cfs_seek_indexed(struct super_block *sb, const u8 *metadata, u64 number,
 		      u64 offset, bool data);
-int cfs_chmod_indexed(struct super_block *sb, u8 *metadata, u64 number,
-		      u16 mode, u64 *free_blocks, u32 *failure_stage);
+int cfs_set_indexed_attrs(struct super_block *sb, u8 *metadata, u64 number,
+		      u16 mode, u32 uid, u32 gid, u64 *free_blocks, u32 *failure_stage);
 int cfs_indexed_next_inode(const u8 *metadata, u64 *number);
 int cfs_add_indexed_name(struct super_block *sb, u8 *metadata, u64 parent,
 			 const struct cfs_entry *entry, bool link,
