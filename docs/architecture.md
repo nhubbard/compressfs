@@ -112,7 +112,9 @@ the snapshot lock in shared mode.
 Readahead holds the selected lock for one logical chunk at a time, resolves
 the span once, and copies into each requested folio in order. It uses the
 pending write overlay when applicable. A failed prefetch leaves its folio
-non-uptodate for demand retry. Block I/O and decoding are synchronous in
+non-uptodate for demand retry. If a snapshot or decode workspace is busy,
+readahead leaves the folio for demand read and increments
+`readahead_lock_skips`. Block I/O and decoding are synchronous in
 this callback. This is a correctness baseline for later I/O batching. [VFS folio contracts](https://docs.kernel.org/filesystems/vfs.html)
 
 The shared wire-format CRC-32 implementation uses eight lookup tables

@@ -87,6 +87,7 @@ enum cfs_metric {
 	CFS_DECODE_INPUT_BYTES,
 	CFS_DECODE_NS,
 	CFS_DECODE_ERRORS,
+	CFS_READAHEAD_LOCK_SKIPS,
 	CFS_READ_LOCK_CONTENTIONS,
 	CFS_READ_LOCK_WAIT_NS,
 	CFS_SNAPSHOT_READ_CONTENTIONS,
@@ -909,11 +910,21 @@ static void cfs_lock_read_span(struct cfs_sb *s, struct mutex *lock)
  * completes. Initially read-only mounts have immutable metadata.
  */
 static struct cfs_read_workspace *cfs_begin_read(struct cfs_sb *s, struct inode *inode,
-						  loff_t offset)
+						  loff_t offset, bool readahead)
 {
 	u64 chunk = div_u64(offset, s->info.chunk_size);
 	struct cfs_read_workspace *workspace =
 		&s->parallel_reads[(inode->i_ino + chunk) % CFS_READ_WORKSPACES];
+
+	if (readahead) {
+		if (s->mounted_writable && !down_read_trylock(&s->snapshot_lock))
+			return NULL;
+		if (mutex_trylock(&workspace->lock))
+			return workspace;
+		if (s->mounted_writable)
+			up_read(&s->snapshot_lock);
+		return NULL;
+	}
 
 	if (s->mounted_writable && !down_read_trylock(&s->snapshot_lock)) {
 		u64 start = ktime_get_ns();
@@ -946,7 +957,7 @@ static int cfs_read_folio(struct file *file, struct folio *folio)
 	ssize_t len;
 
 	cfs_note_access(inode);
-	workspace = cfs_begin_read(s, inode, folio_pos(folio));
+	workspace = cfs_begin_read(s, inode, folio_pos(folio), false);
 	len = cfs_read_span_locked(s, &workspace->state, inode, folio_pos(folio), folio_size(folio), &data);
 	if (len >= 0)
 		cfs_fill_folio(folio, data, len);
@@ -970,7 +981,12 @@ static void cfs_readahead(struct readahead_control *ractl)
 		struct cfs_read_workspace *workspace;
 		ssize_t len;
 
-		workspace = cfs_begin_read(s, inode, start);
+		workspace = cfs_begin_read(s, inode, start, true);
+		if (!workspace) {
+			atomic64_inc(&s->metrics[CFS_READAHEAD_LOCK_SKIPS]);
+			folio_unlock(folio);
+			return;
+		}
 		len = cfs_read_span_locked(s, &workspace->state, inode, start, span, &data);
 		if (len < 0) {
 			cfs_end_read(s, workspace);
@@ -1942,6 +1958,7 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_DECODE_INPUT_BYTES] = "decode_input_bytes",
 		[CFS_DECODE_NS] = "decode_ns",
 		[CFS_DECODE_ERRORS] = "decode_errors",
+		[CFS_READAHEAD_LOCK_SKIPS] = "readahead_lock_skips",
 		[CFS_READ_LOCK_CONTENTIONS] = "read_lock_contentions",
 		[CFS_READ_LOCK_WAIT_NS] = "read_lock_wait_ns",
 		[CFS_SNAPSHOT_READ_CONTENTIONS] = "snapshot_read_contentions",
