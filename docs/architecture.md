@@ -268,6 +268,12 @@ operations can contain values from slightly different instants.
   barrier before checkpoint publication and the barrier after it.
   `preflush_errors` and `final_flush_errors` attribute failures to
   the same two stages.
+- `writeback_starts` and `writeback_queue_ns` count deferred checkpoint
+  starts and sum elapsed time from acceptance to the worker starting
+  publication. `writeback_drains` and `writeback_drain_ns` count and
+  time flushes of pending or running writeback work. Multiple callers
+  can wait for the same publication, so drain time is cumulative caller
+  time.
 - `file_prepare_calls` and `file_prepare_ns` cover checkpoint preparation
   for writes, truncates, and hole punches. Timing starts after acquiring
   the snapshot lock and includes old payload reads required by the change.

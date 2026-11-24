@@ -75,6 +75,10 @@ enum cfs_metric {
 	CFS_FILE_PREPARE_NS,
 	CFS_CHECKPOINT_IO_CALLS,
 	CFS_CHECKPOINT_IO_NS,
+	CFS_WRITEBACK_STARTS,
+	CFS_WRITEBACK_QUEUE_NS,
+	CFS_WRITEBACK_DRAINS,
+	CFS_WRITEBACK_DRAIN_NS,
 	CFS_DISCARD_CALLS,
 	CFS_DISCARD_BYTES,
 	CFS_DISCARD_NS,
@@ -151,6 +155,7 @@ struct cfs_sb {
 	struct delayed_work writeback_work;
 	struct cfs_prepared *pending;
 	struct inode *pending_inode;
+	u64 pending_since;
 	u32 cold_seconds;
 	atomic_t foreground;
 	struct workqueue_struct *recompress_wq;
@@ -758,6 +763,8 @@ static void cfs_writeback_work(struct work_struct *work)
 		/* The installed job reserves its extents and gates all other
 		 * publishers. Readers may use the immutable overlay during I/O.
 		 */
+		atomic64_inc(&s->metrics[CFS_WRITEBACK_STARTS]);
+		atomic64_add(ktime_get_ns() - s->pending_since, &s->metrics[CFS_WRITEBACK_QUEUE_NS]);
 		up_write(&s->snapshot_lock);
 		ret = cfs_write_checkpoint(s, s->pending, &stage);
 		down_write(&s->snapshot_lock);
@@ -785,8 +792,15 @@ static void cfs_writeback_work(struct work_struct *work)
 
 static void cfs_drain_writeback(struct cfs_sb *s)
 {
-	if (s->writeback)
-		flush_delayed_work(&s->writeback_work);
+	u64 start;
+
+	if (!s->writeback)
+		return;
+	start = ktime_get_ns();
+	if (flush_delayed_work(&s->writeback_work)) {
+		atomic64_inc(&s->metrics[CFS_WRITEBACK_DRAINS]);
+		atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_WRITEBACK_DRAIN_NS]);
+	}
 }
 
 /* Return with the snapshot lock held and no checkpoint publisher active. */
@@ -1171,6 +1185,7 @@ static ssize_t cfs_update_inode(struct inode *inode, u64 offset, const u8 *input
 			s->info.free_blocks -= min(s->info.free_blocks, written.reserved_blocks);
 			ihold(inode);
 			s->pending_inode = inode;
+			s->pending_since = ktime_get_ns();
 			schedule_delayed_work(&s->writeback_work, 0);
 		}
 		inode_set_mtime_to_ts(inode, stamp);
@@ -2047,6 +2062,10 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_FILE_PREPARE_NS] = "file_prepare_ns",
 		[CFS_CHECKPOINT_IO_CALLS] = "checkpoint_io_calls",
 		[CFS_CHECKPOINT_IO_NS] = "checkpoint_io_ns",
+		[CFS_WRITEBACK_STARTS] = "writeback_starts",
+		[CFS_WRITEBACK_QUEUE_NS] = "writeback_queue_ns",
+		[CFS_WRITEBACK_DRAINS] = "writeback_drains",
+		[CFS_WRITEBACK_DRAIN_NS] = "writeback_drain_ns",
 		[CFS_DISCARD_CALLS] = "discard_calls",
 		[CFS_DISCARD_BYTES] = "discard_bytes",
 		[CFS_DISCARD_NS] = "discard_ns",

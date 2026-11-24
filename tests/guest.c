@@ -2646,7 +2646,9 @@ static void powercut(int inject_error, int reclaim_error, int failed_flush, bool
 		check(ioctl(root, FIFREEZE, 0) < 0 && errno == EIO,
 		      "freeze refuses an uncertain checkpoint");
 		check(io_metric(root, "file_prepare_calls") == 1 &&
-		      io_metric(root, "checkpoint_io_calls") == 1,
+		      io_metric(root, "checkpoint_io_calls") == 1 &&
+		      io_metric(root, "writeback_starts") == 1 &&
+		      io_metric(root, "writeback_queue_ns") > 0,
 		      "account for deferred preparation and failed publication");
 
 		check(report_metric(root, STATS_XATTR, "checkpoint_error") == (unsigned int)device_error,
