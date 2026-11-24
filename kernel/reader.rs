@@ -78,6 +78,7 @@ unsafe extern "C" {
     fn cfs_account_chunk_cache(sb: *mut c_void, hit: bool);
     fn cfs_measure_start() -> u64;
     fn cfs_account_encode(sb: *mut c_void, bytes: usize, old_workspace: usize, workspace: usize, start: u64);
+    fn cfs_account_paged_raw_deferral(sb: *mut c_void, bytes: usize);
     fn cfs_account_write_allocation(sb: *mut c_void, start: u64);
     fn cfs_account_payload_crc(sb: *mut c_void, start: u64, len: usize, failed: bool);
     fn cfs_account_decode(sb: *mut c_void, start: u64, len: usize, failed: bool);
@@ -744,7 +745,8 @@ unsafe extern "C" fn cfs_overwrite_paged(
         }
         let packed = mount.packed.as_mut().ok_or(EUCLEAN)?;
         let raw_bytes = disk_v2::blocks(new_visible as u64);
-        let defer = raw_bytes / disk_v2::BLOCK + path.required() as u64 <= raw_budget
+        let defer = raw_bytes > disk_v2::BLOCK
+            && raw_bytes / disk_v2::BLOCK + path.required() as u64 <= raw_budget
             && extent_wire::Reservation::plan(
                 mount.index.gaps.iter().cloned(), raw_bytes, path.required(),
             ).is_some();
@@ -778,6 +780,10 @@ unsafe extern "C" fn cfs_overwrite_paged(
             publish_paged_extent(sb, &mut mount.index, path, sibling, key, replacement,
                                  inode, payload, failure_stage)?
         };
+        if defer {
+            // SAFETY: The caller pins sb. Only durable publications count.
+            unsafe { cfs_account_paged_raw_deferral(sb, new_visible) };
+        }
         // SAFETY: The caller lends the accounting output exclusively.
         unsafe { verified_space.write(space) };
         Ok(())

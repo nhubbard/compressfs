@@ -151,6 +151,7 @@ struct cfs_write_segment {
 };
 int cfs_write_segments(struct super_block *sb, const struct cfs_write_segment *segments,
 		       size_t count);
+void cfs_account_paged_raw_deferral(struct super_block *sb, size_t bytes);
 void cfs_account_encode(struct super_block *sb, size_t bytes, size_t old_workspace,
 			size_t workspace, u64 start);
 int cfs_flush(struct super_block *sb, bool final);

@@ -90,6 +90,8 @@ enum cfs_metric {
 	CFS_DISCARD_BYTES,
 	CFS_DISCARD_NS,
 	CFS_DISCARD_ERRORS,
+	CFS_PAGED_RAW_DEFERRALS,
+	CFS_PAGED_RAW_DEFERRED_BYTES,
 	CFS_ENCODE_ATTEMPTS,
 	CFS_ENCODE_INPUT_BYTES,
 	CFS_ENCODE_NS,
@@ -551,6 +553,14 @@ static int cfs_start_recompress(struct cfs_sb *s, u32 delay)
 	return delay ? -EOPNOTSUPP : 0;
 }
 #endif
+
+void cfs_account_paged_raw_deferral(struct super_block *sb, size_t bytes)
+{
+	struct cfs_sb *s = sb->s_fs_info;
+
+	atomic64_inc(&s->metrics[CFS_PAGED_RAW_DEFERRALS]);
+	atomic64_add(bytes, &s->metrics[CFS_PAGED_RAW_DEFERRED_BYTES]);
+}
 
 void cfs_account_encode(struct super_block *sb, size_t bytes, size_t old_workspace,
 			size_t workspace, u64 start)
@@ -2442,6 +2452,8 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_DISCARD_BYTES] = "discard_bytes",
 		[CFS_DISCARD_NS] = "discard_ns",
 		[CFS_DISCARD_ERRORS] = "discard_errors",
+		[CFS_PAGED_RAW_DEFERRALS] = "paged_raw_deferrals",
+		[CFS_PAGED_RAW_DEFERRED_BYTES] = "paged_raw_deferred_bytes",
 		[CFS_ENCODE_ATTEMPTS] = "encode_attempts",
 		[CFS_ENCODE_INPUT_BYTES] = "encode_input_bytes",
 		[CFS_ENCODE_NS] = "encode_ns",

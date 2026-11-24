@@ -2103,7 +2103,10 @@ static void verify_paged_hot_writes(void)
 	root = open_file(ROOT);
 	check(fd >= 0 && pwrite(fd, expected, CHUNK, 0) == CHUNK && fsync(fd) == 0 &&
 	      report_metric(fd, STATS_XATTR, "raw_extents") == 1 &&
-	      !io_metric(root, "encode_attempts"), "hot paged write skips foreground Zstd");
+	      !io_metric(root, "encode_attempts") &&
+	      io_metric(root, "paged_raw_deferrals") == 1 &&
+	      io_metric(root, "paged_raw_deferred_bytes") == CHUNK,
+	      "hot paged write accounts for skipping foreground Zstd");
 	for (int i = 0; i < 15; i++) {
 		check_window(fd, expected, CHUNK, i, 1);
 		check(!io_metric(root, "level10_commits"), "hot paged extent stays raw");
@@ -2131,7 +2134,8 @@ static void verify_paged_hot_writes(void)
 	root = open_file(ROOT);
 	check(fd >= 0 && pwrite(fd, expected, CHUNK, 0) == CHUNK && fsync(fd) == 0 &&
 	      report_metric(fd, STATS_XATTR, "zstd_extents") == 1 &&
-	      io_metric(root, "encode_attempts") == 1 && !io_metric(root, "level10_commits"),
+	      io_metric(root, "encode_attempts") == 1 && !io_metric(root, "level10_commits") &&
+	      !io_metric(root, "paged_raw_deferrals") && !io_metric(root, "paged_raw_deferred_bytes"),
 	      "paged write compresses synchronously under space pressure");
 	close(root);
 	close(fd);
@@ -3278,8 +3282,10 @@ static void paged_raw_powercut(bool recovered)
 		check(pwrite(fd, expected, CHUNK, 0) == CHUNK && fsync(fd) == 0 &&
 		      report_metric(fd, STATS_XATTR, "sequence") == 1 &&
 		      report_metric(fd, STATS_XATTR, "raw_extents") == 1 &&
-		      !io_metric(root, "encode_attempts"),
-		      "sync a raw paged write before abrupt stop");
+		      !io_metric(root, "encode_attempts") &&
+		      io_metric(root, "paged_raw_deferrals") == 1 &&
+		      io_metric(root, "paged_raw_deferred_bytes") == CHUNK,
+		      "sync and account for a raw paged write before abrupt stop");
 		puts("COMPRESSFS_PAGED_RAW_CUT");
 		for (;;)
 			pause();
