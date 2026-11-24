@@ -752,6 +752,11 @@ fi
 if [[ "$mode" == --indexed-punch-power-cut ]]; then
   drive=$work/powercut.cfs
   stage=${VM_INDEXED_PUNCH_FAULT:-}
+  operation=${VM_INDEXED_DATA_OP:-punch}
+  case "$operation" in punch|write) ;; *) exit 2 ;; esac
+  if [[ "$operation" == write ]]; then
+    cmdline+=" compressfs_indexed_fault_write=1"
+  fi
   probe=indexed-punch
   case "$stage" in
     '') attach_nvme "$drive" ;;
@@ -792,12 +797,15 @@ RULE
   rg -qx 'sequence=1' "$work/inspect"
   "$mkfs" --indexed read "$drive" 2 0 393216 --previous > "$work/previous"
   cmp "$work/previous" "$work/tree/sample"
-  python3 - "$work/current" <<'PYTHON'
+  python3 - "$work/current" "$operation" <<'PYTHON'
 import pathlib
 import sys
 
 chunk = 131072
-expected = b"A" * (chunk - 4) + bytes(chunk + 8) + b"C" * (chunk - 4)
+if sys.argv[2] == "write":
+    expected = b"A" * chunk + b"B" * chunk + b"new-data" + b"C" * (chunk - 8)
+else:
+    expected = b"A" * (chunk - 4) + bytes(chunk + 8) + b"C" * (chunk - 4)
 assert pathlib.Path(sys.argv[1]).read_bytes() == expected
 PYTHON
   exit

@@ -5585,30 +5585,38 @@ static void indexed_punch_powercut(bool fault, bool final)
 	int root = open_file(ROOT);
 	unsigned long long windows = io_metric(root, "write_windows");
 	char edges[8];
+	bool write_fault = getenv("compressfs_indexed_fault_write") != NULL;
 
 	check(fd >= 0, "open indexed punch power-cut file");
-	int punch = fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-			      CHUNK - 4, CHUNK + 8);
+	ssize_t operation = write_fault ? pwrite(fd, "new-data", 8, 2 * CHUNK) :
+		fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, CHUNK - 4, CHUNK + 8);
 	int error = errno;
 
 	if (fault) {
-		check(punch < 0 && (error == EIO || error == ENODATA),
-		      "indexed punch returns the injected I/O error");
+		check(operation < 0 && (error == EIO || error == ENODATA),
+		      "indexed data change returns the injected I/O error");
 		check(report_metric(root, STATS_XATTR, "sequence") == 0 &&
 		      report_metric(root, STATS_XATTR, "frozen") == final &&
 		      report_metric(root, STATS_XATTR, "checkpoint_error_stage") == (final ? 6 : 0) &&
 		      io_metric(root, "preflush_errors") == !final &&
 		      io_metric(root, "final_flush_errors") == final,
-		      "indexed punch preserves live generation and reports the requested flush failure");
+		      "indexed data change preserves live generation and reports the flush failure");
 		check(pread(fd, edges, sizeof(edges), CHUNK - 8) == sizeof(edges) &&
 		      !memcmp(edges, "AAAAAAAA", sizeof(edges)) &&
 		      pread(fd, edges, sizeof(edges), CHUNK) == sizeof(edges) &&
 		      !memcmp(edges, "BBBBBBBB", sizeof(edges)) &&
 		      pread(fd, edges, sizeof(edges), 2 * CHUNK) == sizeof(edges) &&
 		      !memcmp(edges, "CCCCCCCC", sizeof(edges)),
-		      "failed indexed punch leaves original data visible in all affected chunks");
+		      "failed indexed data change leaves original data visible");
+		if (write_fault && final)
+			check(pwrite(fd, "retry", 5, 0) < 0 && errno == EIO,
+			      "uncertain indexed write freezes further publication");
+	} else if (write_fault) {
+		check(operation == 8 && fsync(fd) == 0 &&
+		      pread(fd, edges, sizeof(edges), 2 * CHUNK) == sizeof(edges) &&
+		      !memcmp(edges, "new-data", sizeof(edges)), "sync indexed write before abrupt stop");
 	} else {
-		check(punch == 0 && fsync(fd) == 0,
+		check(operation == 0 && fsync(fd) == 0,
 		      "sync indexed punch across both partial edges before abrupt stop");
 		/* One edge payload, copied extent leaf and branch, inode, slot. */
 		unsigned long long submitted = io_metric(root, "write_windows") - windows;
