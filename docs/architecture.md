@@ -285,6 +285,9 @@ operations can contain values from slightly different instants.
   Synchronous commits, deferred commits, and online discard advance a
   shared generation when they release the slot. Waiters recheck the
   slot even if a new publisher has already acquired it.
+  A file update that sees an occupied slot waits before taking the
+  mapping invalidate lock, leaving mapping faults free to proceed
+  during that wait. It checks the slot again after cache invalidation.
 - `file_prepare_calls` and `file_prepare_ns` cover checkpoint preparation
   for writes, truncates, and hole punches. Timing starts after acquiring
   the snapshot lock and includes old payload reads required by the change.

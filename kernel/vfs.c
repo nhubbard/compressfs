@@ -789,7 +789,7 @@ static void cfs_writeback_work(struct work_struct *work)
 		} else {
 			finished = s->pending;
 			inode = s->pending_inode;
-			s->pending = NULL;
+			WRITE_ONCE(s->pending, NULL);
 			s->pending_inode = NULL;
 		}
 		cfs_checkpoint_slot_released(s);
@@ -1164,6 +1164,14 @@ static ssize_t cfs_update_inode(struct inode *inode, u64 offset, const u8 *input
 	 */
 	cfs_note_access(inode);
 	atomic_inc(&s->foreground);
+	/*
+	 * Let mapping faults continue while an existing publisher finishes.
+	 * Recheck the slot below under the normal invalidate/snapshot order.
+	 */
+	if (READ_ONCE(s->private_checkpoint) || READ_ONCE(s->pending)) {
+		cfs_lock_checkpoint(s);
+		up_write(&s->snapshot_lock);
+	}
 	filemap_invalidate_lock(inode->i_mapping);
 	if (input || hole_end)
 		ret = invalidate_inode_pages2_range(inode->i_mapping,
@@ -1194,7 +1202,7 @@ static ssize_t cfs_update_inode(struct inode *inode, u64 offset, const u8 *input
 		i_size_write(inode, written.size);
 		inode->i_blocks = written.blocks;
 		if (deferred) {
-			s->pending = prepared;
+			WRITE_ONCE(s->pending, prepared);
 			s->info.free_blocks -= min(s->info.free_blocks, written.reserved_blocks);
 			ihold(inode);
 			s->pending_inode = inode;
