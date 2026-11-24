@@ -4779,6 +4779,49 @@ static void verify_indexed_tmpfile(void)
 
 static void indexed_foreground_latency(const char *device);
 
+static void verify_indexed_freeze(void)
+{
+	const char *old = ROOT "/work/freeze-source";
+	const char *new = ROOT "/work/freeze-target";
+	int dir = open_file(ROOT "/work");
+	int fd = open(old, O_WRONLY | O_CREAT | O_EXCL, 0600);
+	int ready[2], done[2], status;
+	char byte;
+
+	check(fd >= 0 && write(fd, "F", 1) == 1 && close(fd) == 0,
+	      "create the indexed freeze fixture");
+	check(pipe(ready) == 0 && pipe(done) == 0, "create freeze coordination pipes");
+	check(ioctl(dir, FIFREEZE, 0) == 0, "freeze the writable NVMe partition");
+	pid_t child = fork();
+
+	check(child >= 0, "fork indexed namespace writer");
+	if (!child) {
+		close(ready[0]);
+		close(done[0]);
+		check(write(ready[1], "R", 1) == 1 && rename(old, new) == 0 &&
+		      fsync(dir) == 0 && write(done[1], "D", 1) == 1,
+		      "rename and sync after thaw");
+		_exit(0);
+	}
+	close(ready[1]);
+	close(done[1]);
+	check(read(ready[0], &byte, 1) == 1 && byte == 'R', "wait for the indexed writer");
+	close(ready[0]);
+	struct pollfd completion = { .fd = done[0], .events = POLLIN };
+
+	check(poll(&completion, 1, 100) == 0 && access(old, F_OK) == 0 &&
+	      access(new, F_OK) < 0 && errno == ENOENT, "freeze blocks namespace publication");
+	check(ioctl(dir, FITHAW, 0) == 0, "thaw the NVMe partition");
+	check(poll(&completion, 1, 5000) == 1 && read(done[0], &byte, 1) == 1 && byte == 'D' &&
+	      waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	      "thaw releases the namespace writer");
+	close(done[0]);
+	fd = open_file(new);
+	check(read(fd, &byte, 1) == 1 && byte == 'F' &&
+	      close(fd) == 0 && unlink(new) == 0 && fsync(dir) == 0 && close(dir) == 0,
+	      "verify and retire the thawed indexed file");
+}
+
 static void mount_indexed_partition_from_fstab(const char *device)
 {
 	static const char entry[] =
@@ -4977,6 +5020,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	      "restore the source after testing writable paired readahead");
 	close(fd);
 	check(mkdir(ROOT "/work", 0755) == 0, "mkdir on the NVMe partition");
+	verify_indexed_freeze();
 	struct timespec epoch[] = {{0, UTIME_OMIT}, {0, 0}};
 	struct stat dir;
 
