@@ -3671,13 +3671,16 @@ static void verify_v4_extent_limit(void)
 	      "write reuses the freed extent slot");
 	printf("VM: v4 131072-extent slot reuse preparation %llu ns\n",
 	       io_metric(root, "file_prepare_ns") - prepare_ns);
+	check(fchmod(fd, 0600) == 0 && fsync(fd) == 0,
+	      "commit attributes over the physically reordered extent table");
 	close(root);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount v4 extent limit");
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "remount v4 extent limit");
 	fd = open_file(ROOT "/sample");
 	stats = space_stats(fd);
-	check(stats.sequence == 4 && stats.raw == extent_count &&
+	check(stats.sequence == 5 && stats.raw == extent_count &&
+	      fstat(fd, &st) == 0 && (st.st_mode & 0777) == 0600 &&
 	      stats.logical == extent_count * CHUNK + 1 &&
 	      lseek(fd, 0, SEEK_DATA) == CHUNK &&
 	      pread(fd, &byte, 1, last) == 1 && byte == 'Y' &&

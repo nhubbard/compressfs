@@ -254,6 +254,9 @@ each retained checkpoint. A new snapshot builds its index during
 validation. Successful publication rotates the indexes with the metadata
 after the final device flush. Failed publication leaves the in-memory
 indexes in place and freezes mutation.
+If a commit preserves the extent table byte for byte, it copies the
+current physical index after revalidating the extent rows against the
+candidate inode metadata. This avoids sorting the same allocations again.
 
 Mount and checkpoint preparation record the first free byte while
 counting free blocks. Allocation can then seek past a fully occupied

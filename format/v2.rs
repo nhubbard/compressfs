@@ -432,6 +432,27 @@ impl<'a> View<'a> {
         if self.extents != ranges.len() {
             return Err(Invalid("invalid validation workspace"));
         }
+        self.validate_rows(version, |index, row| {
+            visit(&row);
+            ranges[index] = row;
+        })?;
+        sort_physical_ranges(ranges);
+        if ranges
+            .windows(2)
+            .any(|pair| pair[0].extent.end() > pair[1].extent.offset)
+        {
+            return Err(Invalid("overlapping extents"));
+        }
+        Ok(())
+    }
+
+    // Mount and fsck must also validate physical overlap. The writer can
+    // reuse that result only when the extent rows match a validated table.
+    pub(crate) fn validate_rows(
+        &self,
+        version: u32,
+        mut visit: impl FnMut(usize, Range),
+    ) -> Result<()> {
         if version == 2 && self.file_width != FILE {
             return Err(Invalid("ownership records require v3"));
         }
@@ -481,23 +502,20 @@ impl<'a> View<'a> {
             }
         }
         let mut previous = None;
-        for (i, out) in ranges.iter_mut().enumerate() {
+        for i in 0..self.extents {
             let range = self.extent(i)?;
             if previous.is_some_and(|old| old >= range.key) {
                 return Err(Invalid("extent keys out of order"));
             }
             previous = Some(range.key);
-            visit(&range);
-            *out = range;
-        }
-        sort_physical_ranges(ranges);
-        if ranges
-            .windows(2)
-            .any(|pair| pair[0].extent.end() > pair[1].extent.offset)
-        {
-            return Err(Invalid("overlapping extents"));
+            visit(i, range);
         }
         Ok(())
+    }
+
+    #[allow(dead_code, reason = "kernel checkpoint preparation")]
+    pub(crate) fn extent_table(&self) -> &[u8] {
+        &self.bytes[self.file_offset(self.files)..]
     }
 }
 

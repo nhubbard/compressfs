@@ -1081,7 +1081,7 @@ unsafe extern "C" fn cfs_prepare_file(
                 )?
             }
         };
-        let prepared = prepare_snapshot(commit, capacity, index, change)?;
+        let prepared = prepare_snapshot(commit, capacity, bytes, index, change)?;
         let written = prepared.written;
         let boxed = KBox::new(prepared, GFP_KERNEL)?;
         // SAFETY: C assumes ownership of the box and owns the result slot.
@@ -1113,6 +1113,7 @@ fn allocation_space(current: &[Range], previous: &[Range], capacity: u64, versio
 fn prepare_snapshot(
     commit: &CommitState,
     capacity: u64,
+    previous_bytes: &[u8],
     index: usize,
     change: Change,
 ) -> Result<Prepared> {
@@ -1140,13 +1141,29 @@ fn prepare_snapshot(
         .map_err(|_| EUCLEAN)?;
     let mut ranges = Buffer::new(candidate.extents * size_of::<Range>())?;
     let mut blocks = 0;
-    candidate
-        .validate(commit.version, ranges.ranges(), |entry| {
-            if entry.key.0 as usize == index {
-                blocks += disk_v2::blocks(u64::from(entry.extent.stored)) / 512;
-            }
-        })
-        .map_err(|_| EUCLEAN)?;
+    let mut account = |entry: &Range| {
+        if entry.key.0 as usize == index {
+            blocks += disk_v2::blocks(u64::from(entry.extent.stored)) / 512;
+        }
+    };
+    let unchanged_extents = payloads.is_empty()
+        && View::tables(previous_bytes, capacity, commit.sequence, commit.version)
+            .map_err(|_| EUCLEAN)?
+            .extent_table() == candidate.extent_table();
+    if unchanged_extents {
+        candidate
+            .validate_rows(commit.version, |_, row| account(&row))
+            .map_err(|_| EUCLEAN)?;
+        let retained = commit.current_ranges.ranges();
+        if retained.len() != candidate.extents {
+            return Err(EUCLEAN);
+        }
+        ranges.ranges().copy_from_slice(retained);
+    } else {
+        candidate
+            .validate(commit.version, ranges.ranges(), account)
+            .map_err(|_| EUCLEAN)?;
+    }
     let (allocation_start, free_blocks) = allocation_space(
         ranges.ranges(),
         commit.current_ranges.ranges(),
@@ -1502,7 +1519,7 @@ unsafe extern "C" fn cfs_prepare_name(
                 exchange,
             )?
         };
-        let prepared = prepare_snapshot(commit, capacity, entry.index, change)?;
+        let prepared = prepare_snapshot(commit, capacity, bytes, entry.index, change)?;
         let boxed = KBox::new(prepared, GFP_KERNEL)?;
         // SAFETY: C owns the result slot and takes ownership of the prepared job.
         unsafe { output.write(KBox::into_raw(boxed)) };
@@ -1571,7 +1588,7 @@ unsafe extern "C" fn cfs_prepare_orphans(
             accepted: 0,
             payloads: Payloads::new(),
         };
-        let prepared = prepare_snapshot(commit, capacity, usize::MAX, change)?;
+        let prepared = prepare_snapshot(commit, capacity, bytes, usize::MAX, change)?;
         let boxed = KBox::new(prepared, GFP_KERNEL)?;
         // SAFETY: C owns the result slot and takes ownership of the prepared job.
         unsafe { output.write(KBox::into_raw(boxed)) };
@@ -1631,7 +1648,7 @@ unsafe extern "C" fn cfs_prepare_orphan_rotation(
             accepted: 0,
             payloads: Payloads::new(),
         };
-        let prepared = prepare_snapshot(commit, capacity, usize::MAX, change)?;
+        let prepared = prepare_snapshot(commit, capacity, bytes, usize::MAX, change)?;
         let boxed = KBox::new(prepared, GFP_KERNEL)?;
         // SAFETY: C owns the result slot and takes ownership of the prepared job.
         unsafe { output.write(KBox::into_raw(boxed)) };
@@ -1701,7 +1718,7 @@ unsafe extern "C" fn cfs_prepare_attrs(
             accepted: 0,
             payloads: Payloads::new(),
         };
-        let prepared = prepare_snapshot(commit, capacity, entry.index, change)?;
+        let prepared = prepare_snapshot(commit, capacity, bytes, entry.index, change)?;
         let boxed = KBox::new(prepared, GFP_KERNEL)?;
         // SAFETY: C owns the result slot and takes ownership of the prepared job.
         unsafe { output.write(KBox::into_raw(boxed)) };
@@ -2312,7 +2329,7 @@ unsafe extern "C" fn cfs_prepare_recompress(
             accepted: 0,
             payloads,
         };
-        let prepared = prepare_snapshot(commit, capacity, index, change)?;
+        let prepared = prepare_snapshot(commit, capacity, bytes, index, change)?;
         let boxed = KBox::new(prepared, GFP_KERNEL)?;
         // SAFETY: C owns the result slot and attempt table. A failed device
         // commit freezes the mount, so no later scan can use that attempt.
@@ -2366,7 +2383,7 @@ unsafe extern "C" fn cfs_prepare_reclaim(
             accepted: 0,
             payloads: Payloads::new(),
         };
-        let prepared = prepare_snapshot(commit, capacity, usize::MAX, change)?;
+        let prepared = prepare_snapshot(commit, capacity, bytes, usize::MAX, change)?;
         let boxed = KBox::new(prepared, GFP_KERNEL)?;
         // SAFETY: C owns the result slot and takes ownership of the prepared job.
         unsafe { output.write(KBox::into_raw(boxed)) };
