@@ -113,6 +113,11 @@ pending write overlay when applicable. A failed prefetch leaves its folio
 non-uptodate for demand retry. Block I/O and decoding are synchronous in
 this callback. This is a correctness baseline for later I/O batching. [VFS folio contracts](https://docs.kernel.org/filesystems/vfs.html)
 
+The shared wire-format CRC-32 implementation uses eight lookup tables
+to process eight bytes per iteration. It preserves the IEEE polynomial
+and the existing on-disk checksums. Kernel and userspace tools use the
+same Rust implementation.
+
 ## Backing block I/O submission
 
 The C adapter pins up to 64 buffer heads for a byte range, submits missing

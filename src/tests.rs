@@ -73,6 +73,30 @@ fn fixture(scratch: &Scratch, name: &str, reverse: bool) -> Vec<u8> {
 }
 
 #[test]
+fn crc32_matches_bitwise_reference_across_splits() {
+    let bytes: Vec<_> = (0..256).map(|i| (i * 71 + 93) as u8).collect();
+    for start in 0..8 {
+        for length in [0, 1, 7, 8, 9, 15, 16, 17, 137, 248] {
+            let data = &bytes[start..start + length];
+            let mut reference = !0u32;
+            for &byte in data {
+                reference ^= u32::from(byte);
+                for _ in 0..8 {
+                    reference = (reference >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(reference & 1));
+                }
+            }
+            assert_eq!(crc32(data), !reference);
+            for split in 0..=data.len() {
+                assert_eq!(
+                    crate::format::crc32_parts(&data[..split], &data[split..]),
+                    !reference
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn deterministic_image_and_extent_checksums() {
     let scratch = Scratch::new();
     let bytes = fixture(&scratch, "a", false);

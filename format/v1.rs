@@ -33,31 +33,59 @@ fn u64_at(b: &[u8], at: usize) -> Result<u64> {
     Ok(u64::from_le_bytes(field(b, at)?))
 }
 
-const fn crc_table() -> [u32; 256] {
-    let mut table = [0; 256];
+const fn crc_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0; 256]; 8];
     let mut n = 0;
-    while n < table.len() {
+    while n < tables[0].len() {
         let mut v = n as u32;
         let mut bit = 0;
         while bit < 8 {
             v = (v >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(v & 1));
             bit += 1;
         }
-        table[n] = v;
+        tables[0][n] = v;
         n += 1;
     }
-    table
+    let mut slice = 1;
+    while slice < tables.len() {
+        let mut n = 0;
+        while n < tables[0].len() {
+            let previous = tables[slice - 1][n];
+            tables[slice][n] = (previous >> 8) ^ tables[0][(previous & 0xff) as usize];
+            n += 1;
+        }
+        slice += 1;
+    }
+    tables
+}
+
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    static TABLES: [[u32; 256]; 8] = crc_tables();
+    let (words, tail) = data.as_chunks::<8>();
+    for word in words {
+        // Fold eight input bytes into the IEEE CRC in parallel table lookups.
+        let bytes = (u64::from_le_bytes(*word) ^ u64::from(crc)).to_le_bytes();
+        crc = TABLES[7][bytes[0] as usize]
+            ^ TABLES[6][bytes[1] as usize]
+            ^ TABLES[5][bytes[2] as usize]
+            ^ TABLES[4][bytes[3] as usize]
+            ^ TABLES[3][bytes[4] as usize]
+            ^ TABLES[2][bytes[5] as usize]
+            ^ TABLES[1][bytes[6] as usize]
+            ^ TABLES[0][bytes[7] as usize];
+    }
+    for &byte in tail {
+        crc = (crc >> 8) ^ TABLES[0][((crc as u8) ^ byte) as usize];
+    }
+    crc
 }
 
 pub(crate) fn crc32(data: &[u8]) -> u32 {
-    crc32_parts(data, &[])
+    !crc32_update(!0, data)
 }
 
 pub(crate) fn crc32_parts(data: &[u8], suffix: &[u8]) -> u32 {
-    static TABLE: [u32; 256] = crc_table();
-    !data.iter().chain(suffix).fold(!0, |crc, &byte| {
-        (crc >> 8) ^ TABLE[((crc as u8) ^ byte) as usize]
-    })
+    !crc32_update(crc32_update(!0, data), suffix)
 }
 
 pub(crate) fn aligned(n: u64) -> Result<u64> {
