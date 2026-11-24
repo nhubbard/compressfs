@@ -613,8 +613,8 @@ the retained checkpoints, flushes the backing storage, and publishes the
 new capacity in the alternate slot. The preceding checkpoint retains its
 original capacity.
 The paged `inspect` command and mounted root accounting report the
-backing size and `growable_bytes`. Unaligned backing sizes report zero
-growable bytes.
+backing size and `growable_bytes`. Unaligned backing sizes and degraded
+checkpoint sets report zero growable bytes.
 
 `mkcompressfs --paged trim-image IMAGE` verifies the checkpoint pair
 of a detached regular image and punches holes in ranges unused by

@@ -853,7 +853,7 @@ fn inspect(source: &Path, require_healthy: bool) -> io::Result<()> {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    let growable = if capacity.is_multiple_of(PAGE_SIZE as u64) {
+    let growable = if !retained.degraded && capacity.is_multiple_of(PAGE_SIZE as u64) {
         capacity - current.capacity
     } else {
         0

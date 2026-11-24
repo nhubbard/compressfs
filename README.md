@@ -223,7 +223,8 @@ after excluding allocations pinned by either checkpoint. The `checkpoint_degrade
 is 1 for a degraded set and 0 for a valid pair or a fresh volume with
 an empty alternate slot.
 The `growable_bytes` field matches the mounted report and is zero when
-the backing size is unaligned or already fully incorporated.
+the backing size is unaligned or already fully incorporated. Degraded
+paged and indexed volumes report zero until checkpoint repair.
 The `raw_extents` and `zstd_extents` fields count extents in the
 selected checkpoint.
 Use `extent_limit` and `free_extent_slots` to check whether the

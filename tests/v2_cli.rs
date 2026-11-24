@@ -1138,6 +1138,20 @@ fn paged_overwrites_rotate_checkpoints_and_reuse_retired_blocks() {
     assert_eq!(&committed[..4096], &full_before[..4096]);
     assert!(run(&["grow", "enlarged"]).status.success());
     assert_eq!(fs::read(scratch.0.join("enlarged")).unwrap(), committed);
+    let mut degraded = committed.clone();
+    degraded[0] ^= 1;
+    degraded.resize(36864, 0);
+    fs::write(scratch.0.join("degraded-growth"), &degraded).unwrap();
+    let report = run(&["inspect", "degraded-growth"]);
+    assert!(report.status.success(), "{:?}", report.stderr);
+    let totals = String::from_utf8(report.stdout).unwrap();
+    assert!(totals.contains("checkpoint_degraded=1\n"));
+    assert!(totals.contains("backing_device_bytes=36864\ngrowable_bytes=0\n"));
+    assert!(!run(&["grow", "degraded-growth"]).status.success());
+    assert_eq!(
+        fs::read(scratch.0.join("degraded-growth")).unwrap(),
+        degraded
+    );
     assert!(
         run(&["overwrite-chunk", "enlarged", "input", "0", "replace"])
             .status

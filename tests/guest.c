@@ -2454,6 +2454,9 @@ static void verify_indexed(void)
 	report[report_len] = 0;
 	printf("VM: degraded indexed space report\n%s", report);
 	check(strstr(report, "checkpoint_degraded=1\n") && strstr(report, "zstd_extents=2\n") &&
+	      report_metric(root, STATS_XATTR, "backing_device_bytes") == 69632 &&
+	      report_metric(root, STATS_XATTR, "filesystem_bytes") == 65536 &&
+	      report_metric(root, STATS_XATTR, "growable_bytes") == 0 &&
 	      !strstr(report, "free_data_bytes=") && !strstr(report, "retained_only_bytes=") &&
 	      statfs(ROOT, &space) == 0 && !space.f_bfree && !space.f_bavail,
 	      "degraded indexed accounting verifies payload metadata and omits free-space estimates");
@@ -2463,8 +2466,13 @@ static void verify_indexed(void)
 	close(fd);
 	close(root);
 	check(umount(ROOT) == 0, "unmount degraded indexed image");
-	if (getenv("compressfs_fsck"))
+	if (getenv("compressfs_fsck")) {
 		expect_fsck_status("-n", 4);
+		inspect_device("--indexed", LOOP, NULL, report, sizeof(report));
+		check(metric_value(report, "growable_bytes") == 0,
+		      "offline inspection withholds growth until indexed repair");
+		expect_device_maintenance_format(LOOP, "grow", "--indexed", NULL, 1);
+	}
 	detach(loop);
 	loop = attach("indexed-bad-allocation", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") < 0 &&

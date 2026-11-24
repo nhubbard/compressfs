@@ -342,7 +342,7 @@ fn inspect(image: &Path) -> io::Result<()> {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     let metadata_bytes = usage.nodes * PAGE_SIZE as u64;
-    let growable = if capacity.is_multiple_of(PAGE_SIZE as u64) {
+    let growable = if !checkpoints.degraded() && capacity.is_multiple_of(PAGE_SIZE as u64) {
         capacity - current.capacity
     } else {
         0

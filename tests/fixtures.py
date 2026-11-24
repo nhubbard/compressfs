@@ -702,6 +702,7 @@ with TemporaryDirectory(dir=out) as directory:
                     "829e2b2fcbcd49d7a1dfbd492dfb4320", tree], check=True)
 indexed = bytearray((out / "indexed").read_bytes())
 indexed[4096] = 1
+indexed.extend(bytes(4096))
 save("indexed-degraded", indexed)
 indexed = bytearray((out / "indexed").read_bytes())
 directory_root = struct.unpack_from("<Q", indexed, 48)[0]

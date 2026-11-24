@@ -252,7 +252,7 @@ The report is UTF-8 text with one decimal `key=value` field per line.
 | `frozen` | One if a commit error has halted v2 write operations on the mount. |
 | `filesystem_bytes` | Root only. Committed volume capacity, or the v1 image length. |
 | `backing_device_bytes` | Root only. Device capacity sampled when the report is read. |
-| `growable_bytes` | Root only. Extra space available to an offline grow when a checkpointed volume's device is larger and aligned to 4 KiB. Zero for v1. |
+| `growable_bytes` | Root only. Extra space available to an offline grow when a checkpointed volume's device is larger and aligned to 4 KiB. Zero for v1 and for degraded paged or indexed checkpoint sets. |
 | `volume_uuid_hi`, `volume_uuid_lo` | Checkpointed volume root and regular files. The first and last eight UUID bytes as unsigned big-endian integers. The same UUID is available as 16 bytes through `FS_IOC_GETFSUUID`. |
 | `inode_number` | Regular file only. The VFS inode number. A retired inode slot can be reused. |
 | `mount_id_hi`, `mount_id_lo` | Mount identity in both volume and regular-file space reports. These match the volume I/O report for the same mounted superblock. |

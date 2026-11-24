@@ -3022,9 +3022,10 @@ static void cfs_report_capacity(struct seq_buf *report, struct inode *inode)
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	u64 device_bytes = bdev_nr_bytes(inode->i_sb->s_bdev);
 	u64 growable = 0;
+	bool paged = s->commit.version == CFS_PAGED_VERSION ||
+		     s->commit.version == CFS_INDEXED_VERSION;
 
-	if ((s->v2 || s->commit.version == CFS_PAGED_VERSION ||
-	     s->commit.version == CFS_INDEXED_VERSION) &&
+	if ((s->v2 || (paged && !s->commit.degraded)) &&
 	    device_bytes > s->info.image_len && IS_ALIGNED(device_bytes, CFS_BLOCK))
 		growable = device_bytes - s->info.image_len;
 	seq_buf_printf(report,
