@@ -236,8 +236,11 @@ operations can contain values from slightly different instants.
 - `read_windows` and `write_windows` count backing buffer-cache windows
   attempted, including failures. `read_bytes` and `write_bytes` sum
   successfully transferred bytes for those windows, including metadata.
-  Reads can hit the block-device cache. These counters describe the
-  filesystem's I/O calls. The VM trace targets measure block requests.
+  `read_buffer_hits` and `read_buffer_misses` count 4 KiB backing
+  buffers observed up to date or missing before submission. A fully
+  cached window skips the block plug. A miss can share an in-flight read
+  with another caller, so use device statistics or block traces for
+  physical I/O counts.
 - `read_ns`, `write_ns`, and `flush_ns` sum elapsed operation time.
   `flush_calls` counts filesystem block flush attempts. The three
   `*_errors` counters count failed windows or flushes.

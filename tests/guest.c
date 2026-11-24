@@ -2849,6 +2849,7 @@ static void concurrent_nvme_probe(int writable)
 		uint64_t start, elapsed;
 		unsigned long long contentions, wait, decode, crc, sectors;
 		unsigned long long snapshot_contentions, snapshot_wait;
+		unsigned long long buffer_hits, buffer_misses;
 		unsigned long long workspaces;
 		const char *options = deferred ? "writeback" : NULL;
 		char option_buffer[64];
@@ -2871,6 +2872,8 @@ static void concurrent_nvme_probe(int writable)
 		if (workspace_option)
 			check(workspaces == strtoull(workspace_option, NULL, 10), "report requested workspace count");
 		sequence = space_stats(root).sequence;
+		buffer_hits = io_metric(root, "read_buffer_hits");
+		buffer_misses = io_metric(root, "read_buffer_misses");
 		sectors = nvme_sectors_read();
 		if (wide_payload) {
 			trace_setting("/trace/trace", "\n");
@@ -2935,6 +2938,12 @@ static void concurrent_nvme_probe(int writable)
 		if (wide_payload)
 			trace_setting("/trace/tracing_on", "0");
 		sectors = nvme_sectors_read() - sectors;
+		buffer_hits = io_metric(root, "read_buffer_hits") - buffer_hits;
+		buffer_misses = io_metric(root, "read_buffer_misses") - buffer_misses;
+		printf("VM: %llu backing buffer hits, %llu misses\n", buffer_hits, buffer_misses);
+		if (!writable)
+			check(buffer_hits && buffer_misses && buffer_misses * 8 >= sectors,
+			      "sampled backing buffers account for cache reuse and device reads");
 		if (wide_payload) {
 			check(sectors * 512 >= samples * 65536,
 			      "wide NVMe probe fetches at least 64 KiB per sampled chunk on average");

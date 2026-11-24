@@ -57,6 +57,8 @@ enum cfs_metric {
 	CFS_READ_BYTES,
 	CFS_READ_NS,
 	CFS_READ_ERRORS,
+	CFS_READ_BUFFER_HITS,
+	CFS_READ_BUFFER_MISSES,
 	CFS_WRITE_WINDOWS,
 	CFS_WRITE_BYTES,
 	CFS_WRITE_NS,
@@ -520,9 +522,11 @@ static int cfs_wait_buffers(struct buffer_head **buffers, unsigned int count, bo
 
 static int cfs_read_window(struct super_block *sb, u64 offset, u8 *dst, size_t len)
 {
+	struct cfs_sb *s = sb->s_fs_info;
 	struct buffer_head *buffers[CFS_READ_BATCH_BLOCKS];
 	size_t within = offset % CFS_BLOCK;
 	unsigned int count = DIV_ROUND_UP(within + len, CFS_BLOCK);
+	unsigned int hits = 0;
 	unsigned int i;
 	struct blk_plug plug;
 	int ret;
@@ -531,10 +535,17 @@ static int cfs_read_window(struct super_block *sb, u64 offset, u8 *dst, size_t l
 	if (ret)
 		return ret;
 
-	/* bh_read_batch submits without waiting; the plug allows request merges. */
-	blk_start_plug(&plug);
-	bh_read_batch(count, buffers);
-	blk_finish_plug(&plug);
+	for (i = 0; i < count; i++)
+		hits += buffer_uptodate(buffers[i]);
+	if (hits)
+		atomic64_add(hits, &s->metrics[CFS_READ_BUFFER_HITS]);
+	if (hits < count) {
+		atomic64_add(count - hits, &s->metrics[CFS_READ_BUFFER_MISSES]);
+		/* bh_read_batch submits without waiting; the plug allows request merges. */
+		blk_start_plug(&plug);
+		bh_read_batch(count, buffers);
+		blk_finish_plug(&plug);
+	}
 	ret = cfs_wait_buffers(buffers, count, false);
 	if (!ret) {
 		for (i = 0; i < count; i++) {
@@ -1924,6 +1935,8 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_READ_BYTES] = "read_bytes",
 		[CFS_READ_NS] = "read_ns",
 		[CFS_READ_ERRORS] = "read_errors",
+		[CFS_READ_BUFFER_HITS] = "read_buffer_hits",
+		[CFS_READ_BUFFER_MISSES] = "read_buffer_misses",
 		[CFS_WRITE_WINDOWS] = "write_windows",
 		[CFS_WRITE_BYTES] = "write_bytes",
 		[CFS_WRITE_NS] = "write_ns",
