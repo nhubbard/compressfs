@@ -5,7 +5,7 @@ use super::{
 };
 use core::{ffi::c_void, mem::size_of, ptr, slice};
 use kernel::{
-    alloc::{flags::GFP_KERNEL, KBox, KVec},
+    alloc::{flags::GFP_KERNEL, KBox, KVVec},
     error::{
         code::{EROFS, EUCLEAN},
         Result,
@@ -22,40 +22,114 @@ mod indexed_checkpoint;
 #[allow(dead_code, unreachable_pub, reason = "shared offline wire codec")]
 mod inode_page;
 
+#[path = "../format/namespace_tree.rs"]
+#[allow(
+    dead_code,
+    unreachable_pub,
+    reason = "shared namespace traversal and offline encoder"
+)]
+mod namespace_tree;
+
 use directory_page::DirectoryLeaf;
 use indexed_checkpoint::{IndexedCheckpoint, IndexedCheckpoints};
 use inode_page::{InodeLeaf, InodeRecord};
+use namespace_tree::Index;
 
 const PAGE: usize = extent_wire::PAGE_SIZE;
 const START: u64 = crate::paged_wire::DATA_START;
 
+struct MountedInode {
+    record: InodeRecord,
+    parent: Option<usize>,
+    links: u32,
+    rooted: bool,
+}
+
+struct Name {
+    parent: u64,
+    inode: u64,
+    start: usize,
+    len: usize,
+}
+
 struct IndexedMount {
     checkpoint: IndexedCheckpoint,
-    inodes: KVec<InodeRecord>,
-    directory_page: Option<Buffer>,
+    inodes: KVVec<MountedInode>,
+    entries: KVVec<Name>,
+    names: KVVec<u8>,
 }
 
 impl IndexedMount {
-    fn inode(&self, number: u64) -> Option<InodeRecord> {
+    fn inode_index(&self, number: u64) -> Result<usize> {
         self.inodes
-            .binary_search_by_key(&number, |inode| inode.number)
-            .ok()
-            .map(|index| self.inodes[index])
+            .binary_search_by_key(&number, |inode| inode.record.number)
+            .map_err(|_| EUCLEAN)
     }
 
-    fn directory(&self) -> Result<Option<DirectoryLeaf<'_>>> {
-        self.directory_page
-            .as_ref()
-            .map(|page| {
-                DirectoryLeaf::decode(
-                    page.bytes().try_into().map_err(|_| EUCLEAN)?,
-                    self.checkpoint.directory_root,
-                    START,
-                    self.checkpoint.capacity,
-                )
-                .map_err(|_| EUCLEAN)
-            })
-            .transpose()
+    fn inode(&self, number: u64) -> Result<InodeRecord> {
+        Ok(self.inodes[self.inode_index(number)?].record)
+    }
+
+    fn label(&self, entry: &Name) -> &[u8] {
+        &self.names[entry.start..entry.start + entry.len]
+    }
+
+    fn add_entry(&mut self, entry: directory_page::DirectoryRecord<'_>) -> Result {
+        let parent = self.inode_index(entry.parent)?;
+        let target = self.inode_index(entry.inode)?;
+        if !directory(self.inodes[parent].record) {
+            return Err(EUCLEAN);
+        }
+        if directory(self.inodes[target].record) {
+            if self.inodes[target].parent.replace(parent).is_some() {
+                return Err(EUCLEAN);
+            }
+            self.inodes[parent].links = self.inodes[parent].links.checked_add(1).ok_or(EUCLEAN)?;
+        } else {
+            self.inodes[target].links = self.inodes[target].links.checked_add(1).ok_or(EUCLEAN)?;
+        }
+        let start = self.names.len();
+        for &byte in entry.name {
+            self.names.push(byte, GFP_KERNEL)?;
+        }
+        self.entries.push(
+            Name {
+                parent: entry.parent,
+                inode: entry.inode,
+                start,
+                len: entry.name.len(),
+            },
+            GFP_KERNEL,
+        )?;
+        Ok(())
+    }
+
+    fn verify_namespace(&mut self) -> Result {
+        for index in 0..self.inodes.len() {
+            let inode = &self.inodes[index];
+            if inode.record.links != inode.links {
+                return Err(EUCLEAN);
+            }
+            if !directory(inode.record) || inode.rooted {
+                continue;
+            }
+            let mut ancestor = index;
+            for _ in 0..self.inodes.len() {
+                if self.inodes[ancestor].rooted {
+                    break;
+                }
+                ancestor = self.inodes[ancestor].parent.ok_or(EUCLEAN)?;
+            }
+            if !self.inodes[ancestor].rooted {
+                return Err(EUCLEAN);
+            }
+            let mut ancestor = index;
+            while !self.inodes[ancestor].rooted {
+                self.inodes[ancestor].rooted = true;
+                ancestor = self.inodes[ancestor].parent.ok_or(EUCLEAN)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -97,75 +171,69 @@ unsafe extern "C" fn cfs_load_indexed(
             return Err(EROFS);
         }
         let checkpoint = retained.current;
-        inode_page.read(sb, checkpoint.inode_root)?;
-        let directory_page = if checkpoint.directory_root != 0 {
-            let mut page = Buffer::new(PAGE)?;
-            page.read(sb, checkpoint.directory_root)?;
-            Some(page)
-        } else {
-            None
-        };
-        let leaf = InodeLeaf::decode(
-            inode_page.bytes().try_into().map_err(|_| EUCLEAN)?,
-            checkpoint.inode_root,
-            START,
-            checkpoint.capacity,
-        )
-        .map_err(|_| EUCLEAN)?;
-        let mut inodes = KVec::new();
-        for inode in leaf.records() {
-            inodes.push(inode, GFP_KERNEL)?;
-        }
-        let mount = IndexedMount {
+        let mut mount = IndexedMount {
             checkpoint,
-            inodes,
-            directory_page,
+            inodes: KVVec::new(),
+            entries: KVVec::new(),
+            names: KVVec::new(),
         };
-        let names = mount.directory()?;
-        let root = mount
-            .inode(1)
-            .filter(|&inode| directory(inode))
-            .ok_or(EUCLEAN)?;
-        let count = mount.inodes.len();
-        if mount.inodes.iter().any(|inode| {
-            inode.number >= checkpoint.next_inode || usize::try_from(inode.number).is_err()
-        }) {
-            return Err(EUCLEAN);
-        }
-        if let Some(names) = names.as_ref() {
-            for entry in names.records() {
-                mount
-                    .inode(entry.parent)
-                    .filter(|&inode| directory(inode))
-                    .ok_or(EUCLEAN)?;
-                mount
-                    .inode(entry.inode)
-                    .filter(|inode| inode.links > 0)
-                    .ok_or(EUCLEAN)?;
-            }
-        }
-        for inode in mount
-            .inodes
-            .iter()
-            .copied()
-            .filter(|&inode| directory(inode) && inode.number != 1)
-        {
-            let names = names.as_ref().ok_or(EUCLEAN)?;
-            let mut number = inode.number;
-            for _ in 0..count {
-                let mut parents = names.records().filter(move |entry| entry.inode == number);
-                number = parents.next().ok_or(EUCLEAN)?.parent;
-                if parents.next().is_some() {
-                    return Err(EUCLEAN);
+        let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
+        let mut scratch = Buffer::new(PAGE * (usize::from(namespace_tree::MAX_LEVEL) + 1))?;
+        let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
+        let read = |offset, page: &mut extent_wire::Page| {
+            // SAFETY: The block device and exclusive scratch remain live through I/O.
+            kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
+        };
+        namespace_tree::walk(
+            checkpoint.inode_root,
+            Index::Inode,
+            geometry,
+            pages,
+            read,
+            |address, page| {
+                if let Some(page) = page {
+                    let leaf = InodeLeaf::decode(page, address, START, checkpoint.capacity)
+                        .map_err(|_| EUCLEAN)?;
+                    for record in leaf.records() {
+                        if record.number >= checkpoint.next_inode
+                            || usize::try_from(record.number).is_err()
+                        {
+                            return Err(EUCLEAN);
+                        }
+                        mount.inodes.push(
+                            MountedInode {
+                                record,
+                                parent: None,
+                                links: if directory(record) { 2 } else { 0 },
+                                rooted: record.number == 1,
+                            },
+                            GFP_KERNEL,
+                        )?;
+                    }
                 }
-                if number == 1 {
-                    break;
+                Ok::<_, kernel::error::Error>(())
+            },
+        )?;
+        let root = mount.inode(1)?;
+        let count = u32::try_from(mount.inodes.len()).map_err(|_| EUCLEAN)?;
+        namespace_tree::walk(
+            checkpoint.directory_root,
+            Index::Directory,
+            geometry,
+            pages,
+            read,
+            |address, page| {
+                if let Some(page) = page {
+                    let leaf = DirectoryLeaf::decode(page, address, START, checkpoint.capacity)
+                        .map_err(|_| EUCLEAN)?;
+                    for entry in leaf.records() {
+                        mount.add_entry(entry)?;
+                    }
                 }
-            }
-            if number != 1 {
-                return Err(EUCLEAN);
-            }
-        }
+                Ok::<_, kernel::error::Error>(())
+            },
+        )?;
+        mount.verify_namespace()?;
         let boxed = KBox::new(mount, GFP_KERNEL)?;
         // SAFETY: The outputs are distinct writable slots owned by the mount caller.
         unsafe {
@@ -174,8 +242,8 @@ unsafe extern "C" fn cfs_load_indexed(
                 free_blocks: 0,
                 max_file_size: crate::disk_v2::MAX_SIZE,
                 max_extents: 0,
-                entries: (count - 1) as u32,
-                file_slots: count as u32,
+                entries: count - 1,
+                file_slots: count,
                 subdirs: root.links - 2,
                 max_stored: format::MAX_STORED,
                 chunk_size: format::CHUNK,
@@ -213,30 +281,27 @@ unsafe extern "C" fn cfs_indexed_entry(
         let (number, label) = if parent == 0 {
             (1, &[][..])
         } else {
-            let Some(directory) = mount.directory()? else {
-                return Ok(None);
-            };
+            let start = mount.entries.partition_point(|entry| entry.parent < parent);
+            let end = mount
+                .entries
+                .partition_point(|entry| entry.parent <= parent);
+            let entries = &mount.entries[start..end];
             let found = if name.is_null() {
-                directory
-                    .records()
-                    .filter(|entry| entry.parent == parent)
-                    .nth(selector)
+                entries.get(selector)
             } else {
                 // SAFETY: The caller lends exactly selector bytes from a live qstr.
                 let name = unsafe { slice::from_raw_parts(name, selector) };
-                directory
-                    .records()
-                    .find(|entry| entry.parent == parent && entry.name == name)
+                entries
+                    .binary_search_by(|entry| mount.label(entry).cmp(name))
+                    .ok()
+                    .map(|index| &entries[index])
             };
             let Some(found) = found else {
                 return Ok(None);
             };
-            (found.inode, found.name)
+            (found.inode, mount.label(found))
         };
-        let inode = mount
-            .inode(number)
-            .filter(|inode| inode.links > 0)
-            .ok_or(EUCLEAN)?;
+        let inode = mount.inode(number)?;
         let is_dir = directory(inode);
         Ok(Some(Entry {
             name: if label.is_empty() {
@@ -280,10 +345,10 @@ pub(super) unsafe fn read_span(
     // SAFETY: The caller pins immutable indexed metadata and exclusive scratch.
     let mount = unsafe { &*bytes.cast::<IndexedMount>() };
     let number = (index as u64).checked_add(2).ok_or(EUCLEAN)?;
-    let inode = mount
-        .inode(number)
-        .filter(|&inode| !directory(inode))
-        .ok_or(EUCLEAN)?;
+    let inode = mount.inode(number)?;
+    if directory(inode) {
+        return Err(EUCLEAN);
+    }
     if offset >= inode.size {
         return Ok((state.decoded, 0));
     }

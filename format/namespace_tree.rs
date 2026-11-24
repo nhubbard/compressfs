@@ -2,11 +2,13 @@
 
 //! Read traversal for the indexed inode and directory trees.
 
-use crate::{
+use super::{
     directory_page::{DirectoryLeaf, NAME_MAX},
+    inode_page::InodeLeaf,
+};
+use crate::{
     extent_wire::{Geometry, Invalid, Page, PAGE_SIZE},
     format::crc32,
-    inode_page::InodeLeaf,
 };
 
 const MAGIC: &[u8; 8] = b"CFSIDX01";

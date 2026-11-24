@@ -2260,6 +2260,34 @@ static void verify_indexed(void)
 	      "reject a damaged indexed directory page");
 	detach(loop);
 	puts("VM: indexed nested directory and compressed reads verified");
+
+	loop = attach("indexed-branched", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+	      "mount branched indexed image");
+	DIR *dir = opendir(ROOT);
+	struct dirent *entry;
+	unsigned int files = 0;
+	check(dir != NULL, "open branched directory");
+	errno = 0;
+	while ((entry = readdir(dir)))
+		files += entry->d_type == DT_REG;
+	check(errno == 0 && files == 250, "iterate across branched directory leaves");
+	closedir(dir);
+	char path[sizeof(ROOT "/0249-") + 250];
+	memcpy(path, ROOT "/0249-", sizeof(ROOT "/0249-") - 1);
+	memset(path + sizeof(ROOT "/0249-") - 1, 'x', 250);
+	path[sizeof(path) - 1] = '\0';
+	fd = open_file(path);
+	check(fstat(fd, &left) == 0 && left.st_ino == 251 &&
+	      pread(fd, bytes, sizeof(bytes), CHUNK - 4) == sizeof(bytes) &&
+	      !memcmp(bytes, "WWWWlast", sizeof(bytes)),
+	      "lookup a 255-byte name in the final namespace leaf and decompress its file");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount branched indexed image");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 0);
+	detach(loop);
+	puts("VM: branched indexed directory and compressed reads verified");
 }
 
 static void verify_paged(void)

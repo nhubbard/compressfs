@@ -595,3 +595,11 @@ indexed = bytearray((out / "indexed").read_bytes())
 directory_root = struct.unpack_from("<Q", indexed, 48)[0]
 indexed[directory_root] ^= 1
 save("indexed-bad-directory", indexed)
+
+with TemporaryDirectory(dir=out) as directory:
+    tree = pathlib.Path(directory)
+    for index in range(250):
+        name = f"{index:04}-" + "x" * 250
+        (tree / name).write_bytes(b"W" * 131072 + b"last" if index == 249 else b"")
+    subprocess.run([mkfs, "--indexed", "format", out / "indexed-branched", "1048576",
+                    "829e2b2fcbcd49d7a1dfbd492dfb4320", tree], check=True)
