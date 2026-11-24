@@ -129,8 +129,8 @@ if [[ "$mode" == --power-cut || "$mode" == --writeback-fault || "$mode" == --pay
     sector=8
     pass=COMPRESSFS_WRITEBACK_FAULT_PASS
     if [[ "$mode" == --payload-write-fault ]]; then
-      # Fail a block inside the first 128 KiB allocation at sector 1552.
-      sector=1656
+      # Fail the first block of the second allocation in the same window.
+      sector=1808
       pass=COMPRESSFS_PAYLOAD_WRITE_FAULT_PASS
     fi
     cat > "$work/blkdebug.conf" <<RULE
@@ -223,7 +223,7 @@ if [[ -n "$probe_marker" ]] && ! rg -q "^$probe_marker[[:space:]]*$" "$log"; the
 fi
 
 if [[ "$mode" == --write-io-trace ]]; then
-  python3 -c 'import sys; sys.stdout.buffer.write(b"Z" * 131072)' > "$work/expected"
+  python3 -c 'import sys; sys.stdout.buffer.write(b"Z" * 262144)' > "$work/expected"
   "$mkfs" --v2 read "$work/powercut.cfs" sample > "$work/recovered"
   cmp "$work/expected" "$work/recovered"
   "$mkfs" --v2 verify "$work/powercut.cfs" | tee -a "$log"

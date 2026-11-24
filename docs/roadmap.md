@@ -7,8 +7,9 @@ for introducing each writable feature.
 
 ## NVMe and multiqueue I/O
 
-The filesystem is a client of the Linux block layer. Backing reads and
-aligned writes submit up to 32 adjacent 4 KiB buffer heads before waiting.
+The filesystem is a client of the Linux block layer. Backing reads
+submit up to 32 adjacent 4 KiB buffer heads. Aligned write windows can
+submit up to 64 blocks spanning multiple payloads.
 The VM trace targets observe the requests issued by the block layer. Evaluate changes
 using a disposable image and controlled storage rather than production paths.
 [Linux blk-mq documentation](https://docs.kernel.org/block/blk-mq.html)
@@ -16,8 +17,9 @@ using a disposable image and controlled storage rather than production paths.
 The `vm-nvme` probe ran on CachyOS Linux 7.3.5-2 with a QEMU PCI NVMe
 namespace exposing two hardware queues. The same 128 KiB raw-extent
 probes measured 32 requests before read batching (`5c929f3`) and 32
-before write batching (`2c57c8d`). The current module issued one request
-in each probe. The write trace checked flush ordering around the
+before write batching (`2c57c8d`). With cross-chunk submission enabled,
+the NVMe probe issues one request for two adjacent 128 KiB chunks.
+The write trace checks flush ordering around the
 checkpoint. A separate run stopped QEMU after fsync and verified the
 recompressed data and both checkpoints offline. These measurements
 cover request formation on an emulated controller. Physical NVMe

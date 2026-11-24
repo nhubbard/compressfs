@@ -24,6 +24,7 @@
 
 #define CFS_BLOCK 4096
 #define CFS_IO_BATCH 32
+#define CFS_WRITE_BATCH_BLOCKS 64
 #define CFS_MAGIC 0x5a534643
 #define CFS_ROOT_INO 1
 #define CFS_FIRST_INO 2
@@ -315,24 +316,18 @@ int cfs_read_bytes(struct super_block *sb, u64 offset, u8 *dst, size_t len)
 	return 0;
 }
 
-static int cfs_write_window(struct super_block *sb, sector_t block, const u8 *src,
-			    unsigned int count)
+static int cfs_submit_write_window(struct buffer_head **buffers, const u8 **sources,
+				   unsigned int count)
 {
-	struct buffer_head *buffers[CFS_IO_BATCH];
 	struct blk_plug plug;
 	unsigned int i;
-	int ret;
-
-	ret = cfs_pin_buffers(sb, block, buffers, count, GFP_NOFS);
-	if (ret)
-		return ret;
 
 	for (i = 0; i < count; i++) {
 		struct buffer_head *bh = buffers[i];
 
 		lock_buffer(bh);
 		clear_buffer_write_io_error(bh);
-		memcpy(bh->b_data, src + i * CFS_BLOCK, CFS_BLOCK);
+		memcpy(bh->b_data, sources[i], CFS_BLOCK);
 		set_buffer_uptodate(bh);
 		mark_buffer_dirty(bh);
 		unlock_buffer(bh);
@@ -344,35 +339,61 @@ static int cfs_write_window(struct super_block *sb, sector_t block, const u8 *sr
 	blk_finish_plug(&plug);
 
 	/* A checkpoint must never follow a failed payload or metadata write. */
-	ret = cfs_wait_buffers(buffers, count, true);
-	cfs_put_buffers(buffers, count);
-	return ret;
+	return cfs_wait_buffers(buffers, count, true);
 }
 
-int cfs_write_blocks(struct super_block *sb, u64 offset, const u8 *src, size_t len)
+int cfs_write_segments(struct super_block *sb, const struct cfs_write_segment *segments,
+		       size_t count)
 {
 	struct cfs_sb *s = sb->s_fs_info;
 	u64 capacity = bdev_nr_bytes(sb->s_bdev);
+	struct buffer_head *buffers[CFS_WRITE_BATCH_BLOCKS];
+	const u8 *sources[CFS_WRITE_BATCH_BLOCKS];
+	size_t segment, consumed = 0;
 
-	if (offset % CFS_BLOCK || len % CFS_BLOCK ||
-	    offset > capacity || len > capacity - offset)
-		return -EINVAL;
-	while (len) {
-		unsigned int blocks = min_t(size_t, len / CFS_BLOCK, CFS_IO_BATCH);
-		size_t count = blocks * CFS_BLOCK;
+	for (segment = 0; segment < count; segment++) {
+		const struct cfs_write_segment *part = &segments[segment];
+
+		if (!part->len || part->offset % CFS_BLOCK || part->len % CFS_BLOCK ||
+		    part->offset > capacity || part->len > capacity - part->offset)
+			return -EINVAL;
+	}
+
+	segment = 0;
+	while (segment < count) {
 		u64 start = ktime_get_ns();
-		int ret = cfs_write_window(sb, offset / CFS_BLOCK, src, blocks);
+		unsigned int pinned = 0;
+		int ret = 0;
 
+		while (segment < count && pinned < ARRAY_SIZE(buffers)) {
+			const struct cfs_write_segment *part = &segments[segment];
+			unsigned int blocks = min_t(size_t, (part->len - consumed) / CFS_BLOCK,
+						    ARRAY_SIZE(buffers) - pinned);
+			unsigned int i;
+
+			ret = cfs_pin_buffers(sb, (part->offset + consumed) / CFS_BLOCK,
+					      buffers + pinned, blocks, GFP_NOFS);
+			if (ret)
+				break;
+			for (i = 0; i < blocks; i++)
+				sources[pinned + i] = part->src + consumed + i * CFS_BLOCK;
+			pinned += blocks;
+			consumed += blocks * CFS_BLOCK;
+			if (consumed == part->len) {
+				segment++;
+				consumed = 0;
+			}
+		}
+		if (!ret)
+			ret = cfs_submit_write_window(buffers, sources, pinned);
+		cfs_put_buffers(buffers, pinned);
 		atomic64_inc(&s->metrics[CFS_WRITE_WINDOWS]);
 		atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_WRITE_NS]);
 		if (ret) {
 			atomic64_inc(&s->metrics[CFS_WRITE_ERRORS]);
 			return ret;
 		}
-		atomic64_add(count, &s->metrics[CFS_WRITE_BYTES]);
-		offset += count;
-		src += count;
-		len -= count;
+		atomic64_add(pinned * CFS_BLOCK, &s->metrics[CFS_WRITE_BYTES]);
 	}
 	return 0;
 }

@@ -55,7 +55,7 @@ unsafe extern "C" {
     fn cfs_unregister();
     fn cfs_alloc_zeroed(len: usize) -> *mut u8;
     fn cfs_free(ptr: *mut u8);
-    fn cfs_write_blocks(sb: *mut c_void, offset: u64, data: *const u8, len: usize) -> i32;
+    fn cfs_write_segments(sb: *mut c_void, segments: *const WriteSegment, count: usize) -> i32;
     fn cfs_flush(sb: *mut c_void) -> i32;
     fn cfs_recompress_cold(sb: *mut c_void, index: u32, level: u32) -> bool;
     fn cfs_read_bytes(sb: *mut c_void, offset: u64, dst: *mut u8, len: usize) -> i32;
@@ -781,14 +781,31 @@ fn build_snapshot(
     Ok((snapshot, len))
 }
 
-// SAFETY: The block device is live and the supplied slices cover whole blocks.
-unsafe fn write_blocks(sb: *mut c_void, offset: u64, data: &[u8]) -> Result {
-    // SAFETY: The caller guarantees a live device and a readable slice.
-    kernel::error::to_result(unsafe { cfs_write_blocks(sb, offset, data.as_ptr(), data.len()) })
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WriteSegment {
+    offset: u64,
+    src: *const u8,
+    len: usize,
 }
 
-// A NULL input selects a metadata-only resize to offset. Otherwise offset
-// starts a bounded batch of adjacent chunks from the staged input.
+impl WriteSegment {
+    fn new(offset: u64, bytes: &[u8]) -> Self {
+        Self {
+            offset,
+            src: bytes.as_ptr(),
+            len: bytes.len(),
+        }
+    }
+}
+
+// SAFETY: The device is live and the segment borrows aligned data for the call.
+unsafe fn write_blocks(sb: *mut c_void, offset: u64, data: &[u8]) -> Result {
+    let segment = WriteSegment::new(offset, data);
+    // SAFETY: The C shim consumes the descriptor and data synchronously.
+    kernel::error::to_result(unsafe { cfs_write_segments(sb, &segment, 1) })
+}
+
 #[no_mangle]
 unsafe extern "C" fn cfs_update_file(
     state: *mut ReadState,
@@ -950,8 +967,16 @@ unsafe fn publish_prepared(
     commit.frozen = true;
     // SAFETY: The allocated payload, bank, and checkpoint are block-aligned.
     unsafe {
-        for payload in prepared.payloads.iter() {
-            write_blocks(state.sb, payload.record.extent.offset, payload.data.bytes())?;
+        if !prepared.payloads.is_empty() {
+            let mut segments = [WriteSegment::new(0, &[]); MAX_BATCH_CHUNKS];
+            for (segment, payload) in segments.iter_mut().zip(prepared.payloads.iter()) {
+                *segment = WriteSegment::new(payload.record.extent.offset, payload.data.bytes());
+            }
+            kernel::error::to_result(cfs_write_segments(
+                state.sb,
+                segments.as_ptr(),
+                prepared.payloads.len(),
+            ))?;
         }
         write_blocks(
             state.sb,

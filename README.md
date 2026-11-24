@@ -82,7 +82,8 @@ that extent and checks that the next extent remains readable. Both use
 disposable guest image files.
 
 The optional `make vm-write-io-trace` target counts requests for a raw
-128 KiB write and checks the flushes around checkpoint publication.
+256 KiB write across two chunks and checks the flushes around checkpoint
+publication.
 `make vm-payload-write-fault` injects a write error inside the batched
 payload and verifies offline recovery of the preceding checkpoint.
 

@@ -120,15 +120,16 @@ injects a real block read error into the batched request
 and verifies that a different extent remains readable.
 [Linux blk-mq](https://docs.kernel.org/block/blk-mq.html)
 
-Aligned writes stage up to 32 adjacent buffer heads in the same cache,
-submit them under a block plug, and check all completions before returning
-to the Rust transaction code. Payload and metadata writes complete before
+Aligned writes stage up to 64 buffer heads in the same cache. One plugged
+window can submit blocks from several payloads without copying the payload
+buffers into a combined allocation. All completions are checked before
+returning to Rust. Payload and metadata writes complete before
 the first device flush. The checkpoint write follows that flush, and a
 second device flush makes checkpoint publication durable.
 
-In the same QEMU virtio setup, `vm-write-io-trace` observed one 128 KiB
-payload write request. Commit `2c57c8d` issued 32 requests of 4 KiB each
-with the same probe. The trace checks the flush on each side of the
+The `vm-write-io-trace` probe observed one 256 KiB payload write request
+on QEMU virtio and NVMe. Commit `6db74c9` issued two 128 KiB requests
+for the same write on QEMU NVMe. The trace checks the flush on each side of the
 checkpoint write. `vm-payload-write-fault` injects an error within the
 merged request, checks that the guest reports the writeback error, then
 cuts VM power and verifies the previous checkpoint offline.

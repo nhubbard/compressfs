@@ -1560,7 +1560,7 @@ static void trace_setting(const char *path, const char *value)
 static void verify_block_requests(dev_t device, int writing)
 {
 	const unsigned long long first_sector = 794624 / 512;
-	const unsigned int chunk_sectors = CHUNK / 512;
+	const unsigned int payload_sectors = (writing ? 2 * CHUNK : CHUNK) / 512;
 	unsigned int requests = 0, sectors = 0, largest = 0;
 	unsigned int flushes = 0;
 	int checkpoint = 0;
@@ -1585,11 +1585,11 @@ static void verify_block_requests(dev_t device, int writing)
 			continue;
 		}
 		if (writing && rw[0] == 'W' && start == 8) {
-			check(sectors == chunk_sectors && flushes == 1, "payload and preflush precede checkpoint");
+			check(sectors == payload_sectors && flushes == 1, "payload and preflush precede checkpoint");
 			checkpoint = 1;
 		}
 		if (rw[0] != (writing ? 'W' : 'R') ||
-		    start < first_sector || start >= first_sector + chunk_sectors)
+		    start < first_sector || start >= first_sector + payload_sectors)
 			continue;
 		requests++;
 		sectors += count;
@@ -1599,11 +1599,13 @@ static void verify_block_requests(dev_t device, int writing)
 	check(!ferror(trace), "read block trace");
 	free(line);
 	fclose(trace);
-	printf("VM: 128 KiB %s raw extent used %u requests (%u sectors total, largest %u)\n",
-	       writing ? "written" : "cold", requests, sectors, largest);
-	check(sectors == chunk_sectors && requests && largest > 8, "adjacent requests merged");
-	if (writing)
+	printf("VM: %u KiB %s payload used %u requests (%u sectors total, largest %u)\n",
+	       payload_sectors / 2, writing ? "written" : "cold", requests, sectors, largest);
+	check(sectors == payload_sectors && requests && largest > 8, "adjacent requests merged");
+	if (writing) {
+		check(largest > CHUNK / 512, "request spans adjacent compressed-chunk slots");
 		check(checkpoint && flushes == 2, "checkpoint followed by completion flush");
+	}
 }
 
 static void io_probe(const char *mode)
@@ -1639,12 +1641,13 @@ static void io_probe(const char *mode)
 		trace_setting("/trace/trace", "\n");
 		trace_setting("/trace/events/block/block_rq_issue/enable", "1");
 		trace_setting("/trace/tracing_on", "1");
-		unsigned char *data = malloc(CHUNK);
+		size_t size = writing ? 2 * CHUNK : CHUNK;
+		unsigned char *data = malloc(size);
 
 		check(data != NULL, "allocate trace input");
-		memset(data, 'Z', CHUNK);
+		memset(data, 'Z', size);
 		if (writing)
-			check(write(fd, data, CHUNK) == CHUNK && fsync(fd) == 0, "write and sync raw extent");
+			check(write(fd, data, size) == (ssize_t)size && fsync(fd) == 0, "write and sync raw extent");
 		else
 			for (size_t offset = 0; offset < CHUNK; offset += 8192)
 				check_window(fd, data, CHUNK, offset, 8192);
@@ -1657,7 +1660,7 @@ static void io_probe(const char *mode)
 	}
 	if (writing) {
 		check(io_metric(root, "write_windows") == 3 &&
-		      io_metric(root, "write_bytes") == CHUNK + 2 * 4096 &&
+		      io_metric(root, "write_bytes") == 2 * CHUNK + 2 * 4096 &&
 		      io_metric(root, "flush_calls") == 2 &&
 		      io_metric(root, "write_ns") > 0 && io_metric(root, "flush_ns") > 0 &&
 		      !io_metric(root, "write_errors"), "write and flush counters");

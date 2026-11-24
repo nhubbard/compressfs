@@ -117,7 +117,13 @@ void cfs_unregister(void);
 u8 *cfs_alloc_zeroed(size_t len);
 void cfs_free(u8 *ptr);
 int cfs_read_bytes(struct super_block *sb, u64 offset, u8 *dst, size_t len);
-int cfs_write_blocks(struct super_block *sb, u64 offset, const u8 *src, size_t len);
+struct cfs_write_segment {
+	u64 offset;
+	const u8 *src;
+	size_t len;
+};
+int cfs_write_segments(struct super_block *sb, const struct cfs_write_segment *segments,
+		       size_t count);
 int cfs_flush(struct super_block *sb);
 struct cfs_decoder *cfs_decoder_create(void);
 void cfs_decoder_destroy(struct cfs_decoder *decoder);
