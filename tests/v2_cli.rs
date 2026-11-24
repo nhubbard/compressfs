@@ -394,7 +394,7 @@ fn grow_copy_preserves_checkpoints_and_refuses_invalid_destinations() {
     let info = scratch.expect(&["inspect", "source"]);
     assert_eq!(
         String::from_utf8(info).unwrap(),
-        "format=2\nvolume_uuid=a9707dedcdf5462d9006e74319bc23da\nsequence=2\ncheckpoint_roots=2\nfilesystem_bytes=802816\nbacking_device_bytes=802816\nextents=1\nlogical_bytes=3\nmapped_bytes=3\nstored_bytes=3\nallocated_bytes=4096\ncheckpoint_degraded=0\nretained_only_bytes=4096\nfree_data_bytes=0\n"
+        "format=2\nvolume_uuid=a9707dedcdf5462d9006e74319bc23da\nsequence=2\ncheckpoint_roots=2\nfilesystem_bytes=802816\nbacking_device_bytes=802816\ngrowable_bytes=0\nextents=1\nlogical_bytes=3\nmapped_bytes=3\nstored_bytes=3\nallocated_bytes=4096\ncheckpoint_degraded=0\nretained_only_bytes=4096\nfree_data_bytes=0\n"
     );
     for invalid_size in ["798720", "802816", "802817"] {
         assert!(!scratch
@@ -588,7 +588,11 @@ fn offline_growth_publishes_capacity_and_preserves_the_previous_root() {
         .write(true)
         .open(scratch.0.join("grow.img"))
         .unwrap();
+    let inspect = || String::from_utf8(scratch.expect(&["inspect", "grow.img"])).unwrap();
+    image.set_len(3 * 1024 * 1024 + 1).unwrap();
+    assert!(inspect().contains("growable_bytes=0\n"));
     image.set_len(3 * 1024 * 1024).unwrap();
+    assert!(inspect().contains("growable_bytes=1048576\n"));
     assert_eq!(scratch.fsck(&["-n", "grow.img"]).status.code(), Some(0));
     scratch.expect(&["grow", "grow.img"]);
     let already_grown = scratch.expect(&["grow", "grow.img"]);

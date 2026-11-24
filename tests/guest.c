@@ -1280,6 +1280,7 @@ static void verify_block_format(void)
 {
 	static const char * const fields[] = {
 		"sequence", "checkpoint_roots", "checkpoint_degraded", "filesystem_bytes", "backing_device_bytes",
+		"growable_bytes",
 		"logical_bytes", "mapped_bytes", "stored_bytes", "allocated_bytes",
 		"retained_only_bytes", "free_data_bytes",
 	};
@@ -1346,6 +1347,9 @@ static void verify_block_format(void)
 	check(statfs(ROOT, &space) == 0 && space.f_blocks == 512, "old geometry remains active");
 	verify_capacity_report(2 * 1024 * 1024, 3 * 1024 * 1024);
 	check(umount(ROOT) == 0, "unmount before offline growth");
+	inspect_device(offline, sizeof(offline));
+	check(metric_value(offline, "growable_bytes") == 1024 * 1024,
+	      "offline inspection reports the same growable capacity as the mount");
 	expect_device_maintenance(LOOP, "inspect", 0);
 	expect_device_maintenance(LOOP, "grow", 0);
 	expect_fsck_status("-n", 0);

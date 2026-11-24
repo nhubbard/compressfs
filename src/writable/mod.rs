@@ -120,8 +120,13 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
+        let growable = if capacity.is_multiple_of(crate::disk_v2::BLOCK) {
+            capacity - root.capacity
+        } else {
+            0
+        };
         println!(
-            "format={}\nvolume_uuid={uuid}\nsequence={}\ncheckpoint_roots={}\nfilesystem_bytes={}\nbacking_device_bytes={capacity}\nextents={}",
+            "format={}\nvolume_uuid={uuid}\nsequence={}\ncheckpoint_roots={}\nfilesystem_bytes={}\nbacking_device_bytes={capacity}\ngrowable_bytes={growable}\nextents={}",
             root.version,
             root.sequence,
             volume.checkpoint_count(),
