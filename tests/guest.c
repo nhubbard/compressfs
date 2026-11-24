@@ -2646,6 +2646,15 @@ static void verify_indexed(void)
 	check(fd >= 0, "open indexed file for writes");
 	root = open_file(ROOT);
 	uint64_t sequence = report_metric(root, STATS_XATTR, "sequence");
+	char overlong[sizeof(path) + 1];
+	memcpy(overlong, path, sizeof(path) - 1);
+	overlong[sizeof(path) - 1] = 'x';
+	overlong[sizeof(path)] = '\0';
+	check(stat(overlong, &left) < 0 && errno == ENAMETOOLONG &&
+	      open(overlong, O_CREAT | O_EXCL | O_RDWR, 0600) < 0 && errno == ENAMETOOLONG &&
+	      rename(path, overlong) < 0 && errno == ENAMETOOLONG &&
+	      report_metric(root, STATS_XATTR, "sequence") == sequence,
+	      "indexed lookup, create and rename reject a 256-byte name without a checkpoint");
 	check(chmod(path, 0644) == 0 && fsync(fd) == 0 &&
 	      fstat(fd, &left) == 0 && (left.st_mode & 0777) == 0644 &&
 	      report_metric(root, STATS_XATTR, "sequence") == sequence + 1,

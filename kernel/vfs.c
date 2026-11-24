@@ -2322,6 +2322,9 @@ static struct dentry *cfs_lookup(struct inode *dir, struct dentry *dentry,
 	struct cfs_entry entry;
 	int ret;
 
+	if (dentry->d_name.len > s->info.name_max)
+		return ERR_PTR(-ENAMETOOLONG);
+
 	down_read(&s->snapshot_lock);
 	if (s->commit.version == CFS_INDEXED_VERSION)
 		ret = cfs_indexed_entry(s->metadata, dir->i_ino, dentry->d_name.len,
