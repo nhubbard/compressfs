@@ -628,21 +628,16 @@ impl<D: Device> Volume<D> {
         // Leave the old geometry readable until the new checkpoint is durable.
         let mut transaction = self.transaction()?;
         transaction.capacity = capacity;
-        self.commit(transaction)?;
-        // Read back both roots before reporting that the new geometry is live.
-        // Growth does not move payloads, which were verified before the commit.
-        self.frozen = true;
-        let reopened = Volume::open(&mut self.device, capacity)?;
-        if reopened.current != self.current || reopened.checkpoint_count() != 2 {
-            return Err(corrupt(
-                "growth checkpoint was not recovered from the device",
-            ));
-        }
-        self.frozen = false;
+        self.commit_metadata_and_check(transaction)?;
         Ok(true)
     }
 
     pub fn reclaim(&mut self) -> io::Result<u64> {
+        if self.frozen {
+            return Err(io::Error::other(
+                "checkpoint outcome unknown; reopen the device",
+            ));
+        }
         let ranges = live_ranges(
             &self.snapshot,
             self.previous.as_ref(),
@@ -653,9 +648,21 @@ impl<D: Device> Volume<D> {
         let reclaimed = used - self.allocated_bytes();
         if reclaimed != 0 {
             let transaction = self.transaction()?;
-            self.commit(transaction)?;
+            self.commit_metadata_and_check(transaction)?;
         }
         Ok(reclaimed)
+    }
+
+    fn commit_metadata_and_check(&mut self, transaction: Transaction) -> io::Result<()> {
+        self.commit(transaction)?;
+        // These operations leave the already verified payloads in place.
+        self.frozen = true;
+        let reopened = Volume::open(&mut self.device, self.current.capacity)?;
+        if reopened.current != self.current || reopened.checkpoint_count() != 2 {
+            return Err(corrupt("new checkpoint was not recovered from the device"));
+        }
+        self.frozen = false;
+        Ok(())
     }
 
     pub fn repair_in_place(&mut self, sequence: u64) -> io::Result<()> {

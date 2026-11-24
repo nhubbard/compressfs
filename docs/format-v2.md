@@ -211,8 +211,9 @@ the retained checkpoints and payloads, then publishes the current snapshot
 again if the older checkpoint holds exclusive allocations. The operation
 requires no free payload blocks. Both recovery checkpoints then describe
 the same file contents, so the superseded generation can no longer be used
-for recovery. The command reports the released bytes and skips publication
-if there are no allocations to release.
+for recovery. The command reads back both checkpoints before reporting
+the released bytes. It skips publication if there are no allocations
+to release.
 
 ## Grow a detached volume
 

@@ -793,6 +793,31 @@ fn interrupted_growth_preserves_the_pre_growth_checkpoint() {
 }
 
 #[test]
+fn reclaim_detects_a_silently_lost_checkpoint() {
+    let mut seed = volume(2);
+    seed.write(0, 0, b"older bytes", 1).unwrap();
+    seed.write(0, 0, b"current bytes", 2).unwrap();
+    let capacity = seed.current.capacity;
+    let mut next = seed.current.clone();
+    next.sequence += 1;
+
+    for offset in [next.slot() * BLOCK, next.bank()] {
+        let mut disk = seed.device.crash();
+        disk.dropped_write = Some(offset);
+        let mut candidate = Volume::open(disk, capacity).unwrap();
+        assert!(candidate.reclaim().is_err());
+        assert!(candidate.reclaim().is_err());
+        let mut recovered = Volume::open(candidate.device.crash(), capacity).unwrap();
+        assert_eq!(bytes(&recovered, 0), b"current bytes");
+        // A lost bank can invalidate the overwritten older slot, so its
+        // allocation may already be free when the volume is reopened.
+        let retained = recovered.retained_and_free_bytes().unwrap().0;
+        assert_eq!(recovered.reclaim().unwrap(), retained);
+        assert_eq!(recovered.reclaim().unwrap(), 0);
+    }
+}
+
+#[test]
 fn interrupted_offline_reclaim_keeps_current_data() {
     let mut seed = volume(2);
     seed.write(0, 0, b"older bytes", 1).unwrap();
