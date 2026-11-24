@@ -2205,8 +2205,8 @@ static int cfs_indexed_rename(struct inode *old_dir, struct dentry *old,
 		return -EOPNOTSUPP;
 	if (exchange && d_really_is_negative(new))
 		return -ENOENT;
-	if (!exchange && d_really_is_positive(new))
-		return flags & RENAME_NOREPLACE ? -EEXIST : -EOPNOTSUPP;
+	if ((flags & RENAME_NOREPLACE) && d_really_is_positive(new))
+		return -EEXIST;
 	if (target.len > s->info.name_max)
 		return -ENAMETOOLONG;
 
@@ -2221,6 +2221,15 @@ static int cfs_indexed_rename(struct inode *old_dir, struct dentry *old,
 					 &source, &target, exchange, &s->info.free_blocks, &failure_stage);
 	if (!ret) {
 		s->commit.sequence++;
+		if (!exchange && d_really_is_positive(new)) {
+			if (d_is_dir(new)) {
+				clear_nlink(d_inode(new));
+				drop_nlink(new_dir);
+				s->info.entries--;
+			} else {
+				drop_nlink(d_inode(new));
+			}
+		}
 		if (old_dir != new_dir) {
 			if (d_is_dir(old)) {
 				drop_nlink(old_dir);

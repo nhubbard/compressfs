@@ -347,7 +347,8 @@ worker retire its inode and extents, and writable mount retries
 retirement after a crash. If there is insufficient space to write a
 recovery checkpoint, the orphan stays hidden and allocated.
 `rmdir` removes only empty directories. Rename over an existing
-entry and adaptive recompression remain unavailable.
+regular file uses the same zero-link lifecycle. Directory replacement
+requires an empty target. Adaptive recompression remains unavailable.
 The optional `verify_allocations` mount checks ownership across both
 retained checkpoints and reconciles per-inode allocation totals.
 Verified mounts report the resulting free space through `statfs`.

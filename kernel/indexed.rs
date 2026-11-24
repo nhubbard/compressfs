@@ -1109,9 +1109,8 @@ unsafe extern "C" fn cfs_rename_indexed(
             .map_err(|_| ENOENT)?;
         let number = mount.entries[source_slot].inode;
         let (target_slot, other) = match (exchange, mount.directory_slot(new_parent, new_name)) {
-            (true, Ok(slot)) => (slot, Some(mount.entries[slot].inode)),
+            (_, Ok(slot)) => (slot, Some(mount.entries[slot].inode)),
             (true, Err(_)) => return Err(ENOENT),
-            (false, Ok(_)) => return Err(EEXIST),
             (false, Err(slot)) => (slot, None),
         };
         let current = mount.checkpoint;
@@ -1121,17 +1120,41 @@ unsafe extern "C" fn cfs_rename_indexed(
             .map(|number| mount.inode(number))
             .transpose()?
             .is_some_and(directory);
+        if !exchange {
+            if other.is_some() && source_is_dir != target_is_dir {
+                return Err(EINVAL);
+            }
+            if target_is_dir
+                && mount
+                    .entries
+                    .iter()
+                    .any(|entry| Some(entry.parent) == other)
+            {
+                return Err(ENOTEMPTY);
+            }
+        }
+        let moving_dir = i32::from(old_parent != new_parent && source_is_dir);
+        let exchanging_dir = i32::from(old_parent != new_parent && exchange && target_is_dir);
+        let replaced_dir = i32::from(!exchange && target_is_dir);
         let mut inodes = KVVec::new();
         for inode in mount.inodes.iter() {
             let mut record = inode.record;
-            if old_parent != new_parent {
-                let delta = i32::from(source_is_dir) - i32::from(target_is_dir);
-                if record.number == old_parent {
-                    record.links = record.links.checked_add_signed(-delta).ok_or(EUCLEAN)?;
-                } else if record.number == new_parent {
-                    record.links = record.links.checked_add_signed(delta).ok_or(ENOSPC)?;
+            if !exchange && Some(record.number) == other {
+                if target_is_dir {
+                    continue;
                 }
+                record.links = record.links.checked_sub(1).ok_or(EUCLEAN)?;
             }
+            let delta = if record.number == old_parent {
+                exchanging_dir - moving_dir
+            } else {
+                0
+            } + if record.number == new_parent {
+                moving_dir - exchanging_dir - replaced_dir
+            } else {
+                0
+            };
+            record.links = record.links.checked_add_signed(delta).ok_or(EUCLEAN)?;
             inodes.push(record, GFP_KERNEL)?;
         }
         let moved = DirectoryRecord {
@@ -1143,13 +1166,13 @@ unsafe extern "C" fn cfs_rename_indexed(
         for (slot, row) in mount.entries.iter().enumerate() {
             if slot == target_slot {
                 entries.push(moved, GFP_KERNEL)?;
-                if exchange {
+                if other.is_some() {
                     continue;
                 }
             }
             let mut record = mount.directory_record(row);
             if slot == source_slot {
-                let Some(other) = other else {
+                let Some(other) = other.filter(|_| exchange) else {
                     continue;
                 };
                 record.inode = other;

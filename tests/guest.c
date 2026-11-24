@@ -2487,6 +2487,40 @@ static void verify_indexed(void)
 	check(umount(ROOT) == 0, "unmount after indexed removal");
 	if (getenv("compressfs_fsck"))
 		expect_fsck_status("-n", 0);
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount indexed volume for replacement rename");
+	fd = open(ROOT "/victim", O_CREAT | O_EXCL | O_RDWR, 0644);
+	other_fd = open(ROOT "/candidate", O_CREAT | O_EXCL | O_RDWR, 0644);
+	check(fd >= 0 && other_fd >= 0 && write(fd, "old", 3) == 3 &&
+	      write(other_fd, "new", 3) == 3 && fstat(other_fd, &right) == 0 &&
+	      rename(ROOT "/candidate", ROOT "/victim") == 0 &&
+	      stat(ROOT "/victim", &left) == 0 && left.st_ino == right.st_ino,
+	      "indexed rename publishes the replacement inode at the target name");
+	check(fstat(fd, &left) == 0 && !left.st_nlink &&
+	      pread(fd, bytes, sizeof(bytes), 0) == 3 && !memcmp(bytes, "old", 3) &&
+	      pwrite(fd, "held", 4, 0) == 4 && fsync(fd) == 0,
+	      "indexed rename preserves the replaced file through its open descriptor");
+	close(fd);
+	close(other_fd);
+	check(mkdir(ROOT "/container", 0755) == 0 && mkdir(ROOT "/container/sub", 0755) == 0 &&
+	      rename(ROOT "/moved", ROOT "/container") < 0 && errno == ENOTEMPTY &&
+	      stat(ROOT "/container/sub", &right) == 0 &&
+	      rename(ROOT "/container/sub", ROOT "/moved") == 0 &&
+	      stat(ROOT "/moved", &left) == 0 && left.st_ino == right.st_ino &&
+	      stat(ROOT "/container", &left) == 0 && left.st_nlink == 2 &&
+	      stat(ROOT, &left) == 0 && left.st_nlink == 4,
+	      "indexed directory replacement requires an empty target and balances both link counts");
+	check(umount(ROOT) == 0, "unmount indexed replacement rename");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "remount after indexed replacement rename");
+	fd = open_file(ROOT "/victim");
+	check(pread(fd, bytes, sizeof(bytes), 0) == 3 && !memcmp(bytes, "new", 3) &&
+	      access(ROOT "/candidate", F_OK) < 0 && errno == ENOENT,
+	      "indexed replacement rename survives remount");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount indexed replacement readback");
 	detach(loop);
 	puts("VM: branched indexed directory and compressed reads verified");
 }
