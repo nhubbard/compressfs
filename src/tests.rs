@@ -34,6 +34,31 @@ impl Drop for Scratch {
     }
 }
 
+#[test]
+fn publish_follows_the_open_directory_across_a_rename() {
+    let scratch = Scratch::new();
+    let parent = scratch.0.join("output");
+    let moved = scratch.0.join("moved");
+    fs::create_dir(&parent).unwrap();
+    publish(&parent.join("image.cfs"), |file| {
+        fs::rename(&parent, &moved)?;
+        fs::create_dir(&parent)?;
+        fs::write(parent.join("image.cfs"), b"replacement directory")?;
+        file.write_all(b"published image")
+    })
+    .unwrap();
+
+    assert_eq!(
+        fs::read(moved.join("image.cfs")).unwrap(),
+        b"published image"
+    );
+    assert_eq!(
+        fs::read(parent.join("image.cfs")).unwrap(),
+        b"replacement directory"
+    );
+    assert_eq!(fs::read_dir(moved).unwrap().count(), 1);
+}
+
 fn parse(bytes: &[u8]) -> format::Result<Image<'_>> {
     let len = Header::parse(bytes, bytes.len() as u64)?.metadata_len;
     let image = Image::open(&bytes[..len], bytes.len() as u64)?;

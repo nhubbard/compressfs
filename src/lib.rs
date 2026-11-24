@@ -14,12 +14,12 @@ mod zstd_frame;
 
 use format::{aligned, crc32, valid_name, Image, CHUNK, DIR, ENTRY, EXTENT, FILE};
 use std::{
-    ffi::{c_char, c_int, c_uint, CString, OsString},
-    fs::{self, DirBuilder, File},
+    ffi::{CStr, CString, OsString},
+    fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
-        fs::DirBuilderExt,
+        io::{AsRawFd, FromRawFd},
     },
     path::{Path, PathBuf},
 };
@@ -49,66 +49,128 @@ fn put64(b: &mut [u8], at: usize, value: u64) {
     b[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
-struct StagingDir(PathBuf);
+struct StagingDir<'a> {
+    parent: &'a File,
+    name: CString,
+    directory: Option<File>,
+}
 
-impl Drop for StagingDir {
+impl Drop for StagingDir<'_> {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.0.join("image"));
-        let _ = fs::remove_dir(&self.0);
+        // SAFETY: Each descriptor is live and names are single C string components.
+        unsafe {
+            if let Some(directory) = &self.directory {
+                libc::unlinkat(directory.as_raw_fd(), c"image".as_ptr(), 0);
+            }
+            libc::unlinkat(
+                self.parent.as_raw_fd(),
+                self.name.as_ptr(),
+                libc::AT_REMOVEDIR,
+            );
+        }
     }
 }
 
-extern "C" {
-    fn renameat2(
-        old_dir: c_int,
-        old_path: *const c_char,
-        new_dir: c_int,
-        new_path: *const c_char,
-        flags: c_uint,
-    ) -> c_int;
+fn open_at(
+    directory: &File,
+    name: &CStr,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> io::Result<File> {
+    // SAFETY: The directory and name are live. Passing mode also covers O_CREAT.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_CLOEXEC,
+            mode,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat succeeded and transferred ownership of the descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 fn publish(output: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
-    const AT_FDCWD: c_int = -100;
-    const RENAME_NOREPLACE: c_uint = 1;
-
     let parent = output
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let parent_dir = File::open(parent)?;
-    let new_path = CString::new(output.as_os_str().as_bytes())?;
-    match output.symlink_metadata() {
-        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+    let output_name = output
+        .file_name()
+        .ok_or_else(|| invalid("missing output filename"))?;
+    // Preserve pathname semantics for an output that ends with a slash or dot.
+    if output
+        .as_os_str()
+        .as_bytes()
+        .rsplit(|&byte| byte == b'/')
+        .next()
+        != Some(output_name.as_bytes())
+    {
+        return Err(invalid("output must name a file"));
     }
-    let mut dirs = DirBuilder::new();
-    dirs.mode(0o700);
-    let mut id = 0u64;
-    let stage = loop {
-        let path = parent.join(format!(".mkcompressfs-{}-{id}", std::process::id()));
-        match dirs.create(&path) {
-            Ok(()) => break StagingDir(path),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => id += 1,
-            Err(error) => return Err(error),
-        }
-    };
+    let new_path = CString::new(output_name.as_bytes())?;
+    let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: The descriptor and name are live and metadata can hold a stat result.
+    if unsafe {
+        libc::fstatat(
+            parent_dir.as_raw_fd(),
+            new_path.as_ptr(),
+            metadata.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() != io::ErrorKind::NotFound {
+        return Err(error);
+    }
 
-    let path = stage.0.join("image");
-    let mut image = File::create_new(&path)?;
+    let mut id = 0u64;
+    let mut stage = loop {
+        let name = CString::new(format!(".mkcompressfs-{}-{id}", std::process::id()))?;
+        // SAFETY: The descriptor and generated single-component name are live.
+        if unsafe { libc::mkdirat(parent_dir.as_raw_fd(), name.as_ptr(), 0o700) } == 0 {
+            break StagingDir {
+                parent: &parent_dir,
+                name,
+                directory: None,
+            };
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+        id += 1;
+    };
+    let directory = stage.directory.insert(open_at(
+        &parent_dir,
+        &stage.name,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        0,
+    )?);
+    let mut image = open_at(
+        directory,
+        c"image",
+        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+        0o666,
+    )?;
     write(&mut image)?;
     image.sync_all()?;
-    let old_path = CString::new(path.as_os_str().as_bytes())?;
-    // SAFETY: Both C strings live through the call. AT_FDCWD selects the
-    // process working directory for any relative path.
+    // SAFETY: Both directory descriptors and name strings are live. Both names
+    // resolve against the original directories even when the parent is renamed.
     if unsafe {
-        renameat2(
-            AT_FDCWD,
-            old_path.as_ptr(),
-            AT_FDCWD,
+        libc::renameat2(
+            directory.as_raw_fd(),
+            c"image".as_ptr(),
+            parent_dir.as_raw_fd(),
             new_path.as_ptr(),
-            RENAME_NOREPLACE,
+            libc::RENAME_NOREPLACE,
         )
     } != 0
     {
