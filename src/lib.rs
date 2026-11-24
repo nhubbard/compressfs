@@ -3,6 +3,8 @@
 mod check;
 pub use check::check_image;
 mod codec;
+#[path = "../format/directory_page.rs"]
+pub mod directory_page;
 #[path = "../format/v2.rs"]
 mod disk_v2;
 pub mod extent_tree;

@@ -300,7 +300,11 @@ hold size, allocated bytes, owner, group, link count, and type and
 permissions. Inode 1 is reserved for the root directory. A regular
 inode with zero links can retain data while open. The codec checks
 addresses, record bounds, ordering, reserved bytes, and page CRC.
-Directory records will refer to these numbers by parent and name.
+The `CFSDIR01` directory leaf codec stores a 16-bit slot offset
+for each record, followed by packed records ordered by parent inode
+number and raw filename bytes. Each record carries a parent, target
+inode, and name of up to 255 bytes. The codec validates the contiguous
+slot layout, unique keys, legal name components, and page CRC.
 Checkpoint roots, index branches, and validation across namespace
 and extent indexes are still required before mounting this layout.
 
