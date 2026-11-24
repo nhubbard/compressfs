@@ -97,6 +97,20 @@ mod tests {
     }
 
     #[test]
+    fn native_rle_frames_decode_with_libzstd() {
+        for size in [11, 255, 256, 65791, 65792, crate::format::CHUNK] {
+            let input = vec![b'R'; size];
+            let (frame, length) = zstd_frame::encode_rle(&input).unwrap();
+            assert!(length < size);
+            let mut output = vec![0; size];
+            decode(&frame[..length], &mut output).unwrap();
+            assert_eq!(output, input);
+        }
+        assert!(zstd_frame::encode_rle(&[0; 10]).is_none());
+        assert!(zstd_frame::encode_rle(b"aaaaaaaaaaaaab").is_none());
+    }
+
+    #[test]
     fn rejects_malformed_envelopes() {
         let frame = encode(b"abc", 10).unwrap();
         let mut concatenated = frame.clone();

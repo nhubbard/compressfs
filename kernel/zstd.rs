@@ -105,6 +105,15 @@ impl Encoder {
         if src.is_empty() || src.len() > crate::format::CHUNK || !matches!(level, 10 | 19) {
             return Ok(0);
         }
+        if let Some((frame, stored)) = zstd_frame::encode_rle(src) {
+            let Some(output) = dst.get_mut(..stored) else {
+                return Ok(0);
+            };
+            for (byte, literal) in output.iter_mut().zip(frame) {
+                byte.write(literal);
+            }
+            return Ok(stored);
+        }
         // SAFETY: The capacity query takes validated scalar parameters.
         let required = unsafe { cfs_zstd_encoder_capacity(src.len(), level) };
         if required == 0 {

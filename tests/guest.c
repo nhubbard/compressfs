@@ -934,7 +934,7 @@ static void verify_online_recompression(void)
 	      compressed.st_mtim.tv_sec == raw.st_mtim.tv_sec &&
 	      compressed.st_mtim.tv_nsec == raw.st_mtim.tv_nsec, "cold compression and unchanged metadata");
 	stats = space_stats(fd);
-	check(stats.logical == size && stats.mapped == size && stats.stored < 8 * 4096 &&
+	check(stats.logical == size && stats.mapped == size && stats.stored == 8 * 13 &&
 	      stats.allocated == 8 * 4096 && stats.raw == 0 && stats.zstd == 8,
 	      "account recompressed extent");
 	for (size_t offset = 0; offset < size; offset += 4093)
@@ -3191,6 +3191,8 @@ static void verify_paged(void)
 	      "paged overwrite reads its leaf and parent once each");
 	check(io_metric(root, "write_windows") - write_windows == 2,
 	      "paged overwrite batches payload and metadata before a separate slot write");
+	check(io_metric(root, "encode_workspace_allocs") == 0,
+	      "uniform overwrite encodes without allocating codec scratch");
 	close(root);
 	free(chunk);
 	check(pwrite(fd, "XY", 2, CHUNK - 3) == 2 && fsync(fd) == 0,
@@ -3199,7 +3201,7 @@ static void verify_paged(void)
 	check(io_metric(root, "encode_attempts") == 2 &&
 	      io_metric(root, "encode_workspace_allocs") == 1 &&
 	      io_metric(root, "encode_workspace_bytes") > 0,
-	      "paged writes reuse the encoder workspace and skip one-block inputs");
+	      "nonuniform patch uses the fallback encoder and one-block inputs skip encoding");
 	check(report_metric(fd, STATS_XATTR, "raw_extents") == 1 &&
 	      report_metric(fd, STATS_XATTR, "zstd_extents") == 84 &&
 	      report_metric(fd, STATS_XATTR, "mapped_bytes") == 84 * CHUNK + 7,

@@ -18,6 +18,31 @@ fn little_endian(field: &[u8]) -> u64 {
     u64::from_le_bytes(bytes)
 }
 
+/// Encode one single-segment, dictionary-free RLE frame if it saves bytes.
+#[allow(dead_code, reason = "used by the native kernel encoder")]
+pub(crate) fn encode_rle(input: &[u8]) -> Option<([u8; 13], usize)> {
+    let (&byte, rest) = input.split_first()?;
+    let size = input.len();
+    let (descriptor, size_len, encoded_size) = match size {
+        0..=255 => (0x20, 1, size),
+        256..=65791 => (0x60, 2, size - 256),
+        65792..=CHUNK => (0xa0, 4, size),
+        _ => return None,
+    };
+    let block_at = 5 + size_len;
+    let length = block_at + 4;
+    if length >= size || rest.iter().any(|&other| other != byte) {
+        return None;
+    }
+    let mut frame = [0; 13];
+    frame[..5].copy_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, descriptor]);
+    frame[5..block_at].copy_from_slice(&(encoded_size as u32).to_le_bytes()[..size_len]);
+    let block = ((size as u32) << 3) | 3;
+    frame[block_at..block_at + 3].copy_from_slice(&block.to_le_bytes()[..3]);
+    frame[block_at + 3] = byte;
+    Some((frame, length))
+}
+
 /// Check that the extent is exactly one dictionary-free frame with a known,
 /// matching content size and a window bounded by a filesystem chunk.
 pub(crate) fn valid(input: &[u8], decoded: usize) -> bool {
