@@ -2652,14 +2652,34 @@ static void checkpoint_read_fault(void)
 
 enum { TRIM_RACE_SAMPLES = 16 };
 
+struct trim_interval { uint64_t start, end; };
+
+static void sample_trim_writes(int fd, struct trim_interval *writes, const char *label)
+{
+	unsigned char payload[4096];
+	uint64_t elapsed[TRIM_RACE_SAMPLES];
+
+	for (int i = 0; i < TRIM_RACE_SAMPLES; i++) {
+		memset(payload, 'a' + i, sizeof(payload));
+		writes[i].start = monotonic_ns();
+		check(pwrite(fd, payload, sizeof(payload), 0) == sizeof(payload) && fsync(fd) == 0,
+		      "publish a sampled write and fsync");
+		writes[i].end = monotonic_ns();
+		elapsed[i] = writes[i].end - writes[i].start;
+	}
+	qsort(elapsed, TRIM_RACE_SAMPLES, sizeof(*elapsed), compare_latency);
+	printf("VM: %d write+fsync operations %s, p50 %llu ns, max %llu ns\n",
+	       TRIM_RACE_SAMPLES, label,
+	       (unsigned long long)elapsed[(TRIM_RACE_SAMPLES - 1) / 2],
+	       (unsigned long long)elapsed[TRIM_RACE_SAMPLES - 1]);
+}
+
 static void verify_trim_with_writes(int root)
 {
-	struct interval { uint64_t start, end; };
-	struct interval *trims = mmap(NULL, TRIM_RACE_SAMPLES * sizeof(*trims),
+	struct trim_interval *trims = mmap(NULL, TRIM_RACE_SAMPLES * sizeof(*trims),
 				     PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-	struct interval writes[TRIM_RACE_SAMPLES];
+	struct trim_interval writes[TRIM_RACE_SAMPLES];
 	unsigned char payload[4096];
-	uint64_t max_write = 0;
 	int gate[2], status, fd;
 	bool overlap = false;
 	pid_t child;
@@ -2667,6 +2687,10 @@ static void verify_trim_with_writes(int root)
 	check(trims != MAP_FAILED && pipe(gate) == 0, "allocate FITRIM race state");
 	fd = open(ROOT "/writer", O_RDWR | O_CREAT | O_EXCL, 0600);
 	check(fd >= 0, "create FITRIM race file");
+	memset(payload, 'Z', sizeof(payload));
+	check(write(fd, payload, sizeof(payload)) == sizeof(payload) && fsync(fd) == 0,
+	      "seed the FITRIM overwrite workload");
+	sample_trim_writes(fd, writes, "without concurrent FITRIM");
 	child = fork();
 	check(child >= 0, "fork FITRIM competitor");
 	if (!child) {
@@ -2686,15 +2710,7 @@ static void verify_trim_with_writes(int root)
 	}
 	close(gate[0]);
 	close(gate[1]);
-	for (int i = 0; i < TRIM_RACE_SAMPLES; i++) {
-		memset(payload, 'a' + i, sizeof(payload));
-		writes[i].start = monotonic_ns();
-		check(pwrite(fd, payload, sizeof(payload), 0) == sizeof(payload) && fsync(fd) == 0,
-		      "publish write during FITRIM race");
-		writes[i].end = monotonic_ns();
-		if (writes[i].end - writes[i].start > max_write)
-			max_write = writes[i].end - writes[i].start;
-	}
+	sample_trim_writes(fd, writes, "with concurrent FITRIM");
 	close(fd);
 	check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
 	      WEXITSTATUS(status) == 0, "join FITRIM competitor");
@@ -2703,8 +2719,6 @@ static void verify_trim_with_writes(int root)
 			overlap |= writes[i].start < trims[j].end && trims[j].start < writes[i].end;
 	check(overlap, "a trim call overlaps a write and fsync interval");
 	check(munmap(trims, TRIM_RACE_SAMPLES * sizeof(*trims)) == 0, "release FITRIM race state");
-	printf("VM: %d write+fsync operations during FITRIM probe, max %llu ns\n",
-	       TRIM_RACE_SAMPLES, (unsigned long long)max_write);
 }
 
 static void nvme_trim_probe(int mounted)
@@ -2756,7 +2770,7 @@ static void nvme_trim_probe(int mounted)
 	expect_offline_check(device, "-n", NULL, 0);
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "mount after NVMe discard");
 	root = open_file(ROOT);
-	check(space_stats(root).sequence == (mounted ? 4 + TRIM_RACE_SAMPLES : 3) &&
+	check(space_stats(root).sequence == (mounted ? 5 + 2 * TRIM_RACE_SAMPLES : 3) &&
 	      report_metric(root, STATS_XATTR, "checkpoint_roots") == 2 &&
 	      report_metric(root, STATS_XATTR, "retained_only_bytes") == (mounted ? 4096 : CHUNK),
 	      "NVMe discard preserves both roots and the older payload allocation");

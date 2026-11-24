@@ -158,8 +158,9 @@ and QEMU releases allocation in the disposable backing file. It also
 needs guest-compatible userspace tools and a backing filesystem that
 supports hole punching. `make vm-nvme-fitrim` verifies the same backing
 space recovery through the mounted filesystem’s `FITRIM` ioctl. It also
-races discard with writes and `fsync`, reports the longest write interval,
-and verifies the final write after remount.
+measures `write` plus `fsync` without and then with concurrent discard,
+and verifies the final write after remount. Both passes report median
+and maximum latency.
 
 Run `make check-full` with the same kernel settings to run the complete
 guest regression matrix. It includes the block-device tools, injected
