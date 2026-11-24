@@ -28,6 +28,8 @@
 #define CFS_FIRST_INO 2
 #define CFS_RECOMPRESS_MAX_DELAY 86400
 #define CFS_WRITEBACK_DELAY_MS 25
+#define CFS_ORPHAN_DELAY_MS 100
+#define CFS_ORPHAN_SLOTS 256
 
 struct cfs_sb {
 	struct cfs_read_state read;
@@ -41,6 +43,11 @@ struct cfs_sb {
 	bool remounting_ro;
 	bool writeback;
 	bool recompress_stopped;
+	bool orphan_initialized;
+	bool orphan_stopped;
+	spinlock_t orphan_lock;
+	struct delayed_work orphan_work;
+	u8 orphan_ready[CFS_ORPHAN_SLOTS];
 	struct delayed_work writeback_work;
 	struct cfs_prepared *pending;
 	struct inode *pending_inode;
@@ -370,6 +377,71 @@ static void cfs_drain_writeback(struct cfs_sb *s)
 {
 	if (s->writeback)
 		flush_delayed_work(&s->writeback_work);
+}
+
+static void cfs_orphan_work(struct work_struct *work)
+{
+	struct cfs_sb *s = container_of(to_delayed_work(work), struct cfs_sb, orphan_work);
+	struct super_block *sb = s->read.sb;
+	u8 ready[CFS_ORPHAN_SLOTS];
+	unsigned int nofs;
+	int ret;
+
+	if (!(READ_ONCE(sb->s_flags) & SB_ACTIVE))
+		return;
+	if (!sb_start_write_trylock(sb))
+		goto retry;
+	nofs = memalloc_nofs_save();
+	mutex_lock(&s->lock);
+	ret = 0;
+	if (s->remounting_ro || s->commit.frozen)
+		goto unlock;
+	if (s->pending) {
+		ret = -EAGAIN;
+		goto unlock;
+	}
+	spin_lock(&s->orphan_lock);
+	memcpy(ready, s->orphan_ready, sizeof(ready));
+	memset(s->orphan_ready, 0, sizeof(s->orphan_ready));
+	spin_unlock(&s->orphan_lock);
+	ret = cfs_reap_orphans(&s->read, &s->commit, s->info.image_len, &s->metadata,
+			       &s->length, &s->info.free_blocks, ready, ARRAY_SIZE(ready));
+	if (ret == -ENOMEM && !s->commit.frozen) {
+		unsigned int i;
+
+		spin_lock(&s->orphan_lock);
+		for (i = 0; i < ARRAY_SIZE(ready); i++)
+			s->orphan_ready[i] |= ready[i];
+		spin_unlock(&s->orphan_lock);
+		ret = -EAGAIN;
+	}
+unlock:
+	mutex_unlock(&s->lock);
+	memalloc_nofs_restore(nofs);
+	sb_end_write(sb);
+	if (ret != -EAGAIN)
+		return;
+retry:
+	queue_delayed_work(system_freezable_wq, &s->orphan_work,
+			   msecs_to_jiffies(CFS_ORPHAN_DELAY_MS));
+}
+
+static void cfs_evict_inode(struct inode *inode)
+{
+	struct cfs_sb *s = inode->i_sb->s_fs_info;
+	unsigned long index = inode->i_ino - CFS_FIRST_INO;
+
+	truncate_inode_pages_final(&inode->i_data);
+	clear_inode(inode);
+	if (!s->orphan_initialized || inode->i_nlink || index >= ARRAY_SIZE(s->orphan_ready))
+		return;
+
+	/* Eviction can run in reclaim. Only queue work, without taking s->lock. */
+	spin_lock(&s->orphan_lock);
+	s->orphan_ready[index] = 1;
+	spin_unlock(&s->orphan_lock);
+	queue_delayed_work(system_freezable_wq, &s->orphan_work,
+			   msecs_to_jiffies(CFS_ORPHAN_DELAY_MS));
 }
 
 static int cfs_sync_fs(struct super_block *sb, int wait)
@@ -1095,6 +1167,7 @@ static const struct super_operations cfs_super_ops = {
 	.sync_fs = cfs_sync_fs,
 	.freeze_fs = cfs_freeze_fs,
 	.show_options = cfs_show_options,
+	.evict_inode = cfs_evict_inode,
 };
 
 static int cfs_load_v1(struct super_block *sb, struct cfs_sb *s, u64 size)
@@ -1169,10 +1242,15 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		unsigned int nofs = memalloc_nofs_save();
 
 		ret = cfs_reap_orphans(&s->read, &s->commit, s->info.image_len,
-				      &s->metadata, &s->length, &s->info.free_blocks);
+				      &s->metadata, &s->length, &s->info.free_blocks, NULL, 0);
 		memalloc_nofs_restore(nofs);
 		if (ret)
 			return ret;
+		if (s->info.file_slots > ARRAY_SIZE(s->orphan_ready))
+			return -EUCLEAN;
+		spin_lock_init(&s->orphan_lock);
+		INIT_DELAYED_WORK(&s->orphan_work, cfs_orphan_work);
+		s->orphan_initialized = true;
 	}
 
 	sb->s_magic = CFS_MAGIC;
@@ -1197,12 +1275,22 @@ static void cfs_stop_recompress(struct cfs_sb *s)
 	s->recompress_stopped = true;
 }
 
+static void cfs_stop_orphans(struct cfs_sb *s)
+{
+	if (!s->orphan_initialized || s->orphan_stopped)
+		return;
+	disable_delayed_work_sync(&s->orphan_work);
+	s->orphan_stopped = true;
+}
+
 static void cfs_kill_super(struct super_block *sb)
 {
 	struct cfs_sb *s = sb->s_fs_info;
 
-	if (s)
+	if (s) {
 		cfs_stop_recompress(s);
+		cfs_stop_orphans(s);
+	}
 	if (s && s->writeback) {
 		cfs_drain_writeback(s);
 		disable_delayed_work_sync(&s->writeback_work);
@@ -1298,6 +1386,7 @@ static int cfs_reconfigure(struct fs_context *fc)
 	s->remounting_ro = true;
 	mutex_unlock(&s->lock);
 	cfs_stop_recompress(s);
+	cfs_stop_orphans(s);
 	/* An EIO here means the commit path is frozen until unmount. */
 	return cfs_sync_fs(sb, 1);
 }

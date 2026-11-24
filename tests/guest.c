@@ -1017,6 +1017,20 @@ static void verify_retired_inode(void)
 	puts("VM: detached v3 removal preserves directory cookies and stable inode keys");
 }
 
+static struct space_stats wait_for_orphan_bytes(int root, unsigned long long logical)
+{
+	struct space_stats stats;
+
+	for (unsigned int i = 0; i < 100; i++) {
+		stats = space_stats(root);
+		if (stats.logical == logical)
+			return stats;
+		usleep(20000);
+	}
+	check(0, "closed orphans reaped while mounted");
+	return stats;
+}
+
 static void verify_live_unlink(void)
 {
 	int loop = attach("v3-orphans", 1);
@@ -1045,19 +1059,30 @@ static void verify_live_unlink(void)
 	current = open_file(ROOT "/target");
 	check_window(current, (const unsigned char *)"src", 3, 0, 3);
 	close(current);
-	close(target);
 	close(source);
-	close(old);
 	root = open_file(ROOT);
 	before = space_stats(root);
+	check(before.logical == 9, "open orphan payloads remain in the active snapshot");
+	check(ioctl(root, FIFREEZE, 0) == 0, "freeze before final orphan close");
+	close(target);
+	usleep(300000);
+	recovered = space_stats(root);
+	check(recovered.sequence == before.sequence && recovered.logical == 9,
+	      "frozen mount defers orphan cleanup");
+	check(ioctl(root, FITHAW, 0) == 0, "thaw orphan cleanup");
+	recovered = wait_for_orphan_bytes(root, 6);
+	check(recovered.sequence > before.sequence, "closed target was retired");
+	check_window(old, (const unsigned char *)"new", 3, 0, 3);
+	close(old);
+	before = wait_for_orphan_bytes(root, 3);
 	close(root);
-	check(umount(ROOT) == 0, "unmount with orphan records");
-	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "mount reaps closed orphans");
+	check(umount(ROOT) == 0, "unmount after online orphan cleanup");
+	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "remount after orphan cleanup");
 	root = open_file(ROOT);
 	recovered = space_stats(root);
 	close(root);
-	check(recovered.sequence == before.sequence + 1 && recovered.logical == 3,
-	      "orphan data removed from new checkpoint");
+	check(recovered.sequence == before.sequence && recovered.logical == 3,
+	      "online cleanup survived remount without a recovery commit");
 	current = open_file(ROOT "/target");
 	check_window(current, (const unsigned char *)"src", 3, 0, 3);
 	close(current);
@@ -1066,7 +1091,7 @@ static void verify_live_unlink(void)
 	      "namespace survives orphan recovery");
 	check(umount(ROOT) == 0, "unmount recovered orphan image");
 	detach(loop);
-	puts("VM: live unlink, replacement rename and orphan recovery verified");
+	puts("VM: last-close orphan cleanup, surviving descriptors and durable replacement verified");
 }
 
 static void run(void)

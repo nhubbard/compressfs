@@ -82,10 +82,10 @@ size, attributes, and extents. An open descriptor can keep reading and
 writing through the original key. Replacement rename orphans the
 destination in the same checkpoint that moves the source name.
 
-The next writable mount retires orphan records in one checkpoint.
-Until then they count toward volume storage accounting. Any extents
-reachable from the older checkpoint stay pinned until it rotates out.
-The snapshot is limited to 256 inode keys, including retired keys, and
-4096 extents. Reclaiming closed orphans during a live mount and nested
-directories remain pending. Earlier development builds must be upgraded
-before using images with orphan or retired records.
+Final inode eviction queues retirement on a background worker. Open
+orphans retain their payloads and count toward volume storage accounting.
+The next writable mount retires any orphans left by interrupted cleanup.
+Extents reachable from the older checkpoint stay pinned until it rotates
+out. The snapshot is limited to 256 inode keys, including retired keys,
+and 4096 extents. Nested directories remain pending. Earlier development
+builds must be upgraded before using images with orphan or retired records.

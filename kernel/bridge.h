@@ -128,7 +128,8 @@ int cfs_commit_name(struct cfs_read_state *state, struct cfs_commit_state *commi
 		    size_t other, bool exchange,
 		    u64 *free_blocks);
 int cfs_reap_orphans(struct cfs_read_state *state, struct cfs_commit_state *commit,
-		     u64 capacity, u8 **metadata, size_t *length, u64 *free_blocks);
+		     u64 capacity, u8 **metadata, size_t *length, u64 *free_blocks,
+		     const u8 *ready, size_t count_ready);
 int cfs_commit_attrs(struct cfs_read_state *state, struct cfs_commit_state *commit,
 		     u64 capacity, u8 **metadata, size_t *length, const struct cfs_entry *entry,
 		     u64 *free_blocks);

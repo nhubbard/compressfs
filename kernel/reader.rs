@@ -1117,8 +1117,10 @@ unsafe extern "C" fn cfs_reap_orphans(
     metadata: *mut *mut u8,
     length: *mut usize,
     free_blocks: *mut u64,
+    ready: *const u8,
+    count_ready: usize,
 ) -> i32 {
-    // SAFETY: The mount is still private and C lends the metadata slots exclusively.
+    // SAFETY: The mount is private or locked. C lends the metadata slots exclusively.
     let (state, commit, bytes) = unsafe {
         (
             &mut *state,
@@ -1128,7 +1130,17 @@ unsafe extern "C" fn cfs_reap_orphans(
     };
     let result = (|| -> Result {
         let view = View::tables(bytes, capacity, commit.sequence).map_err(|_| EUCLEAN)?;
-        if !(0..view.files).any(|i| view.inode_state(i) == disk_v2::ORPHAN) {
+        let selected = if ready.is_null() {
+            None
+        } else {
+            // SAFETY: The caller lends an immutable selection of this length.
+            Some(unsafe { slice::from_raw_parts(ready, count_ready) })
+        };
+        let reap = |i| {
+            view.inode_state(i) == disk_v2::ORPHAN
+                && selected.is_none_or(|keys| keys.get(i).copied().unwrap_or(0) != 0)
+        };
+        if !(0..view.files).any(reap) {
             return Ok(());
         }
         let table = view.file_offset(view.files);
@@ -1136,7 +1148,7 @@ unsafe extern "C" fn cfs_reap_orphans(
         let out = snapshot.bytes_mut();
         out[..table].copy_from_slice(&bytes[..table]);
         for i in 0..view.files {
-            if view.inode_state(i) == disk_v2::ORPHAN {
+            if reap(i) {
                 let at = view.file_offset(i);
                 out[at..at + view.file_width].fill(0);
                 out[at + 17] = disk_v2::RETIRED;
@@ -1145,7 +1157,7 @@ unsafe extern "C" fn cfs_reap_orphans(
         let mut count = 0;
         for i in 0..view.extents {
             let range = view.extent(i).map_err(|_| EUCLEAN)?;
-            if view.inode_state(range.key.0 as usize) != disk_v2::ORPHAN {
+            if !reap(range.key.0 as usize) {
                 let at = table + count * disk_v2::EXTENT;
                 range.encode(&mut out[at..at + disk_v2::EXTENT]);
                 count += 1;
@@ -1164,7 +1176,7 @@ unsafe extern "C" fn cfs_reap_orphans(
             payloads: Payloads::new(),
         };
         let mut prepared = prepare_snapshot(commit, capacity, &view, usize::MAX, change)?;
-        // SAFETY: No user or worker can access the superblock before publication.
+        // SAFETY: The caller serializes publication against all metadata updates.
         unsafe {
             publish_prepared(state, commit, metadata, length, &mut prepared)?;
             free_blocks.write(prepared.written.free_blocks);
