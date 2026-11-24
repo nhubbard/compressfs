@@ -83,11 +83,42 @@ pub fn walk(
 fn walk_items(
     root: u64,
     geometry: Geometry,
-    read: impl FnMut(u64, &mut Page) -> io::Result<()>,
-    visit: impl FnMut(Item) -> io::Result<()>,
+    mut read: impl FnMut(u64, &mut Page) -> io::Result<()>,
+    mut visit: impl FnMut(Item) -> io::Result<()>,
 ) -> io::Result<()> {
+    enum WalkError {
+        Wire(Invalid),
+        Io(io::Error),
+    }
+
+    impl From<Invalid> for WalkError {
+        fn from(error: Invalid) -> Self {
+            Self::Wire(error)
+        }
+    }
+
     let mut scratch = vec![[0; PAGE_SIZE]; usize::from(MAX_LEVEL) + 1];
-    crate::extent_wire::walk_items(root, geometry, &mut scratch, read, visit)
+    let mut address = root;
+    crate::extent_wire::walk_items(
+        root,
+        geometry,
+        &mut scratch,
+        |offset, page| {
+            address = offset;
+            read(offset, page).map_err(WalkError::Io)
+        },
+        |item| visit(item).map_err(WalkError::Io),
+    )
+    .map_err(|error| match error {
+        WalkError::Wire(error) => io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "checkpoint sequence {}, extent index, byte offset {address}: {}",
+                geometry.sequence, error.0
+            ),
+        ),
+        WalkError::Io(error) => error,
+    })
 }
 
 /// Verify that metadata and payload allocations reached by one extent root

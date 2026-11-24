@@ -2039,6 +2039,17 @@ fn fsck_repairs_indexed_from_either_surviving_checkpoint() {
     assert_eq!(repaired.status.code(), Some(4));
     assert!(!scratch.0.join("no-survivor").exists());
     assert_eq!(fs::read(&shared_damage).unwrap(), before);
+
+    file.write_all_at(&byte, extent.offset).unwrap();
+    file.write_all_at(b"bad extent root", checkpoint.extent_root)
+        .unwrap();
+    let checked = scratch.fsck(&["-n", "shared-damage"]);
+    assert_eq!(checked.status.code(), Some(4));
+    let diagnostic = String::from_utf8_lossy(&checked.stderr);
+    assert!(diagnostic.contains(&format!(
+        "checkpoint sequence 0, extent index, byte offset {}",
+        checkpoint.extent_root
+    )));
 }
 
 #[test]
