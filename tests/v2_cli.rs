@@ -1168,6 +1168,96 @@ fn paged_overwrites_rotate_checkpoints_and_reuse_retired_blocks() {
 }
 
 #[test]
+fn paged_recompression_releases_blocks_and_preserves_visible_bytes() {
+    use compressfs::{
+        extent_tree::{self, Extent, PAGE_SIZE},
+        paged_checkpoint::{Checkpoint, Inode, DATA_START},
+    };
+    const CHUNK: usize = 131072;
+    const VISIBLE: usize = CHUNK - 14;
+    let scratch = Scratch::create();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_mkcompressfs"))
+            .current_dir(&scratch.0)
+            .arg("--paged")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let path = scratch.0.join("raw");
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    let capacity = 256 * 1024;
+    let payload_offset = 3 * PAGE_SIZE as u64;
+    let mut payload = vec![0; CHUNK];
+    payload[VISIBLE..].fill(0xab);
+    let crc = 0xe27c7075;
+    file.set_len(capacity).unwrap();
+    file.write_all_at(&payload, payload_offset).unwrap();
+    let extent_root = extent_tree::build(
+        DATA_START,
+        payload_offset,
+        DATA_START,
+        capacity,
+        0,
+        [Ok((
+            (1, 0),
+            Extent {
+                offset: payload_offset,
+                generation: 0,
+                stored: CHUNK as u32,
+                logical: CHUNK as u32,
+                visible: VISIBLE as u32,
+                codec: 0,
+                crc,
+            },
+        ))],
+        |offset, page| file.write_all_at(page, offset),
+    )
+    .unwrap();
+    let checkpoint = Checkpoint {
+        uuid: [1; 16],
+        capacity,
+        sequence: 0,
+        extent_root,
+        inode: Some(Inode::new(b"sample", CHUNK as u64 + 5).unwrap()),
+        extent_pages: None,
+    };
+    file.write_all_at(&checkpoint.encode().unwrap(), 0).unwrap();
+    assert_eq!(scratch.fsck(&["-n", "raw"]).status.code(), Some(0));
+
+    let result = run(&["recompress", "raw", "sample", "0", "19"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report = run(&["inspect", "raw"]);
+    assert!(report.status.success());
+    let report = String::from_utf8(report.stdout).unwrap();
+    assert!(report.contains("sequence=1\ncheckpoint_roots=2\n"));
+    assert!(report.contains("mapped_bytes=131058\n"));
+    assert!(report.contains("allocated_bytes=4096\nraw_extents=0\nzstd_extents=1\n"));
+    assert!(report.contains("retained_only_bytes=131072\n"));
+    let read = run(&["read", "raw", "sample", "0", "131077"]);
+    assert!(read.status.success());
+    assert_eq!(read.stdout, vec![0; CHUNK + 5]);
+    assert_eq!(scratch.fsck(&["-n", "raw"]).status.code(), Some(0));
+
+    let before = fs::read(&path).unwrap();
+    assert!(run(&["recompress", "raw", "sample", "0", "19"])
+        .status
+        .success());
+    assert!(!run(&["recompress", "raw", "sample", "0", "20"])
+        .status
+        .success());
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
 fn paged_trim_image_releases_backing_blocks_without_changing_retained_data() {
     const FREE_START: usize = 6 * 4096;
     const CAPACITY: usize = 8 * 4096;

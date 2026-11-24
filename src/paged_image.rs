@@ -23,7 +23,7 @@ use std::{
     path::Path,
 };
 
-const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged inspect IMAGE\n       mkcompressfs --paged grow IMAGE\n       mkcompressfs --paged reclaim IMAGE\n       mkcompressfs --paged trim-image IMAGE\n       mkcompressfs --paged grow-copy IMAGE OUTPUT CAPACITY\n       mkcompressfs --paged read IMAGE NAME OFFSET LENGTH\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK\n       mkcompressfs --paged overwrite-chunk IMAGE NAME CHUNK SOURCE";
+const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged inspect IMAGE\n       mkcompressfs --paged grow IMAGE\n       mkcompressfs --paged reclaim IMAGE\n       mkcompressfs --paged trim-image IMAGE\n       mkcompressfs --paged grow-copy IMAGE OUTPUT CAPACITY\n       mkcompressfs --paged read IMAGE NAME OFFSET LENGTH\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK\n       mkcompressfs --paged overwrite-chunk IMAGE NAME CHUNK SOURCE\n       mkcompressfs --paged recompress IMAGE NAME CHUNK LEVEL";
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
@@ -45,11 +45,22 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             return grow_copy(Path::new(image), Path::new(output), number(capacity)?);
         }
     }
-    if let [command, image, name, chunk, source] = args.as_slice() {
-        if command == "overwrite-chunk" {
+    if let [command, image, name, chunk, argument] = args.as_slice() {
+        let change = match command.to_str() {
+            Some("overwrite-chunk") => Some(ChunkChange::Overwrite(Path::new(argument))),
+            Some("recompress") => {
+                let level = match number(argument)? {
+                    level @ (10 | 19) => level as i32,
+                    _ => return Err(invalid("compression level must be 10 or 19")),
+                };
+                Some(ChunkChange::Recompress(level))
+            }
+            _ => None,
+        };
+        if let Some(change) = change {
             let chunk =
                 u32::try_from(number(chunk)?).map_err(|_| invalid("chunk number exceeds u32"))?;
-            return overwrite_chunk(Path::new(image), name.as_bytes(), chunk, Path::new(source));
+            return update_chunk(Path::new(image), name.as_bytes(), chunk, change);
         }
     }
     if let [command, image, name, offset, length] = args.as_slice() {
@@ -326,12 +337,17 @@ fn read_file(image: &Path, name: &[u8], mut offset: u64, length: u64) -> io::Res
     Ok(())
 }
 
-fn overwrite_chunk(image: &Path, name: &[u8], chunk: u32, input: &Path) -> io::Result<()> {
+enum ChunkChange<'a> {
+    Overwrite(&'a Path),
+    Recompress(i32),
+}
+
+fn update_chunk(image: &Path, name: &[u8], chunk: u32, change: ChunkChange<'_>) -> io::Result<()> {
     let (file, capacity) = crate::writable::open_image(image, true)?;
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
     let checkpoints = CheckpointSet::open(capacity, read)?;
     if checkpoints.degraded() {
-        return Err(invalid("repair paged checkpoints before overwriting"));
+        return Err(invalid("repair paged checkpoints before updating chunks"));
     }
     let current = checkpoints.current();
     let mut inode = current
@@ -342,24 +358,26 @@ fn overwrite_chunk(image: &Path, name: &[u8], chunk: u32, input: &Path) -> io::R
     let old = current.lookup(key, read)?.ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "no mapped extent for this chunk")
     })?;
-    let source = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(input)?;
-    let expected = source.metadata()?;
-    if !expected.is_file() || expected.len() != u64::from(old.visible) {
-        return Err(invalid(
-            "replacement must be a regular file matching the visible chunk length",
-        ));
-    }
-    let mut bytes = vec![0; old.visible as usize];
-    source.read_exact_at(&mut bytes, 0)?;
-    if !same_source(&expected, &source.metadata()?) {
-        return Err(invalid("replacement changed while reading"));
-    }
-
     let mut packed = vec![0; MAX_STORED];
-    let (bytes, codec) = encode_payload(&bytes, &mut packed)?;
+    let mut bytes;
+    let (bytes, codec) = match change {
+        ChunkChange::Overwrite(input) => {
+            bytes = read_replacement(input, old.visible)?;
+            encode_payload(&bytes, &mut packed)?
+        }
+        ChunkChange::Recompress(level) => {
+            bytes = vec![0; CHUNK];
+            crate::check::read_paged_payload(&file, old, &mut packed, &mut bytes)?;
+            let stored = codec::encode_into(&bytes[..old.visible as usize], &mut packed, level)?;
+            if crate::disk_v2::blocks(stored as u64)
+                >= crate::disk_v2::blocks(u64::from(old.stored))
+            {
+                println!("Paged recompression would not free an allocation block");
+                return Ok(());
+            }
+            (&packed[..stored], crate::disk_v2::ZSTD)
+        }
+    };
     let sequence = current
         .sequence
         .checked_add(1)
@@ -415,7 +433,7 @@ fn overwrite_chunk(image: &Path, name: &[u8], chunk: u32, input: &Path) -> io::R
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "paged overwrite readback mismatch",
+            "paged chunk update readback mismatch",
         ));
     }
     let mut stored = vec![0; bytes.len()];
@@ -423,10 +441,29 @@ fn overwrite_chunk(image: &Path, name: &[u8], chunk: u32, input: &Path) -> io::R
     if stored != bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "paged overwrite payload readback mismatch",
+            "paged chunk payload readback mismatch",
         ));
     }
     Ok(())
+}
+
+fn read_replacement(input: &Path, visible: u32) -> io::Result<Vec<u8>> {
+    let source = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(input)?;
+    let expected = source.metadata()?;
+    if !expected.is_file() || expected.len() != u64::from(visible) {
+        return Err(invalid(
+            "replacement must be a regular file matching the visible chunk length",
+        ));
+    }
+    let mut bytes = vec![0; visible as usize];
+    source.read_exact_at(&mut bytes, 0)?;
+    if !same_source(&expected, &source.metadata()?) {
+        return Err(invalid("replacement changed while reading"));
+    }
+    Ok(bytes)
 }
 
 fn write_source(image: &File, path: &Path, capacity: u64) -> io::Result<(u64, Inode, u64)> {

@@ -510,6 +510,13 @@ rename. The live mount keeps its previous namespace and freezes
 further publication. The runner verifies the detached image with
 fsck, then boots to check the complete old or new namespace.
 
+`mkcompressfs --paged recompress IMAGE NAME CHUNK LEVEL` decodes a
+mapped chunk and tries Zstd level 10 or 19. It publishes a replacement
+only when the new frame uses fewer 4 KiB blocks. It preserves the
+visible bytes and drops any hidden suffix left by truncate. The older
+checkpoint keeps its original payload until another publication
+releases it.
+
 The guest regression mounts a multileaf image after an offline
 overwrite and checks both its new data and its unchanged leaf. It
 then mounts a copy with a damaged newest checkpoint and checks the
