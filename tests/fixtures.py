@@ -28,6 +28,9 @@ entries = [
 create("valid", *(arg for entry in entries for arg in entry))
 create("duplicate", *(arg for entry in reversed(entries) for arg in entry))
 create("empty-root")
+(out / "expected-other").write_bytes(sample[::-1])
+create("multi-file", "--file", "sample", str(out / "expected"),
+       "--file", "other", str(out / "expected-other"))
 good = (out / "valid").read_bytes()
 assert good == (out / "duplicate").read_bytes()
 (out / "duplicate").unlink()

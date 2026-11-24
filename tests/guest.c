@@ -140,9 +140,10 @@ static void check_window(int fd, const unsigned char *expected, size_t size,
 	check(!actual || memcmp(data, expected + offset, actual) == 0, "pread data");
 }
 
-static void random_reads(const unsigned char *expected, size_t size, uint32_t seed)
+static void random_reads(const char *path, const unsigned char *expected,
+			 size_t size, uint32_t seed)
 {
-	int fd = open_file(ROOT "/sample");
+	int fd = open_file(path);
 
 	check_window(fd, expected, size, CHUNK - 21, 8192);
 	check_window(fd, expected, size, CHUNK * 2 - 1, 4097);
@@ -155,7 +156,8 @@ static void random_reads(const unsigned char *expected, size_t size, uint32_t se
 	close(fd);
 }
 
-static void concurrent_reads(const unsigned char *expected, size_t size)
+static void concurrent_reads(const unsigned char *expected, size_t size,
+			     const unsigned char *other)
 {
 	pid_t readers[4];
 
@@ -163,7 +165,10 @@ static void concurrent_reads(const unsigned char *expected, size_t size)
 		readers[i] = fork();
 		check(readers[i] >= 0, "fork");
 		if (!readers[i]) {
-			random_reads(expected, size, i + 1);
+			if (other && i % 2)
+				random_reads(ROOT "/other", other, size, i + 1);
+			else
+				random_reads(ROOT "/sample", expected, size, i + 1);
 			_exit(0);
 		}
 	}
@@ -233,6 +238,30 @@ static void verify_empty(void)
 	      "read-write remount rejection");
 }
 
+static void verify_multiple_files(const unsigned char *sample, size_t size)
+{
+	struct stat source, a, b;
+	int fd = open_file("/fixtures/expected-other");
+	const unsigned char *other;
+	int loop;
+
+	check(fstat(fd, &source) == 0 && source.st_size == (off_t)size, "second fixture size");
+	other = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+	check(other != MAP_FAILED, "second fixture mmap");
+	close(fd);
+
+	loop = attach("multi-file", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "two-file mount");
+	check(syscall(SYS_delete_module, "compressfs", O_NONBLOCK) < 0 && errno == EWOULDBLOCK,
+	      "mounted filesystem pins its module");
+	check(stat(ROOT "/sample", &a) == 0 && stat(ROOT "/other", &b) == 0 &&
+	      a.st_ino != b.st_ino && a.st_size == b.st_size, "distinct inodes");
+	concurrent_reads(sample, size, other);
+	check(umount(ROOT) == 0, "two-file unmount");
+	detach(loop);
+	check(munmap((void *)other, size) == 0, "unmap second fixture");
+}
+
 static void run(void)
 {
 	struct stat st;
@@ -284,15 +313,17 @@ static void run(void)
 		check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "valid mount");
 		list(ROOT, 31);
 		verify_empty();
-		concurrent_reads(expected, size);
+		concurrent_reads(expected, size, NULL);
 		verify_sample(expected, size, crc);
 		check(umount(ROOT) == 0, "valid unmount");
 	}
 	detach(loop);
+	verify_multiple_files(expected, size);
 	munmap((void *)expected, size);
 	check(syscall(SYS_delete_module, "compressfs", O_NONBLOCK) == 0, "module unload");
 	check(syscall(SYS_delete_module, "loop", O_NONBLOCK) == 0, "loop unload");
 	puts("VM: five mount cycles, concurrent/boundary reads, sequential CRC32, mmap and empty entries verified");
+	puts("VM: concurrent reads across two files and module pinning verified");
 }
 
 int main(void)

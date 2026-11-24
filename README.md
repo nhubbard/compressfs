@@ -44,14 +44,16 @@ make module KDIR=/path/to/matching/build KERNEL_RUSTC=/path/to/rustc
 
 KERNEL_IMAGE=/path/to/vmlinuz \
 LOOP_MODULE=/path/to/loop.ko.zst \
-make vm-test KDIR=/path/to/matching/build KERNEL_RUSTC=/path/to/rustc
+make check KDIR=/path/to/matching/build KERNEL_RUSTC=/path/to/rustc
 ```
 
-`make vm-test` generates disposable images, boots QEMU with only a temporary
-initramfs, and loads and mounts inside that guest. It defaults to software
+`make check` runs the Rust tests and the `vm-test` target. The VM target
+builds the module and image tool, generates disposable images, boots QEMU
+with a temporary initramfs, and loads and mounts inside that guest. It defaults to software
 emulation and removes its staging directory under `build/` when it exits.
 `build/vm.log` records the result. Override `QEMU` or `GUEST_CC` with an
 executable path if your environment needs a wrapper. Use `VM_LOG` to choose a log
-path. A successful run reports `COMPRESSFS_VM_PASS`.
+path. A successful run reports `COMPRESSFS_VM_PASS`. The runner fails if QEMU
+exits with an error, times out, or shuts down without that marker.
 
 [On-disk format](docs/format-v1.md) · [Architecture and verified environment](docs/architecture.md) · [Writable operation and I/O roadmap](docs/roadmap.md) · [GPL-2.0-only](LICENSE)

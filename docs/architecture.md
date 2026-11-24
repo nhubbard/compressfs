@@ -35,7 +35,7 @@ deps="$PWD/build/deps"
 release="$deps/kernel/usr/lib/modules/7.3.5-2-cachyos"
 KERNEL_IMAGE="$release/vmlinuz" LOOP_MODULE="$deps/kernel/loop.ko" \
 QEMU="$deps/qemu/qemu" GUEST_CC="$deps/guest/cc" \
-make test vm-test KDIR="$release/build" KERNEL_RUSTC="$deps/tools/rustc"
+make check KDIR="$release/build" KERNEL_RUSTC="$deps/tools/rustc"
 ```
 
 To recover the kernel files from the local cache, extract the
@@ -147,7 +147,9 @@ CRC, invalid offsets and sizes with repaired checksums, and truncated devices
 failed mount. Corrupt payload CRCs and invalid or truncated Zstd frames with
 repaired metadata checksums failed reads with `EIO`, including on retry.
 Intact chunks were still readable on the same mount. Mount and remount
-write access was rejected. `make test` also exercises the shared Rust parser
+write access was rejected. The multi-file fixture verified distinct VFS
+inodes and concurrent reads across different extent ranges. The module
+remained pinned during a mount and unloaded after the final unmount. `make test` also exercises the shared Rust parser
 and image writer in userspace.
 
 The current image format is limited to 8 GiB of logical chunks, a flat

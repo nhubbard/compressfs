@@ -11,10 +11,11 @@ log=${VM_LOG:-build/vm.log}
 module=${MODULE:-kernel/compressfs.ko}
 mkfs=${MKFS:-target/release/mkcompressfs}
 mkdir -p "$(dirname "$log")" build
+: > "$log"
 work=$(mktemp -d "$PWD/build/vm.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/root/"{dev,mnt,fixtures}
-"$cc" -static -O2 -Wall -Wextra -Werror tests/guest.c -o "$work/root/init"
+TMPDIR="$work" "$cc" -static -O2 -Wall -Wextra -Werror tests/guest.c -o "$work/root/init"
 cp "$module" "$work/root/compressfs.ko"
 case "$LOOP_MODULE" in
   *.zst) zstd -qdc -- "$LOOP_MODULE" > "$work/root/loop.ko" ;;
@@ -28,12 +29,19 @@ python3 tests/fixtures.py "$work/root/fixtures" "$mkfs"
   find . -print0 | cpio --null --quiet -o -H newc | gzip > "$work/initramfs.gz"
 )
 # The VM receives only this disposable initramfs. It has no network or host drives.
-timeout "${VM_TIMEOUT:-180}" "$qemu" \
+if ! timeout --kill-after=10s "${VM_TIMEOUT:-180}" "$qemu" \
+  -no-user-config -nodefaults \
   -machine "${QEMU_MACHINE:-q35}" -accel "${QEMU_ACCEL:-tcg}" -cpu "${QEMU_CPU:-max}" \
   -m 768M -smp 2 -display none -serial stdio -monitor none -nic none -no-reboot \
   -kernel "$KERNEL_IMAGE" -initrd "$work/initramfs.gz" \
-  -append "console=ttyS0 rdinit=/init panic=-1 ${VM_CMDLINE:-}" 2>&1 | tee "$log"
-rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"
-if rg -n 'COMPRESSFS_VM_FAIL|BUG:|Oops:|WARNING:.*(compressfs|cfs_)|Kernel panic' "$log"; then
+  -append "console=ttyS0 rdinit=/init panic=-1 ${VM_CMDLINE:-}" 2>&1 | tee "$log"; then
+  printf 'CompressFS VM did not complete successfully. See %s\n' "$log" >&2
+  exit 1
+fi
+if ! rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"; then
+  printf 'CompressFS guest did not report a pass. See %s\n' "$log" >&2
+  exit 1
+fi
+if rg -n 'COMPRESSFS_VM_FAIL|BUG:|Oops:|WARNING:|Kernel panic|general protection fault|KASAN:|UBSAN:' "$log"; then
   exit 1
 fi
