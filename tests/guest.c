@@ -2291,9 +2291,19 @@ static void run(void)
 			      "discard folios before the readahead test");
 		}
 		close(fd);
+		if (i == 1) {
+			verify_sample(expected, size, crc);
+			printf("VM: %llu large read folios filled on read-only mount\n",
+			       io_metric(root, "large_read_folios"));
+			fd = open_file(ROOT "/sample");
+			check(posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) == 0,
+			      "discard folios before cross-chunk readahead");
+			close(fd);
+		}
 		verify_readahead(expected, size);
 		concurrent_reads(expected, size, NULL);
-		verify_sample(expected, size, crc);
+		if (i != 1)
+			verify_sample(expected, size, crc);
 		check(io_metric(root, "mount_id_hi") == mount_hi &&
 		      io_metric(root, "mount_id_lo") == mount_lo, "mount ID survives reads");
 		close(root);

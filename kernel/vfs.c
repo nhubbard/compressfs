@@ -93,6 +93,7 @@ enum cfs_metric {
 	CFS_DECODE_NS,
 	CFS_DECODE_ERRORS,
 	CFS_READAHEAD_LOCK_SKIPS,
+	CFS_LARGE_READ_FOLIOS,
 	CFS_READ_LOCK_CONTENTIONS,
 	CFS_READ_LOCK_WAIT_NS,
 	CFS_SNAPSHOT_READ_CONTENTIONS,
@@ -904,12 +905,14 @@ static ssize_t cfs_read_span_locked(struct cfs_sb *s, struct cfs_read_state *sta
 	return len;
 }
 
-static void cfs_fill_folio(struct folio *folio, const u8 *data, size_t len)
+static void cfs_fill_folio(struct cfs_sb *s, struct folio *folio, const u8 *data, size_t len)
 {
 	if (len)
 		memcpy_to_folio(folio, 0, data, len);
 	folio_zero_segment(folio, len, folio_size(folio));
 	folio_mark_uptodate(folio);
+	if (folio_order(folio))
+		atomic64_inc(&s->metrics[CFS_LARGE_READ_FOLIOS]);
 }
 
 static void cfs_lock_read_span(struct cfs_sb *s, struct mutex *lock)
@@ -981,7 +984,7 @@ static int cfs_read_folio(struct file *file, struct folio *folio)
 	workspace = cfs_begin_read(s, inode, folio_pos(folio), false);
 	len = cfs_read_span_locked(s, &workspace->state, inode, folio_pos(folio), folio_size(folio), &data);
 	if (len >= 0)
-		cfs_fill_folio(folio, data, len);
+		cfs_fill_folio(s, folio, data, len);
 	cfs_end_read(s, workspace);
 	folio_unlock(folio);
 	return len < 0 ? len : 0;
@@ -1020,7 +1023,7 @@ static void cfs_readahead(struct readahead_control *ractl)
 			size_t delta = folio_pos(folio) - start;
 			size_t copy = delta < len ? min(folio_size(folio), len - delta) : 0;
 
-			cfs_fill_folio(folio, copy ? data + delta : NULL, copy);
+			cfs_fill_folio(s, folio, copy ? data + delta : NULL, copy);
 			folio_unlock(folio);
 			folio = readahead_folio(ractl);
 		} while (folio && folio_pos(folio) - start < span);
@@ -1426,6 +1429,10 @@ static struct inode *cfs_iget(struct super_block *sb, unsigned long ino,
 		inode->i_fop = s->mounted_writable ? &cfs_rw_fops : &cfs_ro_fops;
 		inode->i_op = s->mounted_writable ? &cfs_rw_iops : &cfs_ro_iops;
 		inode->i_mapping->a_ops = &cfs_aops;
+		/* Aligned folios must fit within one compression chunk. */
+		if (!s->mounted_writable)
+			mapping_set_folio_order_range(inode->i_mapping, 0,
+						     min_t(unsigned int, 2, get_order(s->info.chunk_size)));
 	}
 	unlock_new_inode(inode);
 	return inode;
@@ -2008,6 +2015,7 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_DECODE_NS] = "decode_ns",
 		[CFS_DECODE_ERRORS] = "decode_errors",
 		[CFS_READAHEAD_LOCK_SKIPS] = "readahead_lock_skips",
+		[CFS_LARGE_READ_FOLIOS] = "large_read_folios",
 		[CFS_READ_LOCK_CONTENTIONS] = "read_lock_contentions",
 		[CFS_READ_LOCK_WAIT_NS] = "read_lock_wait_ns",
 		[CFS_SNAPSHOT_READ_CONTENTIONS] = "snapshot_read_contentions",
