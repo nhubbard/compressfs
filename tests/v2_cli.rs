@@ -2447,6 +2447,43 @@ fn indexed_offline_range_read_crosses_sparse_chunks_and_stops_at_eof() {
     assert!(eof.status.success() && eof.stdout.is_empty());
     let directory = run(&["read", "sparse", "1", "0", "4"]);
     assert!(!directory.status.success() && directory.stdout.is_empty());
+
+    let image = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(scratch.0.join("sparse"))
+        .unwrap();
+    let mut page = [0; 4096];
+    image.read_exact_at(&mut page, 0).unwrap();
+    let checkpoint = compressfs::indexed_checkpoint::IndexedCheckpoint::decode(&page, 0, 65536)
+        .unwrap();
+    let extent = compressfs::extent_tree::lookup(
+        checkpoint.extent_root, 8192, checkpoint.capacity, checkpoint.sequence, (2, 2),
+        |offset, page| image.read_exact_at(page, offset),
+    )
+    .unwrap()
+    .unwrap();
+    image.write_all_at(b"!", extent.offset).unwrap();
+    let damaged = run(&["read", "sparse", "2", "131068", "131080", "--previous"]);
+    assert!(!damaged.status.success());
+    assert_eq!(damaged.stdout, b"head");
+    let stderr = String::from_utf8_lossy(&damaged.stderr);
+    assert!(stderr.contains("checkpoint sequence 0, inode 2, chunk 2"));
+    assert!(stderr.contains("payload checksum mismatch"));
+
+    image.write_all_at(b"t", extent.offset).unwrap();
+    let root = checkpoint.inode_root;
+    image.read_exact_at(&mut page, root).unwrap();
+    let mut records: Vec<_> = compressfs::inode_page::InodeLeaf::decode(&page, root, 8192, 65536)
+        .unwrap()
+        .records()
+        .collect();
+    records[1].size = 262146;
+    compressfs::inode_page::InodeLeaf::encode(&mut page, root, 8192, 65536, &records).unwrap();
+    image.write_all_at(&page, root).unwrap();
+    let outside = run(&["read", "sparse", "2", "262144", "2", "--previous"]);
+    assert!(!outside.status.success() && outside.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&outside.stderr).contains("extent lies outside its inode"));
 }
 
 #[test]

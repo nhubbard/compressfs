@@ -680,19 +680,35 @@ fn read_file(
         checkpoint.extent_root, geometry, chunk(offset)..=chunk(end - 1), &mut pages, read,
         |(_, index), extent| -> io::Result<()> {
             let base = u64::from(index) * CHUNK as u64;
+            let visible_end = base + u64::from(extent.visible);
+            let context = |error: io::Error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "checkpoint sequence {}, inode {inode}, chunk {index}, byte offset {}: {error}",
+                        checkpoint.sequence, extent.offset,
+                    ),
+                )
+            };
+            if visible_end > record.size {
+                return Err(context(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "extent lies outside its inode",
+                )));
+            }
             crate::check::read_paged_payload_with_decoder(
                 &file, extent, &mut packed, &mut decoded, &mut decoder,
-            )?;
+            ).map_err(context)?;
             let start = offset.max(base);
             io::copy(&mut io::repeat(0).take(start - offset), &mut output)?;
-            let stop = end.min(base + u64::from(extent.visible)).max(start);
+            let stop = end.min(visible_end).max(start);
             output.write_all(&decoded[(start - base) as usize..(stop - base) as usize])?;
             offset = stop;
             Ok(())
         },
     )?;
     io::copy(&mut io::repeat(0).take(end - offset), &mut output)?;
-    Ok(())
+    output.flush()
 }
 
 fn chunk_number(chunk: &OsString) -> io::Result<u32> {
