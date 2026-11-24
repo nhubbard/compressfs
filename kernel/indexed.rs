@@ -1437,12 +1437,12 @@ unsafe extern "C" fn cfs_resize_indexed(
     allocated: *mut u64,
     failure_stage: *mut u32,
 ) -> i32 {
-    let result = (|| -> Result {
-        if offset > crate::disk_v2::MAX_SIZE {
-            return Err(EFBIG);
-        }
-        // SAFETY: C pins the device and holds the snapshot lock exclusively.
-        let (mount, state) = unsafe { (&mut *metadata.cast::<IndexedMount>(), &mut *state) };
+    if offset > crate::disk_v2::MAX_SIZE {
+        return EFBIG.to_errno();
+    }
+    // SAFETY: C pins the device and holds the snapshot lock exclusively.
+    let (mount, state) = unsafe { (&mut *metadata.cast::<IndexedMount>(), &mut *state) };
+    let result = mount.with_write_scratch(WALK_PAGES + INDEXED_METADATA_BATCH_PAGES, |mount, scratch| -> Result {
         let sb = state.sb;
         let current = mount.checkpoint;
         let entry = &mount.inodes[mount.inode_index(number)?];
@@ -1455,13 +1455,12 @@ unsafe extern "C" fn cfs_resize_indexed(
         let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
         let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
 
-        let mut scratch = Buffer::new(PAGE * (WALK_PAGES + INDEXED_METADATA_BATCH_PAGES))?;
         let (pages, staging) = scratch.bytes_mut().as_chunks_mut::<PAGE>().0.split_at_mut(WALK_PAGES);
         let read = |offset, page: &mut extent_wire::Page| {
             // SAFETY: C pins sb and the walker lends one writable page at a time.
             kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
         };
-        let mut batch = IndexedWriteBatch::from_storage(IndexedBatchStorage::Borrowed(staging), None)?;
+        let mut batch = IndexedWriteBatch::from_storage(IndexedBatchStorage::Borrowed(&mut staging[..INDEXED_METADATA_BATCH_PAGES]), None)?;
         let punch_end = punch_end.min(inode.size);
         let mut replacements = [None; 2];
         if edit_extents && punch_end != 0 {
@@ -1584,7 +1583,7 @@ unsafe extern "C" fn cfs_resize_indexed(
         };
         // SAFETY: C pins sb and the transaction is serialized.
         unsafe {
-            finish_indexed(sb, mount, next, &mut scratch, failure_stage)?;
+            finish_indexed(sb, mount, next, scratch, failure_stage)?;
         }
         // SAFETY: C lends distinct writable output slots.
         unsafe {
@@ -1592,7 +1591,7 @@ unsafe extern "C" fn cfs_resize_indexed(
             free_blocks.write(mount.space.free_bytes / PAGE as u64);
         }
         Ok(())
-    })();
+    });
     result.map_or_else(|error| error.to_errno(), |()| 0)
 }
 
@@ -2355,9 +2354,9 @@ unsafe extern "C" fn cfs_reap_indexed(
     free_blocks: *mut u64,
     failure_stage: *mut u32,
 ) -> i32 {
-    let result = (|| -> Result {
-        // SAFETY: C pins the state, excludes publication, and checked VFS references.
-        let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
+    // SAFETY: C pins the state, excludes publication, and checked VFS references.
+    let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
+    let result = mount.with_write_scratch(WALK_PAGES + INDEXED_METADATA_BATCH_PAGES, |mount, scratch| -> Result {
         let orphan = &mount.inodes[mount.inode_index(number)?];
         if orphan.record.links != 0 {
             return Err(EUCLEAN);
@@ -2368,9 +2367,8 @@ unsafe extern "C" fn cfs_reap_indexed(
         let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
         let mut offsets = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
         let mut reserve = || offsets.next().ok_or(ENOSPC);
-        let mut scratch = Buffer::new(PAGE * (WALK_PAGES + INDEXED_METADATA_BATCH_PAGES))?;
         let (pages, staging) = scratch.bytes_mut().as_chunks_mut::<PAGE>().0.split_at_mut(WALK_PAGES);
-        let mut batch = IndexedWriteBatch::from_storage(IndexedBatchStorage::Borrowed(staging), None)?;
+        let mut batch = IndexedWriteBatch::from_storage(IndexedBatchStorage::Borrowed(&mut staging[..INDEXED_METADATA_BATCH_PAGES]), None)?;
         let mut put = |offset, page: &extent_wire::Page| {
             // SAFETY: Reservations are exclusive to this transaction.
             unsafe { batch.queue_metadata(sb, offset, page) }
@@ -2425,14 +2423,14 @@ unsafe extern "C" fn cfs_reap_indexed(
         };
         // SAFETY: The pinned device and exclusive lock cover publication.
         unsafe {
-            finish_indexed(sb, mount, next, &mut scratch, failure_stage)?;
+            finish_indexed(sb, mount, next, scratch, failure_stage)?;
         }
         // SAFETY: C exclusively lends the accounting output.
         unsafe {
             free_blocks.write(mount.space.free_bytes / PAGE as u64);
         }
         Ok(())
-    })();
+    });
     result.map_or_else(|error| error.to_errno(), |()| 0)
 }
 
