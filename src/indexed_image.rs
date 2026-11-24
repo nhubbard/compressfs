@@ -29,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed inspect SOURCE\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed inspect SOURCE\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
 
 struct Input {
     inode: InodeRecord,
@@ -406,10 +406,13 @@ fn chmod(path: &Path, number: u64, mode: u16) -> io::Result<()> {
     )
 }
 
-fn read_chunk(source: &Path, inode: u64, chunk: u32, previous: bool) -> io::Result<()> {
-    let (file, capacity) = crate::check::open_source(source, false)?;
-    let checkpoint = if previous {
-        let retained = indexed_check::load(&file, capacity)?;
+fn select_read_checkpoint(
+    file: &File,
+    capacity: u64,
+    previous: bool,
+) -> io::Result<IndexedCheckpoint> {
+    if previous {
+        let retained = indexed_check::load(file, capacity)?;
         let checkpoint = retained.previous.ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "no previous indexed checkpoint")
         })?;
@@ -418,22 +421,27 @@ fn read_chunk(source: &Path, inode: u64, chunk: u32, previous: bool) -> io::Resu
             previous: None,
             degraded: true,
         };
-        indexed_check::verify_layout(&file, &selected, |_| Ok(()))?;
+        indexed_check::verify_layout(file, &selected, |_| Ok(()))?;
         eprintln!(
-            "reading indexed chunk from previous checkpoint {}",
+            "reading indexed data from previous checkpoint {}",
             checkpoint.sequence
         );
-        checkpoint
+        Ok(checkpoint)
     } else {
-        let (retained, _, _) = indexed_check::readable_layout(&file, capacity)?;
+        let (retained, _, _) = indexed_check::readable_layout(file, capacity)?;
         if retained.degraded {
             eprintln!(
-                "reading indexed chunk from surviving checkpoint {}",
+                "reading indexed data from surviving checkpoint {}",
                 retained.current.sequence
             );
         }
-        retained.current
-    };
+        Ok(retained.current)
+    }
+}
+
+fn read_chunk(source: &Path, inode: u64, chunk: u32, previous: bool) -> io::Result<()> {
+    let (file, capacity) = crate::check::open_source(source, false)?;
+    let checkpoint = select_read_checkpoint(&file, capacity, previous)?;
     let extent = extent_tree::lookup(
         checkpoint.extent_root,
         DATA_START,
@@ -453,6 +461,75 @@ fn read_chunk(source: &Path, inode: u64, chunk: u32, previous: bool) -> io::Resu
     io::stdout()
         .lock()
         .write_all(&bytes[..extent.visible as usize])
+}
+
+fn read_file(
+    source: &Path,
+    inode: u64,
+    mut offset: u64,
+    length: u64,
+    previous: bool,
+) -> io::Result<()> {
+    let (file, capacity) = crate::check::open_source(source, false)?;
+    let checkpoint = select_read_checkpoint(&file, capacity, previous)?;
+    let read = |at, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, at);
+    let mut record = None;
+    namespace_tree::walk(
+        checkpoint.inode_root,
+        Index::Inode,
+        Geometry::new(DATA_START, checkpoint.capacity, checkpoint.sequence)?,
+        &mut vec![[0; PAGE_SIZE]; usize::from(MAX_LEVEL) + 1],
+        read,
+        |address, page| {
+            if record.is_none() {
+                if let Some(page) = page {
+                    let leaf = InodeLeaf::decode(page, address, DATA_START, checkpoint.capacity)
+                        .map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidData, "invalid indexed inode leaf")
+                        })?;
+                    record = leaf.lookup(inode);
+                }
+            }
+            Ok::<_, io::Error>(())
+        },
+    )?;
+    let record =
+        record.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "indexed inode not found"))?;
+    if record.mode & 0o170000 != 0o100000 {
+        return Err(io::ErrorKind::IsADirectory.into());
+    }
+    let end = offset.saturating_add(length).min(record.size);
+    let mut packed = vec![0; MAX_STORED];
+    let mut decoded = vec![0; CHUNK];
+    let mut output = io::stdout().lock();
+    while offset < end {
+        let chunk = (offset / CHUNK as u64) as u32;
+        let within = (offset % CHUNK as u64) as usize;
+        let count = (end - offset).min((CHUNK - within) as u64) as usize;
+        let extent = extent_tree::lookup(
+            checkpoint.extent_root,
+            DATA_START,
+            checkpoint.capacity,
+            checkpoint.sequence,
+            (inode, chunk),
+            read,
+        )?;
+        let visible = if let Some(extent) = extent {
+            crate::check::read_paged_payload(&file, extent, &mut packed, &mut decoded)?;
+            extent.visible as usize
+        } else {
+            0
+        };
+        let data_end = (within + count).min(visible);
+        let data_len = data_end.saturating_sub(within);
+        if data_len != 0 {
+            output.write_all(&decoded[within..data_end])?;
+        }
+        decoded[..count - data_len].fill(0);
+        output.write_all(&decoded[..count - data_len])?;
+        offset += count as u64;
+    }
+    Ok(())
 }
 
 fn chunk_number(chunk: &OsString) -> io::Result<u32> {
@@ -690,6 +767,22 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
                 .filter(|&value| value <= 0o777)
                 .ok_or_else(|| invalid("invalid octal mode"))?;
             return chmod(Path::new(target), number(inode)?, mode);
+        }
+    }
+    if let [command, target, inode, offset, length, options @ ..] = args.as_slice() {
+        if command == "read" {
+            let previous = match options {
+                [] => false,
+                [flag] if flag == "--previous" => true,
+                _ => return Err(invalid(USAGE)),
+            };
+            return read_file(
+                Path::new(target),
+                number(inode)?,
+                number(offset)?,
+                number(length)?,
+                previous,
+            );
         }
     }
     if let [command, target, inode, chunk, level] = args.as_slice() {

@@ -369,7 +369,11 @@ SOURCE INODE CHUNK` to write the verified visible bytes of one mapped
 chunk to stdout. Add `--previous` to select the older checkpoint
 explicitly when both headers are readable. This permits extraction
 when the current payload is damaged and the older generation has a
-separate intact copy. Unmapped chunks return an error.
+separate intact copy. Unmapped chunks return an error. Use
+`mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH` to extract a
+file range through sparse holes and short extents. It zero-fills holes,
+stops at EOF, and accepts the same `--previous` option. If a later
+chunk fails verification, stdout can contain the verified prefix.
 
 A writable indexed mount can opt into the cold-data worker with
 `recompress=SECONDS`. With free space for a contiguous raw payload and

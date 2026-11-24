@@ -1971,3 +1971,38 @@ fn fsck_repairs_indexed_from_either_surviving_checkpoint() {
         assert_eq!(fs::read(&source).unwrap(), after);
     }
 }
+
+#[test]
+fn indexed_offline_range_read_crosses_sparse_chunks_and_stops_at_eof() {
+    use std::os::unix::fs::FileExt;
+
+    let scratch = Scratch::create();
+    let tree = scratch.0.join("tree");
+    fs::create_dir(&tree).unwrap();
+    let file = fs::File::create(tree.join("sample")).unwrap();
+    file.write_all_at(b"head", 131068).unwrap();
+    file.write_all_at(b"tail", 262144).unwrap();
+    let run = |args: &[&str]| scratch.run_version("--indexed", args);
+    let formatted = run(&[
+        "format",
+        "sparse",
+        "65536",
+        "1bfb0449885b9ae2ce530fa87a304326",
+        "tree",
+    ]);
+    assert!(formatted.status.success(), "{:?}", formatted.stderr);
+    let range = run(&["read", "sparse", "2", "131068", "18446744073709551615"]);
+    assert!(range.status.success(), "{:?}", range.stderr);
+    assert_eq!(range.stdout.len(), 131072 + 8);
+    assert_eq!(&range.stdout[..4], b"head");
+    assert!(range.stdout[4..131076].iter().all(|&byte| byte == 0));
+    assert_eq!(&range.stdout[131076..], b"tail");
+    assert!(run(&["chmod", "sparse", "2", "600"]).status.success());
+    let previous = run(&["read", "sparse", "2", "262143", "16", "--previous"]);
+    assert!(previous.status.success(), "{:?}", previous.stderr);
+    assert_eq!(previous.stdout, b"\0tail");
+    let eof = run(&["read", "sparse", "2", "262148", "4"]);
+    assert!(eof.status.success() && eof.stdout.is_empty());
+    let directory = run(&["read", "sparse", "1", "0", "4"]);
+    assert!(!directory.status.success() && directory.stdout.is_empty());
+}
