@@ -142,7 +142,8 @@ The exit status is 0 for a clean image, 4 for corruption or
 degraded checkpoint redundancy, 8 for operational errors, or 16 for
 invalid usage. A fresh v2 image with a sequence-zero checkpoint and an
 unused, zeroed second slot is clean. On payload damage, the read-only
-check reports every affected retained checkpoint, inode slot, and visible
+check reports every affected file and visible range on v1. On checkpointed
+images it reports each affected retained checkpoint, inode slot, and visible
 logical byte range. It resolves the escaped path from that checkpoint's
 namespace. A shared damaged allocation can appear under two paths if the
 file or one of its parent directories was renamed. The scan continues

@@ -183,7 +183,7 @@ fn fsck_repairs_a_copy_without_touching_the_source() {
 #[test]
 fn fsck_checks_v1_frames() {
     let scratch = Scratch::create();
-    fs::write(scratch.0.join("input"), b"compressible".repeat(1024)).unwrap();
+    fs::write(scratch.0.join("input"), vec![b'Z'; 2 * 131072]).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_mkcompressfs"))
         .current_dir(&scratch.0)
         .args(["v1.img", "--file", "sample", "input"])
@@ -192,11 +192,25 @@ fn fsck_checks_v1_frames() {
     assert!(output.status.success());
     assert_eq!(scratch.fsck(&["v1.img"]).status.code(), Some(0));
     let image = OpenOptions::new()
+        .read(true)
         .write(true)
         .open(scratch.0.join("v1.img"))
         .unwrap();
-    image.write_all_at(b"X", 4096).unwrap();
-    assert_eq!(scratch.fsck(&["v1.img"]).status.code(), Some(4));
+    for entry in 0..2 {
+        let mut address = [0; 8];
+        image
+            .read_exact_at(&mut address, 64 + 88 + entry * 24)
+            .unwrap();
+        let offset = u64::from_le_bytes(address);
+        let mut first = [0];
+        image.read_exact_at(&mut first, offset).unwrap();
+        image.write_all_at(&[first[0] ^ 1], offset).unwrap();
+    }
+    let result = scratch.fsck(&["v1.img"]);
+    assert_eq!(result.status.code(), Some(4));
+    let errors = String::from_utf8(result.stderr).unwrap();
+    assert!(errors.contains(r#"in "sample", logical byte range 0..131072"#));
+    assert!(errors.contains(r#"in "sample", logical byte range 131072..262144"#));
 }
 
 #[test]

@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use crate::{codec, format, invalid, writable};
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{File, OpenOptions},
     io::{self, Seek, SeekFrom},
-    os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{FileExt, FileTypeExt, OpenOptionsExt},
+    },
     path::Path,
 };
 
@@ -54,8 +57,7 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
                 if !matches!(repair, Repair::Check) {
                     return Err(invalid("repair is supported only for checkpointed images"));
                 }
-                check_v1_payloads(&file, &metadata, capacity)?;
-                return Ok(0);
+                return check_v1_payloads(&file, &metadata, capacity);
             }
             // A damaged slot zero can still leave a valid v2 slot one.
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {}
@@ -109,29 +111,45 @@ fn load_v1(file: &File, header: &[u8], capacity: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn check_v1_payloads(file: &File, metadata: &[u8], capacity: u64) -> io::Result<()> {
+fn check_v1_payloads(file: &File, metadata: &[u8], capacity: u64) -> io::Result<u8> {
     let image = format::Image::open(metadata, capacity).map_err(invalid_v1)?;
     let mut packed = vec![0; format::MAX_STORED];
     let mut logical = vec![0; format::CHUNK];
-    for index in 0..image.header.extents {
-        let extent = image.extent(index).map_err(invalid_v1)?;
-        let frame = &mut packed[..extent.stored];
-        file.read_exact_at(frame, extent.offset)?;
-        let result = if format::crc32(frame) == extent.crc {
-            codec::decode(frame, &mut logical[..extent.logical])
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "payload checksum mismatch",
-            ))
-        };
-        result.map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("payload at image offset {}: {error}", extent.offset),
-            )
-        })?;
+    let mut status = 0;
+    for index in 0..image.header.entries {
+        let record = image.record(index).map_err(invalid_v1)?;
+        for chunk in 0..record.count {
+            let extent = image.extent(record.first + chunk).map_err(invalid_v1)?;
+            let frame = &mut packed[..extent.stored];
+            let result = file.read_exact_at(frame, extent.offset).and_then(|()| {
+                if format::crc32(frame) != extent.crc {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "payload checksum mismatch",
+                    ));
+                }
+                codec::decode(frame, &mut logical[..extent.logical])
+            });
+            if let Err(error) = result {
+                if error.raw_os_error() == Some(libc::EIO) {
+                    status = 8;
+                } else if error.kind() == io::ErrorKind::InvalidData {
+                    status = status.max(4);
+                } else {
+                    return Err(error);
+                }
+                let offset = chunk as u64 * format::CHUNK as u64;
+                let name = OsStr::from_bytes(record.name);
+                eprintln!(
+                    "fsck.compressfs: damaged payload at image offset {} in {name:?}, logical byte range {offset}..{}: {error}",
+                    extent.offset,
+                    offset + extent.logical as u64
+                );
+            }
+        }
     }
-    println!("Verified v1 image, {} payload(s)", image.header.extents);
-    Ok(())
+    if status == 0 {
+        println!("Verified v1 image, {} payload(s)", image.header.extents);
+    }
+    Ok(status)
 }
