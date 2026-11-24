@@ -14,7 +14,7 @@ case "$mode" in
   --nvme-power-cut) nvme=1; mode=--power-cut ;;
 esac
 case "$mode" in
-  ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--payload-write-fault|--punch-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault) ;;
+  ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
 if [[ "$mode" == --concurrent* && "$nvme" == 0 ]]; then
@@ -157,13 +157,25 @@ if [[ -z "$mode" && "${GUEST_FSCK:-0}" == 1 ]]; then
   cmdline+=" compressfs_fsck=1"
 fi
 faults='COMPRESSFS_VM_FAIL|BUG:|Oops:|WARNING:|Kernel panic|general protection fault|KASAN:|UBSAN:'
-if [[ "$mode" == --power-cut || "$mode" == --writeback-fault || "$mode" == --payload-write-fault || "$mode" == --punch-fault || "$mode" == --create-fault || "$mode" == --rename-fault ]]; then
+if [[ "$mode" == --power-cut || "$mode" == --writeback-fault || "$mode" == --payload-write-fault || "$mode" == --punch-fault || "$mode" == --reclaim-fault || "$mode" == --create-fault || "$mode" == --rename-fault ]]; then
   drive=$work/powercut.cfs
   marker=COMPRESSFS_CUT_AFTER_FSYNC
   guest_mode=1
   python3 -c 'import sys; sys.stdout.buffer.write(b"Z" * 131072 + b"native checkpoint before abrupt VM stop")' > "$work/expected"
   pass=COMPRESSFS_POWER_CUT_PASS
-  if [[ "$mode" != --power-cut ]]; then
+  if [[ "$mode" == --reclaim-fault ]]; then
+    # Sequences 1 and 2 use banks 1 and 2. Reclaim sequence 3 uses bank 0.
+    cat > "$work/blkdebug.conf" <<'RULE'
+[inject-error]
+event = "write_aio"
+sector = "16"
+errno = "5"
+RULE
+    drive=blkdebug:$work/blkdebug.conf:$drive
+    marker=COMPRESSFS_CUT_AFTER_RECLAIM_ERROR
+    guest_mode=reclaim-error
+    pass=COMPRESSFS_RECLAIM_FAULT_PASS
+  elif [[ "$mode" != --power-cut ]]; then
     sector=8
     pass=COMPRESSFS_WRITEBACK_FAULT_PASS
     if [[ "$mode" == --payload-write-fault ]]; then
@@ -218,6 +230,9 @@ RULE
     rg -q 'entity not found' "$work/create-error"
   fi
   "$mkfs" "$format" verify "$work/powercut.cfs" | tee -a "$log"
+  if [[ "$mode" == --reclaim-fault ]]; then
+    rg -q '^Verified sequence 2, 2 valid checkpoint' "$log"
+  fi
   printf '%s\n' "$pass" | tee -a "$log"
   exit
 fi

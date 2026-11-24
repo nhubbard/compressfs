@@ -100,7 +100,10 @@ payload and verifies offline recovery of the preceding checkpoint.
 `make vm-punch-fault` fails checkpoint publication during a cross-chunk
 hole punch. It checks that guest reads and sparse seeks still see the old
 mappings, then stops the guest and verifies the original file and image
-offline.
+offline. `make vm-reclaim-fault` fails the metadata-bank write during
+recompression reclamation. It checks that the mounted volume retains the
+previous checkpoint and its allocation pins, then verifies both durable
+checkpoints and the original file after an abrupt guest stop.
 
 The optional `make vm-nvme` target runs the read, write, and abrupt-exit
 probes against a QEMU NVMe namespace backed by a disposable image. It

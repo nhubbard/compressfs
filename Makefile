@@ -6,7 +6,7 @@ PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 SBINDIR ?= $(PREFIX)/sbin
 
-.PHONY: all module tools install-tools test vm-test vm-powercut vm-writeback-fault vm-io-trace vm-write-io-trace vm-read-fault vm-payload-write-fault vm-punch-fault check clean
+.PHONY: all module tools install-tools test vm-test vm-powercut vm-writeback-fault vm-io-trace vm-write-io-trace vm-read-fault vm-payload-write-fault vm-punch-fault vm-reclaim-fault check clean
 all: tools module
 
 tools:
@@ -46,6 +46,9 @@ vm-payload-write-fault: tools module
 
 vm-punch-fault: tools module
 	VM_LOG="$${VM_LOG:-build/vm-punch-fault.log}" ./tests/run-vm.sh --punch-fault
+
+vm-reclaim-fault: tools module
+	VM_LOG="$${VM_LOG:-build/vm-reclaim-fault.log}" ./tests/run-vm.sh --reclaim-fault
 
 check: test vm-test
 

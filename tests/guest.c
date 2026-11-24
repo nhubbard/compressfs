@@ -1943,7 +1943,7 @@ static void punch_fault(void)
 		pause();
 }
 
-static void powercut(int inject_error)
+static void powercut(int inject_error, int reclaim_error)
 {
 	int fd;
 	const char suffix[] = "native checkpoint before abrupt VM stop";
@@ -1993,6 +1993,29 @@ static void powercut(int inject_error)
 		int root = open_file(ROOT);
 
 		check(fsync(fd) == 0, "power-cut fsync");
+		if (reclaim_error) {
+			struct space_stats stats;
+
+			for (int i = 0; i < 80; i++) {
+				stats = space_stats(fd);
+				if (stats.frozen)
+					break;
+				usleep(100000);
+			}
+			check(stats.frozen && stats.sequence == 2 && !stats.pending &&
+			      stats.zstd == 1 && stats.raw == 1,
+			      "reclaim failure preserves published compressed checkpoint");
+			check(!io_metric(root, "recompress_reclaims") &&
+			      io_metric(root, "write_errors") > 0 &&
+			      report_metric(root, STATS_XATTR, "retained_only_bytes") == CHUNK,
+			      "failed reclamation leaves the raw allocation pinned");
+			check(fsync(fd) < 0 && errno == EIO, "reclaim fault requires offline recovery");
+			for (size_t offset = 0; offset < size; offset += 4096)
+				check_window(fd, (const unsigned char *)payload, size, offset, 4096);
+			puts("COMPRESSFS_CUT_AFTER_RECLAIM_ERROR");
+			for (;;)
+				pause();
+		}
 		for (int i = 0; i < 80; i++) {
 			check(fstat(fd, &st) == 0, "poll encoded recovery extent");
 			if (st.st_blocks == 16 && io_metric(root, "recompress_reclaims"))
@@ -2245,7 +2268,7 @@ int main(void)
 		if (mode && !strcmp(mode, "punch-error"))
 			punch_fault();
 		if (mode)
-			powercut(strcmp(mode, "error") == 0);
+			powercut(!strcmp(mode, "error"), !strcmp(mode, "reclaim-error"));
 		if (probe && (!strcmp(probe, "concurrent") || !strcmp(probe, "concurrent-rw")))
 			concurrent_nvme_probe(!strcmp(probe, "concurrent-rw"));
 		else if (probe)
