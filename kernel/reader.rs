@@ -77,6 +77,7 @@ unsafe extern "C" {
     fn cfs_read_bytes(sb: *mut c_void, offset: u64, dst: *mut u8, len: usize) -> i32;
     fn cfs_account_chunk_cache(sb: *mut c_void, hit: bool);
     fn cfs_measure_start() -> u64;
+    fn cfs_account_encode(sb: *mut c_void, bytes: usize, workspace: usize, start: u64);
     fn cfs_account_write_allocation(sb: *mut c_void, start: u64);
     fn cfs_account_payload_crc(sb: *mut c_void, start: u64, len: usize, failed: bool);
     fn cfs_account_decode(sb: *mut c_void, start: u64, len: usize, failed: bool);
@@ -455,6 +456,8 @@ struct PagedMount {
     retained: paged_wire::Retained,
     current_claims: PagedClaims,
     gaps: PagedGaps,
+    encoder: zstd::Encoder,
+    packed: Option<Buffer>,
 }
 
 #[repr(C)]
@@ -712,9 +715,21 @@ unsafe extern "C" fn cfs_overwrite_paged(
             merged.bytes()
         };
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
-        let mut packed = Buffer::new(disk_v2::blocks(format::MAX_STORED as u64) as usize)?;
-        let stored = zstd::Encoder::encode_chunk(input, packed.bytes_mut())?;
+        if mount.packed.is_none() {
+            mount.packed = Some(Buffer::new(disk_v2::blocks(format::MAX_STORED as u64) as usize)?);
+        }
+        let packed = mount.packed.as_mut().ok_or(EUCLEAN)?;
         let raw_bytes = disk_v2::blocks(new_visible as u64);
+        let stored = if raw_bytes > disk_v2::BLOCK {
+            // SAFETY: The caller pins sb, and the timing helper takes no pointers.
+            let start = unsafe { cfs_measure_start() };
+            let result = mount.encoder.encode_chunk(input, packed.bytes_mut());
+            // SAFETY: The same caller keeps sb alive for the accounting update.
+            unsafe { cfs_account_encode(sb, input.len(), mount.encoder.workspace_bytes(), start) };
+            result?
+        } else {
+            0
+        };
         let (stored, payload_bytes, codec) = if stored != 0 && disk_v2::blocks(stored as u64) < raw_bytes {
             (stored, disk_v2::blocks(stored as u64), disk_v2::ZSTD)
         } else {
@@ -1007,7 +1022,11 @@ unsafe extern "C" fn cfs_load_paged(
         } else {
             0
         };
-        let state = KBox::new(PagedMount { retained, current_claims, gaps }, GFP_KERNEL)?;
+        let state = KBox::new(PagedMount {
+            retained, current_claims, gaps,
+            encoder: zstd::Encoder::default(),
+            packed: None,
+        }, GFP_KERNEL)?;
         // SAFETY: C lends distinct aligned result slots and takes ownership of
         // the mount state through the pointer returned here.
         unsafe {

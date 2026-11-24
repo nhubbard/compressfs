@@ -2269,6 +2269,12 @@ static void verify_paged(void)
 	free(chunk);
 	check(pwrite(fd, "XY", 2, CHUNK - 3) == 2 && fsync(fd) == 0,
 	      "patch bytes near the end of a paged compressed chunk");
+	root = open_file(ROOT);
+	check(io_metric(root, "encode_attempts") == 2 &&
+	      io_metric(root, "encode_workspace_allocs") == 1 &&
+	      io_metric(root, "encode_workspace_bytes") > 0,
+	      "paged writes reuse the encoder workspace and skip one-block inputs");
+	close(root);
 	check(pwrite(fd, "go", 2, 84 * CHUNK + 10) == 2 && fsync(fd) == 0 &&
 	      fstat(fd, &st) == 0 && st.st_size == 84 * CHUNK + 12 &&
 	      pread(fd, cross, sizeof(cross), 84 * CHUNK) == 12 &&

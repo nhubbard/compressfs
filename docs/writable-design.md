@@ -419,8 +419,10 @@ outside the patched range, and zero-fill any gap between the old
 visible end and the write. A write spanning chunks may return a short
 count at the first boundary.
 The writer holds the inode, mapping invalidation, and snapshot locks
-while reserving space and publishing. It keeps Zstd level 10 when
-compression saves a block, updates the in-memory checkpoint after
+while reserving space and publishing. Each writable mount lazily
+allocates and reuses its encoder workspace and packed output buffer.
+The writer keeps Zstd level 10 when compression saves a block and
+skips encoding one-block chunks. It updates the in-memory checkpoint after
 the final flush, and freezes further writes if slot durability is
 uncertain. Writable mounts cache free ranges from the verified
 checkpoint pair and retain the current tree's sorted allocation claims.

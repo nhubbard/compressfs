@@ -356,13 +356,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	start = ktime_get_ns();
 	stored = cfs_encode_frame(s->encoder, s->recompress_read.decoded, candidate.visible, s->compress_output,
 				  s->info.max_stored, candidate.level, &workspace_bytes);
-	if (atomic64_read(&s->metrics[CFS_ENCODE_WORKSPACE_BYTES]) != workspace_bytes) {
-		atomic64_set(&s->metrics[CFS_ENCODE_WORKSPACE_BYTES], workspace_bytes);
-		atomic64_inc(&s->metrics[CFS_ENCODE_WORKSPACE_ALLOCS]);
-	}
-	atomic64_inc(&s->metrics[CFS_ENCODE_ATTEMPTS]);
-	atomic64_add(candidate.visible, &s->metrics[CFS_ENCODE_INPUT_BYTES]);
-	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_ENCODE_NS]);
+	cfs_account_encode(sb, candidate.visible, workspace_bytes, start);
 	if (stored < 0) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_ERRORS]);
 		cfs_recompress_retry(s->info.max_extents, s->attempts, &candidate);
@@ -517,6 +511,19 @@ static int cfs_start_recompress(struct cfs_sb *s, u32 delay)
 	return delay ? -EOPNOTSUPP : 0;
 }
 #endif
+
+void cfs_account_encode(struct super_block *sb, size_t bytes, size_t workspace_bytes, u64 start)
+{
+	struct cfs_sb *s = sb->s_fs_info;
+
+	if (atomic64_read(&s->metrics[CFS_ENCODE_WORKSPACE_BYTES]) != workspace_bytes) {
+		atomic64_set(&s->metrics[CFS_ENCODE_WORKSPACE_BYTES], workspace_bytes);
+		atomic64_inc(&s->metrics[CFS_ENCODE_WORKSPACE_ALLOCS]);
+	}
+	atomic64_inc(&s->metrics[CFS_ENCODE_ATTEMPTS]);
+	atomic64_add(bytes, &s->metrics[CFS_ENCODE_INPUT_BYTES]);
+	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_ENCODE_NS]);
+}
 
 u8 *cfs_alloc_zeroed(size_t len)
 {

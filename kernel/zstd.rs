@@ -72,16 +72,21 @@ impl Decoder {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct Encoder {
     workspace: Option<Buffer>,
 }
 
 impl Encoder {
-    pub(crate) fn encode_chunk(src: &[u8], dst: &mut [u8]) -> Result<usize> {
+    pub(crate) fn workspace_bytes(&self) -> usize {
+        self.workspace.as_ref().map_or(0, |buffer| buffer.len)
+    }
+
+    pub(crate) fn encode_chunk(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize> {
         // SAFETY: MaybeUninit<u8> has the same layout, and the encoder
         // either writes bytes or leaves the already initialized bytes intact.
         let dst = unsafe { slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len()) };
-        Self { workspace: None }.encode(src, dst, 10)
+        self.encode(src, dst, 10)
     }
 
     fn encode(&mut self, src: &[u8], dst: &mut [MaybeUninit<u8>], level: u32) -> Result<usize> {
@@ -142,7 +147,7 @@ unsafe extern "C" fn cfs_decoder_destroy(decoder: *mut Decoder) {
 
 #[no_mangle]
 extern "C" fn cfs_encoder_create() -> *mut Encoder {
-    KBox::new(Encoder { workspace: None }, GFP_KERNEL).map_or(ptr::null_mut(), KBox::into_raw)
+    KBox::new(Encoder::default(), GFP_KERNEL).map_or(ptr::null_mut(), KBox::into_raw)
 }
 
 #[no_mangle]
@@ -174,6 +179,6 @@ unsafe extern "C" fn cfs_encode_frame(
     };
     let result = encoder.encode(src, dst, level);
     // SAFETY: The worker lends a distinct output slot for the current capacity.
-    unsafe { workspace_bytes.write(encoder.workspace.as_ref().map_or(0, |buffer| buffer.len)) };
+    unsafe { workspace_bytes.write(encoder.workspace_bytes()) };
     result.map_or_else(|e| e.to_errno() as isize, |n| n as isize)
 }
