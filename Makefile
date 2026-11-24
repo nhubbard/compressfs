@@ -92,7 +92,7 @@ check-full: test vm-fsck-block vm-powercut vm-writeback-fault vm-flush-fault vm-
 	vm-io-trace vm-write-io-trace vm-read-fault vm-checkpoint-read-fault vm-paged-checkpoint-read-fault vm-paged-flush-fault \
 	vm-payload-write-fault vm-punch-fault vm-reclaim-fault vm-v4-limit \
 	vm-orphan-recovery-fault vm-create-fault vm-rename-fault \
-	vm-nvme vm-nvme-paged-flush-fault vm-nvme-concurrent vm-nvme-wide vm-nvme-concurrent-rw vm-nvme-trim vm-nvme-fitrim
+	vm-nvme vm-nvme-paged-flush-fault vm-nvme-concurrent vm-nvme-wide vm-nvme-concurrent-rw vm-nvme-trim vm-nvme-fitrim vm-nvme-paged-fitrim
 
 clean:
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" clean
@@ -139,3 +139,8 @@ vm-nvme-trim: tools module
 
 vm-nvme-fitrim: tools module
 	VM_LOG="$${VM_LOG:-build/vm-nvme-fitrim.log}" ./tests/run-vm.sh --nvme-fitrim
+
+
+.PHONY: vm-nvme-paged-fitrim
+vm-nvme-paged-fitrim: tools module
+	VM_LOG="$${VM_LOG:-build/vm-nvme-paged-fitrim.log}" ./tests/run-vm.sh --nvme-paged-fitrim

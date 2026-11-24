@@ -182,6 +182,8 @@ int cfs_load_paged(struct super_block *sb, u64 device, u8 **metadata,
 		   size_t *length, struct cfs_mount_info *info, u8 *uuid, u64 *sequence,
 		   bool *degraded, struct cfs_paged_space *verified_space, bool writable);
 void cfs_drop_paged(u8 *state);
+u64 cfs_find_paged_trim_range(const u8 *state, u64 start, u64 length, u64 minlen,
+			     u64 resume, u64 *offset);
 int cfs_overwrite_paged(struct cfs_read_state *read, u8 *state, u64 offset,
 			const u8 *input, size_t length,
 			struct cfs_paged_space *verified_space, bool *uncertain);

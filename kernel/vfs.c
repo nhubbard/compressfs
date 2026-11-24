@@ -1402,7 +1402,7 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 	if (ret)
 		goto unlock_mapping;
 	nofs = memalloc_nofs_save();
-	down_write(&s->snapshot_lock);
+	cfs_lock_checkpoint(s);
 	if (s->remounting_ro)
 		ret = -EROFS;
 	else if (s->commit.frozen)
@@ -1949,6 +1949,9 @@ static int cfs_trim(struct cfs_sb *s, struct fstrim_range *range)
 			ret = -EIO;
 		else if (s->remounting_ro)
 			ret = -EROFS;
+		else if (s->commit.version == CFS_PAGED_VERSION)
+			length = cfs_find_paged_trim_range(s->metadata, range->start, range->len,
+							   range->minlen, cursor, &offset);
 		else
 			length = cfs_find_trim_range(&s->commit, s->info.image_len,
 						     range->start, range->len, range->minlen,
@@ -1990,7 +1993,8 @@ static long cfs_dir_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		return -ENOTTY;
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
-	if (!s->v2 || !bdev_max_discard_sectors(sb->s_bdev))
+	if ((!s->v2 && s->commit.version != CFS_PAGED_VERSION) ||
+	    !bdev_max_discard_sectors(sb->s_bdev))
 		return -EOPNOTSUPP;
 	if (copy_from_user(&range, user, sizeof(range)))
 		return -EFAULT;

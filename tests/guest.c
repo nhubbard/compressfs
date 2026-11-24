@@ -4000,6 +4000,45 @@ static void verify_trim_with_writes(int root)
 	check(munmap(trims, TRIM_RACE_SAMPLES * sizeof(*trims)) == 0, "release FITRIM race state");
 }
 
+static void paged_fitrim_probe(void)
+{
+	const char *device;
+	int root, fd, raw;
+	void *block = NULL;
+	char bytes[5];
+	struct fstrim_range live = { .start = 8192, .len = 16384 };
+	struct fstrim_range tail = {
+		.start = 24576, .len = UINT64_MAX, .minlen = 64 * 1024 * 1024,
+	};
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "paged trim devtmpfs");
+	load("/compressfs.ko", "");
+	device = probe_device();
+	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount NVMe paged trim fixture");
+	root = open_file(ROOT);
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0 && ioctl(root, FITRIM, &live) == 0 && !live.len,
+	      "paged FITRIM skips metadata and payloads from both roots");
+	check(ioctl(root, FITRIM, &tail) == 0 && tail.len == 72 * 1024 * 1024 - 24576 &&
+	      io_metric(root, "discard_calls") > 1 && io_metric(root, "discard_bytes") == tail.len,
+	      "paged FITRIM resumes a large free range across discard batches");
+	check(pread(fd, bytes, sizeof(bytes), 0) == sizeof(bytes) && !memcmp(bytes, "other", 5),
+	      "current paged payload survives online discard");
+	raw = open(device, O_RDONLY | O_DIRECT);
+	check(raw >= 0 && posix_memalign(&block, 4096, 4096) == 0 &&
+	      pread(raw, block, 4096, 12288) == 4096 && !memcmp(block, "first", 5),
+	      "retained paged payload survives discard on the underlying device");
+	free(block);
+	close(raw);
+	check(pwrite(fd, "third", 5, 0) == 5 && fsync(fd) == 0,
+	      "write into reclaimed paged space after discard");
+	close(fd);
+	close(root);
+	check(umount(ROOT) == 0, "unmount paged trim fixture");
+	puts("COMPRESSFS_NVME_TRIM_PASS");
+}
+
 static void nvme_trim_probe(int mounted)
 {
 	const char *device;
@@ -4306,6 +4345,8 @@ int main(void)
 		}
 		if (probe && (!strcmp(probe, "concurrent") || !strcmp(probe, "concurrent-rw")))
 			concurrent_nvme_probe(!strcmp(probe, "concurrent-rw"));
+		else if (probe && !strcmp(probe, "paged-fitrim"))
+			paged_fitrim_probe();
 		else if (probe && (!strcmp(probe, "trim") || !strcmp(probe, "fitrim")))
 			nvme_trim_probe(!strcmp(probe, "fitrim"));
 		else if (probe && !strcmp(probe, "checkpoint-error"))

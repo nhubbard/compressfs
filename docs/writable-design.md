@@ -438,6 +438,12 @@ size and leaves the added space sparse. Both operations publish through
 the same checkpoint protocol as writes. Namespace changes, background
 writeback and recompression, and a persistent allocation index remain
 pending for the paged format.
+Writable paged mounts support `FITRIM` using the cached free ranges.
+Each discard batch pins the checkpoint slot until submission completes,
+so a writer cannot allocate a range while discard is in flight.
+`vm-nvme-paged-fitrim` tests both retained roots, bounded discard
+batches, and a subsequent write on an emulated NVMe namespace.
+
 The `vm-paged-flush-fault` and `vm-nvme-paged-flush-fault` targets
 inject failures at both flushes on disposable QEMU virtio and NVMe
 disks. The NVMe fault guest disables command retries so the one-shot
