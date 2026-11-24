@@ -1402,6 +1402,7 @@ static ssize_t cfs_paged_write(struct inode *inode, u64 offset, const u8 *input,
 		s->commit.sequence++;
 		s->info.free_blocks = s->paged_space.free_bytes / CFS_BLOCK;
 		cfs_paged_totals(s->metadata, &logical, &allocated);
+		i_size_write(inode, logical);
 		inode->i_blocks = allocated == U64_MAX ? 0 : allocated / 512;
 	} else if (uncertain) {
 		s->commit.frozen = true;

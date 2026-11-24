@@ -2251,8 +2251,6 @@ static void verify_paged(void)
 	fd = open(ROOT "/sample", O_RDWR);
 	check(fd >= 0 && pread(fd, cross, sizeof(cross), 84 * CHUNK) == 7 &&
 	      !memcmp(cross, "new-end", 7), "prime paged cache before writing");
-	check(pwrite(fd, "xx", 2, 84 * CHUNK + 6) < 0 && errno == EINVAL,
-	      "paged overwrite beyond the visible chunk is rejected");
 	check(pwrite(fd, "iv", 2, 84 * CHUNK + 1) == 2 && fsync(fd) == 0,
 	      "durably patch a paged raw tail through VFS");
 	check(pread(fd, cross, sizeof(cross), 84 * CHUNK) == 7 &&
@@ -2265,16 +2263,22 @@ static void verify_paged(void)
 	free(chunk);
 	check(pwrite(fd, "XY", 2, CHUNK - 3) == 2 && fsync(fd) == 0,
 	      "patch bytes near the end of a paged compressed chunk");
+	check(pwrite(fd, "go", 2, 84 * CHUNK + 10) == 2 && fsync(fd) == 0 &&
+	      fstat(fd, &st) == 0 && st.st_size == 84 * CHUNK + 12 &&
+	      pread(fd, cross, sizeof(cross), 84 * CHUNK) == 12 &&
+	      !memcmp(cross, "niv-end\0\0\0go", 12),
+	      "extend the paged tail and zero-fill the gap");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount paged writer");
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "remount after native paged overwrites");
 	fd = open_file(ROOT "/sample");
-	check(report_metric(fd, STATS_XATTR, "sequence") == 4 &&
+	check(report_metric(fd, STATS_XATTR, "sequence") == 5 &&
 	      pread(fd, cross, 1, 0) == 1 && cross[0] == 'Z' &&
 	      pread(fd, cross, 5, CHUNK - 4) == 5 && !memcmp(cross, "ZXYZB", 5) &&
-	      pread(fd, cross, sizeof(cross), 84 * CHUNK) == 7 &&
-	      !memcmp(cross, "niv-end", 7), "paged overwrites survive remount");
+	      fstat(fd, &st) == 0 && st.st_size == 84 * CHUNK + 12 &&
+	      pread(fd, cross, sizeof(cross), 84 * CHUNK) == 12 &&
+	      !memcmp(cross, "niv-end\0\0\0go", 12), "paged writes and growth survive remount");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount paged overwrite readback");
 	if (getenv("compressfs_fsck"))

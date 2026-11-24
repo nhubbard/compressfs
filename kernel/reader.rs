@@ -569,8 +569,10 @@ unsafe extern "C" fn cfs_overwrite_paged(
         };
         let sb = read_state.sb;
         let current = retained.current;
-        if offset >= current.inode.ok_or(ENXIO)?.size {
-            return Err(ENXIO);
+        let mut inode = current.inode.ok_or(ENXIO)?;
+        let end = offset.checked_add(length as u64).ok_or(EFBIG)?;
+        if end > disk_v2::MAX_SIZE {
+            return Err(EFBIG);
         }
         let key = (1, (offset / CHUNK as u64) as u32);
         let mut scratch = Buffer::new(extent_wire::PAGE_SIZE)?;
@@ -589,22 +591,24 @@ unsafe extern "C" fn cfs_overwrite_paged(
         let old = current.lookup_with_page(key, page, read)?.ok_or(ENXIO)?;
         let visible = old.visible as usize;
         let within = (offset % CHUNK as u64) as usize;
-        if within + length > visible {
+        let write_end = within + length;
+        if write_end > CHUNK {
             return Err(EINVAL);
         }
+        let new_visible = visible.max(write_end);
         let mut merged;
-        let input = if within == 0 && length == visible {
+        let input = if within == 0 && length == new_visible {
             input
         } else {
-            merged = Buffer::new(visible)?;
+            merged = Buffer::new(new_visible)?;
             // SAFETY: The write workspace is exclusive under the snapshot
             // lock, and the validated extent fits its buffers.
             unsafe { fill_paged_chunk(read_state, old)? };
             // SAFETY: The successful read initialized at least the visible
             // prefix, which is no longer than the decoded extent.
             let decoded = unsafe { slice::from_raw_parts(read_state.decoded, visible) };
-            merged.bytes_mut().copy_from_slice(decoded);
-            merged.bytes_mut()[within..within + length].copy_from_slice(input);
+            merged.bytes_mut()[..visible].copy_from_slice(decoded);
+            merged.bytes_mut()[within..write_end].copy_from_slice(input);
             merged.bytes()
         };
         let geometry = extent_wire::Geometry::new(
@@ -615,12 +619,12 @@ unsafe extern "C" fn cfs_overwrite_paged(
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
         let mut packed = Buffer::new(disk_v2::blocks(format::MAX_STORED as u64) as usize)?;
         let stored = zstd::Encoder::encode_chunk(input, packed.bytes_mut())?;
-        let raw_bytes = disk_v2::blocks(visible as u64);
+        let raw_bytes = disk_v2::blocks(new_visible as u64);
         let (stored, payload_bytes, codec) = if stored != 0 && disk_v2::blocks(stored as u64) < raw_bytes {
             (stored, disk_v2::blocks(stored as u64), disk_v2::ZSTD)
         } else {
-            packed.bytes_mut()[..visible].copy_from_slice(input);
-            (visible, raw_bytes, disk_v2::RAW)
+            packed.bytes_mut()[..new_visible].copy_from_slice(input);
+            (new_visible, raw_bytes, disk_v2::RAW)
         };
         packed.bytes_mut()[stored..payload_bytes as usize].fill(0);
         let mut gaps = KVVec::new();
@@ -630,7 +634,7 @@ unsafe extern "C" fn cfs_overwrite_paged(
         let payload = &packed.bytes()[..payload_bytes as usize];
         let replacement = extent_wire::Extent {
             offset: plan.payload, generation: sequence,
-            stored: stored as u32, logical: old.visible, visible: old.visible,
+            stored: stored as u32, logical: new_visible as u32, visible: new_visible as u32,
             codec, crc: kernel_crc32(&payload[..stored]),
         };
         write(plan.payload, payload)?;
@@ -642,9 +646,11 @@ unsafe extern "C" fn cfs_overwrite_paged(
         updated.extent_root = extent_root;
         updated.sequence = sequence;
         updated.extent_pages = None;
-        if let Some(bytes) = updated.inode.as_mut().and_then(|inode| inode.allocated_bytes.as_mut()) {
+        inode.size = inode.size.max(end);
+        if let Some(bytes) = &mut inode.allocated_bytes {
             *bytes = *bytes - disk_v2::blocks(u64::from(old.stored)) + payload_bytes;
         }
+        updated.inode = Some(inode);
         let next = paged_wire::Retained { current: updated, previous: Some(current), degraded: false };
         let space = paged_space(sb, &next, |_| Ok(()))?;
         let mut final_flush = false;
