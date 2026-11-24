@@ -160,6 +160,11 @@ different allocation and metadata costs.
   24–27 ms. The final base-page pass and the two order-two passes
   finished within about 16 ms of each other. These runs leave a
   folio-size throughput advantage unverified.
+  After adding paired backing readahead for packed v1 images, a guest
+  run recorded 64 pair submissions for the 128 sequential frames in
+  each pass. Synchronous backing-window time was 21–47 ms. That counter
+  excludes initial speculative submission time, so compare elapsed
+  time and block traces when evaluating the full cost.
 - Evaluate direct multi-page bios and bounded in-flight chunks against the
   existing plugged read batches. Preserve buffer-cache coherence and use
   multiple bios for parallelism when the underlying queue can use them. Keep sleeping decode

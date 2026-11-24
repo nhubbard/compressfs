@@ -2324,6 +2324,8 @@ static void run(void)
 			close(fd);
 		}
 		verify_readahead(expected, size);
+		check(io_metric(root, "readahead_pairs") > 0,
+		      "v1 cross-chunk readahead submits a backing pair");
 		concurrent_reads(expected, size, NULL);
 		if (i != 1)
 			verify_sample(expected, size, crc);
@@ -2968,9 +2970,9 @@ static void compare_sequential_nvme_folios(const char *device)
 		      "sequential NVMe pass decodes each cold chunk once");
 		printf("VM: sequential NVMe order %u, %llu large folios, %llu device bytes, %llu ns elapsed\n",
 		       order, large_folios, sectors * 512, (unsigned long long)elapsed);
-		printf("VM: sequential NVMe order %u, %llu backing windows, %llu ns backing reads, "
+		printf("VM: sequential NVMe order %u, %llu backing pairs, %llu backing windows, %llu ns backing reads, "
 		       "%llu ns payload checksums, %llu ns decoding\n",
-		       order, io_metric(root, "read_windows") - windows_start,
+		       order, io_metric(root, "readahead_pairs"), io_metric(root, "read_windows") - windows_start,
 		       io_metric(root, "read_ns") - read_start, io_metric(root, "payload_crc_ns"),
 		       io_metric(root, "decode_ns"));
 		close(fd);

@@ -94,6 +94,7 @@ enum cfs_metric {
 	CFS_DECODE_NS,
 	CFS_DECODE_ERRORS,
 	CFS_READAHEAD_LOCK_SKIPS,
+	CFS_READAHEAD_PAIRS,
 	CFS_LARGE_READ_FOLIOS,
 	CFS_READ_LOCK_CONTENTIONS,
 	CFS_READ_LOCK_WAIT_NS,
@@ -998,7 +999,9 @@ static void cfs_readahead(struct readahead_control *ractl)
 {
 	struct inode *inode = ractl->mapping->host;
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
+	loff_t end = readahead_pos(ractl) + readahead_length(ractl);
 	struct folio *folio = readahead_folio(ractl);
+	bool prefetch_pair = !s->v2;
 
 	if (folio)
 		cfs_note_access(inode);
@@ -1014,6 +1017,25 @@ static void cfs_readahead(struct readahead_control *ractl)
 			atomic64_inc(&s->metrics[CFS_READAHEAD_LOCK_SKIPS]);
 			folio_unlock(folio);
 			return;
+		}
+		if (prefetch_pair && end - start > span) {
+			struct super_block *sb = inode->i_sb;
+			struct blk_plug plug;
+			u64 physical;
+			size_t bytes = cfs_v1_prefetch_pair(s->metadata, s->length,
+						inode->i_ino - CFS_FIRST_INO, start, &physical);
+
+			if (bytes) {
+				u64 first = physical / CFS_BLOCK;
+				u64 last = (physical + bytes - 1) / CFS_BLOCK;
+
+				blk_start_plug(&plug);
+				for (u64 block = first; block <= last; block++)
+					sb_breadahead(sb, block);
+				blk_finish_plug(&plug);
+				atomic64_inc(&s->metrics[CFS_READAHEAD_PAIRS]);
+			}
+			prefetch_pair = false;
 		}
 		len = cfs_read_span_locked(s, &workspace->state, inode, start, span, &data);
 		if (len < 0) {
@@ -2020,6 +2042,7 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_DECODE_NS] = "decode_ns",
 		[CFS_DECODE_ERRORS] = "decode_errors",
 		[CFS_READAHEAD_LOCK_SKIPS] = "readahead_lock_skips",
+		[CFS_READAHEAD_PAIRS] = "readahead_pairs",
 		[CFS_LARGE_READ_FOLIOS] = "large_read_folios",
 		[CFS_READ_LOCK_CONTENTIONS] = "read_lock_contentions",
 		[CFS_READ_LOCK_WAIT_NS] = "read_lock_wait_ns",

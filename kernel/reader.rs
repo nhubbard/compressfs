@@ -423,6 +423,39 @@ unsafe extern "C" fn cfs_read_span(
     }
 }
 
+#[no_mangle]
+unsafe extern "C" fn cfs_v1_prefetch_pair(
+    bytes: *const u8,
+    length: usize,
+    index: usize,
+    offset: u64,
+    physical: *mut u64,
+) -> usize {
+    // SAFETY: The read-only mount supplies live metadata and a separate result slot.
+    let bytes = unsafe { slice::from_raw_parts(bytes, length) };
+    let pair = (|| {
+        let image = Image::open(bytes, u64::MAX).ok()?;
+        let record = image.record(index).ok()?;
+        if offset >= record.size {
+            return None;
+        }
+        let chunk = (offset / CHUNK as u64) as usize;
+        if chunk + 1 >= record.count {
+            return None;
+        }
+        let first = image.extent(record.first + chunk).ok()?;
+        let second = image.extent(record.first + chunk + 1).ok()?;
+        (first.offset.checked_add(first.stored as u64)? == second.offset)
+            .then_some((first.offset, first.stored + second.stored))
+    })();
+    let Some((start, len)) = pair else {
+        return 0;
+    };
+    // SAFETY: The caller exclusively lends space for the payload start.
+    unsafe { physical.write(start) };
+    len
+}
+
 // SAFETY: The state owns live, disjoint scratch buffers and a Zstd workspace.
 // The caller must hold exclusive access until it has consumed the returned range.
 unsafe fn read_span(
