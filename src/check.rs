@@ -93,6 +93,9 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             let mut magic = [0; 8];
             if file.read_exact_at(&mut magic, PAGE_SIZE as u64).is_ok() {
                 match repair {
+                    Repair::Check if &magic == paged_checkpoint::MAGIC => {
+                        return check_paged(&file, capacity);
+                    }
                     Repair::Check if IndexedFormat::from_header(&magic).is_some() => {
                         return crate::indexed_check::check(&file, capacity);
                     }
@@ -175,7 +178,8 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
 
 fn check_paged(file: &File, capacity: u64) -> io::Result<u8> {
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
-    let checkpoints = paged_checkpoint::CheckpointSet::open(capacity, read)?;
+    let (checkpoints, unreadable) =
+        paged_checkpoint::CheckpointSet::open_for_recovery(capacity, read)?;
     let (nodes, payloads) = match verify_paged(file, &checkpoints) {
         Ok(counts) => counts,
         Err(error) => {
@@ -191,6 +195,12 @@ fn check_paged(file: &File, capacity: u64) -> io::Result<u8> {
         }
     };
     let sequence = checkpoints.current().sequence;
+    if let Some(slot) = unreadable {
+        eprintln!(
+            "fsck.compressfs: verified paged sequence {sequence}, checkpoint slot {slot} unreadable"
+        );
+        return Err(io::Error::from_raw_os_error(libc::EIO));
+    }
     if checkpoints.degraded() {
         eprintln!(
             "fsck.compressfs: verified paged sequence {sequence}, alternate checkpoint invalid"

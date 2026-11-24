@@ -1146,6 +1146,7 @@ RULE
   probe_diagnostic="verified indexed sequence $((1 - slot)), alternate checkpoint invalid or unreadable"
 elif [[ "$mode" == --paged-checkpoint-read-fault || "$mode" == --paged-older-root-read-fault ]]; then
   sector=0
+  slot=0
   probe=paged-checkpoint-error
   if [[ "$mode" == --paged-older-root-read-fault ]]; then
     # The formatter puts the original leaf immediately after both slots.
@@ -1165,6 +1166,7 @@ PYTHON
     fi
   elif [[ "${VM_PAGED_FAULT_SLOT:-0}" == 1 ]]; then
     sector=8
+    slot=1
     cmdline+=" compressfs_paged_newest_unreadable=1"
   fi
   cat > "$work/blkdebug.conf" <<RULE
@@ -1250,6 +1252,9 @@ if [[ -n "$probe_marker" ]] && ! rg -q "^$probe_marker[[:space:]]*$" "$log"; the
 fi
 if [[ "$mode" == --indexed-checkpoint-read-fault ]]; then
   rg -Fq "$probe_diagnostic" "$log"
+fi
+if [[ "$mode" == --paged-checkpoint-read-fault ]]; then
+  rg -Fq "verified paged sequence $((1 - slot)), checkpoint slot $slot unreadable" "$log"
 fi
 
 if [[ "$mode" == --trim || "$mode" == --fitrim || "$mode" == --paged-fitrim ]]; then

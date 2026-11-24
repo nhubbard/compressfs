@@ -575,6 +575,8 @@ image or an unmounted block device. Use `-n` for a read-only check, or
 `--repair-copy OUTPUT SOURCE`
 to restore redundancy from a verified surviving checkpoint on v2 through v4,
 paged, or indexed volumes.
+When `-n` verifies a surviving paged checkpoint after a slot read error,
+it reports the surviving sequence and unreadable slot and returns status 8.
 `--repair-in-place SOURCE` rebuilds redundancy directly on an unmounted
 block device or detached image. It supports v2 through v4 and indexed volumes.
 `--salvage-copy OUTPUT SOURCE` can preserve readable data and replace
