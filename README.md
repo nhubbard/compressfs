@@ -134,6 +134,13 @@ checkpointed image, then repeats the four-reader pass with two writers on
 separate files. It tests synchronous writes and deferred writes with `fsync`,
 then remounts the image to verify both files.
 
+Run `make check-full` with the same kernel settings to run the complete
+guest regression matrix. It includes the block-device tools, injected
+read and write failures, abrupt shutdown recovery, and virtio and NVMe
+I/O probes. It needs GNU Make 4.4 or later and guest support for loop,
+virtio block, NVMe, and block tracepoints. It enables the guest fsck
+checks on the read-fault images and uses separate logs under `build/`.
+
 ## Compression accounting
 
 Run `cfsstat /path/to/mount` for volume totals or

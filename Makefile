@@ -59,6 +59,17 @@ vm-orphan-recovery-fault: tools module
 
 check: test vm-test
 
+# Keep storage probes isolated from each other even under make -j.
+.PHONY: check-full
+.NOTPARALLEL: check-full
+check-full: override export VM_LOG :=
+check-full: override export GUEST_FSCK := 1
+check-full: test vm-fsck-block vm-powercut vm-writeback-fault \
+	vm-io-trace vm-write-io-trace vm-read-fault vm-checkpoint-read-fault \
+	vm-payload-write-fault vm-punch-fault vm-reclaim-fault \
+	vm-orphan-recovery-fault vm-create-fault vm-rename-fault \
+	vm-nvme vm-nvme-concurrent vm-nvme-concurrent-rw
+
 clean:
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" clean
 	$(CARGO) clean
