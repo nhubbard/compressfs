@@ -2261,6 +2261,20 @@ static bool cfs_list_io_stats(struct dentry *dentry)
 	return d_inode(dentry)->i_ino == CFS_ROOT_INO;
 }
 
+static void cfs_report_capacity(struct seq_buf *report, struct inode *inode)
+{
+	struct cfs_sb *s = inode->i_sb->s_fs_info;
+	u64 device_bytes = bdev_nr_bytes(inode->i_sb->s_bdev);
+	u64 growable = 0;
+
+	if ((s->v2 || s->commit.version == CFS_PAGED_VERSION) &&
+	    device_bytes > s->info.image_len && IS_ALIGNED(device_bytes, CFS_BLOCK))
+		growable = device_bytes - s->info.image_len;
+	seq_buf_printf(report,
+		       "filesystem_bytes=%llu\nbacking_device_bytes=%llu\ngrowable_bytes=%llu\n",
+		       s->info.image_len, device_bytes, growable);
+}
+
 static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *dentry,
 			 struct inode *inode, const char *name, void *buffer, size_t size)
 {
@@ -2297,16 +2311,16 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 		}
 		if (allocated != U64_MAX)
 			seq_buf_printf(&report, "allocated_bytes=%llu\n", allocated);
-		if (root)
+		if (root) {
+			cfs_report_capacity(&report, inode);
 			seq_buf_printf(&report,
-				       "filesystem_bytes=%llu\nbacking_device_bytes=%llu\n"
 				       "checkpoint_roots=%u\ncheckpoint_degraded=%u\n"
 				       "checkpoint_error=%u\ncheckpoint_error_stage=%u\n",
-				       s->info.image_len, bdev_nr_bytes(inode->i_sb->s_bdev),
 				       roots, s->commit.degraded, (unsigned int)-s->checkpoint_error,
 				       s->checkpoint_error_stage);
-		else
+		} else {
 			seq_buf_printf(&report, "inode_number=%llu\n", (u64)inode->i_ino);
+		}
 		if (root && s->verify_allocations)
 			seq_buf_printf(&report,
 				       "free_data_bytes=%llu\nallocatable_data_bytes=%llu\nfree_data_ranges=%llu\n"
@@ -2347,18 +2361,8 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 				stats.logical, stats.mapped, stats.stored, stats.allocated,
 				stats.raw_extents, stats.zstd_extents,
 				s->pending && (root || inode == s->pending_inode), s->commit.frozen);
-	if (!ret && root) {
-		u64 device_bytes = bdev_nr_bytes(inode->i_sb->s_bdev);
-		u64 growable = 0;
-
-		if (s->v2 && device_bytes > s->info.image_len &&
-		    IS_ALIGNED(device_bytes, CFS_BLOCK))
-			growable = device_bytes - s->info.image_len;
-		seq_buf_printf(&report,
-				 "filesystem_bytes=%llu\nbacking_device_bytes=%llu\n"
-				 "growable_bytes=%llu\n",
-				 s->info.image_len, device_bytes, growable);
-	}
+	if (!ret && root)
+		cfs_report_capacity(&report, inode);
 	if (!ret && !root)
 		seq_buf_printf(&report,
 				 "inode_number=%llu\n", (u64)inode->i_ino);

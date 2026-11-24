@@ -298,8 +298,13 @@ fn inspect(image: &Path) -> io::Result<()> {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     let metadata_bytes = usage.nodes * PAGE_SIZE as u64;
+    let growable = if capacity.is_multiple_of(PAGE_SIZE as u64) {
+        capacity - current.capacity
+    } else {
+        0
+    };
     println!(
-        "volume_uuid={uuid}\nsequence={}\ncheckpoint_roots={}\ncheckpoint_degraded={}\nfilesystem_bytes={}\nextent_metadata_bytes={metadata_bytes}\nretained_payload_bytes={}",
+        "volume_uuid={uuid}\nsequence={}\ncheckpoint_roots={}\ncheckpoint_degraded={}\nfilesystem_bytes={}\nbacking_device_bytes={capacity}\ngrowable_bytes={growable}\nextent_metadata_bytes={metadata_bytes}\nretained_payload_bytes={}",
         current.sequence,
         1 + u8::from(checkpoints.previous().is_some()),
         u8::from(checkpoints.degraded()),

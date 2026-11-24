@@ -1076,10 +1076,14 @@ fn paged_overwrites_rotate_checkpoints_and_reuse_retired_blocks() {
         .open(scratch.0.join("enlarged"))
         .unwrap();
     enlarged.set_len(32769).unwrap();
+    let totals = String::from_utf8(run(&["inspect", "enlarged"]).stdout).unwrap();
+    assert!(totals.contains("backing_device_bytes=32769\ngrowable_bytes=0\n"));
     let unaligned = fs::read(scratch.0.join("enlarged")).unwrap();
     assert!(!run(&["grow", "enlarged"]).status.success());
     assert_eq!(fs::read(scratch.0.join("enlarged")).unwrap(), unaligned);
     enlarged.set_len(32768).unwrap();
+    let totals = String::from_utf8(run(&["inspect", "enlarged"]).stdout).unwrap();
+    assert!(totals.contains("backing_device_bytes=32768\ngrowable_bytes=16384\n"));
     assert!(run(&["grow", "enlarged"]).status.success());
     assert_eq!(scratch.fsck(&["-n", "enlarged"]).status.code(), Some(0));
     let committed = fs::read(scratch.0.join("enlarged")).unwrap();

@@ -4502,6 +4502,7 @@ static void paged_fitrim_probe(void)
 	close(raw);
 	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
 	      "mount NVMe paged trim fixture");
+	verify_capacity_report(72 * 1024 * 1024, 76 * 1024 * 1024);
 	expect_device_maintenance_format(device, "trim-device", "--paged", 1);
 	expect_device_maintenance_format(device, "reclaim", "--paged", 1);
 	expect_device_maintenance_format(device, "grow", "--paged", 1);
@@ -4537,6 +4538,7 @@ static void paged_fitrim_probe(void)
 	expect_device_maintenance_format(device, "grow", "--paged", 0);
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "mount grown NVMe paged filesystem");
+	verify_capacity_report(76 * 1024 * 1024, 76 * 1024 * 1024);
 	struct statfs space;
 	check(statfs(ROOT, &space) == 0 && space.f_blocks == 76 * 1024 * 1024 / 4096,
 	      "paged filesystem adopted the full NVMe namespace capacity");
