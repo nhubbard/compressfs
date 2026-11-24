@@ -68,6 +68,10 @@ enum cfs_metric {
 	CFS_FLUSH_CALLS,
 	CFS_FLUSH_NS,
 	CFS_FLUSH_ERRORS,
+	CFS_PREFLUSH_NS,
+	CFS_PREFLUSH_ERRORS,
+	CFS_FINAL_FLUSH_NS,
+	CFS_FINAL_FLUSH_ERRORS,
 	CFS_FILE_PREPARE_CALLS,
 	CFS_FILE_PREPARE_NS,
 	CFS_CHECKPOINT_IO_CALLS,
@@ -720,16 +724,20 @@ int cfs_write_segments(struct super_block *sb, const struct cfs_write_segment *s
 	return 0;
 }
 
-int cfs_flush(struct super_block *sb)
+int cfs_flush(struct super_block *sb, bool final)
 {
 	struct cfs_sb *s = sb->s_fs_info;
 	u64 start = ktime_get_ns();
 	int ret = blkdev_issue_flush(sb->s_bdev);
+	u64 elapsed = ktime_get_ns() - start;
 
 	atomic64_inc(&s->metrics[CFS_FLUSH_CALLS]);
-	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_FLUSH_NS]);
-	if (ret)
+	atomic64_add(elapsed, &s->metrics[CFS_FLUSH_NS]);
+	atomic64_add(elapsed, &s->metrics[final ? CFS_FINAL_FLUSH_NS : CFS_PREFLUSH_NS]);
+	if (ret) {
 		atomic64_inc(&s->metrics[CFS_FLUSH_ERRORS]);
+		atomic64_inc(&s->metrics[final ? CFS_FINAL_FLUSH_ERRORS : CFS_PREFLUSH_ERRORS]);
+	}
 	return ret;
 }
 
@@ -2033,6 +2041,10 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_FLUSH_CALLS] = "flush_calls",
 		[CFS_FLUSH_NS] = "flush_ns",
 		[CFS_FLUSH_ERRORS] = "flush_errors",
+		[CFS_PREFLUSH_NS] = "preflush_ns",
+		[CFS_PREFLUSH_ERRORS] = "preflush_errors",
+		[CFS_FINAL_FLUSH_NS] = "final_flush_ns",
+		[CFS_FINAL_FLUSH_ERRORS] = "final_flush_errors",
 		[CFS_FILE_PREPARE_CALLS] = "file_prepare_calls",
 		[CFS_FILE_PREPARE_NS] = "file_prepare_ns",
 		[CFS_CHECKPOINT_IO_CALLS] = "checkpoint_io_calls",

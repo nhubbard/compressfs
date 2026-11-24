@@ -142,7 +142,7 @@ struct cfs_write_segment {
 };
 int cfs_write_segments(struct super_block *sb, const struct cfs_write_segment *segments,
 		       size_t count);
-int cfs_flush(struct super_block *sb);
+int cfs_flush(struct super_block *sb, bool final);
 struct cfs_decoder *cfs_decoder_create(void);
 void cfs_decoder_destroy(struct cfs_decoder *decoder);
 struct cfs_encoder;

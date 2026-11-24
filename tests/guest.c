@@ -2636,6 +2636,10 @@ static void powercut(int inject_error, int reclaim_error, int failed_flush, bool
 		if (failed_flush)
 			check(io_metric(root, "flush_calls") == (unsigned int)failed_flush &&
 			      io_metric(root, "flush_errors") == 1 &&
+			      io_metric(root, "preflush_ns") > 0 &&
+			      (io_metric(root, "final_flush_ns") > 0) == (failed_flush == 2) &&
+			      io_metric(root, "preflush_errors") == (unsigned int)(failed_flush == 1) &&
+			      io_metric(root, "final_flush_errors") == (unsigned int)(failed_flush == 2) &&
 			      io_metric(root, "write_errors") == 0,
 			      "expected checkpoint flush failed after successful writes");
 		else

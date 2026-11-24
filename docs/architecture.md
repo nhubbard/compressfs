@@ -264,6 +264,10 @@ operations can contain values from slightly different instants.
 - `read_ns`, `write_ns`, and `flush_ns` sum elapsed operation time.
   `flush_calls` counts filesystem block flush attempts. The three
   `*_errors` counters count failed windows or flushes.
+  `preflush_ns` and `final_flush_ns` split flush time between the
+  barrier before checkpoint publication and the barrier after it.
+  `preflush_errors` and `final_flush_errors` attribute failures to
+  the same two stages.
 - `file_prepare_calls` and `file_prepare_ns` cover checkpoint preparation
   for writes, truncates, and hole punches. Timing starts after acquiring
   the snapshot lock and includes old payload reads required by the change.

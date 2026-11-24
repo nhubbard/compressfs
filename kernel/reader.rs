@@ -56,7 +56,7 @@ unsafe extern "C" {
     fn cfs_alloc_zeroed(len: usize) -> *mut u8;
     fn cfs_free(ptr: *mut u8);
     fn cfs_write_segments(sb: *mut c_void, segments: *const WriteSegment, count: usize) -> i32;
-    fn cfs_flush(sb: *mut c_void) -> i32;
+    fn cfs_flush(sb: *mut c_void, final_flush: bool) -> i32;
     fn cfs_recompress_cold(sb: *mut c_void, index: u32, level: u32) -> bool;
     fn cfs_read_bytes(sb: *mut c_void, offset: u64, dst: *mut u8, len: usize) -> i32;
     fn cfs_account_chunk_cache(sb: *mut c_void, hit: bool);
@@ -1211,7 +1211,7 @@ unsafe fn write_prepared(
             }
         }
         *stage = CheckpointStage::Preflush;
-        kernel::error::to_result(cfs_flush(sb))?;
+        kernel::error::to_result(cfs_flush(sb, false))?;
         *stage = CheckpointStage::Slot;
         write_blocks(
             sb,
@@ -1219,7 +1219,7 @@ unsafe fn write_prepared(
             prepared.block.bytes(),
         )?;
         *stage = CheckpointStage::FinalFlush;
-        kernel::error::to_result(cfs_flush(sb))?;
+        kernel::error::to_result(cfs_flush(sb, true))?;
     }
     Ok(())
 }
