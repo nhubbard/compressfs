@@ -16,6 +16,7 @@ mod format;
 mod indexed_check;
 #[path = "../format/indexed_checkpoint.rs"]
 pub mod indexed_checkpoint;
+mod indexed_image;
 #[path = "../format/inode_page.rs"]
 pub mod inode_page;
 pub mod paged_checkpoint;
@@ -332,6 +333,9 @@ const USAGE: &str = "Usage: mkcompressfs IMAGE [--file NAME SOURCE | --dir NAME]
 pub fn make_image(args: impl IntoIterator<Item = OsString>) -> io::Result<()> {
     let mut args = args.into_iter().peekable();
     let output = args.next().ok_or_else(|| invalid(USAGE))?;
+    if output == "--indexed" {
+        return indexed_image::run(args);
+    }
     if output == "--paged" {
         return paged_image::run(args);
     }

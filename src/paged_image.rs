@@ -628,7 +628,10 @@ fn write_source(image: &File, path: &Path, capacity: u64) -> io::Result<(u64, In
     Ok((root, inode, pages))
 }
 
-fn encode_payload<'a>(raw: &'a [u8], packed: &'a mut [u8]) -> io::Result<(&'a [u8], u32)> {
+pub(super) fn encode_payload<'a>(
+    raw: &'a [u8],
+    packed: &'a mut [u8],
+) -> io::Result<(&'a [u8], u32)> {
     use crate::disk_v2::{blocks, RAW, ZSTD};
     let stored = codec::encode_into(raw, packed, LEVEL)?;
     if blocks(stored as u64) < blocks(raw.len() as u64) {
@@ -638,7 +641,7 @@ fn encode_payload<'a>(raw: &'a [u8], packed: &'a mut [u8]) -> io::Result<(&'a [u
     }
 }
 
-fn mapped_chunks(source: &File, size: u64) -> io::Result<Vec<Range<u64>>> {
+pub(super) fn mapped_chunks(source: &File, size: u64) -> io::Result<Vec<Range<u64>>> {
     let seek = |offset, mode| {
         // SAFETY: The descriptor is live and the source size fits a signed offset.
         let position = unsafe { libc::lseek(source.as_raw_fd(), offset as libc::off_t, mode) };

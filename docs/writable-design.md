@@ -319,6 +319,13 @@ checks directory reachability, link counts, inode allocation totals,
 overlap across the retained roots, and payload integrity. Namespace
 index branches and kernel mounting are still in progress.
 
+`mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY`
+builds an offline-testable indexed image from a directory tree.
+It preserves sparse files and compresses independently stored chunks.
+The formatter verifies the unpublished image with the same indexed
+checker used by fsck. This first formatter requires the inode and
+directory records to fit in one leaf each.
+
 Header selection accepts an older readable slot when its alternate
 has invalid metadata. An I/O error is returned to the caller because
 an unreadable slot could hold a newer generation. Two valid headers

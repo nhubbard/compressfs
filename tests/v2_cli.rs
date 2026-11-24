@@ -28,9 +28,13 @@ impl Scratch {
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        self.run_version("--v2", args)
+    }
+
+    fn run_version(&self, version: &str, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_mkcompressfs"))
             .current_dir(&self.0)
-            .arg("--v2")
+            .arg(version)
             .args(args)
             .output()
             .unwrap()
@@ -1538,4 +1542,35 @@ fn fsck_checks_indexed_namespace_and_extents_together() {
     let dangling = scratch.fsck(&["-n", "indexed"]);
     assert_eq!(dangling.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&dangling.stderr).contains("missing inode"));
+}
+
+#[test]
+fn indexed_formatter_builds_deterministic_nested_images() {
+    let scratch = Scratch::create();
+    let tree = scratch.0.join("tree");
+    fs::create_dir_all(tree.join("nested")).unwrap();
+    fs::create_dir(tree.join("empty-dir")).unwrap();
+    fs::write(tree.join("sample"), vec![b'Z'; 131073]).unwrap();
+    fs::write(tree.join("nested/sample"), b"distinct").unwrap();
+    fs::write(tree.join("nested/empty"), b"").unwrap();
+    let id = "1bfb0449885b9ae2ce530fa87a304326";
+    for target in ["one", "two"] {
+        let output = scratch.run_version("--indexed", &["format", target, "65536", id, "tree"]);
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let checked = scratch.fsck(&["-n", target]);
+        assert_eq!(checked.status.code(), Some(0));
+        assert!(
+            String::from_utf8_lossy(&checked.stdout).contains("6 inode(s), 3 unique payload(s)")
+        );
+    }
+    assert_eq!(
+        fs::read(scratch.0.join("one")).unwrap(),
+        fs::read(scratch.0.join("two")).unwrap()
+    );
+    let output = scratch.run_version(
+        "--indexed",
+        &["format", "empty", "12288", id, "tree/empty-dir"],
+    );
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(scratch.fsck(&["-n", "empty"]).status.code(), Some(0));
 }
