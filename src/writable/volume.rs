@@ -1044,6 +1044,8 @@ impl<D: Device> Volume<D> {
             .collect(),
             capacity: self.current.capacity,
             version: self.current.version,
+            allocation_cursor: data_start(self.current.version),
+            last_allocation_size: 0,
             sequence: self
                 .current
                 .sequence
@@ -1086,6 +1088,8 @@ struct Transaction {
     version: u32,
     ranges: BTreeMap<u64, u64>,
     capacity: u64,
+    allocation_cursor: u64,
+    last_allocation_size: u64,
     sequence: u64,
     snapshot: Snapshot,
     payloads: Vec<(u64, Vec<u8>)>,
@@ -1105,8 +1109,14 @@ impl Transaction {
             return Err(full());
         }
         let allocated = blocks(bytes.len() as u64);
-        let mut offset = data_start(self.version);
-        for (&start, &end) in &self.ranges {
+        // Earlier holes were too small for the last reservation. A shorter
+        // allocation may fit there, so restart first-fit in that case.
+        let mut offset = if allocated < self.last_allocation_size {
+            data_start(self.version)
+        } else {
+            self.allocation_cursor
+        };
+        for (&start, &end) in self.ranges.range(offset..) {
             if start - offset >= allocated {
                 break;
             }
@@ -1117,6 +1127,8 @@ impl Transaction {
             .filter(|&end| end <= self.capacity)
             .ok_or_else(full)?;
         self.ranges.insert(offset, end);
+        self.allocation_cursor = end;
+        self.last_allocation_size = allocated;
         self.snapshot.extents.insert(
             key,
             Extent {

@@ -596,6 +596,28 @@ fn consecutive_reservations_match_first_fit_and_short_tail_backfills() {
 }
 
 #[test]
+fn offline_multi_chunk_write_backfills_a_short_tail() {
+    let mut volume = volume(2 * CHUNK as u64 / BLOCK + 3);
+    volume.write(0, 0, b"a", 1).unwrap();
+    volume.write(1, 0, b"z", 2).unwrap();
+    volume.truncate(0, 0, 3).unwrap();
+    volume.truncate(0, 1, 4).unwrap();
+
+    let input = vec![7; 2 * CHUNK + 1];
+    volume.write(0, 0, &input, 5).unwrap();
+    let recovered = Volume::open(volume.device.crash(), volume.current.capacity).unwrap();
+    assert_eq!(recovered.snapshot.extents[&(0, 0)].offset, DATA + 2 * BLOCK);
+    assert_eq!(
+        recovered.snapshot.extents[&(0, 1)].offset,
+        DATA + 2 * BLOCK + CHUNK as u64
+    );
+    assert_eq!(recovered.snapshot.extents[&(0, 2)].offset, DATA);
+    recovered.verify().unwrap();
+    assert_eq!(bytes(&recovered, 0), input);
+    assert_eq!(bytes(&recovered, 1), b"z");
+}
+
+#[test]
 fn v4_extent_limits_and_metadata_boundaries_follow_geometry() {
     let start = data_start(4);
     let max = max_extents(4) as u32;
