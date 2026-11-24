@@ -3822,6 +3822,14 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	check(umount(ROOT) == 0, "unmount indexed NVMe partition");
 	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
 	      "mount the NVMe partition writable");
+	struct timespec legacy_times[] = {{0, UTIME_OMIT}, {4321, 123}};
+	check(utimensat(AT_FDCWD, ROOT "/sample", legacy_times, 0) == 0 &&
+	      stat(ROOT "/sample", &source) == 0 && source.st_mtim.tv_sec == 4321 &&
+	      source.st_mtim.tv_nsec == 123,
+	      "promote the imported legacy inode leaf on timestamp update");
+	check(stat(ROOT "/inside/alias", &alias) == 0 && alias.st_ino == source.st_ino &&
+	      alias.st_nlink == 2 && alias.st_mtim.tv_nsec == 123,
+	      "timestamp update preserves the imported alias");
 	check(mkdir(ROOT "/work", 0755) == 0, "mkdir on the NVMe partition");
 	struct timespec epoch[] = {{0, UTIME_OMIT}, {0, 0}};
 	struct stat dir;

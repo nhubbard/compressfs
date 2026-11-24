@@ -159,6 +159,10 @@ impl<'a> InodeLeaf<'a> {
         .map_err(|_| ())
     }
 
+    pub fn fits_timestamps(&self) -> bool {
+        self.row_size == ROW || self.records().len() <= MAX_RECORDS
+    }
+
     pub fn records(&self) -> impl ExactSizeIterator<Item = InodeRecord> + '_ {
         self.rows.chunks_exact(self.row_size).map(record)
     }
@@ -224,14 +228,24 @@ pub(crate) fn update_record(
     };
     let mut inode = record(leaf.row(index));
     edit(&mut inode);
-    let row_size = leaf.row_size;
-    if inode.number != number
-        || !inode.valid()
-        || inode.allocated > capacity - start
-        || (row_size == LEGACY_ROW
-            && (inode.atime_ns != 0 || inode.mtime_ns != 0 || inode.ctime_ns != 0))
-    {
+    let mut row_size = leaf.row_size;
+    if inode.number != number || !inode.valid() || inode.allocated > capacity - start {
         return Err(InvalidInodePage);
+    }
+    if row_size == LEGACY_ROW && (inode.atime_ns != 0 || inode.mtime_ns != 0 || inode.ctime_ns != 0)
+    {
+        if !leaf.fits_timestamps() {
+            return Err(InvalidInodePage);
+        }
+        let count = leaf.records().len();
+        for slot in (0..count).rev() {
+            let source = HEADER + slot * LEGACY_ROW;
+            let destination = HEADER + slot * ROW;
+            page.copy_within(source..source + 38, destination);
+            page[destination + 38..destination + ROW].fill(0);
+        }
+        page[..8].copy_from_slice(MAGIC);
+        row_size = ROW;
     }
     let offset = HEADER + index * row_size;
     encode_record(&mut page[offset..offset + row_size], inode);
@@ -302,6 +316,36 @@ mod tests {
     }
 
     #[test]
+    fn timestamp_update_promotes_a_legacy_leaf_without_changing_neighbors() {
+        let mut records: Vec<_> = (2..2 + MAX_RECORDS as u64)
+            .map(|number| InodeRecord {
+                number,
+                uid: number as u32,
+                ..FILE
+            })
+            .collect();
+        let mut page = [0; PAGE_SIZE];
+        InodeLeaf::encode(&mut page, START, START, SIZE, &records).unwrap();
+        assert_eq!(&page[..8], LEGACY_MAGIC);
+        let index = MAX_RECORDS / 2;
+        records[index].mtime_ns = -123_456;
+        assert!(update_record(
+            &mut page,
+            START,
+            START,
+            SIZE,
+            records[index].number,
+            &mut |inode| inode.mtime_ns = -123_456,
+        )
+        .unwrap());
+        assert_eq!(&page[..8], MAGIC);
+        let checksum = crc32(&page[..CRC]);
+        page[CRC..].copy_from_slice(&checksum.to_le_bytes());
+        let leaf = InodeLeaf::decode(&page, START, START, SIZE).unwrap();
+        assert_eq!(leaf.records().collect::<Vec<_>>(), records);
+    }
+
+    #[test]
     fn legacy_leaf_still_accepts_its_original_maximum_record_count() {
         let mut page = [0; PAGE_SIZE];
         let count = (CRC - HEADER) / LEGACY_ROW;
@@ -322,6 +366,15 @@ mod tests {
         let leaf = InodeLeaf::decode(&page, START, START, SIZE).unwrap();
         assert_eq!(leaf.records().len(), 84);
         assert_eq!(leaf.lookup(count as u64 + 1).unwrap().mtime_ns, 0);
+        assert!(!leaf.fits_timestamps());
+        let original = page;
+        assert!(
+            update_record(&mut page, START, START, SIZE, 2, &mut |inode| {
+                inode.mtime_ns = 1;
+            })
+            .is_err()
+        );
+        assert_eq!(page, original);
     }
 
     #[test]

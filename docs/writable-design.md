@@ -409,8 +409,9 @@ Mounted permission and ownership changes use the same path-copy
 logic and update the live inode after the final flush. Indexed
 inodes store numeric owners and groups and nine basic mode bits.
 Explicit access and modification time changes are persisted with ctime.
-They repack the inode index so a full legacy leaf can be replaced by
-multiple timestamp-bearing leaves. Directory entries and file extents
+They copy only the inode leaf and its ancestors when the new rows fit
+on the existing leaf. For a legacy leaf that is too full to expand in
+place, they repack the inode index. Directory entries and file extents
 remain attached to the same inode numbers. Creation initializes atime,
 mtime, and ctime in the transaction that publishes the new inode and
 name. Create, link, rename, unlink, and rmdir update the affected parent

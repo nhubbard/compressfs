@@ -43,6 +43,7 @@ const START: u64 = crate::paged_wire::DATA_START;
 
 struct MountedInode {
     record: InodeRecord,
+    fits_timestamps: bool,
     parent: Option<usize>,
     links: u32,
     rooted: bool,
@@ -249,6 +250,7 @@ fn load_namespace(
                     mount.inodes.push(
                         MountedInode {
                             record,
+                            fits_timestamps: leaf.fits_timestamps(),
                             parent: None,
                             links: if directory(record) { 2 } else { 0 },
                             rooted: record.number == 1,
@@ -443,7 +445,8 @@ unsafe extern "C" fn cfs_set_indexed_attrs(
     let result = (|| -> Result<i32> {
         // SAFETY: The caller pins the mount and holds the snapshot lock for write.
         let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
-        let inode = mount.inode(number)?;
+        let mounted_inode = &mount.inodes[mount.inode_index(number)?];
+        let inode = mounted_inode.record;
         let atime_ns = if set_atime { atime_ns } else { inode.atime_ns };
         let mtime_ns = if set_mtime { mtime_ns } else { inode.mtime_ns };
         let ctime_ns = if set_atime || set_mtime {
@@ -470,7 +473,7 @@ unsafe extern "C" fn cfs_set_indexed_attrs(
             inode.mtime_ns = mtime_ns;
             inode.ctime_ns = ctime_ns;
         };
-        let inode_root = if update_times {
+        let inode_root = if update_times && !mounted_inode.fits_timestamps {
             // A full legacy leaf cannot grow in place to the wider row layout.
             let mut inodes = KVVec::new();
             for inode in &mount.inodes {
