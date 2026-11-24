@@ -6719,6 +6719,44 @@ static void verify_indexed_salvage(void)
 	puts("COMPRESSFS_INDEXED_SALVAGE_PASS");
 }
 
+static void verify_indexed_write_enospc(void)
+{
+	struct statfs space;
+	struct stat info;
+	char data[8];
+	int fd;
+	const char *device;
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed ENOSPC devtmpfs");
+	load("/compressfs.ko", "");
+	device = probe_device();
+	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount indexed volume with room for one write checkpoint");
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0 && fstatfs(fd, &space) == 0 && space.f_bavail == 3 &&
+	      lseek(fd, CHUNK - 4, SEEK_SET) == CHUNK - 4,
+	      "reserve only the payload, extent index, and inode pages");
+	check(write(fd, "headtail", 8) == 4 && lseek(fd, 0, SEEK_CUR) == CHUNK &&
+	      fstat(fd, &info) == 0 && info.st_size == CHUNK &&
+	      fstatfs(fd, &space) == 0 && space.f_bavail == 0,
+	      "return the committed prefix and advance only its byte count");
+	check(write(fd, "tail", 4) < 0 && errno == ENOSPC &&
+	      lseek(fd, 0, SEEK_CUR) == CHUNK && fsync(fd) == 0,
+	      "retry reports ENOSPC without advancing the offset");
+	close(fd);
+	check(umount(ROOT) == 0 &&
+	      mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "remount the indexed ENOSPC fixture");
+	fd = open_file(ROOT "/sample");
+	check(pread(fd, data, sizeof(data), 0) == sizeof(data) &&
+	      !memcmp(data, "seed\0\0\0\0", sizeof(data)) &&
+	      pread(fd, data, sizeof(data), CHUNK - 4) == 4 && !memcmp(data, "head", 4),
+	      "preserve original data and only the committed prefix after remount");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount the checked ENOSPC fixture");
+	puts("COMPRESSFS_INDEXED_WRITE_ENOSPC_PASS");
+}
+
 static void verify_indexed_wide(void)
 {
 	const off_t count = 131073;
@@ -7104,6 +7142,8 @@ int main(void)
 			verify_indexed_mkfs();
 		else if (probe && !strcmp(probe, "indexed-salvage"))
 			verify_indexed_salvage();
+		else if (probe && !strcmp(probe, "indexed-write-enospc"))
+			verify_indexed_write_enospc();
 		else if (probe && !strcmp(probe, "indexed-wide"))
 			verify_indexed_wide();
 		else if (probe && !strcmp(probe, "v4-limit"))
