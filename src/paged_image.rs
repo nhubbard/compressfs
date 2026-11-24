@@ -199,6 +199,17 @@ fn reclaim(path: &Path) -> io::Result<()> {
         return Err(invalid("repair paged checkpoints before reclaiming"));
     }
     let usage = crate::check::verify_paged_allocations(&file, &checkpoints)?;
+    let current = *checkpoints.current();
+    if current.inode.is_some_and(|inode| inode.orphan) {
+        let empty = Checkpoint {
+            inode: None,
+            extent_root: 0,
+            ..current
+        };
+        publish_successor(&file, capacity, current, empty)?;
+        println!("Retired the paged orphan; its blocks remain in the previous checkpoint");
+        return Ok(());
+    }
     let released = if checkpoints.previous().is_some() {
         let metadata = (usage.nodes - usage.nodes_per_root[1]) * PAGE_SIZE as u64;
         metadata + (usage.payload_bytes - usage.payload_per_root[1].allocated)
@@ -206,7 +217,6 @@ fn reclaim(path: &Path) -> io::Result<()> {
         0
     };
     if released > 0 {
-        let current = *checkpoints.current();
         publish_successor(&file, capacity, current, current)?;
     }
     println!("Reclaimed {released} bytes from the older paged checkpoint");
@@ -221,7 +231,10 @@ fn remove(path: &Path, name: &[u8]) -> io::Result<()> {
         return Err(invalid("repair paged checkpoints before removing a file"));
     }
     let current = *checkpoints.current();
-    if current.inode.is_none_or(|inode| inode.name() != name) {
+    if current
+        .linked_inode()
+        .is_none_or(|inode| inode.name() != name)
+    {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "paged file not found",
@@ -350,6 +363,9 @@ fn inspect(image: &Path) -> io::Result<()> {
         usage.payload_bytes,
     );
     let payload = usage.payload_per_root[usize::from(checkpoints.previous().is_some())];
+    if current.inode.is_some_and(|inode| inode.orphan) {
+        println!("orphan_inode=1");
+    }
     let logical = current.inode.map_or(0, |inode| inode.size);
     println!(
         "logical_bytes={logical}\nmapped_bytes={}\nstored_bytes={}\nallocated_bytes={}\nraw_extents={}\nzstd_extents={}\nretained_only_bytes={}",
@@ -389,7 +405,7 @@ fn read_file(image: &Path, name: &[u8], mut offset: u64, length: u64) -> io::Res
     let checkpoints = CheckpointSet::open(capacity, read)?;
     let checkpoint = checkpoints.current();
     let inode = checkpoint
-        .inode
+        .linked_inode()
         .filter(|inode| inode.name() == name)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "paged file not found"))?;
     let end = offset.saturating_add(length).min(inode.size);
@@ -429,7 +445,8 @@ fn update_chunk(image: &Path, name: &[u8], chunk: u32, change: ChunkChange<'_>) 
     }
     let current = checkpoints.current();
     let mut inode = current
-        .inode
+        .linked_inode()
+        .copied()
         .filter(|inode| inode.name() == name)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "paged file not found"))?;
     let key = (1, chunk);

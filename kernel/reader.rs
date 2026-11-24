@@ -9,7 +9,9 @@ use core::{
 };
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox, KVVec, KVec},
-    error::code::{EAGAIN, EEXIST, EFBIG, EINVAL, EIO, ENOMEM, ENOSPC, ENOTEMPTY, ENXIO, EUCLEAN},
+    error::code::{
+        EAGAIN, EEXIST, EFBIG, EINVAL, EIO, ENOMEM, ENOSPC, ENOTEMPTY, ENXIO, EOPNOTSUPP, EUCLEAN,
+    },
     prelude::*,
 };
 
@@ -401,7 +403,7 @@ fn paged_entry(
     selector: usize,
     query: Option<&[u8]>,
 ) -> Option<Entry> {
-    let inode = checkpoint.inode.as_ref()?;
+    let inode = checkpoint.linked_inode()?;
     let name = inode.name();
     if query.map_or(selector != 0, |query| query != name) {
         return None;
@@ -1168,7 +1170,10 @@ unsafe extern "C" fn cfs_load_paged(
         };
         let checkpoint = retained.current;
         let degraded_mount = retained.degraded;
-        let entries = u32::from(checkpoint.inode.is_some());
+        if writable && checkpoint.inode.is_some_and(|inode| inode.orphan) {
+            return Err(EOPNOTSUPP);
+        }
+        let entries = u32::from(checkpoint.linked_inode().is_some());
         let mut gaps = PagedGaps::new();
         let mut current_claims = PagedClaims::default();
         let space = if verified_space.is_null() {

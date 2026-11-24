@@ -18,6 +18,14 @@ The extent limit applies to mapped bytes before compression. The
 original 700 GB Lean workload therefore exceeds the capacity of one
 v4 volume even if the compressed payloads fit on the backing device.
 
+The same block layer serves loop-backed images and directly mounted block
+devices. Direct formatting, mounting, growth, recovery, and discard have
+been tested on disposable QEMU NVMe namespaces. General-purpose use
+requires both a scalable writable namespace and support for normal file
+lifecycle operations. The experimental paged format currently has one
+inline inode. The fixed-table v3 and v4 formats support nested
+directories within their inode and extent limits.
+
 ## Build an image
 
 Install a userspace Rust toolchain, Cargo, and the libzstd and SQLite development files.

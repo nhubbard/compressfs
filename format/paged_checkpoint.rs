@@ -15,11 +15,14 @@ pub(crate) const ALLOCATION_OFFSET: usize = 128;
 const INODE_END: usize = ALLOCATION_OFFSET + 8;
 pub(crate) const PAGES_OFFSET: usize = INODE_END;
 const SUMMARY_END: usize = PAGES_OFFSET + 8;
+pub(crate) const INODE_FLAGS_OFFSET: usize = SUMMARY_END;
+const INODE_ORPHAN: u8 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Inode {
     pub size: u64,
     pub allocated_bytes: Option<u64>,
+    pub orphan: bool,
     name: [u8; NAME_MAX],
     name_len: u8,
 }
@@ -36,6 +39,7 @@ impl Inode {
             name_len: name.len() as u8,
             size,
             allocated_bytes: None,
+            orphan: false,
         })
     }
 
@@ -114,6 +118,7 @@ impl Checkpoint {
             page[48..56].copy_from_slice(&inode.size.to_le_bytes());
             page[56] = inode.name().len() as u8;
             page[57..57 + inode.name().len()].copy_from_slice(inode.name());
+            page[INODE_FLAGS_OFFSET] = u8::from(inode.orphan);
             if let Some(bytes) = inode.allocated_bytes {
                 page[ALLOCATION_OFFSET..ALLOCATION_OFFSET + 8]
                     .copy_from_slice(&(bytes + 1).to_le_bytes());
@@ -134,6 +139,7 @@ impl Checkpoint {
             || !self.capacity.is_multiple_of(PAGE_SIZE as u64)
             || self.inode.is_some_and(|inode| {
                 inode.size > crate::disk_v2::MAX_SIZE
+                    || (inode.orphan && self.sequence == 0)
                     || inode.allocated_bytes.is_some_and(|bytes| {
                         !bytes.is_multiple_of(PAGE_SIZE as u64)
                             || (bytes == 0) != (self.extent_root == 0)
@@ -176,7 +182,9 @@ impl Checkpoint {
         device_capacity: u64,
     ) -> Result<Self, Invalid> {
         if &page[..8] != MAGIC
-            || page[SUMMARY_END..CRC_OFFSET].iter().any(|&byte| byte != 0)
+            || page[INODE_FLAGS_OFFSET + 1..CRC_OFFSET]
+                .iter()
+                .any(|&byte| byte != 0)
             || crc32(&page[..CRC_OFFSET])
                 != u32::from_le_bytes(page[CRC_OFFSET..].try_into().unwrap())
         {
@@ -184,12 +192,14 @@ impl Checkpoint {
         }
         let allocated = u64::from_le_bytes(page[ALLOCATION_OFFSET..INODE_END].try_into().unwrap());
         let length = usize::from(page[56]);
+        let flags = page[INODE_FLAGS_OFFSET];
         let size = u64::from_le_bytes(page[48..56].try_into().unwrap());
         if length > NAME_MAX
+            || flags & !INODE_ORPHAN != 0
             || page[57 + length..ALLOCATION_OFFSET]
                 .iter()
                 .any(|&byte| byte != 0)
-            || (length == 0 && (size != 0 || allocated != 0))
+            || (length == 0 && (size != 0 || allocated != 0 || flags != 0))
         {
             return Err(Invalid("invalid paged inode record"));
         }
@@ -198,6 +208,7 @@ impl Checkpoint {
             .transpose()?;
         if let Some(inode) = &mut inode {
             inode.allocated_bytes = allocated.checked_sub(1);
+            inode.orphan = flags == INODE_ORPHAN;
         }
         let checkpoint = Self {
             uuid: page[8..24].try_into().unwrap(),
@@ -213,6 +224,10 @@ impl Checkpoint {
         }
         checkpoint.validate(device_capacity)?;
         Ok(checkpoint)
+    }
+
+    pub(crate) fn linked_inode(&self) -> Option<&Inode> {
+        self.inode.as_ref().filter(|inode| !inode.orphan)
     }
 
     pub(crate) fn lookup_with_page<E: From<Invalid>>(

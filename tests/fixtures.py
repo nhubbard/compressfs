@@ -528,6 +528,11 @@ struct.pack_into("<Q", newer, 136, 0)
 set32(newer, 4092, zlib.crc32(newer[:4092]))
 paged[4096:8192] = newer
 save("paged-sparse", paged)
+paged_orphan = paged.copy()
+paged_orphan[4096 + 144] = 1
+set32(paged_orphan, 8192 - 4, zlib.crc32(paged_orphan[4096:8192 - 4]))
+save("paged-orphan", paged_orphan)
+
 paged[0] ^= 1
 save("paged-slot-one", paged)
 

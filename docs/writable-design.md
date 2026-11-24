@@ -283,8 +283,11 @@ bytes exactly when the extent tree is empty. For a nonempty tree, the
 reported payload allocation must leave room for at least its root page.
 At byte 136, sequence zero can
 record the extent metadata page count plus one. Zero means that summary
-is unavailable. Unused bytes through 4091
-are zero. The last four bytes hold the IEEE
+is unavailable. Byte 144 is zero for a linked inode or absent inode.
+Bit 0 marks an orphan in a nonzero generation with an inode record.
+The orphan retains its extent tree for verification and allocation
+tracking and has no directory entry. Other flags and the remaining
+unused bytes through 4091 are zero. The last four bytes hold the IEEE
 CRC-32 of the preceding bytes. The sequence modulo two selects
 the slot, and zero denotes an empty extent tree. Allocations start
 at byte 8192. The experimental inline inode represents key 1. Multiple inodes
@@ -401,6 +404,11 @@ a detached volume. The previous checkpoint retains the file and its
 allocations until checkpoint rotation. Mounted unlink needs orphan
 tracking so open file descriptors can continue to use the removed inode
 without aliasing a newly created file.
+Read-only mounts hide a checkpointed orphan. For now, an active orphan
+requires offline `reclaim` before writable mount. The first reclaim
+publishes an empty checkpoint and a later rotation can release the
+retained blocks. Older readers treat an orphan checkpoint as invalid
+and may select its prior generation.
 
 `mkcompressfs --paged grow-copy IMAGE OUTPUT CAPACITY` creates a larger
 detached image without modifying the source. It copies the reachable
