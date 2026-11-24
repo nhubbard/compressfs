@@ -2743,12 +2743,14 @@ unsafe extern "C" fn cfs_recompress_publish_indexed(
         if stored == 0 || stored > format::MAX_STORED {
             return Err(EINVAL);
         }
-        // SAFETY: The snapshot lock pins the mount. The worker lends its candidate and encoded bytes.
-        let (mount, candidate, encoded) = unsafe {
+        let bytes = disk_v2::blocks(stored as u64);
+        // SAFETY: The snapshot lock pins the mount. The worker lends its candidate
+        // and its output buffer, including initialized zero padding to a block boundary.
+        let (mount, candidate, payload) = unsafe {
             (
                 &mut *state.cast::<IndexedMount>(),
                 &*candidate,
-                slice::from_raw_parts(encoded, stored),
+                slice::from_raw_parts(encoded, bytes as usize),
             )
         };
         let number = candidate.index.checked_add(2).ok_or(EUCLEAN)?;
@@ -2786,7 +2788,6 @@ unsafe extern "C" fn cfs_recompress_publish_indexed(
         {
             return Err(EAGAIN);
         }
-        let bytes = disk_v2::blocks(stored as u64);
         let old_bytes = disk_v2::blocks(u64::from(old.stored));
         if bytes >= old_bytes {
             return Ok(false);
@@ -2800,8 +2801,6 @@ unsafe extern "C" fn cfs_recompress_publish_indexed(
             .checked_sub(old_bytes - bytes)
             .ok_or(EUCLEAN)?;
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
-        let mut payload = Buffer::new(bytes as usize)?;
-        payload.bytes_mut()[..stored].copy_from_slice(encoded);
         let replacement = extent_wire::Extent {
             offset: 0,
             generation: sequence,
@@ -2809,13 +2808,13 @@ unsafe extern "C" fn cfs_recompress_publish_indexed(
             logical: old.visible,
             visible: old.visible,
             codec: disk_v2::ZSTD,
-            crc: super::kernel_crc32(encoded),
+            crc: super::kernel_crc32(&payload[..stored]),
         };
         let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
         // SAFETY: The snapshot lock protects the gaps and pins the transaction.
         let (extent_root, plan, mut batch) = unsafe {
             stage_indexed_extent(
-                sb, gaps, path, sibling, replacement, payload.bytes(), usize::from(mount.inode_height),
+                sb, gaps, path, sibling, replacement, payload, usize::from(mount.inode_height),
             )?
         };
         let mut free = gaps

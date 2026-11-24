@@ -442,6 +442,8 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		else if (indexed) {
 			u32 failure_stage = 0;
 
+			/* The worker owns a block-rounded output buffer. */
+			memset(s->compress_output + stored, 0, blocks * CFS_BLOCK - stored);
 			start = ktime_get_ns();
 			picked = cfs_recompress_publish_indexed(sb, s->metadata, &candidate,
 				s->compress_output, stored, s->info.free_blocks - reserve,
@@ -554,7 +556,7 @@ static int cfs_start_recompress(struct cfs_sb *s, u32 delay)
 	nofs = memalloc_nofs_save();
 	touch = kvcalloc(max_t(u32, 1, touch_count), sizeof(*touch), GFP_KERNEL);
 	attempts = kvcalloc(count, sizeof(*attempts), GFP_KERNEL);
-	output = vmalloc(s->info.max_stored);
+	output = vmalloc(round_up(s->info.max_stored, CFS_BLOCK));
 	encoder = cfs_encoder_create();
 	if (!touch || !attempts || !output || !encoder || cfs_init_read_state(s, &read))
 		goto free_resources;
