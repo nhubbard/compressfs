@@ -1549,6 +1549,7 @@ unsafe fn build_write(
         .min(MAX_BATCH_CHUNKS);
     let current = commit.current_ranges.ranges();
     let previous = commit.previous_ranges.ranges();
+    let mut scan = disk_v2::AllocationScan::new(current, previous, capacity);
     let mut reserved = [Range::default(); MAX_BATCH_CHUNKS];
     let mut payloads = Payloads::with_capacity(chunks, GFP_KERNEL)?;
     let mut accepted = 0;
@@ -1575,11 +1576,18 @@ unsafe fn build_write(
             break;
         }
         let logical = (old_size.max(at + count as u64) - base).min(CHUNK as u64) as usize;
-        let Some(physical) = disk_v2::allocate(
-            [current, previous, &reserved[..reserved_len]],
-            capacity,
-            logical as u64,
-        ) else {
+        let length = logical as u64;
+        let placement = if scan.can_continue(length) {
+            scan.reserve(length)
+        } else {
+            // Only the final chunk of a crossing write can be shorter.
+            disk_v2::allocate(
+                [current, previous, &reserved[..reserved_len]],
+                capacity,
+                length,
+            )
+        };
+        let Some(physical) = placement else {
             break;
         };
         let mut payload = Buffer::new(disk_v2::blocks(logical as u64) as usize)?;

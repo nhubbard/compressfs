@@ -524,6 +524,59 @@ fn merged<const N: usize>(mut roots: [&[Range]; N]) -> impl Iterator<Item = &Ran
     })
 }
 
+// A batch can continue the scan as long as requested allocations do not
+// shrink. Earlier holes were too small even before the latest reservation.
+#[allow(dead_code, reason = "native allocation")]
+pub(crate) struct AllocationScan<'a> {
+    remaining: [&'a [Range]; 2],
+    cursor: u64,
+    capacity: u64,
+    minimum: u64,
+}
+
+#[allow(dead_code, reason = "native allocation")]
+impl<'a> AllocationScan<'a> {
+    pub(crate) fn new(current: &'a [Range], previous: &'a [Range], capacity: u64) -> Self {
+        Self {
+            remaining: [current, previous],
+            cursor: DATA,
+            capacity,
+            minimum: 0,
+        }
+    }
+
+    pub(crate) fn can_continue(&self, length: u64) -> bool {
+        blocks(length) >= self.minimum
+    }
+
+    pub(crate) fn reserve(&mut self, length: u64) -> Option<u64> {
+        if !self.can_continue(length) {
+            return None;
+        }
+        let length = blocks(length);
+        while let Some(source) = self
+            .remaining
+            .iter_mut()
+            .filter(|root| !root.is_empty())
+            .min_by_key(|root| root[0].extent.offset)
+        {
+            let (head, rest) = source.split_first()?;
+            if head.extent.offset.saturating_sub(self.cursor) >= length {
+                break;
+            }
+            self.cursor = self.cursor.max(head.extent.end());
+            *source = rest;
+        }
+        if self.capacity.saturating_sub(self.cursor) < length {
+            return None;
+        }
+        self.minimum = length;
+        let start = self.cursor;
+        self.cursor += length;
+        Some(start)
+    }
+}
+
 #[allow(dead_code, reason = "native allocation")]
 pub(crate) fn allocate<const N: usize>(
     roots: [&[Range]; N],

@@ -167,10 +167,12 @@ validation. Successful publication rotates the indexes with the metadata
 after the final device flush. Failed publication leaves the in-memory
 indexes in place and freezes mutation.
 
-The writer merges the two indexes with up to eight staged reservations.
-This removes repeat validation and sorting of retained checkpoints from
-the write path and avoids copying their extent tables into batch scratch.
-The current format still writes a full metadata snapshot per commit.
+The writer scans both sorted indexes once for consecutive full-chunk
+reservations in a batch. A shorter final allocation can backfill an
+earlier gap, so it uses a fresh first-fit scan that includes reservations
+already staged in the batch. The write path avoids sorting retained
+checkpoints and copying their extent tables into batch scratch. The
+current format still writes a full metadata snapshot per commit.
 
 ## Mount-lifetime performance counters
 

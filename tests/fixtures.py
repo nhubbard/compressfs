@@ -263,6 +263,16 @@ source.write_bytes(b"offline child")
 v3("write", nested, "outer/shared", 0, source)
 source.unlink()
 
+backfill = out / "v3-tail-backfill"
+v3("format", backfill, 794624 + 66 * 4096,
+   "659fc91aad214cc3a38efa808994ef1e", "gap", "pin", "sample")
+source.write_bytes(b"occupied block")
+v3("write", backfill, "gap", 0, source)
+v3("write", backfill, "pin", 0, source)
+v3("remove", backfill, "gap")
+v3("create", backfill, "rotate")
+source.unlink()
+
 v3("format", out / "v3-full", 2 * 1024 * 1024,
    "6cc2f6e3dce24f6186623a9b6f71242e", *(f"file-{i}" for i in range(256)))
 

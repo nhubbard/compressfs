@@ -548,3 +548,32 @@ fn batched_allocation_merges_both_roots_with_new_reservations() {
     );
     assert_eq!(free_blocks(&current, &previous, capacity), 4);
 }
+
+#[test]
+fn consecutive_reservations_match_first_fit_and_short_tail_backfills() {
+    let range = |block, count| Range {
+        extent: Extent {
+            offset: DATA + block * BLOCK,
+            stored: count * BLOCK as u32,
+            ..Extent::default()
+        },
+        ..Range::default()
+    };
+    let current = [range(1, 1), range(8, 1)];
+    let previous = [range(1, 1), range(5, 1)];
+    let capacity = DATA + 12 * BLOCK;
+    let mut scan = AllocationScan::new(&current, &previous, capacity);
+    let mut reserved = Vec::new();
+    for expected in [2, 6, 9] {
+        let first_fit = allocate([&current, &previous, &reserved[..]], capacity, 2 * BLOCK);
+        assert_eq!(scan.reserve(2 * BLOCK), first_fit);
+        assert_eq!(first_fit, Some(DATA + expected * BLOCK));
+        reserved.push(range(expected, 2));
+    }
+    assert!(!scan.can_continue(BLOCK));
+    assert_eq!(
+        allocate([&current, &previous, &reserved[..]], capacity, BLOCK),
+        Some(DATA)
+    );
+    assert_eq!(scan.reserve(2 * BLOCK), None);
+}

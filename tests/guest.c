@@ -1305,6 +1305,31 @@ static void verify_nested_directories(void)
 	puts("VM: nested directories, rmdir, cross-directory rename and exchange verified");
 }
 
+static void verify_tail_backfill(void)
+{
+	int loop = attach("v3-tail-backfill", 1);
+	size_t len = 2 * CHUNK + 1;
+	unsigned char *payload = malloc(len);
+	struct statfs space;
+	int fd;
+
+	check(payload != NULL, "allocate tail-backfill payload");
+	memset(payload, 'A', len);
+	payload[len - 1] = 'T';
+	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "mount tail-backfill image");
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0 && fstatfs(fd, &space) == 0 && space.f_bavail == 65,
+	      "two full chunks and one earlier free block");
+	check(write(fd, payload, len) == (ssize_t)len, "short tail backfills earlier gap");
+	check(fstatfs(fd, &space) == 0 && !space.f_bavail, "tail consumes last free block");
+	check_window(fd, payload, len, 2 * CHUNK - 2, 3);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount tail-backfill image");
+	detach(loop);
+	free(payload);
+	puts("VM: batch allocation backfills the short tail into an earlier gap");
+}
+
 static void run(void)
 {
 	struct stat st;
@@ -1393,6 +1418,7 @@ static void run(void)
 	verify_retired_inode();
 	verify_live_unlink();
 	verify_orphan_space_reuse();
+	verify_tail_backfill();
 	verify_nested_directories();
 	puts("VM: compression accounting verified across v1, sparse v2, repair and online recompression");
 	puts("VM: v2 native writes, append, truncate, fsync, remount and ENOSPC verified");
