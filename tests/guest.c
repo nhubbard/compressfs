@@ -7263,7 +7263,8 @@ static void verify_indexed_wide(void)
 	      report_metric(root, STATS_XATTR, "mapped_bytes") == mapped + (compressed ? 1 : 2),
 	      "grow an existing extent and replace its cached accounting");
 	if (!compressed) {
-		check(pwrite(fd, "W", 1, midpoint) == 1 && fsync(fd) == 0 &&
+		check(fchmod(fd, 0600) == 0 &&
+		      pwrite(fd, "W", 1, midpoint) == 1 && fsync(fd) == 0 &&
 		      report_metric(root, STATS_XATTR, "raw_extents") == expected_raw &&
 		      report_metric(root, STATS_XATTR, "mapped_bytes") == mapped + 2,
 		      "replace an interior extent without changing allocation counts");
@@ -7277,6 +7278,7 @@ static void verify_indexed_wide(void)
 					"verify_allocations") == 0, "remount the wide indexed fixture");
 	fd = open_file(compressed ? ROOT "/converted-link" : ROOT "/sample");
 	check(fstat(fd, &info) == 0 && info.st_size == end + 1 &&
+	      (compressed || (info.st_mode & 0777) == 0600) &&
 	      info.st_blocks == (count + 1) * 8 &&
 	      pread(fd, &marker, 1, midpoint) == 1 && marker == (compressed ? 'M' : 'W') &&
 	      pread(fd, &marker, 1, end) == 1 && marker == 'N' &&

@@ -98,6 +98,14 @@ seven backing read windows.
 Extent updates now locate replaced allocations in the sorted prior map
 before copying the unchanged runs. A later million-extent run spent
 165 ms in validation and used six backing read windows.
+Extent edits bound the scan for old namespace claims by the highest
+verified inode or directory page. They copy extent runs beyond that
+offset without inspecting each claim's type. The retained-checkpoint
+merge still checks overlaps across the full allocation map. In three
+successive million-extent permuted probes, staged validation took 154 ms
+with the reference module, 153 ms with the change, and 173 ms with the
+reference module again. The 5,340,577-extent probe passed but took
+2.23 s in staged validation. These runs do not establish a speedup.
 Allocation sorting keeps a constant stack footprint. It skips already
 ordered input and moves each child once when sifting a claim through the
 heap. Indexed mounts collect payload and metadata claims separately.

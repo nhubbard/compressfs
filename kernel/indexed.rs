@@ -138,6 +138,8 @@ struct IndexedMount {
     inode_height: u8,
     entries: KVVec<Name>,
     directory_branches: [KVVec<DirectoryBranch>; namespace_tree::MAX_LEVEL as usize],
+    last_inode_page: u64,
+    last_directory_page: u64,
     names: KVVec<u8>,
     space: PagedSpace,
     totals: Option<(u64, u64)>,
@@ -447,6 +449,7 @@ impl IndexedExtentEdit {
     fn merge_claims(
         &self,
         previous: &PagedClaims,
+        last_namespace_page: u64,
         namespace: &[PagedClaim],
         mut record: impl FnMut(&[PagedClaim]) -> Result,
     ) -> Result {
@@ -480,11 +483,18 @@ impl IndexedExtentEdit {
             return Err(EUCLEAN);
         }
         let mut pending = merge_indexed_claims(namespace.iter(), added.iter()).peekable();
+        // Claims beyond the highest verified namespace page need no kind scan.
+        let namespace_end = prior.partition_point(|claim| claim.offset <= last_namespace_page);
         let mut start = 0;
         for stop in removed.iter().copied().chain(core::iter::once(prior.len())) {
             // Namespace claims are replaced as a set. Split again only where
             // an insertion belongs inside an unchanged physical range.
-            for mut run in prior[start..stop].split(|claim| claim.kind != 0) {
+            let prefix_len = namespace_end.clamp(start, stop) - start;
+            let (prefix, extents) = prior[start..stop].split_at(prefix_len);
+            for mut run in prefix.split(|claim| claim.kind != 0).chain(core::iter::once(extents)) {
+                if run.is_empty() {
+                    continue;
+                }
                 while let Some(claim) = pending.peek() {
                     let split = run.partition_point(|old| old.offset < claim.offset);
                     if split == run.len() {
@@ -600,6 +610,8 @@ fn load_namespace(
         inode_height: 0,
         entries: KVVec::new(),
         directory_branches: core::array::from_fn(|_| KVVec::new()),
+        last_inode_page: 0,
+        last_directory_page: 0,
         names: KVVec::new(),
         space: PagedSpace::default(),
         totals: None,
@@ -628,6 +640,7 @@ fn load_namespace(
                 mount.inode_height = level + 1;
             }
             if verify {
+                mount.last_inode_page = mount.last_inode_page.max(address);
                 claims.sorted.push(
                     PagedClaim {
                         kind: Index::Inode as u8,
@@ -673,6 +686,7 @@ fn load_namespace(
         read,
         |address, level, page| {
             if verify {
+                mount.last_directory_page = mount.last_directory_page.max(address);
                 claims.sorted.push(
                     PagedClaim {
                         kind: Index::Directory as u8,
@@ -794,8 +808,10 @@ fn load_namespace(
             Ok(())
         };
         if let Some(edit) = extent_edit {
+            let previous = verified_mount.ok_or(EUCLEAN)?;
             edit.merge_claims(
                 verified_extents.ok_or(EUCLEAN)?,
+                previous.last_inode_page.max(previous.last_directory_page),
                 &namespace,
                 record_claims,
             )?;
@@ -1151,6 +1167,7 @@ unsafe fn finish_indexed_attrs(
             return Err(EUCLEAN);
         }
         sort_paged_claims(&mut inode_pages);
+        let last_inode_page = inode_pages.last().ok_or(EUCLEAN)?.offset;
         let unchanged = current_claims
             .sorted
             .iter()
@@ -1168,15 +1185,16 @@ unsafe fn finish_indexed_attrs(
         // SAFETY: The device is pinned for checkpoint validation.
         let (space, gaps) =
             unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity) }?;
-        Ok((claims, gaps, space))
+        Ok((claims, gaps, space, last_inode_page))
     })();
     // SAFETY: The caller pins the device until accounting and publication complete.
     unsafe { super::cfs_account_indexed_checkpoint(sb, started, true) };
-    let (claims, gaps, space) = checked?;
+    let (claims, gaps, space, last_inode_page) = checked?;
     let new_leaf = new_leaf.ok_or(EUCLEAN)?;
     // SAFETY: The transaction pins the device, scratch, and result slot.
     unsafe { publish_indexed_checkpoint(sb, current, next, scratch, failure_stage)? };
     mount.checkpoint = next;
+    mount.last_inode_page = last_inode_page;
     mount.inodes[edited].record = expected;
     for inode in &mut mount.inodes {
         if inode.leaf == old_leaf {
