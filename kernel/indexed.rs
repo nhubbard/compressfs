@@ -2492,6 +2492,12 @@ unsafe extern "C" fn cfs_recompress_pick_indexed(
         if attempts.len() < 4 {
             return Err(EUCLEAN);
         }
+        // Even a one-block result needs an extent page, its inode path,
+        // and the final free data block reserved by the worker.
+        let minimum = (u64::from(mount.inode_height) + 3) * PAGE as u64;
+        if mount.space.free_bytes < minimum {
+            return Ok(false);
+        }
         for _ in 0..claims.len().min(256) {
             let position = *cursor % claims.len();
             *cursor = position + 1;
@@ -2610,10 +2616,10 @@ unsafe extern "C" fn cfs_recompress_publish_indexed(
         if bytes >= old_bytes {
             return Ok(false);
         }
-        let inode_budget = budget
-            .checked_sub(bytes / PAGE as u64 + path.required() as u64)
-            .filter(|&count| count != 0)
-            .ok_or(ENOSPC)?;
+        let pages = bytes / PAGE as u64 + path.required() as u64 + u64::from(mount.inode_height);
+        if pages > budget || bytes > mount.space.largest_free_range {
+            return Err(ENOSPC);
+        }
         let total = inode
             .allocated
             .checked_sub(old_bytes - bytes)
@@ -2641,8 +2647,7 @@ unsafe extern "C" fn cfs_recompress_publish_indexed(
             .filter(|address| {
                 !plan.metadata().contains(address)
                     && !(plan.payload..plan.payload + bytes).contains(address)
-            })
-            .take(usize::try_from(inode_budget).unwrap_or(usize::MAX));
+            });
         let inode_root = edit_inode_tree(
             mount,
             geometry,
