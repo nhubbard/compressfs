@@ -60,8 +60,11 @@ struct Source {
 }
 
 fn same_source(expected: &Metadata, actual: &Metadata) -> bool {
-    actual.is_file()
-        && actual.dev() == expected.dev()
+    actual.is_file() && same_metadata(expected, actual)
+}
+
+fn same_metadata(expected: &Metadata, actual: &Metadata) -> bool {
+    actual.dev() == expected.dev()
         && actual.ino() == expected.ino()
         && actual.len() == expected.len()
         && actual.mtime() == expected.mtime()

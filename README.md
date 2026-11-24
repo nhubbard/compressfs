@@ -76,7 +76,9 @@ target/release/fsck-compressfs -n "$DEVICE"
 Install a userspace Rust toolchain, Cargo, and the libzstd and SQLite development files.
 Inputs must be regular files and should stay stable while the image is built.
 The builder checks each input's identity, size, and modification and
-change timestamps before and after reading it.
+change timestamps before and after reading it. The indexed formatter also
+checks source directories for changes before publishing and requires the
+image destination to be outside the source tree.
 
 ```sh
 make tools

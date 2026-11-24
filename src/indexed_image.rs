@@ -12,7 +12,7 @@ use crate::{
     namespace_tree::{self, Branch, Child, Index, Key, MAX_LEVEL},
     paged_image::{encode_payload, mapped_chunks},
     paged_wire::{publish_slot, PublishFailure, DATA_START},
-    publish, same_source,
+    publish, same_metadata, same_source,
     writable::{number, uuid},
 };
 use std::{
@@ -48,6 +48,7 @@ struct SourceTree {
     entries: Vec<Name>,
     hardlinks: BTreeMap<(u64, u64), usize>,
     aliases: Vec<(PathBuf, usize)>,
+    directories: Vec<(PathBuf, Metadata)>,
 }
 
 impl SourceTree {
@@ -55,9 +56,10 @@ impl SourceTree {
         let metadata = path.symlink_metadata()?;
         let directory = metadata.is_dir();
         if !directory && !metadata.is_file() {
-            return Err(invalid(
-                "indexed source entries must be regular files or directories",
-            ));
+            return Err(invalid(&format!(
+                "indexed source entry {:?} must be a regular file or directory",
+                path
+            )));
         }
         let identity = (metadata.dev(), metadata.ino());
         if !directory {
@@ -99,6 +101,7 @@ impl SourceTree {
             ctime_ns: 0,
         };
         let source = if directory {
+            self.directories.push((path.to_owned(), metadata));
             None
         } else {
             if inode.size > crate::disk_v2::MAX_SIZE {
@@ -137,6 +140,15 @@ impl SourceTree {
     }
 
     fn verify_sources(&self) -> io::Result<()> {
+        for (path, expected) in &self.directories {
+            let actual = path.symlink_metadata()?;
+            if !actual.is_dir() || !same_metadata(expected, &actual) {
+                return Err(invalid(&format!(
+                    "indexed source directory {:?} changed during format",
+                    path
+                )));
+            }
+        }
         for input in &self.inputs {
             if let Some((path, expected, _)) = &input.source {
                 if !same_source(expected, &path.symlink_metadata()?) {
@@ -875,6 +887,13 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     match command.to_str() {
         Some("format") => {
             let capacity = number(capacity_or_force)?;
+            let parent = target
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            if parent.canonicalize()?.starts_with(source.canonicalize()?) {
+                return Err(invalid("indexed image destination is inside the source tree"));
+            }
             publish(target, |image| {
                 image.set_len(capacity)?;
                 format(image, capacity, id, source)
@@ -969,7 +988,6 @@ fn format(image: &File, capacity: u64, id: [u8; 16], source: &Path) -> io::Resul
             |address, page| image.write_all_at(page, address),
         )?;
     }
-    tree.verify_sources()?;
     (checkpoint.inode_root, checkpoint.directory_root) =
         write_namespace(image, &tree, &offset, capacity, &mut page)?;
     let expected = IndexedCheckpoints {
@@ -979,6 +997,7 @@ fn format(image: &File, capacity: u64, id: [u8; 16], source: &Path) -> io::Resul
     };
     checkpoint.encode(&mut page)?;
     indexed_check::verify(image, &expected)?;
+    tree.verify_sources()?;
     publish_slot(
         0,
         &page,

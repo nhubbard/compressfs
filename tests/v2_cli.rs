@@ -1639,6 +1639,25 @@ fn indexed_formatter_builds_deterministic_nested_images() {
     fs::write(tree.join("nested/sample"), b"distinct").unwrap();
     fs::write(tree.join("nested/empty"), b"").unwrap();
     let id = "1bfb0449885b9ae2ce530fa87a304326";
+    let output = scratch.run_version(
+        "--indexed",
+        &["format", "tree/nested/inside.cfs", "65536", id, "tree"],
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("inside the source tree"));
+    assert_eq!(fs::read_dir(tree.join("nested")).unwrap().count(), 2);
+
+    let link = tree.join("nested/unsupported-link");
+    std::os::unix::fs::symlink("../sample", &link).unwrap();
+    let output = scratch.run_version(
+        "--indexed",
+        &["format", "unsupported.cfs", "65536", id, "tree"],
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("tree/nested/unsupported-link"));
+    assert!(!scratch.0.join("unsupported.cfs").exists());
+    fs::remove_file(link).unwrap();
+
     for target in ["one", "two"] {
         let output = scratch.run_version("--indexed", &["format", target, "65536", id, "tree"]);
         assert!(output.status.success(), "{:?}", output.stderr);
