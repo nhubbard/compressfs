@@ -1098,7 +1098,49 @@ fn prepare_snapshot(
     })
 }
 
-// SAFETY: The snapshot lock protects live state and metadata slots.
+// SAFETY: The caller supplies a live superblock, pins both retained roots,
+// and reserves the prepared allocations.
+unsafe fn write_prepared(sb: *mut c_void, commit: &CommitState, prepared: &Prepared) -> Result {
+    let checkpoint = &prepared.checkpoint;
+    let snapshot = prepared.snapshot.as_ref().ok_or(EIO)?;
+    let len = checkpoint.length;
+
+    // SAFETY: The allocated payload, bank, and checkpoint are block-aligned.
+    unsafe {
+        if !prepared.payloads.is_empty() {
+            let mut segments = [WriteSegment::new(0, &[]); MAX_BATCH_CHUNKS];
+            for (segment, payload) in segments.iter_mut().zip(prepared.payloads.iter()) {
+                *segment = WriteSegment::new(payload.record.extent.offset, payload.data.bytes());
+            }
+            kernel::error::to_result(cfs_write_segments(
+                sb,
+                segments.as_ptr(),
+                prepared.payloads.len(),
+            ))?;
+        }
+        let padded = &snapshot.bytes()[..disk_v2::blocks(len as u64) as usize];
+        if commit.inactive.is_null() {
+            write_blocks(sb, checkpoint.bank(), padded)?;
+        } else {
+            // The inactive image is the checkpoint two generations behind
+            // current. Its bank is the one selected by the next checkpoint.
+            let old = slice::from_raw_parts(commit.inactive, commit.inactive_len);
+            for run in disk_v2::changed_bank_runs(old, padded) {
+                write_blocks(sb, checkpoint.bank() + run.start as u64, &padded[run])?;
+            }
+        }
+        kernel::error::to_result(cfs_flush(sb))?;
+        write_blocks(
+            sb,
+            checkpoint.slot() * disk_v2::BLOCK,
+            prepared.block.bytes(),
+        )?;
+        kernel::error::to_result(cfs_flush(sb))?;
+    }
+    Ok(())
+}
+
+// SAFETY: The exclusive snapshot lock protects live state and metadata slots.
 unsafe fn publish_prepared(
     state: &mut ReadState,
     commit: &mut CommitState,
@@ -1109,45 +1151,23 @@ unsafe fn publish_prepared(
     if commit.frozen || commit.sequence.checked_add(1) != Some(prepared.checkpoint.sequence) {
         return Err(EIO);
     }
-    let checkpoint = &prepared.checkpoint;
-    let snapshot = prepared.snapshot.as_ref().ok_or(EIO)?;
-    let len = checkpoint.length;
-
-    // A failed submission can leave device state uncertain. Freeze before
-    // the first I/O and only reopen mutation after the final flush succeeds.
+    // Failed submissions can leave device state uncertain.
     commit.frozen = true;
-    // SAFETY: The allocated payload, bank, and checkpoint are block-aligned.
-    unsafe {
-        if !prepared.payloads.is_empty() {
-            let mut segments = [WriteSegment::new(0, &[]); MAX_BATCH_CHUNKS];
-            for (segment, payload) in segments.iter_mut().zip(prepared.payloads.iter()) {
-                *segment = WriteSegment::new(payload.record.extent.offset, payload.data.bytes());
-            }
-            kernel::error::to_result(cfs_write_segments(
-                state.sb,
-                segments.as_ptr(),
-                prepared.payloads.len(),
-            ))?;
-        }
-        let padded = &snapshot.bytes()[..disk_v2::blocks(len as u64) as usize];
-        if commit.inactive.is_null() {
-            write_blocks(state.sb, checkpoint.bank(), padded)?;
-        } else {
-            // The inactive image is the checkpoint two generations behind
-            // current. Its bank is the one selected by the next checkpoint.
-            let old = slice::from_raw_parts(commit.inactive, commit.inactive_len);
-            for run in disk_v2::changed_bank_runs(old, padded) {
-                write_blocks(state.sb, checkpoint.bank() + run.start as u64, &padded[run])?;
-            }
-        }
-        kernel::error::to_result(cfs_flush(state.sb))?;
-        write_blocks(
-            state.sb,
-            checkpoint.slot() * disk_v2::BLOCK,
-            prepared.block.bytes(),
-        )?;
-        kernel::error::to_result(cfs_flush(state.sb))?;
-    }
+    // SAFETY: The exclusive snapshot lock pins the roots and reservations.
+    unsafe { write_prepared(state.sb, commit, prepared)? };
+    // SAFETY: The caller grants exclusive ownership of the metadata slots.
+    unsafe { install_prepared(commit, metadata, length, prepared) }
+}
+
+// SAFETY: The replacement is durable and the snapshot lock is exclusive.
+unsafe fn install_prepared(
+    commit: &mut CommitState,
+    metadata: *mut *mut u8,
+    length: *mut usize,
+    prepared: &mut Prepared,
+) -> Result {
+    let checkpoint = &prepared.checkpoint;
+    let len = checkpoint.length;
     let snapshot = core::mem::ManuallyDrop::new(prepared.snapshot.take().ok_or(EIO)?);
     let current_ranges = RangeIndex::from_buffer(prepared.ranges.take().ok_or(EIO)?);
     // SAFETY: No slice is used after changing the metadata. The previous
@@ -1652,8 +1672,23 @@ unsafe extern "C" fn cfs_commit_attrs(
 }
 
 #[no_mangle]
+unsafe extern "C" fn cfs_write_pending(
+    sb: *mut c_void,
+    commit: *const CommitState,
+    pending: *const Prepared,
+) -> i32 {
+    // SAFETY: C keeps the pending job installed and gates every publisher
+    // until this worker returns. Readers only borrow these objects.
+    let (commit, pending) = unsafe { (&*commit, &*pending) };
+    if commit.frozen || commit.sequence.checked_add(1) != Some(pending.checkpoint.sequence) {
+        return EIO.to_errno();
+    }
+    // SAFETY: The live writeback job pins the roots and reserves its allocations.
+    unsafe { write_prepared(sb, commit, pending) }.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+#[no_mangle]
 unsafe extern "C" fn cfs_apply_pending(
-    state: *mut ReadState,
     commit: *mut CommitState,
     metadata: *mut *mut u8,
     length: *mut usize,
@@ -1661,8 +1696,7 @@ unsafe extern "C" fn cfs_apply_pending(
     free_blocks: *mut u64,
 ) -> i32 {
     // SAFETY: C holds the snapshot lock and owns a live, exclusive pending box.
-    let result =
-        unsafe { publish_prepared(&mut *state, &mut *commit, metadata, length, &mut *pending) };
+    let result = unsafe { install_prepared(&mut *commit, metadata, length, &mut *pending) };
     match result {
         Ok(()) => {
             // SAFETY: C owns the result slot and the pending box still lives.

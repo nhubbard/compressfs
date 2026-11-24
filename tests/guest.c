@@ -2300,9 +2300,10 @@ static void concurrent_nvme_probe(int writable)
 	device = probe_device();
 	check(mount("sysfs", "/sys", "sysfs", 0, NULL) == 0, "mount sysfs for NVMe stats");
 
-	for (int pass = 0; pass < (writable ? 3 : 2); pass++) {
+	for (int pass = 0; pass < (writable ? 4 : 2); pass++) {
 		int concurrent = pass != 0;
-		int mixed = pass == 2;
+		int mixed = pass >= 2;
+		int deferred = pass == 3;
 		pid_t writer = 0;
 		unsigned long long sequence;
 		pid_t readers[NVME_FILES];
@@ -2315,7 +2316,7 @@ static void concurrent_nvme_probe(int writable)
 
 		check(ioctl(block, BLKFLSBUF, 0) == 0, "drop detached NVMe device cache");
 		close(block);
-		check(mount(device, ROOT, "compressfs", writable ? 0 : MS_RDONLY, NULL) == 0,
+		check(mount(device, ROOT, "compressfs", writable ? 0 : MS_RDONLY, deferred ? "writeback" : NULL) == 0,
 		      "mount NVMe image");
 		root = open_file(ROOT);
 		sequence = space_stats(root).sequence;
@@ -2343,7 +2344,7 @@ static void concurrent_nvme_probe(int writable)
 				if (!writer) {
 					unsigned char payload[4096];
 					char token;
-					int fd = open(ROOT "/writer", O_WRONLY | O_SYNC);
+					int fd = open(ROOT "/writer", O_WRONLY | (deferred ? 0 : O_SYNC));
 
 					check(fd >= 0, "open mixed workload writer");
 					close(gate[1]);
@@ -2353,6 +2354,8 @@ static void concurrent_nvme_probe(int writable)
 						memset(payload, i, sizeof(payload));
 						check(pwrite(fd, payload, sizeof(payload), 0) == sizeof(payload),
 						      "publish mixed workload checkpoint");
+						if (deferred)
+							check(fsync(fd) == 0, "drain mixed workload writeback");
 						if (!i)
 							latencies[samples] = monotonic_ns();
 					}
@@ -2393,7 +2396,8 @@ static void concurrent_nvme_probe(int writable)
 		       "%llu lock contentions, %llu ns waiting, %llu ns decoding, "
 		       "%llu snapshot contentions, %llu ns snapshot wait\n",
 		       writable ? "writable" : "read-only", concurrent ? NVME_FILES : 1,
-		       mixed ? " with checkpoint writer" : "", samples,
+		       deferred ? " with writeback and fsync" : mixed ? " with checkpoint writer" : "",
+		       samples,
 		       (unsigned long long)elapsed,
 		       (unsigned long long)latencies[(samples + 1) / 2 - 1],
 		       (unsigned long long)latencies[(99 * samples + 99) / 100 - 1],

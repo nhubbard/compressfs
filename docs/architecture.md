@@ -368,6 +368,13 @@ allocations. Mount mode is fixed for the life of the superblock.
 
 ## Bounded asynchronous v2 commits
 
+The writeback worker keeps the installed job and both retained roots
+pinned while writing payloads, metadata, and the checkpoint. Other
+publishers drain or defer behind the pending job. Readers can use the
+committed data or the staged overlay during device I/O. The worker
+takes the snapshot lock exclusively to install the durable replacement
+or record an I/O failure.
+
 On a `writeback` mount, Rust stages and validates up to eight block-padded
 payloads, a complete snapshot, and an encoded checkpoint before handing a single owned
 transaction to C. The mount mutex protects that slot, the immutable overlay,

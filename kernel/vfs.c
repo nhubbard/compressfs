@@ -549,8 +549,15 @@ static void cfs_writeback_work(struct work_struct *work)
 	nofs = memalloc_nofs_save();
 	down_write(&s->snapshot_lock);
 	if (s->pending && !s->commit.frozen) {
-		ret = cfs_apply_pending(&s->read, &s->commit, &s->metadata, &s->length,
-					s->pending, &s->info.free_blocks);
+		/* The installed job reserves its extents and gates all other
+		 * publishers. Readers may use the immutable overlay during I/O.
+		 */
+		up_write(&s->snapshot_lock);
+		ret = cfs_write_pending(sb, &s->commit, s->pending);
+		down_write(&s->snapshot_lock);
+		if (!ret)
+			ret = cfs_apply_pending(&s->commit, &s->metadata, &s->length,
+						s->pending, &s->info.free_blocks);
 		if (ret) {
 			s->commit.frozen = true;
 			mapping_set_error(s->pending_inode->i_mapping, ret);
