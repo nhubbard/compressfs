@@ -25,6 +25,12 @@ recompressed data and both checkpoints offline. These measurements
 cover request formation on an emulated controller. Physical NVMe
 throughput, latency, and concurrent queue utilization remain to be measured.
 
+The indexed partition probe traces a cold read across a compressed
+chunk and its adjacent raw tail. With `pair_readahead`, the two
+4 KiB payload blocks produced one 16-sector NVMe request. The test
+flushes the guest partition's block cache before mounting and verifies
+the returned bytes across the logical chunk boundary.
+
 The `vm-nvme-concurrent` probe measures 256 cold file-cache pages on two
 QEMU vCPUs. Each page comes from a different 128 KiB Zstd chunk, with
 readahead disabled. With the original mount-wide lock, a single reader took 32.3 ms with no

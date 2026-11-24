@@ -43,7 +43,9 @@ ownership, and modification time after remount and after both repair
 paths. Indexed volumes written with timestamps require an updated module
 and offline tools.
 
-The test stages these tools from the host by default. Set
+The partition test requires guest tracefs block events to verify that
+readahead merges the adjacent payload reads. It stages the file tools
+from the host by default. Set
 `GUEST_PARTITION_TOOLS` to a directory containing guest-compatible
 binaries when the host tools require CPU features unavailable in QEMU.
 If using `GUEST_FSCK_RUNTIME`, include the tools' shared libraries there.
