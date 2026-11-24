@@ -363,6 +363,7 @@ elif [[ "$mode" == --indexed-checkpoint-read-fault ]]; then
 elif [[ "$mode" == --paged-checkpoint-read-fault || "$mode" == --paged-older-root-read-fault ]]; then
   stage_module "$LOOP_MODULE" "$work/root/loop.ko"
   stage_tool "$fsck" /fsck.compressfs
+  stage_tool "$mkfs" /mkcompressfs
   printf 'paged recovery payload' > "$work/sample"
   "$mkfs" --paged format "$work/powercut.cfs" 65536 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/sample"
   if [[ "$mode" == --paged-older-root-read-fault ]]; then
@@ -1128,6 +1129,9 @@ elif [[ "$mode" == --paged-checkpoint-read-fault || "$mode" == --paged-older-roo
     # The formatter puts the original leaf immediately after both slots.
     sector=16
     probe=paged-older-root-error
+  elif [[ "${VM_PAGED_FAULT_SLOT:-0}" == 1 ]]; then
+    sector=8
+    cmdline+=" compressfs_paged_newest_unreadable=1"
   fi
   cat > "$work/blkdebug.conf" <<RULE
 [inject-error]

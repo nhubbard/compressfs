@@ -74,7 +74,7 @@ impl CheckpointSet {
         Self::open_inner(device_capacity, false, read).map(|(set, _)| set)
     }
 
-    pub(crate) fn open_for_copy_repair(
+    pub(crate) fn open_for_recovery(
         device_capacity: u64,
         read: impl FnMut(u64, &mut [u8; PAGE_SIZE]) -> io::Result<()>,
     ) -> io::Result<(Self, Option<u64>)> {
@@ -368,12 +368,12 @@ mod tests {
                 Some(libc::EIO)
             );
             let (set, unreadable) =
-                CheckpointSet::open_for_copy_repair(checkpoint.capacity, read).unwrap();
+                CheckpointSet::open_for_recovery(checkpoint.capacity, read).unwrap();
             assert_eq!(unreadable, Some(failed_slot));
             assert_eq!(set.current(), &surviving);
             assert!(set.degraded());
         }
-        let error = CheckpointSet::open_for_copy_repair(checkpoint.capacity, |_, _| {
+        let error = CheckpointSet::open_for_recovery(checkpoint.capacity, |_, _| {
             Err(io::Error::from_raw_os_error(libc::EIO))
         })
         .unwrap_err();

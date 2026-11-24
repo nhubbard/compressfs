@@ -393,7 +393,7 @@ fn inspect(image: &Path) -> io::Result<()> {
 fn read_chunk(image: &Path, key: extent_tree::Key, previous: bool) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(image, false)?;
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
-    let checkpoints = CheckpointSet::open(capacity, read)?;
+    let checkpoints = open_recovery_checkpoints(capacity, read)?;
     let extent = recovery_checkpoint(&checkpoints, previous)?.lookup(key, read)?.ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "no mapped extent for this chunk")
     })?;
@@ -405,13 +405,28 @@ fn read_chunk(image: &Path, key: extent_tree::Key, previous: bool) -> io::Result
         .write_all(&output[..extent.visible as usize])
 }
 
+fn open_recovery_checkpoints(
+    capacity: u64,
+    read: impl FnMut(u64, &mut [u8; PAGE_SIZE]) -> io::Result<()>,
+) -> io::Result<CheckpointSet> {
+    let (checkpoints, unreadable) = CheckpointSet::open_for_recovery(capacity, read)?;
+    if let Some(slot) = unreadable {
+        eprintln!("paged checkpoint slot {slot} could not be read");
+    }
+    Ok(checkpoints)
+}
+
 fn recovery_checkpoint(checkpoints: &CheckpointSet, previous: bool) -> io::Result<&Checkpoint> {
     if previous {
         checkpoints.previous().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "no previous paged checkpoint")
         })
     } else {
-        Ok(checkpoints.current())
+        let checkpoint = checkpoints.current();
+        if checkpoints.degraded() {
+            eprintln!("reading paged data from surviving checkpoint {}", checkpoint.sequence);
+        }
+        Ok(checkpoint)
     }
 }
 
@@ -425,7 +440,7 @@ fn read_file(
 ) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(image, false)?;
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
-    let checkpoints = CheckpointSet::open(capacity, read)?;
+    let checkpoints = open_recovery_checkpoints(capacity, read)?;
     let checkpoint = recovery_checkpoint(&checkpoints, previous)?;
     let inode = checkpoint
         .linked_inode()

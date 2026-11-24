@@ -278,7 +278,7 @@ pub(super) fn publish_paged_copy(
 fn repair_paged_copy(file: &File, capacity: u64, output: &Path) -> io::Result<u8> {
     use paged_checkpoint::{Checkpoint, CheckpointSet};
     let (checkpoints, unreadable) =
-        CheckpointSet::open_for_copy_repair(capacity, |offset, page| {
+        CheckpointSet::open_for_recovery(capacity, |offset, page| {
             file.read_exact_at(page, offset)
         })?;
     if let Some(slot) = unreadable {
