@@ -1058,4 +1058,16 @@ fn paged_overwrites_rotate_checkpoints_and_reuse_retired_blocks() {
     assert!(!run(&["overwrite-chunk", "image", "input", "0", "replace"])
         .status
         .success());
+
+    fs::write(scratch.0.join("input"), vec![b'A'; 131072]).unwrap();
+    fs::write(scratch.0.join("replace"), vec![b'B'; 131072]).unwrap();
+    assert!(run(&["format", "tight", "24576", id, "input"])
+        .status
+        .success());
+    let result = run(&["overwrite-chunk", "tight", "input", "0", "replace"]);
+    assert!(result.status.success(), "{:?}", result.stderr);
+    let read = run(&["read", "tight", "input", "0", "131072"]);
+    assert!(read.status.success());
+    assert_eq!(read.stdout, vec![b'B'; 131072]);
+    assert_eq!(scratch.fsck(&["-n", "tight"]).status.code(), Some(0));
 }

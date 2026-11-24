@@ -214,6 +214,8 @@ fn overwrite_chunk(image: &Path, name: &[u8], chunk: u32, input: &Path) -> io::R
         return Err(invalid("replacement changed while reading"));
     }
 
+    let mut packed = vec![0; MAX_STORED];
+    let (bytes, codec) = encode_payload(&bytes, &mut packed)?;
     let sequence = current
         .sequence
         .checked_add(1)
@@ -226,17 +228,17 @@ fn overwrite_chunk(image: &Path, name: &[u8], chunk: u32, input: &Path) -> io::R
     let replacement = Extent {
         offset,
         generation: sequence,
-        stored: old.visible,
+        stored: bytes.len() as u32,
         logical: old.visible,
         visible: old.visible,
-        codec: crate::disk_v2::RAW,
-        crc: crc32(&bytes),
+        codec,
+        crc: crc32(bytes),
     };
     if let Some(allocated) = &mut inode.allocated_bytes {
         *allocated = *allocated - crate::disk_v2::blocks(u64::from(old.stored)) + payload_bytes;
     }
 
-    file.write_all_at(&bytes, offset)?;
+    file.write_all_at(bytes, offset)?;
     let extent_root = extent_tree::replace_extent(
         current,
         key,
@@ -309,13 +311,7 @@ fn write_source(image: &File, path: &Path, capacity: u64) -> io::Result<(u64, In
         let base = index * CHUNK as u64;
         let logical = (expected.len() - base).min(CHUNK as u64) as usize;
         source.read_exact_at(&mut raw[..logical], base)?;
-        let stored = codec::encode_into(&raw[..logical], &mut packed, LEVEL)?;
-        let (bytes, codec) =
-            if crate::disk_v2::blocks(stored as u64) < crate::disk_v2::blocks(logical as u64) {
-                (&packed[..stored], crate::disk_v2::ZSTD)
-            } else {
-                (&raw[..logical], crate::disk_v2::RAW)
-            };
+        let (bytes, codec) = encode_payload(&raw[..logical], &mut packed)?;
         let end = offset
             .checked_add(crate::disk_v2::blocks(bytes.len() as u64))
             .filter(|&end| end <= capacity)
@@ -349,6 +345,16 @@ fn write_source(image: &File, path: &Path, capacity: u64) -> io::Result<(u64, In
     }
     inode.allocated_bytes = Some(offset - metadata_end);
     Ok((root, inode, pages))
+}
+
+fn encode_payload<'a>(raw: &'a [u8], packed: &'a mut [u8]) -> io::Result<(&'a [u8], u32)> {
+    use crate::disk_v2::{blocks, RAW, ZSTD};
+    let stored = codec::encode_into(raw, packed, LEVEL)?;
+    if blocks(stored as u64) < blocks(raw.len() as u64) {
+        Ok((&packed[..stored], ZSTD))
+    } else {
+        Ok((raw, RAW))
+    }
 }
 
 fn mapped_chunks(source: &File, size: u64) -> io::Result<Vec<Range<u64>>> {
