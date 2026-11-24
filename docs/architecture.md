@@ -282,6 +282,9 @@ operations can contain values from slightly different instants.
   `checkpoint_slot_waits` and `checkpoint_slot_wait_ns` count and time
   waits for an active checkpoint publisher to finish. A caller can wait
   more than once when several publishers compete for the slot.
+  Synchronous commits, deferred commits, and online discard advance a
+  shared generation when they release the slot. Waiters recheck the
+  slot even if a new publisher has already acquired it.
 - `file_prepare_calls` and `file_prepare_ns` cover checkpoint preparation
   for writes, truncates, and hole punches. Timing starts after acquiring
   the snapshot lock and includes old payload reads required by the change.

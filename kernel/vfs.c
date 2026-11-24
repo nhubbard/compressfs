@@ -160,7 +160,7 @@ struct cfs_sb {
 	struct cfs_prepared *pending;
 	struct inode *pending_inode;
 	u64 pending_since;
-	u32 writeback_generation;
+	u32 checkpoint_generation;
 	u32 cold_seconds;
 	atomic_t foreground;
 	struct workqueue_struct *recompress_wq;
@@ -229,6 +229,13 @@ static int cfs_write_checkpoint(struct cfs_sb *s, struct cfs_prepared *prepared,
 	return ret;
 }
 
+/* Called under the exclusive snapshot lock after releasing the slot. */
+static void cfs_checkpoint_slot_released(struct cfs_sb *s)
+{
+	WRITE_ONCE(s->checkpoint_generation, s->checkpoint_generation + 1);
+	wake_up_all(&s->checkpoint_wait);
+}
+
 /* Keep the prepared update private until both flushes have completed. */
 static int cfs_publish_checkpoint(struct cfs_sb *s, struct cfs_prepared *prepared)
 {
@@ -245,7 +252,7 @@ static int cfs_publish_checkpoint(struct cfs_sb *s, struct cfs_prepared *prepare
 	if (ret)
 		cfs_checkpoint_failed(s, ret, stage);
 	WRITE_ONCE(s->private_checkpoint, false);
-	wake_up_all(&s->checkpoint_wait);
+	cfs_checkpoint_slot_released(s);
 	cfs_drop_pending(prepared);
 	return ret;
 }
@@ -759,7 +766,6 @@ static void cfs_writeback_work(struct work_struct *work)
 	unsigned int nofs;
 	u32 stage;
 	int ret;
-	bool completed = false;
 
 	/* Freeze drains sync_fs before blocking internal writers. */
 	sb_start_intwrite(sb);
@@ -786,12 +792,9 @@ static void cfs_writeback_work(struct work_struct *work)
 			s->pending = NULL;
 			s->pending_inode = NULL;
 		}
-		WRITE_ONCE(s->writeback_generation, s->writeback_generation + 1);
-		completed = true;
+		cfs_checkpoint_slot_released(s);
 	}
 	up_write(&s->snapshot_lock);
-	if (completed)
-		wake_up_all(&s->checkpoint_wait);
 	if (finished)
 		cfs_drop_pending(finished);
 	if (inode)
@@ -818,16 +821,11 @@ static void cfs_lock_checkpoint(struct cfs_sb *s)
 {
 	down_write(&s->snapshot_lock);
 	while (s->private_checkpoint || (s->pending && !s->commit.frozen)) {
-		bool sync = s->private_checkpoint;
-		u32 generation = s->writeback_generation;
+		u32 generation = s->checkpoint_generation;
 		u64 start = ktime_get_ns();
 
 		up_write(&s->snapshot_lock);
-		if (sync)
-			wait_event(s->checkpoint_wait, !READ_ONCE(s->private_checkpoint));
-		else
-			wait_event(s->checkpoint_wait,
-				   READ_ONCE(s->writeback_generation) != generation);
+		wait_event(s->checkpoint_wait, READ_ONCE(s->checkpoint_generation) != generation);
 		atomic64_inc(&s->metrics[CFS_CHECKPOINT_SLOT_WAITS]);
 		atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_CHECKPOINT_SLOT_WAIT_NS]);
 		down_write(&s->snapshot_lock);
@@ -1422,11 +1420,11 @@ static int cfs_rw_fsync(struct file *file, loff_t start, loff_t end, int datasyn
 		cfs_drain_writeback(s);
 		down_read(&s->snapshot_lock);
 	} else if (s->pending_inode == inode && !s->commit.frozen) {
-		u32 generation = s->writeback_generation;
+		u32 generation = s->checkpoint_generation;
 		u64 started = ktime_get_ns();
 
 		up_read(&s->snapshot_lock);
-		wait_event(s->checkpoint_wait, READ_ONCE(s->writeback_generation) != generation);
+		wait_event(s->checkpoint_wait, READ_ONCE(s->checkpoint_generation) != generation);
 		atomic64_add(ktime_get_ns() - started, &s->metrics[CFS_WRITEBACK_FSYNC_WAIT_NS]);
 		down_read(&s->snapshot_lock);
 	} else if (s->pending && !s->commit.frozen) {
@@ -1858,7 +1856,7 @@ static int cfs_trim(struct cfs_sb *s, struct fstrim_range *range)
 		ret = cfs_discard_range(s, offset, length);
 		down_write(&s->snapshot_lock);
 		WRITE_ONCE(s->private_checkpoint, false);
-		wake_up_all(&s->checkpoint_wait);
+		cfs_checkpoint_slot_released(s);
 		up_write(&s->snapshot_lock);
 		if (ret)
 			break;
