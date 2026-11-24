@@ -3372,11 +3372,31 @@ static void io_probe(const char *mode)
 	close(fd);
 	check(umount(ROOT) == 0, "I/O probe unmount");
 	if (inject_error && getenv("compressfs_fsck")) {
+		unsigned char *expected = calloc(2, CHUNK);
+		int loop;
+
+		check(expected != NULL, "allocate expected salvage contents");
+		memset(expected, 'Z', CHUNK);
 		expect_offline_check(device, "-n", NULL, 8);
 		expect_offline_check(device, "--repair-copy", "/repair.cfs", 1);
 		expect_offline_check("/repair.cfs", "-n", NULL, 0);
-		expect_offline_check(device, "--salvage-copy", "/salvaged.cfs", 1);
-		expect_offline_check("/salvaged.cfs", "-n", NULL, 0);
+		expect_offline_check(device, "--salvage-copy", "/fixtures/salvaged.cfs", 1);
+		expect_offline_check("/fixtures/salvaged.cfs", "-n", NULL, 0);
+		load("/loop.ko", "max_loop=1");
+		loop = attach("salvaged.cfs", 0);
+		check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "mount salvaged image");
+		fd = open_file(ROOT "/sample");
+		check(fstat(fd, &st) == 0 && st.st_size == 2 * CHUNK, "salvage preserves file size");
+		check(lseek(fd, 0, SEEK_HOLE) == CHUNK &&
+		      lseek(fd, CHUNK, SEEK_DATA) < 0 && errno == ENXIO,
+		      "salvage replaces the unreadable chunk with a hole");
+		for (size_t offset = 0; offset < 2 * CHUNK; offset += 4096)
+			check_window(fd, expected, 2 * CHUNK, offset, 4096);
+		close(fd);
+		check(umount(ROOT) == 0, "unmount salvaged image");
+		detach(loop);
+		free(expected);
+		puts("VM: mounted salvage preserves readable data and exposes a zero-filled hole");
 	}
 }
 

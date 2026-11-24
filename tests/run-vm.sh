@@ -23,7 +23,7 @@ if [[ ( "$mode" == --concurrent* || "$mode" == --trim || "$mode" == --fitrim ) &
   printf 'This probe requires the --nvme variant\n' >&2
   exit 2
 fi
-if [[ -z "$mode" ]]; then
+if [[ -z "$mode" || ( "$mode" == --read-fault && "${GUEST_FSCK:-0}" == 1 ) ]]; then
   : "${LOOP_MODULE:?set LOOP_MODULE to the matching loop.ko (or loop.ko.zst/xz/gz)}"
 fi
 if [[ -n "${VM_READ_WORKSPACES:-}" ]]; then
@@ -163,6 +163,9 @@ elif [[ -n "$mode" ]]; then
   fi
   if [[ ( "$mode" == --checkpoint-read-fault || "$mode" == --read-fault ) && "${GUEST_FSCK:-0}" == 1 ]]; then
     stage_tool "$fsck" /fsck.compressfs
+    if [[ "$mode" == --read-fault ]]; then
+      stage_module "$LOOP_MODULE" "$work/root/loop.ko"
+    fi
   fi
   if [[ "$mode" == --checkpoint-read-fault ]]; then
     printf 'old' > "$work/input"
