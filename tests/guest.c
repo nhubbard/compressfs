@@ -3835,7 +3835,8 @@ static const char *probe_device(void)
 	const char *powercut = getenv("compressfs_powercut");
 
 	if (powercut && (!strncmp(powercut, "paged-", 6) ||
-			 !strncmp(powercut, "indexed-punch-", 14)) && strstr(powercut, "-fault")) {
+			 !strncmp(powercut, "indexed-punch-", 14) ||
+			 !strncmp(powercut, "indexed-symlink-", 16)) && strstr(powercut, "-fault")) {
 		int retries = open("/sys/module/nvme_core/parameters/max_retries", O_WRONLY);
 
 		check(retries >= 0 && write(retries, "0", 1) == 1 && close(retries) == 0,
@@ -4856,8 +4857,18 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	check(umount(ROOT) == 0, "unmount the checked NVMe partition");
 }
 
-static void indexed_symlink_powercut(bool full, bool recovered)
+enum symlink_probe {
+	SYMLINK_FULL,
+	SYMLINK_COMMIT,
+	SYMLINK_PREFLUSH_FAULT,
+	SYMLINK_FINAL_FAULT,
+	SYMLINK_RECOVER_OLD,
+	SYMLINK_RECOVER_NEW,
+};
+
+static void indexed_symlink_powercut(enum symlink_probe probe)
 {
+	bool recovered = probe == SYMLINK_RECOVER_OLD || probe == SYMLINK_RECOVER_NEW;
 	struct statfs space;
 	struct stat info;
 	char target[8];
@@ -4870,7 +4881,7 @@ static void indexed_symlink_powercut(bool full, bool recovered)
 	check(mount(device, ROOT, "compressfs", recovered ? MS_RDONLY : 0,
 		    "verify_allocations") == 0, "mount indexed symlink test volume");
 	root = open_file(ROOT);
-	if (full) {
+	if (probe == SYMLINK_FULL) {
 		check(fstatfs(root, &space) == 0 && space.f_bavail == 2,
 		      "leave exactly enough blocks to stage the symlink extent and its index");
 		for (int attempt = 0; attempt < 2; attempt++) {
@@ -4884,17 +4895,37 @@ static void indexed_symlink_powercut(bool full, bool recovered)
 		check(io_metric(root, "write_bytes") == 4 * 4096,
 		      "both attempts staged target and extent metadata without publishing");
 	} else if (!recovered) {
-		check(symlink("sample", ROOT "/sym") == 0 && fsync(root) == 0,
-		      "commit a symlink before cutting power");
+		int result = symlink("sample", ROOT "/sym");
+		int error = errno;
+
+		if (probe == SYMLINK_COMMIT) {
+			check(result == 0 && fsync(root) == 0,
+			      "commit a symlink before cutting power");
+		} else {
+			bool final = probe == SYMLINK_FINAL_FAULT;
+
+			check(result < 0 && (error == EIO || error == ENODATA) &&
+			      lstat(ROOT "/sym", &info) < 0 && errno == ENOENT &&
+			      report_metric(root, STATS_XATTR, "sequence") == 0 &&
+			      report_metric(root, STATS_XATTR, "frozen") == final &&
+			      report_metric(root, STATS_XATTR, "checkpoint_error_stage") == (final ? 6 : 0) &&
+			      io_metric(root, "preflush_errors") == !final &&
+			      io_metric(root, "final_flush_errors") == final,
+			      "failed symlink flush preserves the live generation without the new name");
+		}
 		puts("COMPRESSFS_INDEXED_SYMLINK_CUT");
 		for (;;)
 			pause();
+	} else if (probe == SYMLINK_RECOVER_OLD) {
+		check(report_metric(root, STATS_XATTR, "sequence") == 0 &&
+		      lstat(ROOT "/sym", &info) < 0 && errno == ENOENT,
+		      "recover the old generation without a partially published link");
 	} else {
 		check(report_metric(root, STATS_XATTR, "sequence") == 1 &&
 		      readlink(ROOT "/sym", target, sizeof(target)) == 6 &&
 		      !memcmp(target, "sample", 6), "recover the committed symbolic link target");
 	}
-	fd = open_file(full ? ROOT "/sample" : ROOT "/sym");
+	fd = open_file(probe == SYMLINK_RECOVER_NEW ? ROOT "/sym" : ROOT "/sample");
 	check(read(fd, target, sizeof(target)) == 4 && !memcmp(target, "seed", 4),
 	      "read the original data after disk-full failure or power cut");
 	close(fd);
@@ -6655,7 +6686,11 @@ int main(void)
 		const char *probe = getenv("compressfs_io_probe");
 
 		if (mode && !strcmp(mode, "indexed-symlink"))
-			indexed_symlink_powercut(false, false);
+			indexed_symlink_powercut(SYMLINK_COMMIT);
+		else if (mode && !strcmp(mode, "indexed-symlink-preflush-fault"))
+			indexed_symlink_powercut(SYMLINK_PREFLUSH_FAULT);
+		else if (mode && !strcmp(mode, "indexed-symlink-final-fault"))
+			indexed_symlink_powercut(SYMLINK_FINAL_FAULT);
 		else if (mode && !strcmp(mode, "paged-raw"))
 			raw_powercut(false, false);
 		else if (mode && !strcmp(mode, "indexed-punch"))
@@ -6708,9 +6743,11 @@ int main(void)
 		else if (probe && !strcmp(probe, "indexed-unlink-recovered"))
 			unlink_powercut(true, true);
 		else if (probe && !strcmp(probe, "indexed-symlink-full"))
-			indexed_symlink_powercut(true, false);
-		else if (probe && !strcmp(probe, "indexed-symlink-recovered"))
-			indexed_symlink_powercut(false, true);
+			indexed_symlink_powercut(SYMLINK_FULL);
+		else if (probe && !strcmp(probe, "indexed-symlink-recovered-old"))
+			indexed_symlink_powercut(SYMLINK_RECOVER_OLD);
+		else if (probe && !strcmp(probe, "indexed-symlink-recovered-new"))
+			indexed_symlink_powercut(SYMLINK_RECOVER_NEW);
 		else if (probe && !strcmp(probe, "indexed-format"))
 			indexed_format_device(false, false);
 		else if (probe && !strcmp(probe, "indexed-partition-recovered"))

@@ -24,7 +24,10 @@ enough to stage the target and its extent index but too few to publish
 the namespace. Repeated attempts return ENOSPC without changing the
 checkpoint or consuming free space. A second fixture verifies the link
 and its referent after QEMU stops immediately after directory fsync.
-Power cuts during checkpoint publication remain a separate test case.
+The same target injects an NVMe flush failure before and after the
+checkpoint slot write, then stops QEMU. Before the slot write, recovery
+must select the old generation. After the slot write, either generation
+can survive, and fsck and a fresh mount verify the selected namespace.
 
 Before enabling links, define the compatibility transition for both
 checkpoint slots. Current readers reject a checksum-valid indexed

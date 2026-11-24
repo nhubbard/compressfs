@@ -477,14 +477,54 @@ if [[ "$mode" == --indexed-symlink-power-cut ]]; then
   ) 2>&1 | tee "$log"
   rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"
   "$fsck" -n "$work/full.cfs" | tee -a "$log"
-  drive=$work/powercut.cfs
-  attach_nvme "$drive"
-  python3 tests/powercut.py "${VM_TIMEOUT:-180}" COMPRESSFS_INDEXED_SYMLINK_CUT "${qemu_args[@]}" \
-    -append "$cmdline compressfs_powercut=indexed-symlink" 2>&1 | tee -a "$log"
-  "$fsck" -n "$drive" | tee -a "$log"
-  timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
-    -append "$cmdline compressfs_io_probe=indexed-symlink-recovered" 2>&1 | tee -a "$log"
-  [[ $(rg -c '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log") == 2 ]]
+  for stage in committed preflush final; do
+    drive=$work/symlink-$stage.cfs
+    cp "$work/powercut.cfs" "$drive"
+    probe=indexed-symlink
+    backing=$drive
+    if [[ "$stage" != committed ]]; then
+      probe=indexed-symlink-$stage-fault
+      config=$work/symlink-blkdebug.conf
+      cat > "$config" <<'RULE'
+[inject-error]
+event = "flush_to_disk"
+errno = "5"
+once = "on"
+RULE
+      if [[ "$stage" == final ]]; then
+        cat >> "$config" <<'RULE'
+state = "2"
+
+[set-state]
+event = "flush_to_disk"
+state = "1"
+new_state = "2"
+RULE
+      fi
+      backing=blkdebug:$config:$drive
+    fi
+    (
+      attach_nvme "$backing"
+      python3 tests/powercut.py "${VM_TIMEOUT:-180}" COMPRESSFS_INDEXED_SYMLINK_CUT "${qemu_args[@]}" \
+        -append "$cmdline compressfs_powercut=$probe"
+    ) 2>&1 | tee -a "$log"
+    "$fsck" -n "$drive" | tee -a "$log"
+    report=$("$mkfs" --indexed inspect "$drive")
+    if rg -qx 'sequence=0' <<< "$report"; then
+      [[ "$stage" != committed ]]
+      recovered=old
+    else
+      rg -qx 'sequence=1' <<< "$report"
+      [[ "$stage" != preflush ]]
+      recovered=new
+    fi
+    (
+      attach_nvme "$drive"
+      timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
+        -append "$cmdline compressfs_io_probe=indexed-symlink-recovered-$recovered"
+    ) 2>&1 | tee -a "$log"
+  done
+  [[ $(rg -c '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log") == 4 ]]
   if rg -n "$faults" "$log"; then exit 1; fi
   exit
 fi
