@@ -1995,6 +1995,41 @@ fn fsck_repairs_indexed_from_either_surviving_checkpoint() {
         );
         assert_eq!(fs::read(&source).unwrap(), after);
     }
+
+    let shared_damage = scratch.0.join("shared-damage");
+    fs::copy(&original, &shared_damage).unwrap();
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&shared_damage)
+        .unwrap();
+    let mut page = [0; 4096];
+    file.read_exact_at(&mut page, 4096).unwrap();
+    let checkpoint = IndexedCheckpoint::decode(&page, 4096, 65536).unwrap();
+    let extent = compressfs::extent_tree::lookup(
+        checkpoint.extent_root,
+        8192,
+        checkpoint.capacity,
+        checkpoint.sequence,
+        (2, 0),
+        |offset, page| file.read_exact_at(page, offset),
+    )
+    .unwrap()
+    .unwrap();
+    let mut byte = [0];
+    file.read_exact_at(&mut byte, extent.offset).unwrap();
+    file.write_all_at(&[byte[0] ^ 1], extent.offset).unwrap();
+    let before = fs::read(&shared_damage).unwrap();
+    let checked = scratch.fsck(&["-n", "shared-damage"]);
+    assert_eq!(checked.status.code(), Some(4));
+    let diagnostic = String::from_utf8_lossy(&checked.stderr);
+    assert!(diagnostic.contains("neither indexed checkpoint passed verification"));
+    assert!(diagnostic.contains("payload checksum mismatch"));
+    assert!(!diagnostic.contains("repair can use"));
+    let repaired = scratch.fsck(&["--repair-copy", "no-survivor", "shared-damage"]);
+    assert_eq!(repaired.status.code(), Some(4));
+    assert!(!scratch.0.join("no-survivor").exists());
+    assert_eq!(fs::read(&shared_damage).unwrap(), before);
 }
 
 #[test]

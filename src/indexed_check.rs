@@ -289,7 +289,10 @@ pub(crate) fn check(file: &File, capacity: u64) -> io::Result<u8> {
         Err(error) if retained.previous.is_some() && recoverable(&error) => {
             let checkpoint = match repair_candidate(file, &retained) {
                 Ok((checkpoint, _)) => checkpoint,
-                Err(candidate_error) if recoverable(&candidate_error) => return Err(error),
+                Err(candidate_error) if recoverable(&candidate_error) => {
+                    eprintln!("fsck.compressfs: neither indexed checkpoint passed verification");
+                    return Err(error);
+                }
                 Err(candidate_error) => return Err(candidate_error),
             };
             eprintln!(
