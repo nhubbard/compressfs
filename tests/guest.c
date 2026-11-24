@@ -4604,6 +4604,57 @@ static void create_live_indexed_symlink(void)
 	verify_live_indexed_symlink();
 }
 
+static void verify_published_tmpfile(void)
+{
+	char body[10];
+	struct stat info;
+	int fd = open_file(ROOT "/work/tmp-published");
+
+	check(fstat(fd, &info) == 0 && info.st_nlink == 1 && info.st_size == sizeof(body) &&
+	      pread(fd, body, sizeof(body), 0) == sizeof(body) &&
+	      !memcmp(body, "temp bytes", sizeof(body)), "read the published O_TMPFILE");
+	close(fd);
+}
+
+static void verify_indexed_tmpfile(void)
+{
+	int dir = open_file(ROOT "/work");
+	int root = open_file(ROOT);
+	struct stat before, after;
+	char byte;
+
+	for (int attempt = 0; attempt < 100 && report_metric(root, STATS_XATTR, "orphan_inodes"); attempt++)
+		usleep(20000);
+	check(!report_metric(root, STATS_XATTR, "orphan_inodes") && fstat(dir, &before) == 0,
+	      "start O_TMPFILE test with no outstanding orphans");
+	int fd = openat(dir, ".", O_TMPFILE | O_RDWR, 0600);
+	int discard = openat(dir, ".", O_TMPFILE | O_EXCL | O_RDWR, 0600);
+
+	check(fd >= 0 && discard >= 0 &&
+	      fstat(fd, &after) == 0 && after.st_nlink == 0 &&
+	      fstat(dir, &after) == 0 && after.st_mtim.tv_sec == before.st_mtim.tv_sec &&
+	      after.st_mtim.tv_nsec == before.st_mtim.tv_nsec,
+	      "create unnamed inodes without changing directory modification time");
+	check(write(fd, "temp bytes", 10) == 10 && fsync(fd) == 0 &&
+	      write(discard, "discard", 7) == 7 && fsync(discard) == 0 &&
+	      report_metric(root, STATS_XATTR, "orphan_inodes") == 2,
+	      "sync data while both temporary inodes are still unnamed");
+	check(linkat(discard, "", dir, "tmp-discard", AT_EMPTY_PATH) < 0 && errno == ENOENT &&
+	      close(discard) == 0, "O_EXCL prevents publishing an unnamed file");
+	for (int attempt = 0; attempt < 100 && report_metric(root, STATS_XATTR, "orphan_inodes") != 1; attempt++)
+		usleep(20000);
+	check(report_metric(root, STATS_XATTR, "orphan_inodes") == 1 &&
+	      pread(fd, &byte, 1, 0) == 1 && byte == 't',
+	      "retire the closed temporary inode while retaining the open one");
+	check(linkat(fd, "", dir, "tmp-published", AT_EMPTY_PATH) == 0 &&
+	      fsync(dir) == 0 && close(fd) == 0 &&
+	      !report_metric(root, STATS_XATTR, "orphan_inodes"),
+	      "publish the remaining temporary inode and sync its directory");
+	close(root);
+	close(dir);
+	verify_published_tmpfile();
+}
+
 static void indexed_format_device(bool recovered, bool repair_in_place)
 {
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed format devtmpfs");
@@ -4620,6 +4671,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 		verify_indexed_partition_file(0600);
 		verify_indexed_symlink();
 		verify_live_indexed_symlink();
+		verify_published_tmpfile();
 		struct stat root, tree;
 		check(stat(ROOT, &root) == 0 && root.st_mtim.tv_sec > 0 &&
 		      stat("/tree", &tree) == 0 &&
@@ -4833,6 +4885,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	       (after_attrs.st_ctim.tv_sec == before_attrs.st_ctim.tv_sec &&
 		after_attrs.st_ctim.tv_nsec > before_attrs.st_ctim.tv_nsec)),
 	      "chown advances indexed ctime");
+	verify_indexed_tmpfile();
 	verify_indexed_cold_write(device);
 	create_live_indexed_symlink();
 	root_fd = open_file(ROOT);
@@ -4857,6 +4910,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	      "remount preserved committed attribute ctime");
 	verify_indexed_partition_file(0600);
 	verify_live_indexed_symlink();
+	verify_published_tmpfile();
 	verify_partition_archive_file();
 	verify_partition_sparse_file();
 	verify_partition_boundary_times();

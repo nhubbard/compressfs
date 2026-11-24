@@ -2149,6 +2149,7 @@ unsafe extern "C" fn cfs_add_indexed_name(
     parent: u64,
     entry: *const Entry,
     link: bool,
+    linkable: bool,
     target: *const u8,
     target_len: usize,
     free_blocks: *mut u64,
@@ -2171,13 +2172,21 @@ unsafe extern "C" fn cfs_add_indexed_name(
         } else {
             (0o100000, 0o777)
         };
-        if !(1..=directory_page::NAME_MAX).contains(&entry.len)
-            || (!link && entry.mode & !permission_mask != kind)
-        {
+        if !link && entry.mode & !permission_mask != kind {
             return Err(EINVAL);
         }
-        // SAFETY: A live VFS qstr owns the entry name for the whole transaction.
-        let name = unsafe { slice::from_raw_parts(entry.name, entry.len) };
+        let name = if entry.name.is_null() {
+            if link || entry.directory || symlink || entry.len != 0 {
+                return Err(EINVAL);
+            }
+            None
+        } else {
+            if !(1..=directory_page::NAME_MAX).contains(&entry.len) {
+                return Err(EINVAL);
+            }
+            // SAFETY: A live VFS qstr owns the entry name for the whole transaction.
+            Some(unsafe { slice::from_raw_parts(entry.name, entry.len) })
+        };
         let target = if symlink {
             if current.format != indexed_checkpoint::IndexedFormat::Extended {
                 return Err(EOPNOTSUPP);
@@ -2199,7 +2208,7 @@ unsafe extern "C" fn cfs_add_indexed_name(
         let number = (entry.index as u64).checked_add(2).ok_or(EUCLEAN)?;
         let next_inode = if link {
             let inode = mount.inode(number)?;
-            if directory(inode) || inode.links == 0 {
+            if directory(inode) || (inode.links == 0 && !linkable) {
                 return Err(EINVAL);
             }
             current.next_inode
@@ -2221,7 +2230,7 @@ unsafe extern "C" fn cfs_add_indexed_name(
             {
                 record.links = record.links.checked_add(1).ok_or(ENOSPC)?;
             }
-            if record.number == parent {
+            if record.number == parent && name.is_some() {
                 record.mtime_ns = entry.ctime_ns as i64;
                 record.ctime_ns = entry.ctime_ns as i64;
             } else if link && record.number == number {
@@ -2236,7 +2245,7 @@ unsafe extern "C" fn cfs_add_indexed_name(
                     mode: entry.mode,
                     uid: entry.uid,
                     gid: entry.gid,
-                    links: if entry.directory { 2 } else { 1 },
+                    links: if entry.directory { 2 } else { u32::from(name.is_some()) },
                     size: target.len() as u64,
                     allocated: if symlink { PAGE as u64 } else { 0 },
                     atime_ns: entry.atime_ns as i64,
@@ -2246,20 +2255,21 @@ unsafe extern "C" fn cfs_add_indexed_name(
                 GFP_KERNEL,
             )?;
         }
-        let slot = match mount.directory_slot(parent, name) {
-            Ok(_) => return Err(EEXIST),
-            Err(slot) => slot,
+        let slot = match name.map(|name| mount.directory_slot(parent, name)) {
+            Some(Ok(_)) => return Err(EEXIST),
+            Some(Err(slot)) => slot,
+            None => mount.entries.len(),
         };
         let record = |entry: &Name| mount.directory_record(entry);
         let mut entries = KVVec::new();
         for row in mount.entries[..slot]
             .iter()
             .map(record)
-            .chain([DirectoryRecord {
+            .chain(name.map(|name| DirectoryRecord {
                 parent,
                 inode: number,
                 name,
-            }])
+            }))
             .chain(mount.entries[slot..].iter().map(record))
         {
             entries.push(row, GFP_KERNEL)?;

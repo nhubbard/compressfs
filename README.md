@@ -26,6 +26,9 @@ mkdir, rmdir, and chmod. Indexed directories support sticky and setgid
 modes, which require updated kernel and offline tools. Creating files
 still repacks the namespace indexes, with unchanged inode leaves,
 directory leaves, and directory branches shared across checkpoints.
+Indexed mounts support `O_TMPFILE` and publication with
+`linkat(AT_EMPTY_PATH)`. An unnamed file uses the orphan lifecycle until
+it is linked or its last open reference is dropped.
 Writable indexed mounts can opt into cold compression
 with `recompress=60`.
 
