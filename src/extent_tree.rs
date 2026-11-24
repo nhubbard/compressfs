@@ -78,43 +78,63 @@ fn valid_offset(offset: u64, length: u64, start: u64, capacity: u64) -> bool {
             .is_some_and(|end| end <= capacity)
 }
 
-/// Look up a chunk from a checkpoint's extent root using one page of scratch.
-/// A zero root denotes an empty tree. The caller supplies the checkpoint's
-/// sequence and the bounds of the metadata and payload allocation area.
-pub fn lookup(
-    mut root: u64,
+#[derive(Clone, Copy)]
+struct Geometry {
     start: u64,
     capacity: u64,
     sequence: u64,
-    target: Key,
-    mut read: impl FnMut(u64, &mut [u8; PAGE_SIZE]) -> io::Result<()>,
-) -> io::Result<Option<Extent>> {
-    if start < PAGE_SIZE as u64 || start > capacity || !start.is_multiple_of(PAGE_SIZE as u64) {
-        return Err(invalid("invalid extent tree geometry"));
-    }
-    if root == 0 {
-        return Ok(None);
-    }
-    let mut page = [0; PAGE_SIZE];
-    let (mut lower, mut upper, mut expected_level) = (None, None, None);
-    loop {
-        if !valid_offset(root, PAGE_SIZE as u64, start, capacity) {
-            return Err(invalid("extent node outside volume"));
+}
+
+impl Geometry {
+    fn new(start: u64, capacity: u64, sequence: u64) -> io::Result<Self> {
+        if start < PAGE_SIZE as u64 || start > capacity || !start.is_multiple_of(PAGE_SIZE as u64) {
+            return Err(invalid("invalid extent tree geometry"));
         }
-        read(root, &mut page)?;
+        Ok(Self {
+            start,
+            capacity,
+            sequence,
+        })
+    }
+
+    fn contains_page(self, offset: u64) -> bool {
+        valid_offset(offset, PAGE_SIZE as u64, self.start, self.capacity)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct NodeRef {
+    offset: u64,
+    lower: Option<Key>,
+    upper: Option<Key>,
+    level: Option<u8>,
+}
+
+struct Node<'a> {
+    level: u8,
+    rows: &'a [u8],
+    width: usize,
+}
+
+impl<'a> Node<'a> {
+    fn parse(
+        page: &'a [u8; PAGE_SIZE],
+        reference: NodeRef,
+        geometry: Geometry,
+    ) -> io::Result<Self> {
         let level = page[16];
         let width = if level == 0 { LEAF_ROW } else { BRANCH_ROW };
-        let count = u32_at(&page, 20) as usize;
+        let count = u32_at(page, 20) as usize;
         if &page[..8] != MAGIC
-            || u64_at(&page, 8) != root
+            || u64_at(page, 8) != reference.offset
             || level > MAX_LEVEL
-            || expected_level.is_some_and(|expected| level != expected)
+            || reference.level.is_some_and(|expected| level != expected)
             || !(1..=(CRC_OFFSET - HEADER) / width).contains(&count)
             || page[17..20]
                 .iter()
                 .chain(&page[24..HEADER])
                 .any(|&byte| byte != 0)
-            || crc32(&page[..CRC_OFFSET]) != u32_at(&page, CRC_OFFSET)
+            || crc32(&page[..CRC_OFFSET]) != u32_at(page, CRC_OFFSET)
         {
             return Err(invalid("invalid extent node header"));
         }
@@ -122,49 +142,151 @@ pub fn lookup(
         if page[end..CRC_OFFSET].iter().any(|&byte| byte != 0) {
             return Err(invalid("invalid extent node padding"));
         }
+        let node = Self {
+            level,
+            rows: &page[HEADER..end],
+            width,
+        };
         let mut previous = None;
-        let mut child = None;
-        let mut child_upper = None;
-        let mut hit = None;
-        for row in page[HEADER..end].chunks_exact(width) {
+        for row in node.rows() {
             let current = key(row);
             if current.0 == 0
                 || previous.is_some_and(|old| old >= current)
-                || (previous.is_none() && lower.is_some_and(|first| first != current))
-                || upper.is_some_and(|limit| current >= limit)
+                || (previous.is_none() && reference.lower.is_some_and(|first| first != current))
+                || reference.upper.is_some_and(|limit| current >= limit)
             {
                 return Err(invalid("invalid extent node key order or range"));
             }
             previous = Some(current);
             if level == 0 {
-                let value = extent(row, start, capacity, sequence)?;
-                if current == target {
-                    hit = Some(value);
-                }
-            } else {
-                let offset = u64_at(row, 16);
-                if row[12..16] != [0; 4] || !valid_offset(offset, PAGE_SIZE as u64, start, capacity)
-                {
-                    return Err(invalid("invalid extent child pointer"));
-                }
-                if current <= target {
-                    child = Some((current, offset));
-                } else {
-                    child_upper.get_or_insert(current);
-                }
+                extent(row, geometry.start, geometry.capacity, geometry.sequence)?;
+            } else if row[12..16] != [0; 4] || !geometry.contains_page(u64_at(row, 16)) {
+                return Err(invalid("invalid extent child pointer"));
             }
         }
-        if level == 0 {
-            return Ok(hit);
+        Ok(node)
+    }
+
+    fn rows(&self) -> impl Iterator<Item = &'a [u8]> + Clone {
+        self.rows.chunks_exact(self.width)
+    }
+
+    fn children(&self, upper: Option<Key>) -> impl Iterator<Item = NodeRef> + '_ {
+        self.rows()
+            .zip(self.rows().skip(1).map(|row| Some(key(row))).chain([upper]))
+            .map(|(row, upper)| NodeRef {
+                offset: u64_at(row, 16),
+                lower: Some(key(row)),
+                upper,
+                level: Some(self.level - 1),
+            })
+    }
+}
+
+type Page = [u8; PAGE_SIZE];
+
+fn read_node<'a>(
+    page: &'a mut Page,
+    reference: NodeRef,
+    geometry: Geometry,
+    read: &mut impl FnMut(u64, &mut Page) -> io::Result<()>,
+) -> io::Result<Node<'a>> {
+    if !geometry.contains_page(reference.offset) {
+        return Err(invalid("extent node outside volume"));
+    }
+    read(reference.offset, page)?;
+    Node::parse(page, reference, geometry)
+}
+
+/// Look up a chunk from a checkpoint's extent root using one page of scratch.
+/// A zero root denotes an empty tree.
+pub fn lookup(
+    root: u64,
+    start: u64,
+    capacity: u64,
+    sequence: u64,
+    target: Key,
+    mut read: impl FnMut(u64, &mut Page) -> io::Result<()>,
+) -> io::Result<Option<Extent>> {
+    let geometry = Geometry::new(start, capacity, sequence)?;
+    let mut reference = NodeRef {
+        offset: root,
+        ..NodeRef::default()
+    };
+    let mut page = [0; PAGE_SIZE];
+    while reference.offset != 0 {
+        let node = read_node(&mut page, reference, geometry, &mut read)?;
+        if node.level == 0 {
+            return node
+                .rows()
+                .find(|row| key(row) == target)
+                .map(|row| extent(row, start, capacity, sequence))
+                .transpose();
         }
-        let Some((first, offset)) = child else {
+        let Some(child) = node
+            .children(reference.upper)
+            .take_while(|child| child.lower <= Some(target))
+            .last()
+        else {
             return Ok(None);
         };
-        root = offset;
-        lower = Some(first);
-        upper = child_upper.or(upper);
-        expected_level = Some(level - 1);
+        reference = child;
     }
+    Ok(None)
+}
+
+/// Validate the entire extent tree and stream its extent records in key order.
+/// Metadata node addresses are unique within one checkpoint. The callback can
+/// reconcile leaf records with inode and allocation metadata separately.
+pub fn walk(
+    root: u64,
+    start: u64,
+    capacity: u64,
+    sequence: u64,
+    mut read: impl FnMut(u64, &mut Page) -> io::Result<()>,
+    mut visit: impl FnMut(Key, Extent) -> io::Result<()>,
+) -> io::Result<()> {
+    fn descend(
+        reference: NodeRef,
+        geometry: Geometry,
+        seen: &mut std::collections::BTreeSet<u64>,
+        read: &mut impl FnMut(u64, &mut Page) -> io::Result<()>,
+        visit: &mut impl FnMut(Key, Extent) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if !seen.insert(reference.offset) {
+            return Err(invalid("repeated extent node address"));
+        }
+        let mut page = [0; PAGE_SIZE];
+        let node = read_node(&mut page, reference, geometry, read)?;
+        if node.level == 0 {
+            for row in node.rows() {
+                visit(
+                    key(row),
+                    extent(row, geometry.start, geometry.capacity, geometry.sequence)?,
+                )?;
+            }
+        } else {
+            for child in node.children(reference.upper) {
+                descend(child, geometry, seen, read, visit)?;
+            }
+        }
+        Ok(())
+    }
+
+    let geometry = Geometry::new(start, capacity, sequence)?;
+    if root != 0 {
+        descend(
+            NodeRef {
+                offset: root,
+                ..NodeRef::default()
+            },
+            geometry,
+            &mut std::collections::BTreeSet::new(),
+            &mut read,
+            &mut visit,
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -234,5 +356,49 @@ mod tests {
                 io::ErrorKind::InvalidData
             );
         }
+    }
+
+    #[test]
+    fn walk_checks_both_children_and_rejects_shared_nodes() {
+        let root = page(4096, 1, &[((5, 0), 8192), ((5, 10), 12288)]);
+        let left = page(8192, 0, &[((5, 0), 16384)]);
+        let right = page(12288, 0, &[((5, 10), 20480)]);
+        let mut visited = Vec::new();
+        walk(
+            4096,
+            4096,
+            24576,
+            1,
+            |offset, dest| {
+                *dest = match offset {
+                    4096 => root,
+                    8192 => left,
+                    12288 => right,
+                    _ => panic!("unexpected node address"),
+                };
+                Ok(())
+            },
+            |key, extent| {
+                visited.push((key, extent.offset));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(visited, [((5, 0), 16384), ((5, 10), 20480)]);
+
+        let aliased = page(4096, 1, &[((5, 0), 8192), ((5, 10), 8192)]);
+        let error = walk(
+            4096,
+            4096,
+            24576,
+            1,
+            |offset, dest| {
+                *dest = if offset == 4096 { aliased } else { left };
+                Ok(())
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "repeated extent node address");
     }
 }

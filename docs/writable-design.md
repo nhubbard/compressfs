@@ -257,5 +257,7 @@ is the child's first key. A 48-byte leaf row adds the 64-bit payload
 offset, 64-bit generation, and five 32-bit fields for stored length,
 logical length, visible length, codec, and payload CRC. The lookup
 checks every row on the selected path and uses one page of scratch.
-A complete checker must also walk untouched subtrees and reconcile
-payload ownership with the inode and physical allocation indexes.
+The offline walker checks every subtree, rejects repeated metadata
+addresses, and streams extents in key order. A complete checker must
+also reconcile payload ownership with the inode and physical
+allocation indexes.
