@@ -252,6 +252,17 @@ pub(crate) fn verify_root_allocations(
     mut verify_record: impl FnMut(usize, Key, Extent) -> io::Result<()>,
     mut verify_payload: impl FnMut(Extent) -> io::Result<()>,
 ) -> io::Result<AllocationUsage> {
+    let payload_error = |error: io::Error, sequence, (inode, chunk), offset| {
+        match error.kind() {
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => io::Error::new(
+            error.kind(),
+            format!(
+                "checkpoint sequence {sequence}, inode {inode}, chunk {chunk}, byte offset {offset}: {error}"
+            ),
+        ),
+        _ => error,
+    }
+    };
     let mut occupied: BTreeMap<u64, Allocation> = BTreeMap::new();
     let mut usage = AllocationUsage::default();
     for (root_index, &(root, sequence, capacity)) in roots.iter().enumerate() {
@@ -266,7 +277,8 @@ pub(crate) fn verify_root_allocations(
                         (offset, PAGE_SIZE as u64, None)
                     }
                     Item::Payload(key, extent) => {
-                        verify_record(root_index, key, extent)?;
+                        verify_record(root_index, key, extent)
+                            .map_err(|error| payload_error(error, sequence, key, extent.offset))?;
                         usage.payload_per_root[root_index]
                             .add(crate::extent_wire::PayloadTotals::from_extent(extent))?;
                         (
@@ -294,19 +306,31 @@ pub(crate) fn verify_root_allocations(
                             previous.root_index = root_index;
                             return Ok(());
                         }
-                        return Err(invalid("overlapping extent tree allocations"));
+                        let location = |slot, start, end, record: Option<(Key, Extent)>| {
+                            let owner = match record {
+                                Some(((inode, chunk), _)) => {
+                                    format!("inode {inode}, chunk {chunk}")
+                                }
+                                None => String::from("extent metadata"),
+                            };
+                            format!("checkpoint sequence {slot}, {owner}, bytes {start}..{end}")
+                        };
+                        let left = location(sequence, offset, end, payload);
+                        let right = location(
+                            roots[previous.root_index].1,
+                            previous_start,
+                            previous.end,
+                            previous.payload,
+                        );
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("overlapping extent tree allocations: {left} conflicts with {right}"),
+                        ));
                     }
                 }
                 if let Some(((inode, chunk), extent)) = payload {
-                    verify_payload(extent).map_err(|error| match error.kind() {
-                        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => io::Error::new(
-                            error.kind(),
-                            format!(
-                                "checkpoint sequence {sequence}, inode {inode}, chunk {chunk}, byte offset {offset}: {error}"
-                            ),
-                        ),
-                        _ => error,
-                    })?;
+                    verify_payload(extent)
+                        .map_err(|error| payload_error(error, sequence, (inode, chunk), offset))?;
                     usage.payloads += 1;
                     usage.payload_bytes += length;
                 } else {
@@ -1102,7 +1126,10 @@ mod tests {
             Ok(())
         })
         .unwrap_err();
-        assert_eq!(error.to_string(), "overlapping extent tree allocations");
+        assert_eq!(
+            error.to_string(),
+            "overlapping extent tree allocations: checkpoint sequence 1, extent metadata, bytes 8192..12288 conflicts with checkpoint sequence 1, extent metadata, bytes 8192..12288"
+        );
         assert_eq!(reads, [4096, 8192]);
     }
 
@@ -1124,10 +1151,10 @@ mod tests {
         };
         assert_eq!(verify(16384, 20480).unwrap(), (3, 2));
         for (left, right) in [(16384, 16384), (4096, 20480), (12288, 20480)] {
-            assert_eq!(
-                verify(left, right).unwrap_err().to_string(),
-                "overlapping extent tree allocations"
-            );
+            assert!(verify(left, right)
+                .unwrap_err()
+                .to_string()
+                .starts_with("overlapping extent tree allocations:"));
         }
     }
 
@@ -1153,12 +1180,11 @@ mod tests {
             page(8192, 0, &[((5, 1), 12288)]),
             page(8192, 0, &[((5, 0), 4096)]),
         ] {
-            assert_eq!(
-                verify_retained_allocations((4096, 1), (8192, 2), 4096, 20480, read(newer))
-                    .unwrap_err()
-                    .to_string(),
-                "overlapping extent tree allocations"
-            );
+            let error = verify_retained_allocations((4096, 1), (8192, 2), 4096, 20480, read(newer))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("checkpoint sequence 2, inode 5, chunk"));
+            assert!(error.contains("conflicts with checkpoint sequence 1,"));
         }
     }
 

@@ -1948,7 +1948,11 @@ fn indexed_formatter_imports_links_only_in_the_extended_format() {
     assert!(read.stdout.is_empty());
     let check = scratch.fsck(&["-n", "index"]);
     assert_eq!(check.status.code(), Some(4));
-    assert!(String::from_utf8_lossy(&check.stderr).contains("invalid symbolic link target"));
+    let diagnostic = String::from_utf8_lossy(&check.stderr);
+    assert!(diagnostic.contains("invalid symbolic link target"));
+    assert!(diagnostic.contains(&format!(
+        "checkpoint sequence 0, inode 2, chunk 0, byte offset {offset}"
+    )));
 }
 
 #[test]

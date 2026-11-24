@@ -54,6 +54,12 @@ lookups by the directory count, even when inode order is the reverse of
 directory depth. A disconnected chain still fails validation, including
 when all its inodes have consistent link counts.
 
+When extent claims conflict, the offline checker reports both physical
+byte ranges and their checkpoint sequences. It identifies each owner
+as an extent-tree node or by inode number and chunk. Payload validation
+also reports the checkpoint and logical chunk for malformed link
+targets and references whose extent does not fit its inode.
+
 ## NVMe and multiqueue I/O
 
 The `vm-nvme-indexed-wide` probe mounts an indexed volume with 131,073
