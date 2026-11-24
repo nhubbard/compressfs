@@ -494,6 +494,14 @@ fn select_read_checkpoint(
     capacity: u64,
     previous: bool,
 ) -> io::Result<IndexedCheckpoint> {
+    Ok(read_checkpoints(file, capacity, previous)?.current)
+}
+
+fn read_checkpoints(
+    file: &File,
+    capacity: u64,
+    previous: bool,
+) -> io::Result<IndexedCheckpoints> {
     if previous {
         let retained = indexed_check::load(file, capacity)?;
         let checkpoint = retained.previous.ok_or_else(|| {
@@ -509,7 +517,7 @@ fn select_read_checkpoint(
             "reading indexed data from previous checkpoint {}",
             checkpoint.sequence
         );
-        Ok(checkpoint)
+        Ok(selected)
     } else {
         let (retained, _, _) = indexed_check::readable_layout(file, capacity)?;
         if retained.degraded {
@@ -518,7 +526,7 @@ fn select_read_checkpoint(
                 retained.current.sequence
             );
         }
-        Ok(retained.current)
+        Ok(retained)
     }
 }
 
@@ -545,26 +553,43 @@ fn read_link(source: &Path, number: u64, previous: bool) -> io::Result<()> {
 
 fn read_chunk(source: &Path, inode: u64, chunk: u32, previous: bool) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(source, false)?;
-    let checkpoint = select_read_checkpoint(&file, capacity, previous)?;
-    let extent = extent_tree::lookup(
-        checkpoint.extent_root,
-        DATA_START,
-        checkpoint.capacity,
-        checkpoint.sequence,
-        (inode, chunk),
-        |offset, page| file.read_exact_at(page, offset),
-    )?
-    .ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "no mapped indexed extent for this chunk",
-        )
-    })?;
+    let retained = read_checkpoints(&file, capacity, previous)?;
     let mut bytes = vec![0; CHUNK];
-    crate::check::read_paged_payload(&file, extent, &mut vec![0; MAX_STORED], &mut bytes)?;
-    io::stdout()
-        .lock()
-        .write_all(&bytes[..extent.visible as usize])
+    let mut packed = vec![0; MAX_STORED];
+    let mut decoder = crate::codec::Decoder::default();
+    let mut read = |checkpoint: IndexedCheckpoint| {
+        let extent = extent_tree::lookup(
+            checkpoint.extent_root,
+            DATA_START,
+            checkpoint.capacity,
+            checkpoint.sequence,
+            (inode, chunk),
+            |offset, page| file.read_exact_at(page, offset),
+        )?
+        .ok_or_else(|| io::Error::new(
+            io::ErrorKind::NotFound, "no mapped indexed extent for this chunk",
+        ))?;
+        crate::check::read_paged_payload_with_decoder(
+            &file, extent, &mut packed, &mut bytes, &mut decoder,
+        )?;
+        Ok(extent.visible as usize)
+    };
+    let length = match read(retained.current) {
+        Ok(length) => length,
+        Err(error) if indexed_check::recoverable(&error) => {
+            let Some(older) = retained.previous else {
+                return Err(error);
+            };
+            let length = read(older)?;
+            eprintln!("indexed checkpoint {} failed chunk verification: {error}", retained.current.sequence);
+            eprintln!("reading indexed data from surviving checkpoint {}", older.sequence);
+            length
+        }
+        Err(error) => return Err(error),
+    };
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(&bytes[..length])?;
+    stdout.flush()
 }
 
 fn find_inode(file: &File, checkpoint: IndexedCheckpoint, inode: u64) -> io::Result<InodeRecord> {

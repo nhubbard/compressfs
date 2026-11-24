@@ -1791,7 +1791,9 @@ fn fsck_checks_indexed_namespace_and_extents_together() {
         .write_all_at(&[frame_byte[0] ^ 1], replacement.offset)
         .unwrap();
     let damaged = run(&["read-chunk", "indexed", "3", "0"]);
-    assert!(!damaged.status.success() && damaged.stdout.is_empty());
+    assert!(damaged.status.success(), "{:?}", damaged.stderr);
+    assert_eq!(damaged.stdout, raw.stdout);
+    assert!(String::from_utf8_lossy(&damaged.stderr).contains("surviving checkpoint 0"));
     let older = run(&["read-chunk", "indexed", "3", "0", "--previous"]);
     assert!(older.status.success(), "{:?}", older.stderr);
     assert_eq!(older.stdout, raw.stdout);
@@ -2460,6 +2462,48 @@ fn fsck_repairs_indexed_from_either_surviving_checkpoint() {
         "checkpoint sequence 0, extent index, byte offset {}",
         checkpoint.extent_root
     )));
+}
+
+#[test]
+fn indexed_read_chunk_recovers_an_independently_verified_older_payload() {
+    use compressfs::{extent_tree, indexed_checkpoint::IndexedCheckpoint};
+
+    let scratch = Scratch::create();
+    let tree = scratch.0.join("tree");
+    fs::create_dir(&tree).unwrap();
+    fs::write(tree.join("sample"), b"old").unwrap();
+    let run = |args: &[&str]| scratch.run_version("--indexed", args);
+    assert!(run(&["format", "image", "65536", "1bfb0449885b9ae2ce530fa87a304326", "tree"]).status.success());
+    let image = OpenOptions::new().read(true).write(true).open(scratch.0.join("image")).unwrap();
+    let mut page = [0; 4096];
+    image.read_exact_at(&mut page, 0).unwrap();
+    let mut checkpoint = IndexedCheckpoint::decode(&page, 0, 65536).unwrap();
+    let mut extent = extent_tree::lookup(
+        checkpoint.extent_root, 8192, 65536, 0, (2, 0),
+        |offset, page| image.read_exact_at(page, offset),
+    ).unwrap().unwrap();
+    extent.offset = 61440;
+    extent.generation = 1;
+    extent.crc = 0x6be34445; // CRC-32 of b"new".
+    image.write_all_at(b"new", extent.offset).unwrap();
+    checkpoint.sequence = 1;
+    checkpoint.extent_root = extent_tree::build(
+        57344, 61440, 8192, 65536, 1, [Ok(((2, 0), extent))],
+        |offset, page| image.write_all_at(page, offset),
+    ).unwrap();
+    checkpoint.encode(&mut page).unwrap();
+    image.write_all_at(&page, 4096).unwrap();
+    let current = run(&["read-chunk", "image", "2", "0"]);
+    assert!(current.status.success(), "{:?}", current.stderr);
+    assert_eq!(current.stdout, b"new");
+    image.write_all_at(b"!", extent.offset).unwrap();
+    let recovered = run(&["read-chunk", "image", "2", "0"]);
+    assert!(recovered.status.success(), "{:?}", recovered.stderr);
+    assert!(String::from_utf8_lossy(&recovered.stderr).contains("surviving checkpoint 0"));
+    assert_eq!(recovered.stdout, b"old");
+    let range = run(&["read", "image", "2", "0", "3", "--output", "failed"]);
+    assert!(!range.status.success());
+    assert!(!scratch.0.join("failed").exists());
 }
 
 #[test]

@@ -413,7 +413,7 @@ pub(crate) fn check(file: &File, capacity: u64) -> io::Result<u8> {
     }
 }
 
-fn recoverable(error: &io::Error) -> bool {
+pub(crate) fn recoverable(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
