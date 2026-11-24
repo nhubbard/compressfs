@@ -16,7 +16,7 @@ case "$mode" in
   --nvme-power-cut) nvme=1; mode=--power-cut ;;
 esac
 case "$mode" in
-  ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--flush-fault|--final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--trim|--fitrim) ;;
+  ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--trim|--fitrim) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
 if [[ ( "$mode" == --concurrent* || "$mode" == --trim || "$mode" == --fitrim ) && "$nvme" == 0 ]]; then
@@ -190,7 +190,7 @@ if [[ ( -z "$mode" || "$mode" == --checkpoint-read-fault || "$mode" == --read-fa
   cmdline+=" compressfs_fsck=1"
 fi
 faults='COMPRESSFS_VM_FAIL|BUG:|Oops:|WARNING:|Kernel panic|general protection fault|KASAN:|UBSAN:'
-if [[ "$mode" == --power-cut || "$mode" == --writeback-fault || "$mode" == --flush-fault || "$mode" == --final-flush-fault || "$mode" == --payload-write-fault || "$mode" == --punch-fault || "$mode" == --reclaim-fault || "$mode" == --orphan-recovery-fault || "$mode" == --create-fault || "$mode" == --rename-fault ]]; then
+if [[ "$mode" == --power-cut || "$mode" == --writeback-fault || "$mode" == --flush-fault || "$mode" == *-final-flush-fault || "$mode" == --payload-write-fault || "$mode" == --punch-fault || "$mode" == --reclaim-fault || "$mode" == --orphan-recovery-fault || "$mode" == --create-fault || "$mode" == --rename-fault ]]; then
   drive=$work/powercut.cfs
   marker=COMPRESSFS_CUT_AFTER_FSYNC
   guest_mode=1
@@ -208,7 +208,7 @@ RULE
     marker=COMPRESSFS_CUT_AFTER_RECLAIM_ERROR
     guest_mode=reclaim-error
     pass=COMPRESSFS_RECLAIM_FAULT_PASS
-  elif [[ "$mode" == --flush-fault || "$mode" == --final-flush-fault ]]; then
+  elif [[ "$mode" == --flush-fault || "$mode" == *-final-flush-fault ]]; then
     cat > "$work/blkdebug.conf" <<'RULE'
 [inject-error]
 event = "flush_to_disk"
@@ -217,7 +217,7 @@ once = "on"
 RULE
     drive=blkdebug:$work/blkdebug.conf:$drive
     marker=COMPRESSFS_CUT_AFTER_WRITEBACK_ERROR
-    if [[ "$mode" == --final-flush-fault ]]; then
+    if [[ "$mode" == *-final-flush-fault ]]; then
       # Let the payload and metadata flush succeed, then fail the checkpoint flush.
       cat >> "$work/blkdebug.conf" <<'RULE'
 state = "2"
@@ -229,6 +229,10 @@ new_state = "2"
 RULE
       guest_mode=final-flush-error
       pass=COMPRESSFS_FINAL_FLUSH_FAULT_PASS
+      if [[ "$mode" == --sync-final-flush-fault ]]; then
+        guest_mode=sync-final-flush-error
+        pass=COMPRESSFS_SYNC_FINAL_FLUSH_FAULT_PASS
+      fi
     else
       guest_mode=flush-error
       pass=COMPRESSFS_FLUSH_FAULT_PASS
@@ -289,7 +293,7 @@ RULE
   recovered_name=sample
   if [[ "$mode" == --orphan-recovery-fault ]]; then recovered_name=next; fi
   "$mkfs" "$format" read "$work/powercut.cfs" "$recovered_name" > "$work/recovered"
-  if [[ "$mode" != --final-flush-fault || -s "$work/recovered" ]]; then
+  if [[ "$mode" != *-final-flush-fault || -s "$work/recovered" ]]; then
     cmp "$work/expected" "$work/recovered"
   fi
   if [[ "$mode" == --create-fault || "$mode" == --rename-fault ]]; then
@@ -306,7 +310,7 @@ RULE
   if [[ "$mode" == --flush-fault ]]; then
     rg -q '^Verified sequence 0, 1 valid checkpoint' "$log"
   fi
-  if [[ "$mode" == --final-flush-fault ]]; then
+  if [[ "$mode" == *-final-flush-fault ]]; then
     if [[ -s "$work/recovered" ]]; then
       rg -q '^Verified sequence 1, 2 valid checkpoint' "$log"
     else

@@ -2371,7 +2371,7 @@ static void punch_fault(void)
 		pause();
 }
 
-static void powercut(int inject_error, int reclaim_error, int failed_flush)
+static void powercut(int inject_error, int reclaim_error, int failed_flush, bool synchronous)
 {
 	int fd;
 	const char suffix[] = "native checkpoint before abrupt VM stop";
@@ -2385,10 +2385,31 @@ static void powercut(int inject_error, int reclaim_error, int failed_flush)
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "power-cut devtmpfs");
 	load("/compressfs.ko", "");
 	check(mount(probe_device(), ROOT, "compressfs", 0,
-		    inject_error ? "writeback" : "writeback,recompress=1") == 0,
+		    (inject_error || synchronous) ? "writeback" : "writeback,recompress=1") == 0,
 	      "power-cut drive mount");
-	fd = open(ROOT "/sample", O_RDWR);
+	fd = open(ROOT "/sample", O_RDWR | (synchronous ? O_SYNC : 0));
 	check(fd >= 0, "power-cut file open");
+	if (synchronous) {
+		struct stat st;
+		struct space_stats stats;
+		char byte;
+		int root = open_file(ROOT);
+
+		check(write(fd, payload, size) < 0 && errno == EIO, "O_SYNC reports final flush failure");
+		stats = space_stats(fd);
+		check(stats.sequence == 0 && !stats.logical && !stats.pending && stats.frozen,
+		      "failed synchronous write leaves the old checkpoint visible");
+		check(fstat(fd, &st) == 0 && st.st_size == 0 && pread(fd, &byte, 1, 0) == 0 &&
+		      lseek(fd, 0, SEEK_CUR) == 0, "failed O_SYNC preserves size, data, and file offset");
+		check(report_metric(root, STATS_XATTR, "checkpoint_error_stage") == 6 &&
+		      io_metric(root, "flush_calls") == 2 && io_metric(root, "flush_errors") == 1,
+		      "synchronous failure is in the final device flush");
+		check(syncfs(root) < 0 && errno == EIO && fsync(fd) < 0 && errno == EIO,
+		      "synchronous failure is visible to later sync calls");
+		puts("COMPRESSFS_CUT_AFTER_WRITEBACK_ERROR");
+		for (;;)
+			pause();
+	}
 	check(write(fd, payload, size) == (ssize_t)size, "multi-chunk power-cut write");
 	if (inject_error) {
 		int root = open_file(ROOT);
@@ -3050,7 +3071,8 @@ int main(void)
 					   !strcmp(mode, "final-flush-error") ? 2 : 0;
 
 			powercut(!strcmp(mode, "error") || failed_flush,
-				 !strcmp(mode, "reclaim-error"), failed_flush);
+				 !strcmp(mode, "reclaim-error"), failed_flush,
+				 !strcmp(mode, "sync-final-flush-error"));
 		}
 		if (probe && (!strcmp(probe, "concurrent") || !strcmp(probe, "concurrent-rw")))
 			concurrent_nvme_probe(!strcmp(probe, "concurrent-rw"));

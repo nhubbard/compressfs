@@ -117,6 +117,9 @@ Both verify that `syncfs`, `fsync`, and filesystem freeze report `EIO`
 and that the running mount stops publishing checkpoints. After a final flush error, offline recovery can find either
 complete checkpoint depending on what reached storage. QEMU process
 termination leaves the host page cache intact.
+`make vm-sync-final-flush-fault` exercises an `O_SYNC` write on a writeback mount and checks
+that the failed operation leaves the old size, bytes, and file offset
+visible on the running mount.
 
 The optional `make vm-io-trace` target needs built-in virtio block and guest
 tracefs block events. It uses `block_rq_issue` to count requests for one
