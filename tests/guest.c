@@ -1465,10 +1465,15 @@ static void verify_readonly_remount(void)
 	}
 	check(stats.zstd == 1 && !stats.frozen, "recompression restarts after resuming writes");
 	payload[0] = 'W';
-	close(fd);
+	payload[CHUNK - 1] = 'U';
+	check(pwrite(fd, payload + CHUNK - 1, 1, CHUNK - 1) == 1 &&
+	      close(fd) == 0, "accept final write without an explicit fsync");
 	check(umount(ROOT) == 0, "unmount after resuming writes");
 	detach(loop);
 
+	check(syscall(SYS_delete_module, "compressfs", O_NONBLOCK) == 0,
+	      "unload after writable mount and background maintenance");
+	load("/compressfs.ko", "");
 	loop = attach("v2-remount", 1);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
 	      "reopen image after read-only transition");
@@ -1481,7 +1486,7 @@ static void verify_readonly_remount(void)
 	check(umount(ROOT) == 0, "reopened image unmount");
 	detach(loop);
 	free(payload);
-	puts("VM: read-only remount, option reporting and durable writeback verified");
+	puts("VM: read-only remount, module reload and durable unmount writeback verified");
 }
 
 static void verify_v3(void)
