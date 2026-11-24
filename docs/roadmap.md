@@ -144,10 +144,10 @@ different allocation and metadata costs.
 - The current VFS readahead groups locked folios by logical chunk and
   decodes each requested span once with a synchronous demand fallback.
   Measure cold-cache misses and contention before adding asynchronous
-  submission or coalescing requests across callbacks. Initially read-only
-  mounts allow up to order-two folios, capped at one logical chunk.
-  The VFS still chooses the actual folio size. Writable mounts use
-  base pages while write-side invalidation is evaluated for larger folios.
+  submission or coalescing requests across callbacks. Mounts allow up to
+  order-two folios, capped at one logical chunk. The VFS chooses the
+  actual folio size. The guest suite exercises cache invalidation after
+  synchronous and deferred overwrites, truncate, and hole punch.
 - Evaluate direct multi-page bios and bounded in-flight chunks against the
   existing plugged read batches. Preserve buffer-cache coherence and use
   multiple bios for parallelism when the underlying queue can use them. Keep sleeping decode

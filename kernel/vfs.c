@@ -1430,9 +1430,8 @@ static struct inode *cfs_iget(struct super_block *sb, unsigned long ino,
 		inode->i_op = s->mounted_writable ? &cfs_rw_iops : &cfs_ro_iops;
 		inode->i_mapping->a_ops = &cfs_aops;
 		/* Aligned folios must fit within one compression chunk. */
-		if (!s->mounted_writable)
-			mapping_set_folio_order_range(inode->i_mapping, 0,
-						     min_t(unsigned int, 2, get_order(s->info.chunk_size)));
+		mapping_set_folio_order_range(inode->i_mapping, 0,
+					     min_t(unsigned int, 2, get_order(s->info.chunk_size)));
 	}
 	unlock_new_inode(inode);
 	return inode;

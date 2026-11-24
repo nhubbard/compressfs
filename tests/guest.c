@@ -637,6 +637,13 @@ static void verify_v2_writes(const char *image, const char *options)
 	      "replacing a short allocation does not read overwritten bytes");
 	check_window(other, (const unsigned char *)"Y", 1, 0, 1);
 	close(other);
+	check(posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) == 0 &&
+	      posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL) == 0,
+	      "prepare cold sequential reads before overwrite");
+	for (size_t offset = 0; offset < size; offset += 8192)
+		check_window(fd, expected, size, offset, 8192);
+	printf("VM: %llu large read folios filled before %s overwrite\n",
+	       io_metric(root, "large_read_folios"), options ? "deferred" : "synchronous");
 	close(root);
 	const volatile unsigned char *mapped =
 		mmap(NULL, 3 * CHUNK, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -2117,6 +2124,13 @@ static void verify_punch_hole(void)
 	      "edge replacement fails atomically without free blocks");
 	check_window(fd, payload, 3 * CHUNK, CHUNK - 16, 32);
 	check_window(fd, payload, 3 * CHUNK, 2 * CHUNK - 16, 32);
+	check(posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) == 0 &&
+	      posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL) == 0,
+	      "prepare cold sequential reads before punching");
+	for (size_t offset = 0; offset < 3 * CHUNK; offset += 8192)
+		check_window(fd, payload, 3 * CHUNK, offset, 8192);
+	printf("VM: %llu large read folios filled before hole punch\n",
+	       io_metric(root, "large_read_folios"));
 	unsigned long long windows = io_metric(root, "read_windows");
 
 	check(fallocate(fd, mode, CHUNK, CHUNK) == 0, "punch a complete chunk on a full device");

@@ -118,10 +118,11 @@ readahead leaves the folio for demand read and increments
 `readahead_lock_skips`. Block I/O and decoding are synchronous in
 this callback. This is a correctness baseline for later I/O batching. [VFS folio contracts](https://docs.kernel.org/filesystems/vfs.html)
 
-On initially read-only mounts, the VFS can allocate aligned folios up
+On read-only and writable mounts, the VFS can allocate aligned folios up
 to four base pages, capped by the compression chunk size. The
 `large_read_folios` counter counts successful fills above the base page
-size. Writable mounts continue to use base-page folios.
+size. Overwrites and hole punches invalidate overlapping folios under
+the mapping's invalidate lock. Truncate invalidates the mapping.
 
 The shared wire-format CRC-32 implementation uses eight lookup tables
 to process eight bytes per iteration. It preserves the IEEE polynomial
