@@ -4518,6 +4518,8 @@ static void indexed_readahead_probe(const char *device, bool paired)
 	int fd = open_file(ROOT "/sample");
 	int root = open_file(ROOT);
 
+	check(io_metric(root, "read_workspace_inits") == 0,
+	      "indexed mount allocates no idle reader workspaces");
 	trace_setting("/trace/tracing_on", "0");
 	trace_setting("/trace/trace", "\n");
 	trace_setting("/trace/tracing_on", "1");
@@ -4527,6 +4529,11 @@ static void indexed_readahead_probe(const char *device, bool paired)
 	      "indexed readahead honors the pair option");
 	check(pread(fd, data, sizeof(data), CHUNK - 4) == sizeof(data) &&
 	      !memcmp(data, "IIIItail", sizeof(data)), "read the indexed chunk boundary");
+	check(io_metric(root, "read_workspace_inits") == 2,
+	      "two chunk slots initialize on first use");
+	check(pread(fd, data, sizeof(data), CHUNK - 4) == sizeof(data) &&
+	      io_metric(root, "read_workspace_inits") == 2,
+	      "repeat reads reuse initialized slots");
 	trace_setting("/trace/tracing_on", "0");
 	verify_indexed_pair_request(paired);
 	close(root);

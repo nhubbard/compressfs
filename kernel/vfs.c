@@ -60,6 +60,7 @@
 #define CFS_MAX_FOLIO_ORDER 2
 
 enum cfs_metric {
+	CFS_READ_WORKSPACE_INITS,
 	CFS_READ_WINDOWS,
 	CFS_READ_BYTES,
 	CFS_READ_NS,
@@ -1206,6 +1207,13 @@ static void cfs_lock_read_span(struct cfs_sb *s, struct mutex *lock)
  * Pin both the committed snapshot and pending writes until the folio copy
  * completes. Initially read-only mounts have immutable metadata.
  */
+static void cfs_end_read(struct cfs_sb *s, struct cfs_read_workspace *workspace)
+{
+	mutex_unlock(&workspace->lock);
+	if (s->mounted_writable)
+		up_read(&s->snapshot_lock);
+}
+
 static struct cfs_read_workspace *cfs_begin_read(struct cfs_sb *s, struct inode *inode,
 						  loff_t offset, bool readahead)
 {
@@ -1218,7 +1226,7 @@ static struct cfs_read_workspace *cfs_begin_read(struct cfs_sb *s, struct inode 
 		if (s->mounted_writable && !down_read_trylock(&s->snapshot_lock))
 			return NULL;
 		if (mutex_trylock(&workspace->lock))
-			return workspace;
+			goto prepare;
 		if (s->mounted_writable)
 			up_read(&s->snapshot_lock);
 		return NULL;
@@ -1236,14 +1244,25 @@ static struct cfs_read_workspace *cfs_begin_read(struct cfs_sb *s, struct inode 
 		atomic64_add(wait, &s->metrics[CFS_SNAPSHOT_READ_WAIT_NS]);
 	}
 	cfs_lock_read_span(s, &workspace->lock);
-	return workspace;
-}
 
-static void cfs_end_read(struct cfs_sb *s, struct cfs_read_workspace *workspace)
-{
-	mutex_unlock(&workspace->lock);
-	if (s->mounted_writable)
-		up_read(&s->snapshot_lock);
+prepare:
+	if (!workspace->state.decoder) {
+		/* The folio and snapshot locks prohibit filesystem reclaim here. */
+		unsigned int nofs = memalloc_nofs_save();
+		int ret = cfs_init_read_state(s, &workspace->state);
+
+		if (ret) {
+			cfs_free_read_state(&workspace->state);
+			memset(&workspace->state, 0, sizeof(workspace->state));
+		}
+		memalloc_nofs_restore(nofs);
+		if (ret) {
+			cfs_end_read(s, workspace);
+			return ERR_PTR(ret);
+		}
+		atomic64_inc(&s->metrics[CFS_READ_WORKSPACE_INITS]);
+	}
+	return workspace;
 }
 
 static int cfs_read_folio(struct file *file, struct folio *folio)
@@ -1256,6 +1275,10 @@ static int cfs_read_folio(struct file *file, struct folio *folio)
 
 	cfs_note_access(inode);
 	workspace = cfs_begin_read(s, inode, folio_pos(folio), false);
+	if (IS_ERR(workspace)) {
+		folio_unlock(folio);
+		return PTR_ERR(workspace);
+	}
 	len = cfs_read_span_locked(s, &workspace->state, inode, folio_pos(folio), folio_size(folio), &data);
 	if (len >= 0)
 		cfs_fill_folio(s, folio, data, len);
@@ -1309,8 +1332,9 @@ static void cfs_readahead(struct readahead_control *ractl)
 		ssize_t len;
 
 		workspace = cfs_begin_read(s, inode, start, true);
-		if (!workspace) {
-			atomic64_inc(&s->metrics[CFS_READAHEAD_LOCK_SKIPS]);
+		if (IS_ERR_OR_NULL(workspace)) {
+			if (!workspace)
+				atomic64_inc(&s->metrics[CFS_READAHEAD_LOCK_SKIPS]);
 			folio_unlock(folio);
 			return;
 		}
@@ -3172,6 +3196,7 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 			    struct inode *inode, const char *name, void *buffer, size_t size)
 {
 	static const char * const keys[CFS_METRICS] = {
+		[CFS_READ_WORKSPACE_INITS] = "read_workspace_inits",
 		[CFS_READ_WINDOWS] = "read_windows",
 		[CFS_READ_BYTES] = "read_bytes",
 		[CFS_READ_NS] = "read_ns",
@@ -3441,14 +3466,8 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	s->parallel_reads = kcalloc(s->read_workspaces, sizeof(*s->parallel_reads), GFP_KERNEL);
 	if (!s->parallel_reads)
 		return -ENOMEM;
-	for (unsigned int i = 0; i < s->read_workspaces; i++) {
-		struct cfs_read_workspace *workspace = &s->parallel_reads[i];
-
-		mutex_init(&workspace->lock);
-		ret = cfs_init_read_state(s, &workspace->state);
-		if (ret)
-			return ret;
-	}
+	for (unsigned int i = 0; i < s->read_workspaces; i++)
+		mutex_init(&s->parallel_reads[i].lock);
 
 	if (s->mounted_writable && (s->commit.version == CFS_PAGED_VERSION ||
 				    s->commit.version == CFS_INDEXED_VERSION ||

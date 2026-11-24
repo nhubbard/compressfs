@@ -140,7 +140,8 @@ extern "C" fn cfs_decoder_create() -> *mut Decoder {
 #[no_mangle]
 unsafe extern "C" fn cfs_decoder_destroy(decoder: *mut Decoder) {
     if !decoder.is_null() {
-        // SAFETY: C transfers ownership after VFS and its workers have stopped.
+        // SAFETY: C transfers sole ownership at teardown or before publishing
+        // an incompletely initialized read workspace.
         unsafe { drop(KBox::from_raw(decoder)) };
     }
 }
