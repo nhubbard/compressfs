@@ -403,10 +403,14 @@ static void verify_v2_uuid(int root)
 		0xba, 0x32, 0x9a, 0x1c, 0x28, 0x59, 0x87, 0x6f,
 	};
 	struct fsuuid2 uuid;
+	struct statfs space;
 
 	check(ioctl(root, FS_IOC_GETFSUUID, &uuid) == 0 &&
 	      uuid.len == sizeof(expected) && !memcmp(uuid.uuid, expected, sizeof(expected)),
 	      "filesystem UUID ioctl reports the checkpoint UUID");
+	check(fstatfs(root, &space) == 0 && (uint32_t)space.f_fsid.__val[0] == 0x08addf21U &&
+	      (uint32_t)space.f_fsid.__val[1] == 0x7fc550c1U,
+	      "statfs identity folds the checkpoint UUID");
 	check(report_metric(root, STATS_XATTR, "volume_uuid_hi") == UINT64_C(0x9bed3714e9094210) &&
 	      report_metric(root, STATS_XATTR, "volume_uuid_lo") == UINT64_C(0xba329a1c2859876f),
 	      "statistics identify the checkpoint volume");

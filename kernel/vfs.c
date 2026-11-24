@@ -2972,9 +2972,12 @@ static int cfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	int ret = simple_statfs(dentry, buf);
 
 	buf->f_bsize = CFS_BLOCK;
+	down_read(&s->snapshot_lock);
 	buf->f_blocks = s->info.image_len / CFS_BLOCK;
 	buf->f_namelen = s->info.name_max;
-	down_read(&s->snapshot_lock);
+	if (s->v2)
+		buf->f_fsid = u64_to_fsid(get_unaligned_le64(s->commit.uuid) ^
+					 get_unaligned_le64(s->commit.uuid + 8));
 	buf->f_files = s->info.entries + 1;
 	if (s->commit.version == CFS_INDEXED_VERSION) {
 		buf->f_bfree = s->info.free_blocks;
