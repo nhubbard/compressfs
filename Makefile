@@ -53,6 +53,10 @@ vm-punch-fault: tools module
 vm-reclaim-fault: tools module
 	VM_LOG="$${VM_LOG:-build/vm-reclaim-fault.log}" ./tests/run-vm.sh --reclaim-fault
 
+.PHONY: vm-orphan-recovery-fault
+vm-orphan-recovery-fault: tools module
+	VM_LOG="$${VM_LOG:-build/vm-orphan-recovery-fault.log}" ./tests/run-vm.sh --orphan-recovery-fault
+
 check: test vm-test
 
 clean:

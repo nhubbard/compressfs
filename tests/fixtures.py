@@ -9,6 +9,37 @@ import zlib
 
 out = pathlib.Path(sys.argv[1])
 mkfs = str(pathlib.Path(sys.argv[2]).resolve())
+
+
+def orphan_rotation(interrupted):
+    def run_v3(*args):
+        subprocess.run([mkfs, "--v3", *map(str, args)], check=True)
+
+    # Simulate an interruption between retirement and the follow-up checkpoint.
+    source = out / "orphan-source"
+    run_v3("format", interrupted, 794624 + 4096,
+           "f24586ac4e504b62b287e5219990f52b", "next", "sample")
+    source.write_bytes(b"old")
+    run_v3("write", interrupted, "sample", 0, source)
+    run_v3("remove", interrupted, "sample")
+    source.unlink()
+    rotation = bytearray(interrupted.read_bytes())
+    slot = 4096
+    bank, length = struct.unpack_from("<QI", rotation, slot + 48)
+    row = bank + 8 + 100  # sample is the second file.
+    rotation[row + 16] = 0
+    rotation[row + 17] = 2
+    rotation[row + 24:row + 88] = bytes(64)
+    struct.pack_into("<I", rotation, slot + 60, zlib.crc32(rotation[bank:bank + length]))
+    struct.pack_into("<I", rotation, slot + 4092, 0)
+    struct.pack_into("<I", rotation, slot + 4092, zlib.crc32(rotation[slot:slot + 4096]))
+    interrupted.write_bytes(rotation)
+
+
+if len(sys.argv) == 4 and sys.argv[3] == "--orphan-rotation":
+    orphan_rotation(out / "v3-orphan-rotation")
+    sys.exit(0)
+
 chunk = 128 * 1024
 rng = random.Random(0xC0FFEE)
 sample = (bytes(range(251)) * 523)[:chunk] + rng.randbytes(chunk)
@@ -259,25 +290,7 @@ v3("format", out / "v3-orphans", 2 * 1024 * 1024,
    "ee2146de93ac45a182c35f184d6fe9cc")
 v3("format", out / "v3-orphan-full", 794624 + 4096,
    "31fe41a124bd47acbfe95f38802f06ba", "sample", "next")
-# Simulate an interruption between retirement and the follow-up checkpoint.
-interrupted = out / "v3-orphan-rotation"
-v3("format", interrupted, 794624 + 4096,
-   "f24586ac4e504b62b287e5219990f52b", "next", "sample")
-source.write_bytes(b"old")
-v3("write", interrupted, "sample", 0, source)
-v3("remove", interrupted, "sample")
-source.unlink()
-rotation = bytearray(interrupted.read_bytes())
-slot = 4096
-bank, length = struct.unpack_from("<QI", rotation, slot + 48)
-row = bank + 8 + 100  # sample is the second file.
-rotation[row + 16] = 0
-rotation[row + 17] = 2
-rotation[row + 24:row + 88] = bytes(64)
-set32(rotation, slot + 60, zlib.crc32(rotation[bank:bank + length]))
-set32(rotation, slot + 4092, 0)
-set32(rotation, slot + 4092, zlib.crc32(rotation[slot:slot + 4096]))
-interrupted.write_bytes(rotation)
+orphan_rotation(out / "v3-orphan-rotation")
 
 nested = out / "v3-nested"
 v3("format", nested, 2 * 1024 * 1024,

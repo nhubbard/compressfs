@@ -112,6 +112,10 @@ offline. `make vm-reclaim-fault` fails the metadata-bank write during
 recompression reclamation. It checks that the mounted volume retains the
 previous checkpoint and its allocation pins, then verifies both durable
 checkpoints and the original file after an abrupt guest stop.
+`make vm-orphan-recovery-fault` fails the checkpoint write when a writable
+mount tries to finish orphan cleanup. It checks that mount returns `EIO`,
+a read-only mount keeps the old allocation pinned, and both checkpoints
+still verify offline.
 
 The optional `make vm-nvme` target runs the read, write, and abrupt-exit
 probes against a QEMU NVMe namespace backed by a disposable image. It

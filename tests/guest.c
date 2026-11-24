@@ -2024,6 +2024,39 @@ static const char *probe_device(void)
 	return device;
 }
 
+static void orphan_recovery_fault(void)
+{
+	const char *device;
+	int fd, root;
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "orphan-fault devtmpfs");
+	load("/compressfs.ko", "");
+	device = probe_device();
+	fd = open_file(device);
+	check(checkpoint_sequence(fd) == 2, "start at interrupted orphan rotation");
+	check(mount(device, ROOT, "compressfs", 0, NULL) < 0 && errno == EIO,
+	      "orphan rotation failure aborts writable mount with EIO");
+	close(fd);
+
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+	      "read-only mount after failed orphan rotation");
+	check(open(ROOT "/sample", O_RDONLY) < 0 && errno == ENOENT,
+	      "retired file stays absent after failed rotation");
+	close(open_file(ROOT "/next"));
+	root = open_file(ROOT);
+	check(space_stats(root).sequence == 2 &&
+	      report_metric(root, STATS_XATTR, "retained_only_bytes") == 4096 &&
+	      report_metric(root, STATS_XATTR, "free_data_bytes") == 0,
+	      "prior checkpoint remains active and the orphan block stays pinned");
+	close(root);
+	check(umount(ROOT) == 0, "unmount after failed orphan rotation");
+	check(syscall(SYS_delete_module, "compressfs", O_NONBLOCK) == 0,
+	      "unload after failed orphan rotation");
+	puts("COMPRESSFS_CUT_AFTER_ORPHAN_RECOVERY_ERROR");
+	for (;;)
+		pause();
+}
+
 static void namespace_fault(int renaming)
 {
 	int dir;
@@ -2571,6 +2604,8 @@ int main(void)
 
 		if (mode && (!strcmp(mode, "create-error") || !strcmp(mode, "rename-error")))
 			namespace_fault(!strcmp(mode, "rename-error"));
+		if (mode && !strcmp(mode, "orphan-recovery-error"))
+			orphan_recovery_fault();
 		if (mode && !strcmp(mode, "punch-error"))
 			punch_fault();
 		if (mode)

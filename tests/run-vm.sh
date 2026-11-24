@@ -14,7 +14,7 @@ case "$mode" in
   --nvme-power-cut) nvme=1; mode=--power-cut ;;
 esac
 case "$mode" in
-  ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault) ;;
+  ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
 if [[ "$mode" == --concurrent* && "$nvme" == 0 ]]; then
@@ -101,6 +101,10 @@ for chunk in range(128):
   else
     "$mkfs" "$work/powercut.cfs" "${args[@]}"
   fi
+elif [[ "$mode" == --orphan-recovery-fault ]]; then
+  format=--v3
+  python3 tests/fixtures.py "$work" "$mkfs" --orphan-rotation
+  mv "$work/v3-orphan-rotation" "$work/powercut.cfs"
 elif [[ -n "$mode" ]]; then
   format=--v2
   if [[ "$mode" == --create-fault || "$mode" == --rename-fault ]]; then format=--v3; fi
@@ -171,7 +175,7 @@ if [[ ( -z "$mode" || "$mode" == --checkpoint-read-fault || "$mode" == --read-fa
   cmdline+=" compressfs_fsck=1"
 fi
 faults='COMPRESSFS_VM_FAIL|BUG:|Oops:|WARNING:|Kernel panic|general protection fault|KASAN:|UBSAN:'
-if [[ "$mode" == --power-cut || "$mode" == --writeback-fault || "$mode" == --payload-write-fault || "$mode" == --punch-fault || "$mode" == --reclaim-fault || "$mode" == --create-fault || "$mode" == --rename-fault ]]; then
+if [[ "$mode" == --power-cut || "$mode" == --writeback-fault || "$mode" == --payload-write-fault || "$mode" == --punch-fault || "$mode" == --reclaim-fault || "$mode" == --orphan-recovery-fault || "$mode" == --create-fault || "$mode" == --rename-fault ]]; then
   drive=$work/powercut.cfs
   marker=COMPRESSFS_CUT_AFTER_FSYNC
   guest_mode=1
@@ -222,6 +226,13 @@ RULE
       fi
     fi
     : > "$work/expected"
+    if [[ "$mode" == --orphan-recovery-fault ]]; then
+      # Slot 1 publishes sequence 3. Let the subsequent read-only mount read it.
+      printf 'once = "on"\n' >> "$work/blkdebug.conf"
+      marker=COMPRESSFS_CUT_AFTER_ORPHAN_RECOVERY_ERROR
+      guest_mode=orphan-recovery-error
+      pass=COMPRESSFS_ORPHAN_RECOVERY_FAULT_PASS
+    fi
     if [[ "$mode" == --punch-fault ]]; then
       marker=COMPRESSFS_CUT_AFTER_PUNCH_ERROR
       guest_mode=punch-error
@@ -234,7 +245,9 @@ RULE
   python3 tests/powercut.py "${VM_TIMEOUT:-180}" "$marker" "${qemu_args[@]}" \
     -append "$cmdline compressfs_powercut=$guest_mode" 2>&1 | tee "$log"
   if rg -n "$faults" "$log"; then exit 1; fi
-  "$mkfs" "$format" read "$work/powercut.cfs" sample > "$work/recovered"
+  recovered_name=sample
+  if [[ "$mode" == --orphan-recovery-fault ]]; then recovered_name=next; fi
+  "$mkfs" "$format" read "$work/powercut.cfs" "$recovered_name" > "$work/recovered"
   cmp "$work/expected" "$work/recovered"
   if [[ "$mode" == --create-fault || "$mode" == --rename-fault ]]; then
     if "$mkfs" "$format" read "$work/powercut.cfs" failed-name > "$work/new" 2> "$work/create-error"; then
@@ -244,7 +257,7 @@ RULE
     rg -q 'entity not found' "$work/create-error"
   fi
   "$mkfs" "$format" verify "$work/powercut.cfs" | tee -a "$log"
-  if [[ "$mode" == --reclaim-fault ]]; then
+  if [[ "$mode" == --reclaim-fault || "$mode" == --orphan-recovery-fault ]]; then
     rg -q '^Verified sequence 2, 2 valid checkpoint' "$log"
   fi
   printf '%s\n' "$pass" | tee -a "$log"
