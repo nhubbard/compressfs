@@ -951,7 +951,7 @@ impl<D: Device> Volume<D> {
             .filter(|&end| end <= MAX_SIZE)
             .ok_or_else(|| bad_input("write exceeds maximum file size"))?;
         let size = old_size.max(end);
-        let mut txn = self.transaction()?;
+        let mut txn = self.payload_transaction()?;
         let mut copied = 0;
         while copied < input.len() {
             let at = offset + copied as u64;
@@ -1021,7 +1021,7 @@ impl<D: Device> Volume<D> {
         if blocks(packed.len() as u64) >= blocks(old.stored as u64) {
             return Ok(false);
         }
-        let mut txn = self.transaction()?;
+        let mut txn = self.payload_transaction()?;
         txn.stage((file, index), packed, ZSTD, old.visible)?;
         self.commit(txn)?;
         Ok(true)
@@ -1034,14 +1034,7 @@ impl<D: Device> Volume<D> {
             ));
         }
         Ok(Transaction {
-            ranges: live_ranges(
-                &self.snapshot,
-                self.previous.as_ref(),
-                data_start(self.current.version),
-            )?
-            .into_iter()
-            .map(|(start, entry)| (start, entry.end))
-            .collect(),
+            ranges: None,
             capacity: self.current.capacity,
             version: self.current.version,
             allocation_cursor: data_start(self.current.version),
@@ -1054,6 +1047,21 @@ impl<D: Device> Volume<D> {
             snapshot: self.snapshot.clone(),
             payloads: Vec::new(),
         })
+    }
+
+    fn payload_transaction(&self) -> io::Result<Transaction> {
+        let mut txn = self.transaction()?;
+        txn.ranges = Some(
+            live_ranges(
+                &self.snapshot,
+                self.previous.as_ref(),
+                data_start(self.current.version),
+            )?
+            .into_iter()
+            .map(|(start, entry)| (start, entry.end))
+            .collect(),
+        );
+        Ok(txn)
     }
 
     fn commit(&mut self, txn: Transaction) -> io::Result<()> {
@@ -1086,7 +1094,7 @@ impl<D: Device> Volume<D> {
 
 struct Transaction {
     version: u32,
-    ranges: BTreeMap<u64, u64>,
+    ranges: Option<BTreeMap<u64, u64>>,
     capacity: u64,
     allocation_cursor: u64,
     last_allocation_size: u64,
@@ -1109,6 +1117,10 @@ impl Transaction {
             return Err(full());
         }
         let allocated = blocks(bytes.len() as u64);
+        let ranges = self
+            .ranges
+            .as_mut()
+            .ok_or_else(|| io::Error::other("payload staging requires retained ranges"))?;
         // Earlier holes were too small for the last reservation. A shorter
         // allocation may fit there, so restart first-fit in that case.
         let mut offset = if allocated < self.last_allocation_size {
@@ -1116,7 +1128,7 @@ impl Transaction {
         } else {
             self.allocation_cursor
         };
-        for (&start, &end) in self.ranges.range(offset..) {
+        for (&start, &end) in ranges.range(offset..) {
             if start - offset >= allocated {
                 break;
             }
@@ -1126,7 +1138,7 @@ impl Transaction {
             .checked_add(allocated)
             .filter(|&end| end <= self.capacity)
             .ok_or_else(full)?;
-        self.ranges.insert(offset, end);
+        ranges.insert(offset, end);
         self.allocation_cursor = end;
         self.last_allocation_size = allocated;
         self.snapshot.extents.insert(
