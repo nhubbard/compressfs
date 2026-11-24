@@ -35,6 +35,9 @@ It uses the device's full capacity and takes an exclusive claim so mounted
 devices are refused. This operation overwrites existing metadata and is
 intended for a dedicated, unmounted device. `UUID` is a nonzero 32-digit
 hexadecimal value. The v2 and v3 selectors also support `format-device`.
+For v2 through v4, both image and device formatting read back the
+initial checkpoint and confirm the alternate slot is empty before
+reporting success.
 
 Use `mkcompressfs --v4 inspect DEVICE_OR_IMAGE` on a detached volume to
 read its UUID, checkpoint sequence, committed and backing sizes, and

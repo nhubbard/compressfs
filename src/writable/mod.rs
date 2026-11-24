@@ -105,10 +105,6 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
         let names = names.iter().cloned().map(OsStringExt::into_vec).collect();
         let (file, capacity) = open_block_device(Path::new(path), true)?;
         Volume::format(ImageFile(&file), capacity, version, uuid, names)?;
-        let (sequence, roots, payloads) = Volume::open(ImageFile(&file), capacity)?.verify()?;
-        if (sequence, roots, payloads) != (0, 1, 0) {
-            return Err(io::Error::other("unexpected checkpoint after format"));
-        }
         return Ok(());
     }
 

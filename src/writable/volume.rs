@@ -192,13 +192,15 @@ impl<D: Device> Volume<D> {
         device.flush()?;
         device.write(0, &current.encode())?;
         device.flush()?;
-        Ok(Self {
-            device,
-            current,
-            snapshot,
-            previous: None,
-            frozen: false,
-        })
+        let volume = Self::open(device, capacity)?;
+        if volume.current != current
+            || volume.snapshot != snapshot
+            || volume.checkpoint_count() != 1
+            || !volume.has_complete_root_set()?
+        {
+            return Err(corrupt("unexpected checkpoint after format"));
+        }
+        Ok(volume)
     }
 
     pub fn open(device: D, capacity: u64) -> io::Result<Self> {

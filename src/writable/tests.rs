@@ -666,6 +666,17 @@ fn inactive_bank_diff_skips_only_full_matching_blocks() {
 }
 
 #[test]
+fn format_detects_silently_lost_initial_metadata() {
+    let capacity = DATA + 4 * BLOCK;
+    for offset in [0, 2 * BLOCK] {
+        let mut disk = Disk::new(capacity);
+        disk.dropped_write = Some(offset);
+        let result = Volume::format(disk, capacity, 2, [0x74; 16], vec![b"sample".to_vec()]);
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
+    }
+}
+
+#[test]
 fn offline_copies_reject_silently_lost_checkpoint_writes() {
     let mut source = volume(260);
     source.write(0, 0, b"first generation", 1).unwrap();
