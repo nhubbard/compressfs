@@ -194,6 +194,9 @@ different allocation and metadata costs.
   order-zero settings and unpaired order two issued 128 requests per
   pass. Paired order two repeatedly issued 66 requests. The pairing
   effect on request count depended on the folio setting in this fixture.
+  Both order-one controls also issued 128 requests per pass, with or
+  without pairing, while filling 2,044 large folios. In this fixture,
+  coalescing across compressed chunks was observed at order two.
 - Evaluate direct multi-page bios and bounded in-flight chunks against the
   existing plugged read batches. Preserve buffer-cache coherence and use
   multiple bios for parallelism when the underlying queue can use them. Keep sleeping decode

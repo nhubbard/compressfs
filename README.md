@@ -195,8 +195,8 @@ tracefs block request issue and completion events and the NVMe command
 setup event. It reconciles traced sectors with device statistics,
 verifies that concurrent reads overlap, and reports read commands per
 NVMe submission queue. This target defaults to four guest CPUs and
-compares sequential reads with folio order limits 0 and 2, including
-order 2 with paired readahead disabled. The guest
+compares sequential reads with folio order limits 0, 1, and 2, with
+paired readahead enabled and disabled. The guest
 clears its backing-device cache before each sequential pass.
 Set `VM_NVME_CACHE=none` on a read-only NVMe concurrency probe to
 bypass the host page cache for QEMU's backing image. The default is
