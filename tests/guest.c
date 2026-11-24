@@ -2575,6 +2575,12 @@ static void verify_indexed(void)
 		expect_device_maintenance_format(LOOP, "grow", "--indexed", NULL, 1);
 	}
 	detach(loop);
+	loop = attach("indexed-bad-owner", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) < 0 && errno == EUCLEAN,
+	      "reject invalid indexed ownership with a valid inode-page checksum");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 4);
+	detach(loop);
 	loop = attach("indexed-bad-allocation", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") < 0 &&
 	      errno == EUCLEAN, "reject incorrect indexed inode allocation totals");

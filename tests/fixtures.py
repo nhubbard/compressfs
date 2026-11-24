@@ -739,6 +739,13 @@ set32(indexed, inode_root + 4092, zlib.crc32(indexed[inode_root:inode_root + 409
 save("indexed-bad-allocation", indexed)
 indexed = bytearray((out / "indexed").read_bytes())
 inode_root = struct.unpack_from("<Q", indexed, 40)[0]
+assert indexed[inode_root:inode_root + 8] == b"CFSINO01"
+# Keep the leaf checksum valid so mount and fsck must validate the owner.
+set32(indexed, inode_root + 32 + 2 * 48 + 24, 0xffffffff)
+set32(indexed, inode_root + 4092, zlib.crc32(indexed[inode_root:inode_root + 4092]))
+save("indexed-bad-owner", indexed)
+indexed = bytearray((out / "indexed").read_bytes())
+inode_root = struct.unpack_from("<Q", indexed, 40)[0]
 extent_root = struct.unpack_from("<Q", indexed, 56)[0]
 # Point a payload at the inode page, retaining a valid extent node CRC.
 struct.pack_into("<Q", indexed, extent_root + 64 + 12, inode_root)
