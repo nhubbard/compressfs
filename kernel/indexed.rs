@@ -144,6 +144,20 @@ impl IndexedMount {
             });
     }
 
+    fn with_write_scratch<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self, &mut Buffer) -> Result<T>,
+    ) -> Result<T> {
+        // Keep scratch outside the mount while a successful commit replaces it.
+        let mut scratch = match self.write_scratch.take() {
+            Some(scratch) => scratch,
+            None => Buffer::new(PAGE * WALK_PAGES.max(2 + usize::from(extent_wire::MAX_LEVEL)))?,
+        };
+        let result = run(self, &mut scratch);
+        self.write_scratch = Some(scratch);
+        result
+    }
+
     fn orphan_numbers(&self) -> impl Iterator<Item = u64> + '_ {
         self.inodes
             .iter()
@@ -1055,8 +1069,7 @@ unsafe extern "C" fn cfs_write_indexed(
 
     // SAFETY: C holds the exclusive snapshot lock for the entire call.
     let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
-    let mut write_scratch = mount.write_scratch.take();
-    let result = (|| -> Result {
+    let result = mount.with_write_scratch(|mount, scratch| -> Result {
         let within = (offset % CHUNK as u64) as usize;
         if length == 0 || length > CHUNK - within {
             return Err(EINVAL);
@@ -1082,12 +1095,6 @@ unsafe extern "C" fn cfs_write_indexed(
             kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
         };
         let key = (number, (offset / CHUNK as u64) as u32);
-        if write_scratch.is_none() {
-            write_scratch = Some(Buffer::new(
-                PAGE * WALK_PAGES.max(2 + usize::from(extent_wire::MAX_LEVEL)),
-            )?);
-        }
-        let scratch = write_scratch.as_mut().ok_or(EUCLEAN)?;
         let [page, sibling, ancestors @ ..] = scratch.bytes_mut().as_chunks_mut::<PAGE>().0 else {
             return Err(EUCLEAN);
         };
@@ -1236,8 +1243,7 @@ unsafe extern "C" fn cfs_write_indexed(
             free_blocks.write(mount.space.free_bytes / PAGE as u64);
         }
         Ok(())
-    })();
-    mount.write_scratch = write_scratch;
+    });
     result.map_or_else(|error| error.to_errno(), |()| 0)
 }
 
@@ -2789,20 +2795,17 @@ unsafe extern "C" fn cfs_recompress_publish_indexed(
     use super::disk_v2;
     use kernel::error::code::EAGAIN;
 
-    let result = (|| -> Result<bool> {
-        if stored == 0 || stored > format::MAX_STORED {
-            return Err(EINVAL);
-        }
+    if stored == 0 || stored > format::MAX_STORED {
+        return EINVAL.to_errno();
+    }
+    // SAFETY: The caller pins the writable mount with the exclusive snapshot lock.
+    let mount = unsafe { &mut *state.cast::<IndexedMount>() };
+    let result = mount.with_write_scratch(|mount, scratch| -> Result<bool> {
         let bytes = disk_v2::blocks(stored as u64);
         // SAFETY: The snapshot lock pins the mount. The worker lends its candidate
         // and its output buffer, including initialized zero padding to a block boundary.
-        let (mount, candidate, payload) = unsafe {
-            (
-                &mut *state.cast::<IndexedMount>(),
-                &*candidate,
-                slice::from_raw_parts(encoded, bytes as usize),
-            )
-        };
+        let (candidate, payload) =
+            unsafe { (&*candidate, slice::from_raw_parts(encoded, bytes as usize)) };
         let number = candidate.index.checked_add(2).ok_or(EUCLEAN)?;
         let inode = mount.inode(number).map_err(|_| EAGAIN)?;
         // SAFETY: The caller pins the device throughout publication.
@@ -2818,7 +2821,6 @@ unsafe extern "C" fn cfs_recompress_publish_indexed(
             // SAFETY: The caller pins the device and the walker lends writable scratch.
             kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
         };
-        let mut scratch = Buffer::new(PAGE * WALK_PAGES.max(2 + usize::from(extent_wire::MAX_LEVEL)))?;
         let [page, sibling, ancestors @ ..] = scratch.bytes_mut().as_chunks_mut::<PAGE>().0 else {
             return Err(EUCLEAN);
         };
@@ -2896,10 +2898,10 @@ unsafe extern "C" fn cfs_recompress_publish_indexed(
         };
         // SAFETY: C pins the device, serializes publication, and owns distinct outputs.
         unsafe {
-            finish_indexed(sb, mount, next, &mut scratch, failure_stage)?;
+            finish_indexed(sb, mount, next, scratch, failure_stage)?;
             free_blocks.write(mount.space.free_bytes / PAGE as u64);
         }
         Ok(true)
-    })();
+    });
     result.map_or_else(|error| error.to_errno(), i32::from)
 }
