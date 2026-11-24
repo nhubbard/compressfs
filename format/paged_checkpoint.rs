@@ -11,11 +11,13 @@ pub(crate) const MAGIC: &[u8; 8] = b"CFSPG001";
 pub(crate) const CRC_OFFSET: usize = PAGE_SIZE - 4;
 pub const DATA_START: u64 = 2 * PAGE_SIZE as u64;
 const NAME_MAX: usize = crate::format::NAME_MAX;
-const INODE_END: usize = 57 + NAME_MAX;
+pub(crate) const ALLOCATION_OFFSET: usize = 128;
+const INODE_END: usize = ALLOCATION_OFFSET + 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Inode {
     pub size: u64,
+    pub allocated_bytes: Option<u64>,
     name: [u8; NAME_MAX],
     name_len: u8,
 }
@@ -31,6 +33,7 @@ impl Inode {
             name: stored,
             name_len: name.len() as u8,
             size,
+            allocated_bytes: None,
         })
     }
 
@@ -58,9 +61,13 @@ impl Checkpoint {
             || self.capacity < DATA_START + PAGE_SIZE as u64
             || self.capacity > device_capacity
             || !self.capacity.is_multiple_of(PAGE_SIZE as u64)
-            || self
-                .inode
-                .is_some_and(|inode| inode.size > crate::disk_v2::MAX_SIZE)
+            || self.inode.is_some_and(|inode| {
+                inode.size > crate::disk_v2::MAX_SIZE
+                    || inode.allocated_bytes.is_some_and(|bytes| {
+                        !bytes.is_multiple_of(PAGE_SIZE as u64)
+                            || bytes > self.capacity - DATA_START
+                    })
+            })
             || (self.extent_root != 0
                 && (self.extent_root < DATA_START
                     || !self.extent_root.is_multiple_of(PAGE_SIZE as u64)
@@ -83,17 +90,23 @@ impl Checkpoint {
         {
             return Err(Invalid("invalid paged checkpoint header"));
         }
+        let allocated = u64::from_le_bytes(page[ALLOCATION_OFFSET..INODE_END].try_into().unwrap());
         let length = usize::from(page[56]);
         let size = u64::from_le_bytes(page[48..56].try_into().unwrap());
         if length > NAME_MAX
-            || page[57 + length..INODE_END].iter().any(|&byte| byte != 0)
-            || (length == 0 && size != 0)
+            || page[57 + length..ALLOCATION_OFFSET]
+                .iter()
+                .any(|&byte| byte != 0)
+            || (length == 0 && (size != 0 || allocated != 0))
         {
             return Err(Invalid("invalid paged inode record"));
         }
-        let inode = (length != 0)
+        let mut inode = (length != 0)
             .then(|| Inode::from_parts(&page[57..57 + length], size))
             .transpose()?;
+        if let Some(inode) = &mut inode {
+            inode.allocated_bytes = allocated.checked_sub(1);
+        }
         let checkpoint = Self {
             uuid: page[8..24].try_into().unwrap(),
             capacity: u64::from_le_bytes(page[24..32].try_into().unwrap()),

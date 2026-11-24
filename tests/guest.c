@@ -2096,6 +2096,7 @@ static void verify_paged(void)
 	list(ROOT, 1 | 2 | 16);
 	int fd = open_file(ROOT "/sample");
 	check(fstat(fd, &st) == 0 && st.st_size == 84 * CHUNK + 7, "paged file size");
+	check(st.st_blocks == 85 * (4096 / 512), "paged inode reports allocated payload blocks");
 	check(pread(fd, cross, sizeof(cross), 83 * CHUNK - 8) == sizeof(cross),
 	      "read across paged extent leaves");
 	for (size_t i = 0; i < sizeof(cross); i++)

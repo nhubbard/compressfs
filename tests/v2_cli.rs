@@ -842,6 +842,19 @@ fn paged_formatter_produces_deterministic_images_checked_by_fsck() {
     let inode = checkpoint.inode.unwrap();
     assert_eq!(inode.name(), b"input");
     assert_eq!(inode.size, 84 * 131072 + 7);
+    assert_eq!(inode.allocated_bytes, Some(85 * 4096));
+    let mut wrong_allocation = image.clone();
+    let mut wrong_inode = inode;
+    wrong_inode.allocated_bytes = Some(84 * 4096);
+    let wrong_checkpoint = compressfs::paged_checkpoint::Checkpoint {
+        inode: Some(wrong_inode),
+        ..checkpoint
+    };
+    wrong_allocation[..4096].copy_from_slice(&wrong_checkpoint.encode().unwrap());
+    fs::write(scratch.0.join("wrong-allocation"), wrong_allocation).unwrap();
+    let rejected = scratch.fsck(&["-n", "wrong-allocation"]);
+    assert_eq!(rejected.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("allocation total does not match"));
     let mut short = image;
     let invalid_checkpoint = compressfs::paged_checkpoint::Checkpoint {
         inode: Some(compressfs::paged_checkpoint::Inode::new(b"input", 1).unwrap()),

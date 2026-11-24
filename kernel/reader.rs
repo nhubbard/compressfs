@@ -382,7 +382,7 @@ fn paged_entry(bytes: &[u8], selector: usize, query: Option<&[u8]>) -> Result<Op
         return Ok(None);
     }
     Ok(Some(Entry {
-        name: name.as_ptr(), len: name.len(), size: inode.size, blocks: 0,
+        name: name.as_ptr(), len: name.len(), size: inode.size, blocks: inode.allocated_bytes.unwrap_or(0) / 512,
         mtime_ns: 0, ctime_ns: 0, atime_ns: 0, index: 0, directory: false,
         mode: 0o444, uid: 0, gid: 0, parent: 0, subdirs: 0,
     }))

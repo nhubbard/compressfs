@@ -8,9 +8,9 @@ use crate::{
 };
 use std::io;
 
-use crate::paged_wire::CRC_OFFSET;
 pub(crate) use crate::paged_wire::MAGIC;
 pub use crate::paged_wire::{Checkpoint, Inode, DATA_START};
+use crate::paged_wire::{ALLOCATION_OFFSET, CRC_OFFSET};
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -35,6 +35,10 @@ impl Checkpoint {
             page[48..56].copy_from_slice(&inode.size.to_le_bytes());
             page[56] = inode.name().len() as u8;
             page[57..57 + inode.name().len()].copy_from_slice(inode.name());
+            if let Some(bytes) = inode.allocated_bytes {
+                page[ALLOCATION_OFFSET..ALLOCATION_OFFSET + 8]
+                    .copy_from_slice(&(bytes + 1).to_le_bytes());
+            }
         }
         let checksum = crc32(&page[..CRC_OFFSET]);
         page[CRC_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
@@ -141,16 +145,21 @@ impl CheckpointSet {
                 checkpoint.capacity,
             )
         };
-        let validate_inode = |index, key: Key, extent: Extent| {
+        let mut allocated = [0u64; 2];
+        let validate_inode = |index: usize, key: Key, extent: Extent| {
             let checkpoint = if index == 0 {
                 self.previous.unwrap_or(self.current)
             } else {
                 self.current
             };
-            Ok(checkpoint.validate_extent(key, extent)?)
+            checkpoint.validate_extent(key, extent)?;
+            allocated[index] = allocated[index]
+                .checked_add(crate::disk_v2::blocks(u64::from(extent.stored)))
+                .ok_or_else(|| invalid("paged allocation count overflow"))?;
+            Ok(())
         };
         let current = root(self.current);
-        if let Some(previous) = self.previous {
+        let result = if let Some(previous) = self.previous {
             extent_tree::verify_root_allocations(
                 &[root(previous), current],
                 DATA_START,
@@ -166,7 +175,19 @@ impl CheckpointSet {
                 validate_inode,
                 verify_payload,
             )
+        }?;
+        for (checkpoint, actual) in self.previous.iter().chain([&self.current]).zip(allocated) {
+            if checkpoint
+                .inode
+                .and_then(|inode| inode.allocated_bytes)
+                .is_some_and(|expected| expected != actual)
+            {
+                return Err(invalid(
+                    "paged inode allocation total does not match extent tree",
+                ));
+            }
         }
+        Ok(result)
     }
 }
 

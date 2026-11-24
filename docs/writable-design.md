@@ -276,7 +276,9 @@ checkpoint slots at offsets 0 and 4096. The checkpoint uses magic
 `CFSPG001`, a 16-byte UUID at byte 8, and 64-bit little-endian
 capacity, sequence, and extent root fields at bytes 24, 32, and 40.
 The optional inline inode records its 64-bit size at byte 48, name
-length at byte 56, and raw name at byte 57. Unused bytes through 4091
+length at byte 56, and raw name at byte 57. At byte 128, an optional
+64-bit value records payload allocation bytes plus one. Zero means
+the allocation total is unavailable. Unused bytes through 4091
 are zero. The last four bytes hold the IEEE
 CRC-32 of the preceding bytes. The sequence modulo two selects
 the slot, and zero denotes an empty extent tree. Allocations start
@@ -313,6 +315,7 @@ chunks and invisible tails.
 The native module can mount this experimental format read-only and
 expose its inline inode at the root. It reads tree pages on demand
 through the block cache and uses the regular folio and Zstd paths.
-It reports the recorded file size. Per-file physical block totals and
-space accounting still require additional metadata. Mount validates
+It reports the recorded file size and payload allocation in VFS stat.
+Offline fsck reconciles that total with each retained extent tree.
+Volume space accounting still requires additional metadata. Mount validates
 checkpoint headers. Use offline fsck to validate the entire extent tree.

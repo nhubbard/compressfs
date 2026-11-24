@@ -140,7 +140,7 @@ fn write_source(image: &File, path: &Path, capacity: u64) -> io::Result<(u64, In
     let name = path
         .file_name()
         .ok_or_else(|| invalid("source has no filename"))?;
-    let inode = Inode::new(name.as_bytes(), expected.len())?;
+    let mut inode = Inode::new(name.as_bytes(), expected.len())?;
     let mut source = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
@@ -200,5 +200,6 @@ fn write_source(image: &File, path: &Path, capacity: u64) -> io::Result<(u64, In
     if source.read(&mut raw[..1])? != 0 || !same_source(&expected, &source.metadata()?) {
         return Err(invalid("input changed while reading"));
     }
+    inode.allocated_bytes = Some(offset - metadata_end);
     Ok((root, inode))
 }
