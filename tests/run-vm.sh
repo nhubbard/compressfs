@@ -21,14 +21,14 @@ case "$mode" in
   --nvme-sync-final-flush-fault) nvme=1; mode=--sync-final-flush-fault ;;
 esac
 case "$mode" in
-  ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--v4-limit|--trim|--fitrim) ;;
+  ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--v4-limit|--trim|--fitrim) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
 if [[ ( "$mode" == --concurrent* || "$mode" == --trim || "$mode" == --fitrim ) && "$nvme" == 0 ]]; then
   printf 'This probe requires the --nvme variant\n' >&2
   exit 2
 fi
-if [[ -z "$mode" || ( "$mode" == --read-fault && "${GUEST_FSCK:-0}" == 1 ) ]]; then
+if [[ -z "$mode" || "$mode" == --paged-checkpoint-read-fault || ( "$mode" == --read-fault && "${GUEST_FSCK:-0}" == 1 ) ]]; then
   : "${LOOP_MODULE:?set LOOP_MODULE to the matching loop.ko (or loop.ko.zst/xz/gz)}"
 fi
 if [[ -n "${VM_READ_WORKSPACES:-}" ]]; then
@@ -176,6 +176,23 @@ elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
     "$mkfs" --v3 write "$work/powercut.cfs" sample 0 "$work/expected"
   done
   before_trim=$(stat -c %b "$work/powercut.cfs")
+elif [[ "$mode" == --paged-checkpoint-read-fault ]]; then
+  stage_module "$LOOP_MODULE" "$work/root/loop.ko"
+  stage_tool "$fsck" /fsck.compressfs
+  printf 'paged recovery payload' > "$work/sample"
+  "$mkfs" --paged format "$work/powercut.cfs" 65536 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/sample"
+  python3 - "$work/powercut.cfs" <<'PYTHON'
+import struct
+import sys
+import zlib
+
+with open(sys.argv[1], "r+b") as image:
+    page = bytearray(image.read(4096))
+    struct.pack_into("<Q", page, 32, 1)
+    struct.pack_into("<Q", page, 136, 0)
+    struct.pack_into("<I", page, 4092, zlib.crc32(page[:4092]))
+    image.write(page)
+PYTHON
 elif [[ "$mode" == --v4-limit ]]; then
   python3 tests/fixtures.py "$work" "$mkfs" --v4-limit
 elif [[ -n "$mode" ]]; then
@@ -437,6 +454,16 @@ if [[ "$mode" == --v4-limit ]]; then
   qemu_args+=(-drive "if=virtio,format=raw,cache=writeback,werror=report,file=$work/powercut.cfs")
   cmdline+=" compressfs_io_probe=v4-limit"
   probe_marker=COMPRESSFS_V4_LIMIT_PASS
+elif [[ "$mode" == --paged-checkpoint-read-fault ]]; then
+  cat > "$work/blkdebug.conf" <<'RULE'
+[inject-error]
+event = "read_aio"
+sector = "0"
+errno = "5"
+RULE
+  qemu_args+=(-drive "if=virtio,format=raw,rerror=report,file=blkdebug:$work/blkdebug.conf:$work/powercut.cfs")
+  cmdline+=" compressfs_io_probe=paged-checkpoint-error"
+  probe_marker=COMPRESSFS_PAGED_CHECKPOINT_READ_FAULT_PASS
 elif [[ "$mode" == --checkpoint-read-fault ]]; then
   # Sequence 2 uses metadata bank 2, beginning at sector 1040.
   cat > "$work/blkdebug.conf" <<'RULE'

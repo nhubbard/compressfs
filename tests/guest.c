@@ -3600,6 +3600,34 @@ static void checkpoint_read_fault(void)
 	puts("COMPRESSFS_CHECKPOINT_READ_FAULT_PASS");
 }
 
+static void paged_checkpoint_read_fault(void)
+{
+	static const unsigned char payload[] = "paged recovery payload";
+	const char *device;
+	int loop, fd;
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "paged checkpoint probe devtmpfs");
+	load("/compressfs.ko", "");
+	load("/loop.ko", "max_loop=1");
+	device = probe_device();
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, NULL) < 0 && errno == EIO,
+	      "paged mount propagates an unreadable checkpoint slot");
+	expect_offline_check(device, "-n", NULL, 8);
+	expect_offline_check(device, "--repair-copy", "/fixtures/recovered.cfs", 1);
+	expect_offline_check("/fixtures/recovered.cfs", "-n", NULL, 0);
+	loop = attach("recovered.cfs", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+	      "mount recovered paged copy");
+	fd = open_file(ROOT "/sample");
+	check_window(fd, payload, sizeof(payload) - 1, 0, sizeof(payload) - 1);
+	check(report_metric(fd, STATS_XATTR, "sequence") == 2,
+	      "recovered paged copy published a new checkpoint");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount recovered paged copy");
+	detach(loop);
+	puts("COMPRESSFS_PAGED_CHECKPOINT_READ_FAULT_PASS");
+}
+
 enum { TRIM_RACE_SAMPLES = 16 };
 
 struct trim_interval { uint64_t start, end; };
@@ -3978,6 +4006,8 @@ int main(void)
 			nvme_trim_probe(!strcmp(probe, "fitrim"));
 		else if (probe && !strcmp(probe, "checkpoint-error"))
 			checkpoint_read_fault();
+		else if (probe && !strcmp(probe, "paged-checkpoint-error"))
+			paged_checkpoint_read_fault();
 		else if (probe && !strcmp(probe, "v4-limit"))
 			verify_v4_extent_limit();
 		else if (probe && (!strcmp(probe, "recovered-published") || !strcmp(probe, "recovered-old")))

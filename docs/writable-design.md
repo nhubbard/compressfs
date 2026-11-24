@@ -307,6 +307,9 @@ before publication. It returns status 1 when a copy is published.
 Copy repair can use either surviving slot after an I/O error in the
 alternate slot. It reports which slot was unreadable. Ordinary checks
 and reads still return the I/O error.
+`make vm-paged-checkpoint-read-fault` injects a slot read error on a
+disposable virtio device, checks the CLI exit statuses, and mounts the
+recovered copy through a guest loop device.
 
 `mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]` creates a new
 experimental image. With a source, it streams chunks into the extent
