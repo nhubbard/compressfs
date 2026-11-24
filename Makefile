@@ -76,7 +76,7 @@ check-full: override export VM_LOG :=
 check-full: override export GUEST_FSCK := 1
 check-full: test vm-fsck-block vm-powercut vm-writeback-fault vm-flush-fault vm-final-flush-fault vm-sync-final-flush-fault \
 	vm-io-trace vm-write-io-trace vm-read-fault vm-checkpoint-read-fault \
-	vm-payload-write-fault vm-punch-fault vm-reclaim-fault \
+	vm-payload-write-fault vm-punch-fault vm-reclaim-fault vm-v4-limit \
 	vm-orphan-recovery-fault vm-create-fault vm-rename-fault \
 	vm-nvme vm-nvme-concurrent vm-nvme-wide vm-nvme-concurrent-rw vm-nvme-trim vm-nvme-fitrim
 
@@ -106,6 +106,10 @@ vm-nvme-concurrent-rw: tools module
 .PHONY: vm-fsck-block
 vm-fsck-block: tools module
 	GUEST_FSCK=1 VM_LOG="$${VM_LOG:-build/vm-fsck-block.log}" ./tests/run-vm.sh
+
+.PHONY: vm-v4-limit
+vm-v4-limit: tools module
+	VM_LOG="$${VM_LOG:-build/vm-v4-limit.log}" ./tests/run-vm.sh --v4-limit
 
 .PHONY: vm-create-fault
 vm-create-fault: tools module

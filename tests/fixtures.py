@@ -36,11 +36,10 @@ def orphan_rotation(interrupted):
     interrupted.write_bytes(rotation)
 
 
-def wide_checkpoint(wide, names, spare_blocks):
+def wide_checkpoint(wide, names, spare_blocks, wide_extents=4097, sparse_payloads=False):
     chunk = 128 * 1024
     wide_bank = 8 * 1024 * 1024
     wide_data = 8192 + 3 * wide_bank
-    wide_extents = 4097
     wide_capacity = wide_data + (wide_extents + spare_blocks) * 4096
     subprocess.run([mkfs, "--v4", "format", str(wide), str(wide_capacity),
                     "215bca19acd2446aabf8fdf67a484a28", *names], check=True)
@@ -52,11 +51,13 @@ def wide_checkpoint(wide, names, spare_blocks):
         struct.pack_into("<Q", metadata, 8, (wide_extents - 1) * chunk + 1)
         for extent in range(wide_extents):
             physical = wide_data + extent * 4096
-            payload = bytes([extent % 251])
+            keep_marker = not sparse_payloads or extent in (wide_extents // 2, wide_extents - 1)
+            payload = bytes([extent % 251 if keep_marker else 0])
             metadata += struct.pack("<IIQQIIIIII", 0, extent, physical, 1,
                                     1, 1, 0, zlib.crc32(payload), 1, 0)
-            image.seek(physical)
-            image.write(payload)
+            if payload != b"\0":
+                image.seek(physical)
+                image.write(payload)
         bank = 8192 + wide_bank
         image.seek(bank)
         image.write(metadata)
@@ -70,6 +71,10 @@ def wide_checkpoint(wide, names, spare_blocks):
 
 if len(sys.argv) == 4 and sys.argv[3] == "--wide-flush":
     wide_checkpoint(out / "powercut.cfs", ["bulk", "clean", "sample"], 64)
+    sys.exit(0)
+
+if len(sys.argv) == 4 and sys.argv[3] == "--v4-limit":
+    wide_checkpoint(out / "powercut.cfs", ["sample"], 2, 131_072, True)
     sys.exit(0)
 
 if len(sys.argv) == 4 and sys.argv[3] == "--orphan-rotation":

@@ -21,7 +21,7 @@ case "$mode" in
   --nvme-sync-final-flush-fault) nvme=1; mode=--sync-final-flush-fault ;;
 esac
 case "$mode" in
-  ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--trim|--fitrim) ;;
+  ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--v4-limit|--trim|--fitrim) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
 if [[ ( "$mode" == --concurrent* || "$mode" == --trim || "$mode" == --fitrim ) && "$nvme" == 0 ]]; then
@@ -176,6 +176,8 @@ elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
     "$mkfs" --v3 write "$work/powercut.cfs" sample 0 "$work/expected"
   done
   before_trim=$(stat -c %b "$work/powercut.cfs")
+elif [[ "$mode" == --v4-limit ]]; then
+  python3 tests/fixtures.py "$work" "$mkfs" --v4-limit
 elif [[ -n "$mode" ]]; then
   format=--v2
   if [[ "$mode" == --create-fault || "$mode" == --rename-fault ]]; then format=--v3; fi
@@ -431,7 +433,11 @@ RULE
 fi
 
 probe_marker=
-if [[ "$mode" == --checkpoint-read-fault ]]; then
+if [[ "$mode" == --v4-limit ]]; then
+  qemu_args+=(-drive "if=virtio,format=raw,readonly=on,file=$work/powercut.cfs")
+  cmdline+=" compressfs_io_probe=v4-limit"
+  probe_marker=COMPRESSFS_V4_LIMIT_PASS
+elif [[ "$mode" == --checkpoint-read-fault ]]; then
   # Sequence 2 uses metadata bank 2, beginning at sector 1040.
   cat > "$work/blkdebug.conf" <<'RULE'
 [inject-error]

@@ -3601,6 +3601,29 @@ static void nvme_trim_probe(int mounted)
 	puts("COMPRESSFS_NVME_TRIM_PASS");
 }
 
+static void verify_v4_extent_limit(void)
+{
+	const off_t extent_count = 131072;
+	struct stat st;
+	unsigned char byte;
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "v4 limit devtmpfs");
+	load("/compressfs.ko", "");
+	check(mount(probe_device(), ROOT, "compressfs", MS_RDONLY, NULL) == 0, "mount v4 extent limit");
+	int fd = open_file(ROOT "/sample");
+
+	struct space_stats stats = space_stats(fd);
+	check(stats.format == 4 && stats.sequence == 1 && stats.raw == extent_count &&
+	      stats.mapped == extent_count && fstat(fd, &st) == 0 &&
+	      st.st_size == (extent_count - 1) * CHUNK + 1, "mount the full v4 checkpoint");
+	for (off_t index = extent_count / 2; index < extent_count; index += extent_count / 2 - 1)
+		check(pread(fd, &byte, 1, index * CHUNK) == 1 && byte == index % 251,
+		      "read a marker from the full v4 checkpoint");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount v4 extent limit");
+	puts("COMPRESSFS_V4_LIMIT_PASS");
+}
+
 static void io_probe(const char *mode)
 {
 	int writing = !strcmp(mode, "write");
@@ -3764,6 +3787,8 @@ int main(void)
 			nvme_trim_probe(!strcmp(probe, "fitrim"));
 		else if (probe && !strcmp(probe, "checkpoint-error"))
 			checkpoint_read_fault();
+		else if (probe && !strcmp(probe, "v4-limit"))
+			verify_v4_extent_limit();
 		else if (probe && (!strcmp(probe, "recovered-published") || !strcmp(probe, "recovered-old")))
 			verify_powercut_mount(probe);
 		else if (probe)
