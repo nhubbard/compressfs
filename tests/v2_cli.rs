@@ -1137,7 +1137,7 @@ fn paged_overwrite_allocates_in_separate_free_ranges() {
         capacity,
     )
     .unwrap();
-    assert_eq!(next.extent_root, 12288);
-    assert_eq!(image[20480], b'y');
+    assert_eq!(next.extent_root, 20480);
+    assert_eq!(image[12288], b'y');
     assert_eq!(image[payload as usize], b'x');
 }
