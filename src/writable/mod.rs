@@ -27,11 +27,20 @@ use std::{
 struct ImageFile<'a>(&'a File);
 
 fn open_for_mutation(file: &File, capacity: u64) -> io::Result<Volume<ImageFile<'_>>> {
+    use crate::checkpoint_family::CheckpointFamily;
     use crate::disk_v2::{Checkpoint, BLOCK};
 
     let mut header = [0; BLOCK as usize];
     for slot in 0..2 {
         file.read_exact_at(&mut header, slot * BLOCK)?;
+        if let Some(family) = CheckpointFamily::recognize(&header) {
+            if family != CheckpointFamily::Fixed && family.intact(&header, slot) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "checkpoint identifies a different format family",
+                ));
+            }
+        }
         if Checkpoint::decode(&header, slot, u64::MAX)
             .is_ok_and(|checkpoint| checkpoint.capacity > capacity)
         {

@@ -241,6 +241,26 @@ fn fsck_refuses_to_repair_conflicting_checkpoint_families() {
     }
     assert_eq!(fs::read(path).unwrap(), mixed);
     assert!(!scratch.0.join("recovered").exists());
+    use compressfs::indexed_checkpoint::IndexedCheckpoint;
+    let mut page: [u8; 4096] = before[..4096].try_into().unwrap();
+    let mut checkpoint = IndexedCheckpoint::decode(&page, 0, u64::MAX).unwrap();
+    checkpoint.capacity += 4096;
+    checkpoint.encode(&mut page).unwrap();
+    let path = scratch.0.join("fixed");
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all_at(&page, 0)
+        .unwrap();
+    let short = fs::read(&path).unwrap();
+    let output = scratch.fsck(&["--repair-in-place", "fixed"]);
+    assert_eq!(output.status.code(), Some(4), "{:?}", output.stderr);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("conflicting format families"));
+    let output = scratch.run(&["write", "fixed", "sample", "0", "input"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("different format family"));
+    assert_eq!(fs::read(path).unwrap(), short);
 }
 
 #[test]

@@ -27,7 +27,9 @@ impl CheckpointFamily {
         }
     }
 
-    pub(crate) fn valid(self, page: &[u8; PAGE_SIZE], slot: u64, capacity: u64) -> bool {
+    /// A header beyond the visible device can still identify a conflicting format.
+    pub(crate) fn intact(self, page: &[u8; PAGE_SIZE], slot: u64) -> bool {
+        let capacity = u64::MAX;
         match self {
             Self::Fixed => disk_v2::Checkpoint::decode(page, slot, capacity).is_ok(),
             Self::Paged => paged_wire::Checkpoint::decode_wire(page, slot, capacity).is_ok(),

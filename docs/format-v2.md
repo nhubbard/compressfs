@@ -149,7 +149,9 @@ recovery.
 A valid checkpoint header can identify the format when the other
 slot's header is damaged. If both slots have valid headers from
 different format families, the kernel refuses the mount and the checker
-reports corruption and refuses repair or salvage. The mount probe
+reports corruption and refuses repair or salvage. This check also
+recognizes intact headers that claim more space than the device exposes.
+The mount probe
 reuses the first signature and reads the alternate signature before
 allocating a scratch page for full cross-format validation.
 A fresh v2 image with a sequence-zero checkpoint and an

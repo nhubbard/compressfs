@@ -351,6 +351,9 @@ subprocess.run([mkfs, "--indexed", "format", conflict_image, str(len(seq5)),
 buf = bytearray(seq5)
 buf[:4096] = conflict_image.read_bytes()[:4096]
 save("v2-conflicting-format", buf)
+struct.pack_into("<Q", buf, 24, len(buf) + 4096)
+set32(buf, 4092, zlib.crc32(buf[:4092]))
+save("v2-conflicting-format-short", buf)
 conflict_image.unlink()
 conflict_source.rmdir()
 

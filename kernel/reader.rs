@@ -1210,7 +1210,7 @@ extern "C" fn cfs_reject_conflicting_formats(
             if let Err(error) = scratch.read(sb, slot * SIZE as u64) {
                 return if readonly { Ok(()) } else { Err(error) };
             }
-            if !family.valid(scratch.bytes().try_into().map_err(|_| EUCLEAN)?, slot, capacity) {
+            if !family.intact(scratch.bytes().try_into().map_err(|_| EUCLEAN)?, slot) {
                 return Ok(());
             }
         }

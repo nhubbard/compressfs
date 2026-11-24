@@ -39,15 +39,10 @@ pub(super) enum Repair<'a> {
     InPlace,
 }
 
-fn valid_checkpoint(
-    family: CheckpointFamily,
-    file: &File,
-    slot: u64,
-    capacity: u64,
-) -> io::Result<bool> {
+fn valid_checkpoint(family: CheckpointFamily, file: &File, slot: u64) -> io::Result<bool> {
     let mut page = [0; PAGE_SIZE];
     file.read_exact_at(&mut page, slot * PAGE_SIZE as u64)?;
-    Ok(family.valid(&page, slot, capacity))
+    Ok(family.intact(&page, slot))
 }
 
 impl Repair<'_> {
@@ -145,8 +140,8 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     let family = match (first, second) {
         (Some(first), Some(second)) if first != second => {
             match (
-                valid_checkpoint(first, &file, 0, capacity)?,
-                valid_checkpoint(second, &file, 1, capacity)?,
+                valid_checkpoint(first, &file, 0)?,
+                valid_checkpoint(second, &file, 1)?,
             ) {
                 (true, true) => {
                     return Err(io::Error::new(
