@@ -4,7 +4,7 @@ use crate::{
     codec,
     format::{crc32, valid_name, CHUNK},
 };
-use std::{collections::BTreeMap, fmt, io};
+use std::{cell::OnceCell, collections::BTreeMap, fmt, io};
 
 pub const MAX_WRITE: usize = 16 * CHUNK;
 
@@ -33,6 +33,7 @@ pub struct Volume<D> {
     pub(crate) current: Checkpoint,
     pub(crate) snapshot: Snapshot,
     previous: Option<Snapshot>,
+    retained_ranges: OnceCell<BTreeMap<u64, LiveExtent>>,
     frozen: bool,
 }
 
@@ -271,7 +272,7 @@ impl<D: Device> Volume<D> {
                 return Err(unreadable.map_or_else(|| corrupt("no valid checkpoint"), |(_, e)| e));
             }
         };
-        live_ranges(&snapshot, previous.as_ref(), data_start(current.version))?;
+        let ranges = live_ranges(&snapshot, previous.as_ref(), data_start(current.version))?;
         let unreadable = unreadable.map(|(slot, _)| slot);
         Ok((
             Self {
@@ -279,6 +280,7 @@ impl<D: Device> Volume<D> {
                 current,
                 snapshot,
                 previous,
+                retained_ranges: OnceCell::from(ranges),
                 frozen: unreadable.is_some(),
             },
             unreadable,
@@ -523,26 +525,30 @@ impl<D: Device> Volume<D> {
         Ok(())
     }
 
+    fn retained_ranges(&self) -> io::Result<&BTreeMap<u64, LiveExtent>> {
+        if let Some(ranges) = self.retained_ranges.get() {
+            return Ok(ranges);
+        }
+        let ranges = live_ranges(
+            &self.snapshot,
+            self.previous.as_ref(),
+            data_start(self.current.version),
+        )?;
+        Ok(self.retained_ranges.get_or_init(|| ranges))
+    }
+
     pub(super) fn checkpoint_count(&self) -> usize {
         1 + usize::from(self.previous.is_some())
     }
 
     pub fn verify(&self) -> io::Result<(u64, usize, usize)> {
-        let ranges = live_ranges(
-            &self.snapshot,
-            self.previous.as_ref(),
-            data_start(self.current.version),
-        )?;
+        let ranges = self.retained_ranges()?;
         self.verify_payloads(ranges.values().map(|entry| &entry.payload))?;
         Ok((self.current.sequence, self.checkpoint_count(), ranges.len()))
     }
 
     pub(super) fn scan_payloads(&self) -> io::Result<PayloadScan> {
-        let ranges = live_ranges(
-            &self.snapshot,
-            self.previous.as_ref(),
-            data_start(self.current.version),
-        )?;
+        let ranges = self.retained_ranges()?;
         let mut packed = vec![0; MAX_STORED as usize];
         let mut decoded = vec![0; CHUNK];
         let mut scan = PayloadScan {
@@ -659,11 +665,7 @@ impl<D: Device> Volume<D> {
             ));
         }
         self.require_retained_roots()?;
-        let ranges = live_ranges(
-            &self.snapshot,
-            self.previous.as_ref(),
-            data_start(self.current.version),
-        )?;
+        let ranges = self.retained_ranges()?;
         self.verify_payloads(ranges.values().map(|entry| &entry.payload))?;
         let used: u64 = ranges.iter().map(|(&start, entry)| entry.end - start).sum();
         let reclaimed = used - self.allocated_bytes();
@@ -691,15 +693,17 @@ impl<D: Device> Volume<D> {
             if self.current.sequence.checked_sub(1) != Some(sequence) {
                 return Err(bad_input("invalid repair checkpoint sequence"));
             }
+            let (checkpoint, _) = roots(&self.device, sequence % 2, self.current.capacity)?;
             self.snapshot = self
                 .previous
                 .take()
                 .ok_or_else(|| bad_input("missing repair checkpoint"))?;
-            self.current = roots(&self.device, sequence % 2, self.current.capacity)?.0;
+            self.current = checkpoint;
         }
         // A metadata-only commit selects the alternate slot and a bank other
         // than the selected root's. The verified root and its payloads stay intact.
         self.previous = None;
+        self.retained_ranges.take();
         let transaction = self.transaction()?;
         self.commit(transaction)?;
         let (published, roots, _) =
@@ -818,8 +822,8 @@ impl<D: Device> Volume<D> {
     ) -> io::Result<()> {
         self.require_retained_roots()?;
         let mut cursor = data_start(self.current.version);
-        let ranges = live_ranges(&self.snapshot, self.previous.as_ref(), cursor)?;
-        for (&start, extent) in &ranges {
+        let ranges = self.retained_ranges()?;
+        for (&start, extent) in ranges {
             if start > cursor {
                 visit(cursor, start - cursor)?;
             }
@@ -847,11 +851,7 @@ impl<D: Device> Volume<D> {
             ));
         }
         self.require_retained_roots()?;
-        let ranges = live_ranges(
-            &self.snapshot,
-            self.previous.as_ref(),
-            data_start(self.current.version),
-        )?;
+        let ranges = self.retained_ranges()?;
         self.copy_payloads(
             &mut device,
             ranges.values().map(|entry| &entry.payload),
@@ -1122,6 +1122,7 @@ impl<D: Device> Volume<D> {
         self.device.flush()?;
         self.previous = Some(std::mem::replace(&mut self.snapshot, txn.snapshot));
         self.current = checkpoint;
+        self.retained_ranges.take();
         self.frozen = false;
         Ok(())
     }

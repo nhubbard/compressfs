@@ -455,6 +455,7 @@ fn v3_remove_preserves_the_older_payload_until_checkpoint_rotation() {
     assert_eq!(volume.verify().unwrap().2, 1);
 
     volume.create(b"a", 2).unwrap();
+    assert_eq!(volume.verify().unwrap().2, 0);
     let recovered = Volume::open(volume.device.crash(), capacity).unwrap();
     assert_eq!(recovered.inode(b"a").unwrap(), 2);
     assert_eq!(recovered.size(2).unwrap(), 0);
