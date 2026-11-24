@@ -407,6 +407,11 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_ERRORS]);
 	if (picked <= 0)
 		return false;
+	if (atomic_read(&s->foreground)) {
+		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
+		cfs_recompress_retry(s->recompress_attempt_count, s->attempts, &candidate);
+		return false;
+	}
 
 	/* No device extent or filesystem lock is pinned during CPU work. */
 	start = ktime_get_ns();
@@ -425,7 +430,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	/* Paged and indexed publication borrow the worker's block-rounded buffer. */
 	if (paged || indexed)
 		memset(s->compress_output + stored, 0, round_up(stored, CFS_BLOCK) - stored);
-	if (!sb_start_write_trylock(sb)) {
+	if (atomic_read(&s->foreground) || !sb_start_write_trylock(sb)) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
 		cfs_recompress_retry(s->recompress_attempt_count, s->attempts, &candidate);
 		return false;
@@ -438,7 +443,8 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		u64 reserve = s->info.free_blocks > chunk_blocks ? chunk_blocks : 1;
 
 		/* Below one raw chunk, allow reclamation while leaving a data block. */
-		if (s->remounting_ro || s->private_checkpoint || s->pending || s->commit.frozen)
+		if (s->remounting_ro || s->private_checkpoint || s->pending ||
+		    s->commit.frozen || atomic_read(&s->foreground))
 			picked = -EAGAIN;
 		else if (s->info.free_blocks < reserve + blocks)
 			picked = -ENOSPC;
