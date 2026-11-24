@@ -1045,19 +1045,19 @@ static void verify_stats_recorder(void)
 	puts("VM: cfsstat records mounted filesystem samples in SQLite");
 }
 
-static void expect_device_grow(int expected)
+static void expect_device_maintenance(const char *operation, int expected)
 {
 	int status;
 	pid_t child = fork();
 
-	check(child >= 0, "fork device grow tool");
+	check(child >= 0, "fork device maintenance tool");
 	if (!child) {
-		execl("/mkcompressfs", "mkcompressfs", "--v3", "grow", LOOP, NULL);
-		perror("exec guest device grow tool");
+		execl("/mkcompressfs", "mkcompressfs", "--v3", operation, LOOP, NULL);
+		perror("exec guest device maintenance tool");
 		_exit(127);
 	}
 	check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
-	      WEXITSTATUS(status) == expected, "device grow exit status");
+	      WEXITSTATUS(status) == expected, "device maintenance exit status");
 }
 
 static void expect_format_device(int expected)
@@ -1087,13 +1087,25 @@ static void verify_block_format(void)
 	expect_fsck_status("-n", 0);
 	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "mount newly formatted device");
 	expect_format_device(1);
-	expect_device_grow(1);
+	expect_device_maintenance("grow", 1);
+	expect_device_maintenance("reclaim", 1);
 	fd = open(ROOT "/sample", O_RDWR);
-	check(fd >= 0 && write(fd, "F", 1) == 1 && fsync(fd) == 0, "write newly formatted device");
+	check(fd >= 0 && write(fd, "A", 1) == 1 && fsync(fd) == 0 &&
+	      pwrite(fd, "F", 1, 0) == 1 && fsync(fd) == 0, "write newly formatted device");
+	int root = open_file(ROOT);
+
+	check(report_metric(root, STATS_XATTR, "retained_only_bytes") == 4096,
+	      "old checkpoint pins overwritten block");
+	close(root);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount newly formatted device");
+	expect_device_maintenance("reclaim", 0);
 	expect_fsck_status("-n", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "remount formatted device");
+	root = open_file(ROOT);
+	check(!report_metric(root, STATS_XATTR, "retained_only_bytes"),
+	      "offline reclaim releases overwritten block");
+	close(root);
 	fd = open_file(ROOT "/sample");
 	check(read(fd, &byte, 1) == 1 && byte == 'F', "read durable data after device format");
 	close(fd);
@@ -1108,7 +1120,7 @@ static void verify_block_format(void)
 	check(statfs(ROOT, &space) == 0 && space.f_blocks == 512, "old geometry remains active");
 	verify_capacity_report(2 * 1024 * 1024, 3 * 1024 * 1024);
 	check(umount(ROOT) == 0, "unmount before offline growth");
-	expect_device_grow(0);
+	expect_device_maintenance("grow", 0);
 	expect_fsck_status("-n", 0);
 	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "mount grown device");
 	check(statfs(ROOT, &space) == 0 && space.f_blocks == 768, "publish grown geometry");

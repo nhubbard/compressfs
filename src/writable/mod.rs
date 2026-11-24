@@ -68,7 +68,7 @@ fn now() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-const USAGE: &str = "Usage: mkcompressfs <--v2|--v3|--v4> <command>\n  format IMAGE CAPACITY UUID [NAME ...]\n  format-device DEVICE --force UUID [NAME ...]\n  create IMAGE NAME (v3 or v4)\n  mkdir IMAGE PATH (v3 or v4)\n  rename IMAGE OLD NEW (v3 or v4)\n  remove IMAGE NAME (v3 or v4)\n  exchange IMAGE FIRST SECOND (v3 or v4)\n  write IMAGE NAME OFFSET SOURCE\n  truncate IMAGE NAME SIZE\n  read IMAGE NAME [OFFSET LENGTH]\n  verify IMAGE\n  grow DEVICE_OR_ENLARGED_IMAGE\n  grow-copy IMAGE OUTPUT CAPACITY\n  upgrade-v4 IMAGE OUTPUT (v2 or v3)\n  recompress IMAGE NAME CHUNK LEVEL";
+const USAGE: &str = "Usage: mkcompressfs <--v2|--v3|--v4> <command>\n  format IMAGE CAPACITY UUID [NAME ...]\n  format-device DEVICE --force UUID [NAME ...]\n  create IMAGE NAME (v3 or v4)\n  mkdir IMAGE PATH (v3 or v4)\n  rename IMAGE OLD NEW (v3 or v4)\n  remove IMAGE NAME (v3 or v4)\n  exchange IMAGE FIRST SECOND (v3 or v4)\n  write IMAGE NAME OFFSET SOURCE\n  truncate IMAGE NAME SIZE\n  read IMAGE NAME [OFFSET LENGTH]\n  verify IMAGE\n  grow DEVICE_OR_ENLARGED_IMAGE\n  reclaim DEVICE_OR_IMAGE\n  grow-copy IMAGE OUTPUT CAPACITY\n  upgrade-v4 IMAGE OUTPUT (v2 or v3)\n  recompress IMAGE NAME CHUNK LEVEL";
 
 pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
@@ -111,14 +111,19 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
         return Ok(());
     }
 
-    if command == "grow" && params.is_empty() {
+    if (command == "grow" || command == "reclaim") && params.is_empty() {
         let (file, capacity) = open_source(Path::new(path), true)?;
         let mut volume = Volume::open(ImageFile(&file), capacity)?;
         if volume.current.version != version {
             return Err(invalid("image format does not match the selected version"));
         }
-        volume.grow(capacity)?;
-        println!("Grew filesystem to {capacity} bytes");
+        if command == "grow" {
+            volume.grow(capacity)?;
+            println!("Grew filesystem to {capacity} bytes");
+        } else {
+            let reclaimed = volume.reclaim()?;
+            println!("Reclaimed {reclaimed} data bytes");
+        }
         return Ok(());
     }
 

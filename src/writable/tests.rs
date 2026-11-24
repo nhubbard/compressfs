@@ -703,3 +703,49 @@ fn interrupted_growth_preserves_the_pre_growth_checkpoint() {
         }
     }
 }
+
+#[test]
+fn interrupted_offline_reclaim_keeps_current_data() {
+    let mut seed = volume(2);
+    seed.write(0, 0, b"older bytes", 1).unwrap();
+    let older = seed.snapshot.extents[&(0, 0)].offset as usize;
+    seed.write(0, 0, b"current bytes", 2).unwrap();
+    let capacity = seed.current.capacity;
+
+    for at in 1..=4 {
+        for mode in [Failure::Before, Failure::After, Failure::Tear] {
+            let mut disk = seed.device.crash();
+            disk.fail = Some((at, mode));
+            let mut volume = Volume::open(disk, capacity).unwrap();
+            assert!(volume.reclaim().is_err(), "{at} {mode:?}");
+            let mut recovered = Volume::open(volume.device.crash(), capacity).unwrap();
+            assert_eq!(bytes(&recovered, 0), b"current bytes");
+            recovered.verify().unwrap();
+            recovered.reclaim().unwrap();
+            assert_eq!(recovered.reclaim().unwrap(), 0);
+        }
+    }
+
+    let mut damaged = seed.device.crash();
+    damaged.visible[older] ^= 1;
+    let mut volume = Volume::open(damaged, capacity).unwrap();
+    assert_eq!(
+        volume.reclaim().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(volume.device.operation, 0);
+
+    let mut volume = Volume::open(seed.device.crash(), capacity).unwrap();
+    assert_eq!(
+        volume
+            .write(0, 0, b"another overwrite", 3)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::StorageFull
+    );
+    assert_eq!(volume.reclaim().unwrap(), BLOCK);
+    let seq = volume.current.sequence;
+    assert_eq!(volume.reclaim().unwrap(), 0);
+    assert_eq!(volume.current.sequence, seq);
+    volume.write(0, 0, b"another overwrite", 3).unwrap();
+}

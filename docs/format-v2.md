@@ -168,6 +168,17 @@ from an older retained root are included. A fresh or recovered image may
 have one valid root. The verifier treats a valid surviving root as a
 successful verification.
 
+## Release older checkpoint allocations
+
+Run `mkcompressfs --v4 reclaim DEVICE_OR_IMAGE` with the volume's format
+selector after unmounting the device or detaching the image. This verifies
+the retained checkpoints and payloads, then publishes the current snapshot
+again if the older checkpoint holds exclusive allocations. The operation
+requires no free payload blocks. Both recovery checkpoints then describe
+the same file contents, so the superseded generation can no longer be used
+for recovery. The command reports the released bytes and skips publication
+if there are no allocations to release.
+
 ## Grow a detached volume
 
 After enlarging the backing storage, run

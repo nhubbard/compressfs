@@ -470,6 +470,28 @@ impl<D: Device> Volume<D> {
         self.commit(transaction)
     }
 
+    pub fn reclaim(&mut self) -> io::Result<u64> {
+        let ranges = live_ranges(
+            &self.snapshot,
+            self.previous.as_ref(),
+            data_start(self.current.version),
+        )?;
+        self.verify_payloads(ranges.values().map(|entry| &entry.payload))?;
+        let used: u64 = ranges.iter().map(|(&start, entry)| entry.end - start).sum();
+        let current: u64 = self
+            .snapshot
+            .extents
+            .values()
+            .map(|extent| blocks(u64::from(extent.stored)))
+            .sum();
+        let reclaimed = used - current;
+        if reclaimed != 0 {
+            let transaction = self.transaction()?;
+            self.commit(transaction)?;
+        }
+        Ok(reclaimed)
+    }
+
     pub fn repair_in_place(&mut self, sequence: u64) -> io::Result<()> {
         if sequence != self.current.sequence {
             if self.current.sequence.checked_sub(1) != Some(sequence) {
