@@ -5867,6 +5867,7 @@ static int compare_latency(const void *left, const void *right)
 static void indexed_foreground_latency(const char *device)
 {
 	enum { SAMPLES = 4096 };
+	bool paced = !strcmp(getenv("compressfs_indexed_write_latency"), "paced");
 	uint64_t *latency = malloc(SAMPLES * sizeof(*latency));
 	unsigned char data[8192], actual[4096];
 	int root = open_file(ROOT);
@@ -5901,23 +5902,28 @@ static void indexed_foreground_latency(const char *device)
 
 			latency[sample] = monotonic_ns() - start;
 			check(written == sizeof(actual), "write the indexed hot block");
+			if (paced && sample + 1 < SAMPLES)
+				usleep(2000);
 		}
 		uint64_t elapsed = monotonic_ns() - started;
+		unsigned long long deferred = io_metric(root, "recompress_foreground_deferrals") - deferrals;
+		unsigned long long blocked = io_metric(root, "recompress_busy") - busy;
+		unsigned long long published = io_metric(root, "level10_commits") - commits;
 
 		check(fsync(hot) == 0 && pread(hot, actual, sizeof(actual), 0) == sizeof(actual) &&
 		      !memcmp(actual, data, sizeof(actual)), "verify final bytes from latency pass");
 		qsort(latency, SAMPLES, sizeof(*latency), compare_latency);
-		printf("VM: indexed foreground pwrite with recompression %s: %u samples in %llu ms, "
+		printf("VM: indexed %s foreground pwrite with recompression %s: %u samples in %llu ms, "
 		       "p50 %llu ns, p95 %llu ns, p99 %llu ns, busy %llu, "
 		       "foreground deferrals %llu, level10 commits %llu\n",
-		       enabled ? "enabled" : "disabled", SAMPLES,
+		       paced ? "paced" : "burst", enabled ? "enabled" : "disabled", SAMPLES,
 		       (unsigned long long)(elapsed / 1000000),
 		       (unsigned long long)latency[(SAMPLES * 50 + 99) / 100 - 1],
 		       (unsigned long long)latency[(SAMPLES * 95 + 99) / 100 - 1],
 		       (unsigned long long)latency[(SAMPLES * 99 + 99) / 100 - 1],
-		       io_metric(root, "recompress_busy") - busy,
-		       io_metric(root, "recompress_foreground_deferrals") - deferrals,
-		       io_metric(root, "level10_commits") - commits);
+		       blocked, deferred, published);
+		if (enabled && paced)
+			check(published > 0, "measure paced writes with a background commit during the pass");
 	}
 	for (int attempt = 0; attempt < 100 &&
 	     !report_metric(cold, STATS_XATTR, "zstd_extents"); attempt++)

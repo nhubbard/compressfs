@@ -192,6 +192,16 @@ and 4.81 ms and 8.26 ms with it enabled. Seven worker attempts deferred
 to foreground activity. The cold extent committed after the timed
 writes, so this run measures worker wakeups and deferrals during the
 workload.
+
+Use `VM_CMDLINE=compressfs_indexed_write_latency=paced` to add a
+2 ms pause between writes in both passes. The pause is outside each
+per-write timing. This variant requires a background level-10 commit
+before the enabled pass ends, so an idle worker cannot produce a
+passing comparison.
+One paced QEMU run recorded p95 and p99 of 2.56 ms and 8.30 ms with
+the worker paused, and 2.18 ms and 4.57 ms with it enabled. The enabled
+pass recorded eight foreground deferrals and one level-10 commit.
+This single comparison gives no reliable estimate of latency impact.
 Read-only mounts and validation of older checkpoints skip that allocation.
 Namespace commits reuse the candidate list when both the extent root and
 the set of orphan inode numbers stay the same. Its bounded scan advances
