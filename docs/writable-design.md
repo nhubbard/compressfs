@@ -385,6 +385,10 @@ then syncs and checks the result. It refuses degraded images or images
 without enough contiguous free blocks. This offline allocator builds
 an in-memory map. Native writable mounts and an on-disk allocation
 index remain pending.
+The guest regression mounts a multileaf image after an offline
+overwrite and checks both its new data and its unchanged leaf. It
+then mounts a copy with a damaged newest checkpoint and checks the
+older data.
 Inspect reports free
 bytes only with a complete checkpoint set. Inspect checks metadata
 and allocation ownership. Fsck also reads and verifies the payloads.

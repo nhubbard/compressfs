@@ -2200,6 +2200,24 @@ static void verify_paged(void)
 	detach(loop);
 	puts("VM: mounted formatter-generated 20 GiB sparse file in a 20 KiB paged image");
 
+	const char *const overwritten_images[] = { "paged-overwritten", "paged-overwrite-fallback" };
+	for (size_t i = 0; i < sizeof(overwritten_images) / sizeof(overwritten_images[0]); i++) {
+		loop = attach(overwritten_images[i], 0);
+		check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+		      "mount offline paged overwrite generation");
+		fd = open_file(ROOT "/sample");
+		check(report_metric(fd, STATS_XATTR, "sequence") == (i == 0) &&
+		      pread(fd, cross, sizeof(cross), 84 * CHUNK) == 7 &&
+		      !memcmp(cross, i == 0 ? "new-end" : "raw-end", 7),
+		      "native reads select new bytes or recover the retained old bytes");
+		check(pread(fd, cross, 1, 82 * CHUNK) == 1 && cross[0] == 'E',
+		      "unchanged leaf remains readable after offline replacement");
+		close(fd);
+		check(umount(ROOT) == 0, "unmount offline paged overwrite generation");
+		detach(loop);
+	}
+	puts("VM: native paged reads verified both retained offline overwrite generations");
+
 	loop = attach("paged-bad-root", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
 	      "paged mount falls back from invalid newest root page");

@@ -463,3 +463,15 @@ try:
                     "20480", paged_uuid, paged_source], check=True)
 finally:
     paged_source.unlink()
+
+# Exercise the actual offline copy-on-write command on a multileaf tree.
+save("paged-overwritten", (out / "paged").read_bytes())
+paged_source.write_bytes(b"new-end")
+try:
+    subprocess.run([mkfs, "--paged", "overwrite-chunk", out / "paged-overwritten",
+                    "sample", "84", paged_source], check=True)
+finally:
+    paged_source.unlink()
+paged = bytearray((out / "paged-overwritten").read_bytes())
+paged[4096] ^= 1
+save("paged-overwrite-fallback", paged)
