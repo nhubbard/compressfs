@@ -2036,8 +2036,10 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 	}
 	if (!ret && !root)
 		seq_buf_printf(&report,
-				 "inode_number=%llu\nmount_id_hi=%llu\nmount_id_lo=%llu\n",
-				 (u64)inode->i_ino, s->mount_id[0], s->mount_id[1]);
+				 "inode_number=%llu\n", (u64)inode->i_ino);
+	if (!ret)
+		seq_buf_printf(&report, "mount_id_hi=%llu\nmount_id_lo=%llu\n",
+				 s->mount_id[0], s->mount_id[1]);
 	if (!ret && s->v2)
 		seq_buf_printf(&report,
 				 "volume_uuid_hi=%llu\nvolume_uuid_lo=%llu\n",

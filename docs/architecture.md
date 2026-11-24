@@ -208,7 +208,7 @@ The report is UTF-8 text with one decimal `key=value` field per line.
 | `growable_bytes` | Root only. Extra space available to an offline grow when a checkpointed volume's device is larger and aligned to 4 KiB. Zero for v1. |
 | `volume_uuid_hi`, `volume_uuid_lo` | Checkpointed volume root and regular files. The first and last eight UUID bytes as unsigned big-endian integers. The same UUID is available as 16 bytes through `FS_IOC_GETFSUUID`. |
 | `inode_number` | Regular file only. The VFS inode number. A retired inode slot can be reused. |
-| `mount_id_hi`, `mount_id_lo` | Regular file only in the space report. These match the volume I/O report for the same mounted superblock. |
+| `mount_id_hi`, `mount_id_lo` | Mount identity in both volume and regular-file space reports. These match the volume I/O report for the same mounted superblock. |
 | `checkpoint_roots` | Checkpointed volume root only. Number of structurally valid checkpoints currently retained. |
 | `checkpoint_degraded` | Checkpointed volume root only. One if mounting fell back to a single checkpoint. A fresh sequence-zero volume with a blank alternate slot reports zero. The first successful publication restores redundancy. |
 | `retained_only_bytes` | Checkpointed volume root only. Allocations reachable exclusively from the older checkpoint. |

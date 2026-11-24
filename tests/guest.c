@@ -1206,6 +1206,16 @@ static void verify_stats_recorder(uint64_t counters[2][HISTORY_METRICS])
 	pid_t child;
 	int root = open_file(ROOT);
 
+	fd = open_file(ROOT "/sample");
+	const char *const mount_ids[] = { "mount_id_hi", "mount_id_lo" };
+	for (size_t i = 0; i < sizeof(mount_ids) / sizeof(mount_ids[0]); i++) {
+		uint64_t expected = io_metric(root, mount_ids[i]);
+
+		check(report_metric(root, STATS_XATTR, mount_ids[i]) == expected &&
+		      report_metric(fd, STATS_XATTR, mount_ids[i]) == expected,
+		      "volume space, file space, and I/O reports share a mount identity");
+	}
+	close(fd);
 	for (int sample = 0; sample < 3; sample++) {
 		if (sample == 1) {
 			unsigned char byte;
