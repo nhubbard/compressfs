@@ -120,8 +120,10 @@ vm-nvme-indexed-punch-flush-fault: tools module
 
 .PHONY: vm-nvme-indexed-write-flush-fault
 vm-nvme-indexed-write-flush-fault: tools module
-	VM_INDEXED_DATA_OP=write VM_INDEXED_PUNCH_FAULT=preflush VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme-indexed-write}-preflush.log" ./tests/run-vm.sh --nvme-indexed-punch-power-cut
-	VM_INDEXED_DATA_OP=write VM_INDEXED_PUNCH_FAULT=final VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme-indexed-write}-final.log" ./tests/run-vm.sh --nvme-indexed-punch-power-cut
+	VM_NVME_LOGICAL_SECTOR=512 VM_INDEXED_DATA_OP=write VM_INDEXED_PUNCH_FAULT=preflush VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme-indexed-write}-preflush.log" ./tests/run-vm.sh --nvme-indexed-punch-power-cut
+	VM_NVME_LOGICAL_SECTOR=512 VM_INDEXED_DATA_OP=write VM_INDEXED_PUNCH_FAULT=final VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme-indexed-write}-final.log" ./tests/run-vm.sh --nvme-indexed-punch-power-cut
+	VM_NVME_LOGICAL_SECTOR=4096 VM_INDEXED_DATA_OP=write VM_INDEXED_PUNCH_FAULT=preflush VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme-indexed-write}-4kn-preflush.log" ./tests/run-vm.sh --nvme-indexed-punch-power-cut
+	VM_NVME_LOGICAL_SECTOR=4096 VM_INDEXED_DATA_OP=write VM_INDEXED_PUNCH_FAULT=final VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme-indexed-write}-4kn-final.log" ./tests/run-vm.sh --nvme-indexed-punch-power-cut
 
 .PHONY: vm-nvme-indexed-symlink-powercut
 vm-nvme-indexed-symlink-powercut: tools module

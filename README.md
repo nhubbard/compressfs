@@ -452,8 +452,8 @@ each generation with its expected bytes.
 after the checkpoint slot write, checks the old live view, then
 verifies the durable generation offline.
 `make vm-nvme-indexed-write-flush-fault` repeats those checks for an
-ordinary indexed overwrite and verifies that the live mount rejects
-another write after a final-flush failure.
+ordinary indexed overwrite at both logical sector sizes. It also verifies
+that the live mount rejects another write after a final-flush failure.
 `make vm-indexed-checkpoint-read-fault` injects an I/O failure into each
 checkpoint header in turn. It verifies the degraded read-only mount,
 then mounts an offline repair copy and checks the restored checkpoint
