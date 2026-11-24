@@ -248,6 +248,13 @@ pub(super) fn open_image(path: &Path, writable: bool) -> io::Result<(File, u64)>
     Ok((file, metadata.len()))
 }
 
+fn display_path(path: Option<Vec<u8>>) -> String {
+    path.map_or_else(
+        || String::from("(unlinked)"),
+        |path| format!("{:?}", OsStr::from_bytes(&path)),
+    )
+}
+
 pub(super) fn check_image(file: &File, capacity: u64, repair: Repair<'_>) -> io::Result<u8> {
     let mut volume = Volume::open(ImageFile(file), capacity)?;
     if let Repair::Copy(output) = repair {
@@ -270,10 +277,7 @@ pub(super) fn check_image(file: &File, capacity: u64, repair: Repair<'_>) -> io:
         for range in &damaged {
             let (inode, chunk) = range.key;
             let offset = u64::from(chunk) * crate::format::CHUNK as u64;
-            let path = volume.inode_path(inode).map_or_else(
-                || String::from("(unlinked)"),
-                |path| format!("{:?}", OsStr::from_bytes(&path)),
-            );
+            let path = display_path(volume.inode_path(volume.current.sequence, inode));
             eprintln!(
                 "fsck.compressfs: replaced inode slot {inode} logical byte range {offset}..{} with a hole in {path} (payload at image offset {})",
                 offset + u64::from(range.extent.visible),
@@ -308,8 +312,9 @@ pub(super) fn check_image(file: &File, capacity: u64, repair: Repair<'_>) -> io:
         for (sequence, range) in volume.damaged_ranges()? {
             let (inode, chunk) = range.key;
             let offset = u64::from(chunk) * crate::format::CHUNK as u64;
+            let path = display_path(volume.inode_path(sequence, inode));
             eprintln!(
-                "fsck.compressfs: damaged payload at image offset {} in checkpoint {sequence}, inode slot {inode}, logical byte range {offset}..{}",
+                "fsck.compressfs: damaged payload at image offset {} in checkpoint {sequence}, inode slot {inode}, logical byte range {offset}..{} in {path}",
                 range.extent.offset,
                 offset + u64::from(range.extent.visible)
             );

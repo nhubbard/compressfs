@@ -239,8 +239,15 @@ impl<D: Device> Volume<D> {
         self.create_node(name, mtime_ns, false)
     }
 
-    pub fn inode_path(&self, inode: u32) -> Option<Vec<u8>> {
-        let mut file = self.snapshot.files.get(inode as usize)?;
+    pub fn inode_path(&self, sequence: u64, inode: u32) -> Option<Vec<u8>> {
+        let snapshot = if sequence == self.current.sequence {
+            &self.snapshot
+        } else if self.current.sequence.checked_sub(1) == Some(sequence) {
+            self.previous.as_ref()?
+        } else {
+            return None;
+        };
+        let mut file = snapshot.files.get(inode as usize)?;
         let mut components = Vec::new();
         loop {
             if file.name.is_empty() {
@@ -250,7 +257,7 @@ impl<D: Device> Volume<D> {
             if file.parent == 0 {
                 break;
             }
-            file = self.snapshot.files.get(usize::from(file.parent) - 1)?;
+            file = snapshot.files.get(usize::from(file.parent) - 1)?;
         }
         let mut path = Vec::new();
         for name in components.into_iter().rev() {

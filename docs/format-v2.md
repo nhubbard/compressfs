@@ -136,8 +136,10 @@ The exit status is 0 for a clean image, 4 for corruption or
 degraded checkpoint redundancy, 8 for operational errors, or 16 for
 invalid usage. A fresh v2 image with a sequence-zero checkpoint and an
 unused, zeroed second slot is clean. On payload damage, the read-only
-check reports every affected checkpoint, inode slot, and visible logical
-byte range. A shared damaged allocation may appear under both checkpoints.
+check reports every affected retained checkpoint, inode slot, and visible
+logical byte range. It resolves the escaped path from that checkpoint's
+namespace. A shared damaged allocation can appear under two paths if the
+file or one of its parent directories was renamed.
 
 `fsck.compressfs --repair-copy OUTPUT SOURCE` verifies v2 through v4 storage
 and publishes a new image under an unused name. It selects the newest

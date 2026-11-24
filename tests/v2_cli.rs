@@ -495,6 +495,7 @@ fn salvage_reports_nested_paths_with_escaped_bytes() {
         OsStr::new("0"),
         OsStr::new("input"),
     ]);
+    mkfs(&["rename", "source", "dir", "moved"].map(OsStr::new));
     let image = OpenOptions::new()
         .write(true)
         .open(scratch.0.join("source"))
@@ -505,5 +506,17 @@ fn salvage_reports_nested_paths_with_escaped_bytes() {
     assert_eq!(result.status.code(), Some(1));
     let report = String::from_utf8(result.stderr).unwrap();
     assert_eq!(report.lines().count(), 1);
-    assert!(report.contains(r#""/dir/line\n\xFF""#), "{report}");
+    assert!(report.contains(r#""/moved/line\n\xFF""#), "{report}");
+
+    let result = scratch.fsck(&["-n", "source"]);
+    assert_eq!(result.status.code(), Some(4));
+    let report = String::from_utf8(result.stderr).unwrap();
+    assert!(
+        report
+            .lines()
+            .any(|line| line.contains("in checkpoint 3") && line.contains(r#""/dir/line\n\xFF""#)),
+        "{report}"
+    );
+    assert!(report.lines().any(|line| line.contains("in checkpoint 4") &&
+        line.contains(r#""/moved/line\n\xFF""#)), "{report}");
 }
