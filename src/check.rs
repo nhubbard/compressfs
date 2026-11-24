@@ -130,6 +130,13 @@ pub(super) fn verify_paged(
     file: &File,
     checkpoints: &paged_checkpoint::CheckpointSet,
 ) -> io::Result<(u64, u64)> {
+    verify_paged_allocations(file, checkpoints).map(|usage| (usage.nodes, usage.payloads))
+}
+
+pub(super) fn verify_paged_allocations(
+    file: &File,
+    checkpoints: &paged_checkpoint::CheckpointSet,
+) -> io::Result<crate::extent_tree::AllocationUsage> {
     verify_or_copy_paged(file, checkpoints, None)
 }
 
@@ -137,7 +144,7 @@ fn verify_or_copy_paged(
     file: &File,
     checkpoints: &paged_checkpoint::CheckpointSet,
     destination: Option<&File>,
-) -> io::Result<(u64, u64)> {
+) -> io::Result<crate::extent_tree::AllocationUsage> {
     let read = |offset, page: &mut [u8; PAGE_SIZE]| {
         file.read_exact_at(page, offset)?;
         if let Some(destination) = destination {
@@ -147,15 +154,13 @@ fn verify_or_copy_paged(
     };
     let mut packed = vec![0; format::MAX_STORED];
     let mut output = vec![0; format::CHUNK];
-    checkpoints
-        .verify_extents(read, |extent| {
-            read_paged_payload(file, extent, &mut packed, &mut output)?;
-            if let Some(destination) = destination {
-                destination.write_all_at(&packed[..extent.stored as usize], extent.offset)?;
-            }
-            Ok(())
-        })
-        .map(|usage| (usage.nodes, usage.payloads))
+    checkpoints.verify_extents(read, |extent| {
+        read_paged_payload(file, extent, &mut packed, &mut output)?;
+        if let Some(destination) = destination {
+            destination.write_all_at(&packed[..extent.stored as usize], extent.offset)?;
+        }
+        Ok(())
+    })
 }
 
 /// Copy only verified reachable pages and payloads, then publish the supplied

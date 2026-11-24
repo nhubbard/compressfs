@@ -502,6 +502,8 @@ try:
                     "sample", "84", paged_source], check=True)
 finally:
     paged_source.unlink()
+save("paged-reclaimed", (out / "paged-overwritten").read_bytes())
+subprocess.run([mkfs, "--paged", "reclaim", out / "paged-reclaimed"], check=True)
 subprocess.run([mkfs, "--paged", "grow-copy", out / "paged-overwritten",
                 out / "paged-grown", "1048576"], check=True)
 save("paged-grown-in-place", (out / "paged-overwritten").read_bytes())

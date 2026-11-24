@@ -1139,6 +1139,32 @@ fn paged_overwrites_rotate_checkpoints_and_reuse_retired_blocks() {
     assert!(read.status.success());
     assert_eq!(read.stdout, vec![b'B'; 131072]);
     assert_eq!(scratch.fsck(&["-n", "tight"]).status.code(), Some(0));
+    fs::write(scratch.0.join("replace"), vec![b'C'; 131072]).unwrap();
+    assert!(!run(&["overwrite-chunk", "tight", "input", "0", "replace"])
+        .status
+        .success());
+    let reclaimed = run(&["reclaim", "tight"]);
+    assert!(reclaimed.status.success());
+    assert_eq!(
+        reclaimed.stdout,
+        b"Reclaimed 8192 bytes from the older paged checkpoint\n"
+    );
+    let retired = fs::read(scratch.0.join("tight")).unwrap();
+    let noop = run(&["reclaim", "tight"]);
+    assert!(noop.status.success());
+    assert_eq!(
+        noop.stdout,
+        b"Reclaimed 0 bytes from the older paged checkpoint\n"
+    );
+    assert_eq!(fs::read(scratch.0.join("tight")).unwrap(), retired);
+    assert!(run(&["overwrite-chunk", "tight", "input", "0", "replace"])
+        .status
+        .success());
+    assert_eq!(
+        run(&["read", "tight", "input", "0", "131072"]).stdout,
+        vec![b'C'; 131072]
+    );
+    assert_eq!(scratch.fsck(&["-n", "tight"]).status.code(), Some(0));
 }
 
 #[test]

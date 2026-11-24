@@ -361,6 +361,11 @@ enlarged, detached regular image. It verifies the retained checkpoints,
 flushes the backing image, then publishes the new capacity in the
 alternate slot. The preceding checkpoint retains its original capacity.
 
+`mkcompressfs --paged reclaim IMAGE` verifies both retained generations
+and rotates the older checkpoint if it owns blocks absent from the
+current tree. The current file and extent root remain intact. The command
+reports reusable filesystem bytes, including obsolete tree pages.
+
 `mkcompressfs --paged grow-copy IMAGE OUTPUT CAPACITY` creates a larger
 detached image without modifying the source. It copies the reachable
 metadata and verified payloads from both retained checkpoints, keeps

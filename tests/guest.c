@@ -2302,6 +2302,22 @@ static void verify_paged(void)
 		fclose(history);
 	}
 
+	loop = attach("paged-reclaimed", 1);
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount the reclaimed paged image");
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0 && fstatfs(fd, &space) == 0 && space.f_bfree == 38 &&
+	      report_metric(fd, STATS_XATTR, "sequence") == 2 &&
+	      pread(fd, cross, 7, 84 * CHUNK) == 7 && !memcmp(cross, "new-end", 7),
+	      "paged reclaim releases old blocks and preserves current file data");
+	check(pwrite(fd, "reclaim", 7, 84 * CHUNK) == 7 && fsync(fd) == 0,
+	      "write after offline paged reclaim");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount reclaimed paged image");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 0);
+	detach(loop);
+
 	loop = attach("paged-grown", 1);
 	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
 	      "mount the enlarged paged copy for writing");

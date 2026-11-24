@@ -23,7 +23,7 @@ use std::{
     path::Path,
 };
 
-const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged inspect IMAGE\n       mkcompressfs --paged grow IMAGE\n       mkcompressfs --paged grow-copy IMAGE OUTPUT CAPACITY\n       mkcompressfs --paged read IMAGE NAME OFFSET LENGTH\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK\n       mkcompressfs --paged overwrite-chunk IMAGE NAME CHUNK SOURCE";
+const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged inspect IMAGE\n       mkcompressfs --paged grow IMAGE\n       mkcompressfs --paged reclaim IMAGE\n       mkcompressfs --paged grow-copy IMAGE OUTPUT CAPACITY\n       mkcompressfs --paged read IMAGE NAME OFFSET LENGTH\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK\n       mkcompressfs --paged overwrite-chunk IMAGE NAME CHUNK SOURCE";
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
@@ -35,6 +35,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         match command.to_str() {
             Some("inspect") => return inspect(Path::new(image)),
             Some("grow") => return grow(Path::new(image)),
+            Some("reclaim") => return reclaim(Path::new(image)),
             _ => {}
         }
     }
@@ -131,7 +132,40 @@ fn grow(image: &Path) -> io::Result<()> {
         println!("Paged filesystem already uses {capacity} bytes");
         return Ok(());
     }
-    let grown = Checkpoint {
+    publish_successor(&file, capacity, current, capacity)?;
+    println!("Grew paged filesystem to {capacity} bytes");
+    Ok(())
+}
+
+fn reclaim(image: &Path) -> io::Result<()> {
+    let (file, capacity) = crate::writable::open_image(image, true)?;
+    let checkpoints =
+        CheckpointSet::open(capacity, |offset, page| file.read_exact_at(page, offset))?;
+    if checkpoints.degraded() {
+        return Err(invalid("repair paged checkpoints before reclaiming"));
+    }
+    let usage = crate::check::verify_paged_allocations(&file, &checkpoints)?;
+    let released = if checkpoints.previous().is_some() {
+        let metadata = (usage.nodes - usage.nodes_per_root[1]) * PAGE_SIZE as u64;
+        metadata + (usage.payload_bytes - usage.payload_per_root[1].allocated)
+    } else {
+        0
+    };
+    if released > 0 {
+        let current = *checkpoints.current();
+        publish_successor(&file, capacity, current, current.capacity)?;
+    }
+    println!("Reclaimed {released} bytes from the older paged checkpoint");
+    Ok(())
+}
+
+fn publish_successor(
+    file: &File,
+    device_capacity: u64,
+    current: Checkpoint,
+    capacity: u64,
+) -> io::Result<()> {
+    let successor = Checkpoint {
         capacity,
         sequence: current
             .sequence
@@ -141,19 +175,20 @@ fn grow(image: &Path) -> io::Result<()> {
         ..current
     };
     crate::paged_checkpoint::publish_checkpoint(
-        &grown,
+        &successor,
         |offset, page| file.write_all_at(page, offset),
         || file.sync_all(),
     )?;
-    let reopened = CheckpointSet::open(capacity, read)?;
-    if reopened.current() != &grown || reopened.previous() != Some(&current) {
+    let reopened = CheckpointSet::open(device_capacity, |offset, page| {
+        file.read_exact_at(page, offset)
+    })?;
+    if reopened.current() != &successor || reopened.previous() != Some(&current) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "paged growth readback mismatch",
+            "paged successor checkpoint readback mismatch",
         ));
     }
-    crate::check::verify_paged(&file, &reopened)?;
-    println!("Grew paged filesystem to {capacity} bytes");
+    crate::check::verify_paged(file, &reopened)?;
     Ok(())
 }
 
