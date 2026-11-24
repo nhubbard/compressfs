@@ -4107,18 +4107,44 @@ static void partition_sparse_copy(void)
 static void partition_range_copy(void)
 {
 	const off_t start = CHUNK - 4;
+	const off_t duplicate = 2 * CHUNK;
 	off_t from = start, to = start;
 	char bytes[8];
 	int source = open_file(ROOT "/sample");
 	int target = open(ROOT "/work/range-copy", O_CREAT | O_EXCL | O_RDWR, 0644);
 
-	check(target >= 0 && copy_file_range(source, &from, target, &to, sizeof(bytes), 0) ==
+	check(target >= 0, "open the indexed range-copy destination");
+	check(pwrite(target, "oldb", 4, start) == 4 &&
+	      pwrite(target, "ytes", 4, start + 4) == 4 &&
+	      pread(target, bytes, sizeof(bytes), start) == sizeof(bytes) &&
+	      !memcmp(bytes, "oldbytes", sizeof(bytes)),
+	      "cache the indexed range-copy destination before replacement");
+	check(copy_file_range(source, &from, target, &to, sizeof(bytes), 0) ==
 	      sizeof(bytes) && from == start + sizeof(bytes) && to == from,
 	      "copy_file_range crosses compressed chunks on NVMe");
 	check(fsync(target) == 0 &&
 	      pread(target, bytes, sizeof(bytes), start) == sizeof(bytes) &&
 	      !memcmp(bytes, "IIIItail", sizeof(bytes)),
 	      "range copy preserves decoded data in the indexed destination");
+	from = start;
+	to = start + 1;
+	check(copy_file_range(target, &from, target, &to, sizeof(bytes) - 1, 0) < 0 &&
+	      errno == EINVAL && from == start && to == start + 1,
+	      "overlapping same-inode range copy preserves both offsets");
+	to = duplicate;
+	check(copy_file_range(target, &from, target, &to, sizeof(bytes), 0) == sizeof(bytes) &&
+	      from == start + sizeof(bytes) && to == duplicate + sizeof(bytes) &&
+	      lseek(target, start + sizeof(bytes), SEEK_HOLE) == start + sizeof(bytes) &&
+	      lseek(target, start + sizeof(bytes), SEEK_DATA) == duplicate,
+	      "nonoverlapping same-inode range copy preserves the intervening hole");
+	int output = memfd_create("indexed-sendfile", MFD_CLOEXEC);
+	off_t send_offset = duplicate;
+
+	check(output >= 0 && sendfile(output, target, &send_offset, sizeof(bytes)) == sizeof(bytes) &&
+	      send_offset == duplicate + sizeof(bytes) &&
+	      pread(output, bytes, sizeof(bytes), 0) == sizeof(bytes) &&
+	      !memcmp(bytes, "IIIItail", sizeof(bytes)) && close(output) == 0,
+	      "sendfile streams the copied range to a different filesystem");
 	check(close(target) == 0 && close(source) == 0 &&
 	      unlink(ROOT "/work/range-copy") == 0, "remove the range copy fixture");
 }
