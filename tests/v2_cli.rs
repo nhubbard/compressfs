@@ -1133,6 +1133,43 @@ fn paged_formatter_preserves_large_sparse_source_holes() {
 }
 
 #[test]
+fn paged_recovery_selects_one_checkpoint_before_writing_a_range() {
+    let scratch = Scratch::create();
+    let run = |args: &[&str]| scratch.run_version("--paged", args);
+    const CHUNK: usize = 131072;
+    fs::write(scratch.0.join("input"), vec![b'A'; 84 * CHUNK]).unwrap();
+    fs::write(scratch.0.join("replace"), vec![b'B'; CHUNK]).unwrap();
+    let formatted = run(&["format", "image", "524288", "1bfb0449885b9ae2ce530fa87a304326", "input"]);
+    assert!(formatted.status.success(), "{:?}", formatted.stderr);
+    let written = run(&["overwrite-chunk", "image", "input", "83", "replace"]);
+    assert!(written.status.success(), "{:?}", written.stderr);
+    let boundary = (83 * CHUNK - 1).to_string();
+    let current = run(&["read", "image", "input", &boundary, "2"]);
+    assert!(current.status.success());
+    assert_eq!(current.stdout, b"AB");
+
+    let image = OpenOptions::new().read(true).write(true).open(scratch.0.join("image")).unwrap();
+    let mut page = [0; 4096];
+    image.read_exact_at(&mut page, 4096).unwrap();
+    let checkpoint = compressfs::paged_checkpoint::Checkpoint::decode(&page, 1, 524288).unwrap();
+    image.read_exact_at(&mut page, checkpoint.extent_root).unwrap();
+    assert_eq!(page[16], 1);
+    let child = u64::from_le_bytes(page[104..112].try_into().unwrap());
+    image.write_all_at(b"!", child).unwrap();
+
+    let unaffected = run(&["read", "image", "input", "0", "2"]);
+    assert!(unaffected.status.success() && unaffected.stderr.is_empty());
+    assert_eq!(unaffected.stdout, b"AA");
+    let recovered = run(&["read", "image", "input", &boundary, "2", "--output", "recovered"]);
+    assert!(recovered.status.success(), "{:?}", recovered.stderr);
+    assert!(String::from_utf8_lossy(&recovered.stderr).contains("surviving checkpoint 0"));
+    assert_eq!(fs::read(scratch.0.join("recovered")).unwrap(), b"AA");
+    let chunk = run(&["read-chunk", "image", "1", "83"]);
+    assert!(chunk.status.success(), "{:?}", chunk.stderr);
+    assert_eq!(chunk.stdout, vec![b'A'; CHUNK]);
+}
+
+#[test]
 fn paged_overwrites_rotate_checkpoints_and_reuse_retired_blocks() {
     let scratch = Scratch::create();
     fs::write(scratch.0.join("input"), b"old").unwrap();

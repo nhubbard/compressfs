@@ -68,6 +68,56 @@ impl RangeOutput<'_> {
     }
 }
 
+pub(super) fn verify_range_metadata(
+    file: &File,
+    root: u64,
+    geometry: Geometry,
+    inode: u64,
+    size: u64,
+    range: Range<u64>,
+) -> io::Result<()> {
+    walk_range_extents(
+        file,
+        root,
+        geometry,
+        inode,
+        range.start..range.end.min(size),
+        |index, extent| {
+            let base = u64::from(index) * CHUNK as u64;
+            if base + u64::from(extent.visible) > size {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "extent lies outside its inode",
+                ));
+            }
+            Ok(())
+        },
+    )
+}
+
+fn walk_range_extents(
+    file: &File,
+    root: u64,
+    geometry: Geometry,
+    inode: u64,
+    range: Range<u64>,
+    mut visit: impl FnMut(u32, extent_wire::Extent) -> io::Result<()>,
+) -> io::Result<()> {
+    if range.is_empty() {
+        return Ok(());
+    }
+    let mut pages = vec![[0; PAGE_SIZE]; extent_wire::MAX_LEVEL as usize + 1];
+    let chunk = |at: u64| (inode, (at / CHUNK as u64) as u32);
+    extent_wire::walk_inode_range(
+        root,
+        geometry,
+        chunk(range.start)..=chunk(range.end - 1),
+        &mut pages,
+        |at, page| file.read_exact_at(page, at),
+        |(_, index), extent| visit(index, extent),
+    )
+}
+
 pub(super) fn read_range(
     file: &File,
     root: u64,
@@ -85,49 +135,39 @@ pub(super) fn read_range(
     let mut packed = vec![0; MAX_STORED];
     let mut decoded = vec![0; CHUNK];
     let mut decoder = crate::codec::Decoder::default();
-    let mut pages = vec![[0; PAGE_SIZE]; extent_wire::MAX_LEVEL as usize + 1];
-    let chunk = |at: u64| (inode, (at / CHUNK as u64) as u32);
-    let read = |at, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, at);
-    extent_wire::walk_inode_range(
-        root,
-        geometry,
-        chunk(offset)..=chunk(end - 1),
-        &mut pages,
-        read,
-        |(_, index), extent| -> io::Result<()> {
-            let base = u64::from(index) * CHUNK as u64;
-            let visible_end = base + u64::from(extent.visible);
-            let context = |error: io::Error| {
-                io::Error::new(
-                    error.kind(),
-                    format!(
-                        "checkpoint sequence {}, inode {inode}, chunk {index}, byte offset {}: {error}",
-                        geometry.sequence, extent.offset,
-                    ),
-                )
-            };
-            if visible_end > size {
-                return Err(context(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "extent lies outside its inode",
-                )));
-            }
-            crate::check::read_paged_payload_with_decoder(
-                file,
-                extent,
-                &mut packed,
-                &mut decoded,
-                &mut decoder,
+    walk_range_extents(file, root, geometry, inode, offset..end, |index, extent| {
+        let base = u64::from(index) * CHUNK as u64;
+        let visible_end = base + u64::from(extent.visible);
+        let context = |error: io::Error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "checkpoint sequence {}, inode {inode}, chunk {index}, byte offset {}: {error}",
+                    geometry.sequence, extent.offset,
+                ),
             )
-            .map_err(context)?;
-            let start = offset.max(base);
-            output.hole(start - offset)?;
-            let stop = end.min(visible_end).max(start);
-            output.write(&decoded[(start - base) as usize..(stop - base) as usize])?;
-            offset = stop;
-            Ok(())
-        },
-    )?;
+        };
+        if visible_end > size {
+            return Err(context(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "extent lies outside its inode",
+            )));
+        }
+        crate::check::read_paged_payload_with_decoder(
+            file,
+            extent,
+            &mut packed,
+            &mut decoded,
+            &mut decoder,
+        )
+        .map_err(context)?;
+        let start = offset.max(base);
+        output.hole(start - offset)?;
+        let stop = end.min(visible_end).max(start);
+        output.write(&decoded[(start - base) as usize..(stop - base) as usize])?;
+        offset = stop;
+        Ok(())
+    })?;
     output.hole(end - offset)?;
     output.finish()
 }

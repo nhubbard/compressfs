@@ -7,7 +7,7 @@ use crate::{
     invalid,
     paged_checkpoint::{Checkpoint, CheckpointSet, Inode, DATA_START},
     publish,
-    range_output::{parse_options, read_range, RangeOutput},
+    range_output::{parse_options, read_range, verify_range_metadata, RangeOutput},
     same_source,
     writable::{number, uuid},
     LEVEL,
@@ -394,7 +394,10 @@ fn read_chunk(image: &Path, key: extent_tree::Key, previous: bool) -> io::Result
     let (file, capacity) = crate::check::open_source(image, false)?;
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
     let checkpoints = open_recovery_checkpoints(capacity, read)?;
-    let extent = recovery_checkpoint(&checkpoints, previous, read)?.lookup(key, read)?.ok_or_else(|| {
+    let (_, extent) = recovery_checkpoint(&checkpoints, previous, |checkpoint| {
+        checkpoint.lookup(key, read)
+    })?;
+    let extent = extent.ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "no mapped extent for this chunk")
     })?;
     let mut packed = vec![0; MAX_STORED];
@@ -416,37 +419,35 @@ fn open_recovery_checkpoints(
     Ok(checkpoints)
 }
 
-fn recovery_checkpoint(
+fn recovery_checkpoint<T>(
     checkpoints: &CheckpointSet,
     previous: bool,
-    mut read: impl FnMut(u64, &mut [u8; PAGE_SIZE]) -> io::Result<()>,
-) -> io::Result<&Checkpoint> {
+    mut probe: impl FnMut(&Checkpoint) -> io::Result<T>,
+) -> io::Result<(&Checkpoint, T)> {
     if previous {
-        return checkpoints.previous().ok_or_else(|| {
+        let checkpoint = checkpoints.previous().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "no previous paged checkpoint")
-        });
+        })?;
+        return Ok((checkpoint, probe(checkpoint)?));
     }
     let current = checkpoints.current();
-    if let Some(older) = checkpoints.previous().filter(|_| current.extent_root != 0) {
-        use crate::extent_wire::{read_node, Geometry, NodeRef};
-
-        let geometry = Geometry::new(DATA_START, current.capacity, current.sequence)?;
-        let reference = NodeRef { offset: current.extent_root, ..NodeRef::default() };
-        let mut page = [0; PAGE_SIZE];
-        match read_node(&mut page, reference, geometry, &mut read) {
-            Ok(_) => {}
-            Err(error) if crate::check::is_paged_damage(&error) => {
-                eprintln!("paged checkpoint {} extent root could not be read or verified: {error}", current.sequence);
-                eprintln!("reading paged data from surviving checkpoint {}", older.sequence);
-                return Ok(older);
-            }
-            Err(error) => return Err(error),
+    let result = match probe(current) {
+        Ok(result) => result,
+        Err(error) if crate::check::is_paged_damage(&error) => {
+            let Some(older) = checkpoints.previous() else {
+                return Err(error);
+            };
+            let result = probe(older)?;
+            eprintln!("paged checkpoint {} extent metadata failed verification: {error}", current.sequence);
+            eprintln!("reading paged data from surviving checkpoint {}", older.sequence);
+            return Ok((older, result));
         }
-    }
+        Err(error) => return Err(error),
+    };
     if checkpoints.degraded() {
         eprintln!("reading paged data from surviving checkpoint {}", current.sequence);
     }
-    Ok(current)
+    Ok((current, result))
 }
 
 fn read_file(
@@ -460,14 +461,22 @@ fn read_file(
     let (file, capacity) = crate::check::open_source(image, false)?;
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
     let checkpoints = open_recovery_checkpoints(capacity, read)?;
-    let checkpoint = recovery_checkpoint(&checkpoints, previous, read)?;
-    let inode = checkpoint
-        .linked_inode()
-        .filter(|inode| inode.name() == name)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "paged file not found"))?;
-    let geometry = crate::extent_wire::Geometry::new(DATA_START, checkpoint.capacity, checkpoint.sequence)?;
-    read_range(&file, checkpoint.extent_root, geometry, 1, inode.size,
-        offset..offset.saturating_add(length), output)
+    let range = offset..offset.saturating_add(length);
+    let (checkpoint, (size, geometry)) = recovery_checkpoint(&checkpoints, previous, |checkpoint| {
+        let inode = checkpoint
+            .linked_inode()
+            .filter(|inode| inode.name() == name)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "paged file not found"))?;
+        let geometry = crate::extent_wire::Geometry::new(
+            DATA_START, checkpoint.capacity, checkpoint.sequence,
+        )?;
+        // Check only the requested metadata before any bytes are written.
+        if !previous && checkpoints.previous().is_some() {
+            verify_range_metadata(&file, checkpoint.extent_root, geometry, 1, inode.size, range.clone())?;
+        }
+        Ok((inode.size, geometry))
+    })?;
+    read_range(&file, checkpoint.extent_root, geometry, 1, size, range, output)
 }
 
 enum ChunkChange<'a> {
