@@ -314,6 +314,30 @@ static struct space_stats space_stats(int fd)
 	return stats;
 }
 
+static unsigned long long io_metric(int root, const char *key)
+{
+	char report[768];
+	char *line, *next;
+	size_t name_len = strlen(key);
+	ssize_t len = fgetxattr(root, "system.compressfs.io_stats", report, sizeof(report) - 1);
+
+	check(len > 0 && (size_t)len < sizeof(report), "read vfs I/O counters");
+	report[len] = 0;
+	check(!strncmp(report, "version=1\n", 10), "I/O counter report version");
+	for (line = report + 10; (next = strchr(line, '\n')); line = next + 1) {
+		if ((size_t)(next - line) > name_len && line[name_len] == '=' &&
+		    !strncmp(line, key, name_len)) {
+			char *end;
+			unsigned long long value = strtoull(line + name_len + 1, &end, 10);
+
+			check(end == next, "parse I/O counter value");
+			return value;
+		}
+	}
+	check(0, "find I/O counter");
+	return 0;
+}
+
 static void verify_v2(const char *name, const char *fixture, size_t tail_mapped)
 {
 	int loop = attach(name, 0);
@@ -545,7 +569,7 @@ static void verify_online_recompression(void)
 	int loop = attach("v2-online", 1);
 	unsigned char *expected = calloc(CHUNK, 1);
 	struct stat raw, compressed, level10, level19;
-	int fd, stronger;
+	int fd, stronger, root;
 	struct space_stats stats;
 
 	check(expected != NULL, "online fixture allocation");
@@ -597,6 +621,13 @@ static void verify_online_recompression(void)
 	check(level19.st_blocks < level10.st_blocks && level19.st_size == level10.st_size &&
 	      level19.st_mtim.tv_sec == level10.st_mtim.tv_sec &&
 	      level19.st_mtim.tv_nsec == level10.st_mtim.tv_nsec, "level-19 replacement");
+	root = open_file(ROOT);
+	check(io_metric(root, "encode_attempts") >= 2 &&
+	      io_metric(root, "encode_input_bytes") >= 2 * CHUNK &&
+	      io_metric(root, "encode_ns") > 0 &&
+	      io_metric(root, "level10_commits") >= 1 &&
+	      io_metric(root, "level19_commits") >= 1, "background compression counters");
+	close(root);
 	close(stronger);
 	check(umount(ROOT) == 0, "drain worker at unmount");
 	detach(loop);
@@ -1436,6 +1467,10 @@ static void powercut(int inject_error)
 		check(stats.format == 2 && stats.sequence == 0 && !stats.logical &&
 		      !stats.stored && stats.pending && stats.frozen,
 		      "frozen accounting retains durable checkpoint");
+		int root = open_file(ROOT);
+
+		check(io_metric(root, "write_errors") > 0, "write failure counted");
+		close(root);
 		check(pwrite(fd, "x", 1, 0) < 0 && errno == EIO, "frozen mount rejects writes");
 		check_window(fd, (const unsigned char *)payload, size, 0, 4096);
 		check_window(fd, (const unsigned char *)payload, size, CHUNK - 2, 64);
@@ -1525,7 +1560,8 @@ static void io_probe(const char *mode)
 	int inject_error = !strcmp(mode, "error");
 	struct stat st;
 	char byte;
-	int fd;
+	int fd, root;
+	unsigned long long initial_read_bytes;
 	const char *device;
 
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "I/O probe devtmpfs");
@@ -1536,10 +1572,13 @@ static void io_probe(const char *mode)
 	      "I/O probe mount");
 	fd = open(ROOT "/sample", (writing ? O_WRONLY : O_RDONLY) | O_CLOEXEC);
 	check(fd >= 0, "open I/O probe file");
+	root = open_file(ROOT);
+	initial_read_bytes = io_metric(root, "read_bytes");
 
 	if (inject_error) {
 		check(pread(fd, &byte, 1, 0) < 0 && errno == EIO, "physical read failure");
 		check(pread(fd, &byte, 1, CHUNK) == 1 && byte == 'y', "intact extent after failed batch");
+		check(io_metric(root, "read_errors") > 0, "read failure counted");
 		puts("COMPRESSFS_READ_FAULT_PASS");
 	} else {
 		check(mkdir("/trace", 0700) == 0, "create tracefs mount point");
@@ -1564,6 +1603,18 @@ static void io_probe(const char *mode)
 		check(umount("/trace") == 0, "tracefs unmount");
 		puts(writing ? "COMPRESSFS_WRITE_TRACE_PASS" : "COMPRESSFS_IO_TRACE_PASS");
 	}
+	if (writing) {
+		check(io_metric(root, "write_windows") == 3 &&
+		      io_metric(root, "write_bytes") == CHUNK + 2 * 4096 &&
+		      io_metric(root, "flush_calls") == 2 &&
+		      io_metric(root, "write_ns") > 0 && io_metric(root, "flush_ns") > 0 &&
+		      !io_metric(root, "write_errors"), "write and flush counters");
+	} else {
+		check(io_metric(root, "read_bytes") >= initial_read_bytes + CHUNK &&
+		      io_metric(root, "read_windows") > 0 &&
+		      io_metric(root, "read_ns") > 0, "read window counters");
+	}
+	close(root);
 	close(fd);
 	check(umount(ROOT) == 0, "I/O probe unmount");
 }

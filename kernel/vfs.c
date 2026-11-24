@@ -8,6 +8,7 @@
 #include <linux/fs_parser.h>
 #include <linux/highmem.h>
 #include <linux/jiffies.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pagemap.h>
@@ -31,7 +32,28 @@
 #define CFS_ORPHAN_DELAY_MS 100
 #define CFS_ORPHAN_SLOTS 256
 
+enum cfs_metric {
+	CFS_READ_WINDOWS,
+	CFS_READ_BYTES,
+	CFS_READ_NS,
+	CFS_READ_ERRORS,
+	CFS_WRITE_WINDOWS,
+	CFS_WRITE_BYTES,
+	CFS_WRITE_NS,
+	CFS_WRITE_ERRORS,
+	CFS_FLUSH_CALLS,
+	CFS_FLUSH_NS,
+	CFS_FLUSH_ERRORS,
+	CFS_ENCODE_ATTEMPTS,
+	CFS_ENCODE_INPUT_BYTES,
+	CFS_ENCODE_NS,
+	CFS_LEVEL10_COMMITS,
+	CFS_LEVEL19_COMMITS,
+	CFS_METRICS,
+};
+
 struct cfs_sb {
+	atomic64_t metrics[CFS_METRICS];
 	struct cfs_read_state read;
 	struct mutex lock;
 	u8 *metadata;
@@ -95,6 +117,7 @@ static void cfs_recompress_work(struct work_struct *work)
 	struct cfs_recompress_candidate candidate;
 	unsigned int nofs;
 	size_t stored;
+	u64 start;
 	int picked;
 
 	/* Foreground operations win both mutex acquisitions. */
@@ -115,8 +138,12 @@ static void cfs_recompress_work(struct work_struct *work)
 		goto reschedule;
 
 	/* No device extent or filesystem lock is pinned during CPU work. */
+	start = ktime_get_ns();
 	stored = cfs_encode_frame(s->compress_input, candidate.visible, s->compress_output,
 				  s->info.max_stored, candidate.level);
+	atomic64_inc(&s->metrics[CFS_ENCODE_ATTEMPTS]);
+	atomic64_add(candidate.visible, &s->metrics[CFS_ENCODE_INPUT_BYTES]);
+	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_ENCODE_NS]);
 	if (!stored)
 		goto reschedule;
 	if (!sb_start_write_trylock(sb)) {
@@ -132,6 +159,9 @@ static void cfs_recompress_work(struct work_struct *work)
 			picked = cfs_recompress_commit(&s->read, &s->commit, s->info.image_len,
 						       &s->metadata, &s->length, &candidate,
 						       s->compress_output, stored, &s->info.free_blocks, s->attempts);
+		if (picked > 0)
+			atomic64_inc(&s->metrics[candidate.level == 10 ?
+						 CFS_LEVEL10_COMMITS : CFS_LEVEL19_COMMITS]);
 		mutex_unlock(&s->lock);
 	}
 	if (picked == -EAGAIN || picked == -ENOSPC)
@@ -260,6 +290,7 @@ static int cfs_read_window(struct super_block *sb, u64 offset, u8 *dst, size_t l
 
 int cfs_read_bytes(struct super_block *sb, u64 offset, u8 *dst, size_t len)
 {
+	struct cfs_sb *s = sb->s_fs_info;
 	u64 capacity = bdev_nr_bytes(sb->s_bdev);
 
 	if (offset > capacity || len > capacity - offset)
@@ -267,10 +298,16 @@ int cfs_read_bytes(struct super_block *sb, u64 offset, u8 *dst, size_t len)
 	while (len) {
 		size_t limit = CFS_IO_BATCH * CFS_BLOCK - (offset % CFS_BLOCK);
 		size_t count = min(len, limit);
+		u64 start = ktime_get_ns();
 		int ret = cfs_read_window(sb, offset, dst, count);
 
-		if (ret)
+		atomic64_inc(&s->metrics[CFS_READ_WINDOWS]);
+		atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_READ_NS]);
+		if (ret) {
+			atomic64_inc(&s->metrics[CFS_READ_ERRORS]);
 			return ret;
+		}
+		atomic64_add(count, &s->metrics[CFS_READ_BYTES]);
 		dst += count;
 		offset += count;
 		len -= count;
@@ -314,6 +351,7 @@ static int cfs_write_window(struct super_block *sb, sector_t block, const u8 *sr
 
 int cfs_write_blocks(struct super_block *sb, u64 offset, const u8 *src, size_t len)
 {
+	struct cfs_sb *s = sb->s_fs_info;
 	u64 capacity = bdev_nr_bytes(sb->s_bdev);
 
 	if (offset % CFS_BLOCK || len % CFS_BLOCK ||
@@ -322,10 +360,16 @@ int cfs_write_blocks(struct super_block *sb, u64 offset, const u8 *src, size_t l
 	while (len) {
 		unsigned int blocks = min_t(size_t, len / CFS_BLOCK, CFS_IO_BATCH);
 		size_t count = blocks * CFS_BLOCK;
+		u64 start = ktime_get_ns();
 		int ret = cfs_write_window(sb, offset / CFS_BLOCK, src, blocks);
 
-		if (ret)
+		atomic64_inc(&s->metrics[CFS_WRITE_WINDOWS]);
+		atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_WRITE_NS]);
+		if (ret) {
+			atomic64_inc(&s->metrics[CFS_WRITE_ERRORS]);
 			return ret;
+		}
+		atomic64_add(count, &s->metrics[CFS_WRITE_BYTES]);
 		offset += count;
 		src += count;
 		len -= count;
@@ -335,7 +379,15 @@ int cfs_write_blocks(struct super_block *sb, u64 offset, const u8 *src, size_t l
 
 int cfs_flush(struct super_block *sb)
 {
-	return blkdev_issue_flush(sb->s_bdev);
+	struct cfs_sb *s = sb->s_fs_info;
+	u64 start = ktime_get_ns();
+	int ret = blkdev_issue_flush(sb->s_bdev);
+
+	atomic64_inc(&s->metrics[CFS_FLUSH_CALLS]);
+	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_FLUSH_NS]);
+	if (ret)
+		atomic64_inc(&s->metrics[CFS_FLUSH_ERRORS]);
+	return ret;
 }
 
 static void cfs_writeback_work(struct work_struct *work)
@@ -1221,8 +1273,54 @@ static const struct xattr_handler cfs_stats_xattr = {
 	.get = cfs_get_stats,
 };
 
+static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *dentry,
+			    struct inode *inode, const char *name, void *buffer, size_t size)
+{
+	static const char * const keys[CFS_METRICS] = {
+		[CFS_READ_WINDOWS] = "read_windows",
+		[CFS_READ_BYTES] = "read_bytes",
+		[CFS_READ_NS] = "read_ns",
+		[CFS_READ_ERRORS] = "read_errors",
+		[CFS_WRITE_WINDOWS] = "write_windows",
+		[CFS_WRITE_BYTES] = "write_bytes",
+		[CFS_WRITE_NS] = "write_ns",
+		[CFS_WRITE_ERRORS] = "write_errors",
+		[CFS_FLUSH_CALLS] = "flush_calls",
+		[CFS_FLUSH_NS] = "flush_ns",
+		[CFS_FLUSH_ERRORS] = "flush_errors",
+		[CFS_ENCODE_ATTEMPTS] = "encode_attempts",
+		[CFS_ENCODE_INPUT_BYTES] = "encode_input_bytes",
+		[CFS_ENCODE_NS] = "encode_ns",
+		[CFS_LEVEL10_COMMITS] = "level10_commits",
+		[CFS_LEVEL19_COMMITS] = "level19_commits",
+	};
+	struct cfs_sb *s = inode->i_sb->s_fs_info;
+	char value[768];
+	unsigned int i;
+	size_t len;
+
+	if (inode->i_ino != CFS_ROOT_INO)
+		return -ENODATA;
+	len = scnprintf(value, sizeof(value), "version=1\n");
+	for (i = 0; i < ARRAY_SIZE(keys); i++)
+		len += scnprintf(value + len, sizeof(value) - len, "%s=%llu\n",
+				 keys[i], (u64)atomic64_read(&s->metrics[i]));
+	if (!buffer)
+		return len;
+	if (size < len)
+		return -ERANGE;
+	memcpy(buffer, value, len);
+	return len;
+}
+
+static const struct xattr_handler cfs_io_stats_xattr = {
+	.name = "system.compressfs.io_stats",
+	.get = cfs_get_io_stats,
+};
+
 static const struct xattr_handler * const cfs_xattrs[] = {
 	&cfs_stats_xattr,
+	&cfs_io_stats_xattr,
 	NULL,
 };
 
@@ -1268,6 +1366,8 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (!s)
 		return -ENOMEM;
 	sb->s_fs_info = s;
+	for (unsigned int i = 0; i < CFS_METRICS; i++)
+		atomic64_set(&s->metrics[i], 0);
 
 	ret = cfs_load_v1(sb, s, size);
 	if (ret == -EUCLEAN) {

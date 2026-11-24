@@ -8,7 +8,7 @@ use std::{
     process::ExitCode,
 };
 
-const USAGE: &str = "Usage: cfsstat MOUNT-ROOT-OR-FILE";
+const USAGE: &str = "Usage: cfsstat MOUNT-ROOT-OR-FILE | cfsstat --io MOUNT-ROOT";
 
 extern "C" {
     fn getxattr(path: *const c_char, name: *const c_char, value: *mut c_void, size: usize)
@@ -16,19 +16,18 @@ extern "C" {
 }
 
 fn run() -> io::Result<()> {
-    let mut args = env::args_os().skip(1);
-    let path = args
-        .next()
-        .filter(|_| args.next().is_none())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?;
-    if path == "--help" {
-        println!("{USAGE}");
-        return Ok(());
-    }
-
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let (path, name) = match args.as_slice() {
+        [help] if help == "--help" => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        [flag, path] if flag == "--io" => (path, c"system.compressfs.io_stats"),
+        [path] if path != "--io" => (path, c"system.compressfs.stats"),
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
+    };
     let path = CString::new(path.as_os_str().as_bytes())?;
-    let name = c"system.compressfs.stats";
-    let mut value = [0u8; 512];
+    let mut value = [0u8; 768];
     // SAFETY: Both input strings are NUL-terminated and live for the call.
     // The output points to a writable buffer exactly size bytes long.
     let len = unsafe {

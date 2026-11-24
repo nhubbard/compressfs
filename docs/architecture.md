@@ -157,8 +157,30 @@ Compare stored bytes with mapped bytes to separate hole savings from
 payload size. The report excludes metadata and payloads reachable
 exclusively from the older checkpoint. Use `statfs` on a writable mount
 for remaining allocation capacity. Accounting survives remount because
-it comes from checkpoint metadata. Historical samples and I/O timing
-counters are outside this report.
+it comes from checkpoint metadata.
+
+## Mount-lifetime performance counters
+
+`cfsstat --io MOUNT` reads the root's `system.compressfs.io_stats`
+attribute. Values are unsigned counts or cumulative nanoseconds. Each
+field is sampled independently, so a report taken during concurrent
+operations can contain values from slightly different instants.
+
+- `read_windows` and `write_windows` count backing buffer-cache windows
+  attempted, including failures. `read_bytes` and `write_bytes` sum
+  successfully transferred bytes for those windows, including metadata.
+  Reads can hit the block-device cache. These counters describe the
+  filesystem's I/O calls. The VM trace targets measure block requests.
+- `read_ns`, `write_ns`, and `flush_ns` sum elapsed operation time.
+  `flush_calls` counts filesystem block flush attempts. The three
+  `*_errors` counters count failed windows or flushes.
+- `encode_attempts`, `encode_input_bytes`, and `encode_ns` cover
+  background Zstd encoding, including attempts that produce no committed
+  replacement. `level10_commits` and `level19_commits` count published
+  replacements by level.
+
+Counters start at each mount and include the mount's own metadata reads.
+They reset on unmount. Store samples externally to retain history.
 
 ## Zstd linkage and codec boundary
 

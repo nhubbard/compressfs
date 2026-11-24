@@ -104,6 +104,9 @@ read the same versioned report from the `system.compressfs.stats`
 extended attribute. Reports describe the committed image, so they
 remain available after remount. [Accounting fields](docs/architecture.md#compression-accounting)
 
+Run `cfsstat --io /path/to/mount` for mount-lifetime I/O and compression
+counters. [Counter definitions](docs/architecture.md#mount-lifetime-performance-counters)
+
 ## Offline filesystem checks
 
 `make tools` builds `target/release/fsck-compressfs`. The
