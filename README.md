@@ -37,7 +37,9 @@ intended for a dedicated, unmounted device. `UUID` is a nonzero 32-digit
 hexadecimal value. The v2 and v3 selectors also support `format-device`.
 
 Use `mkcompressfs --v4 inspect DEVICE_OR_IMAGE` on a detached volume to
-read its UUID, checkpoint sequence, and committed and backing sizes.
+read its UUID, checkpoint sequence, committed and backing sizes, and
+compression accounting. Free and retained-only bytes are reported when
+the checkpoint set is complete.
 The command checks metadata. Use `fsck.compressfs -n` to verify payloads.
 
 After enlarging the backing storage, use `mkcompressfs --v4 grow DEVICE`

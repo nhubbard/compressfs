@@ -620,13 +620,7 @@ impl<D: Device> Volume<D> {
         )?;
         self.verify_payloads(ranges.values().map(|entry| &entry.payload))?;
         let used: u64 = ranges.iter().map(|(&start, entry)| entry.end - start).sum();
-        let current: u64 = self
-            .snapshot
-            .extents
-            .values()
-            .map(|extent| blocks(u64::from(extent.stored)))
-            .sum();
-        let reclaimed = used - current;
+        let reclaimed = used - self.allocated_bytes();
         if reclaimed != 0 {
             let transaction = self.transaction()?;
             self.commit(transaction)?;
@@ -718,16 +712,42 @@ impl<D: Device> Volume<D> {
         Ok(())
     }
 
+    pub(super) fn has_complete_root_set(&self) -> io::Result<bool> {
+        if self.previous.is_some() {
+            return Ok(true);
+        }
+        if self.current.sequence != 0 {
+            return Ok(false);
+        }
+        let mut alternate = [0; BLOCK as usize];
+        self.device
+            .read((1 - self.current.slot()) * BLOCK, &mut alternate)?;
+        Ok(alternate.iter().all(|&byte| byte == 0))
+    }
+
     fn require_retained_roots(&self) -> io::Result<()> {
-        if self.previous.is_none() {
-            let mut alternate = [0; BLOCK as usize];
-            self.device
-                .read((1 - self.current.slot()) * BLOCK, &mut alternate)?;
-            if self.current.sequence != 0 || alternate.iter().any(|&byte| byte != 0) {
-                return Err(bad_input("repair degraded checkpoints before proceeding"));
-            }
+        if !self.has_complete_root_set()? {
+            return Err(bad_input("repair degraded checkpoints before proceeding"));
         }
         Ok(())
+    }
+
+    pub(super) fn allocated_bytes(&self) -> u64 {
+        self.snapshot
+            .extents
+            .values()
+            .map(|extent| blocks(u64::from(extent.stored)))
+            .sum()
+    }
+
+    pub(super) fn retained_and_free_bytes(&self) -> io::Result<(u64, u64)> {
+        let start = data_start(self.current.version);
+        let ranges = live_ranges(&self.snapshot, self.previous.as_ref(), start)?;
+        let used: u64 = ranges.iter().map(|(&at, extent)| extent.end - at).sum();
+        Ok((
+            used - self.allocated_bytes(),
+            self.current.capacity - start - used,
+        ))
     }
 
     pub fn visit_free_ranges(

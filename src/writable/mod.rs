@@ -132,6 +132,25 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
             root.capacity,
             volume.snapshot.extents.len()
         );
+        let logical: u64 = volume.snapshot.files.iter().map(|file| file.size).sum();
+        let mapped: u64 = volume
+            .snapshot
+            .extents
+            .values()
+            .map(|extent| u64::from(extent.visible))
+            .sum();
+        let stored: u64 = volume
+            .snapshot
+            .extents
+            .values()
+            .map(|extent| u64::from(extent.stored))
+            .sum();
+        let allocated = volume.allocated_bytes();
+        println!("logical_bytes={logical}\nmapped_bytes={mapped}\nstored_bytes={stored}\nallocated_bytes={allocated}");
+        if unreadable.is_none() && volume.has_complete_root_set()? {
+            let (retained, free) = volume.retained_and_free_bytes()?;
+            println!("retained_only_bytes={retained}\nfree_data_bytes={free}");
+        }
         if let Some(slot) = unreadable {
             println!("unreadable_checkpoint_slot={slot}");
         }
