@@ -2813,6 +2813,14 @@ static const char *probe_device(void)
 
 	check(mkdir("/sys", 0700) == 0, "create sysfs mount point");
 	check(mount("sysfs", "/sys", "sysfs", 0, NULL) == 0, "mount sysfs");
+	const char *powercut = getenv("compressfs_powercut");
+
+	if (powercut && !strncmp(powercut, "paged-", 6)) {
+		int retries = open("/sys/module/nvme_core/parameters/max_retries", O_WRONLY);
+
+		check(retries >= 0 && write(retries, "0", 1) == 1 && close(retries) == 0,
+		      "disable NVMe retries for the one-shot paged flush fault");
+	}
 	mq = opendir("/sys/block/nvme0n1/mq");
 	check(mq != NULL, "open NVMe blk-mq directory");
 	while ((entry = readdir(mq)))
@@ -2920,7 +2928,7 @@ static void paged_flush_fault(bool final)
 {
 	char data[4];
 	struct stat st;
-	int fd, root;
+	int fd, root, flush_error;
 
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "paged flush devtmpfs");
 	load("/compressfs.ko", "");
@@ -2928,8 +2936,11 @@ static void paged_flush_fault(bool final)
 	      "mount paged image with injected flush fault");
 	fd = open(ROOT "/sample", O_RDWR);
 	root = open_file(ROOT);
-	check(fd >= 0 && pwrite(fd, "new!", 4, 0) < 0 && errno == EIO,
+	check(fd >= 0 && pwrite(fd, "new!", 4, 0) < 0,
 	      "paged write returns its flush error");
+	flush_error = errno;
+	check(flush_error == EIO || (getenv("compressfs_nvme") && flush_error == ENODATA),
+	      "paged flush failure reports the expected transport error");
 	check(fstat(fd, &st) == 0 && st.st_size == 3 &&
 	      report_metric(fd, STATS_XATTR, "sequence") == 0 &&
 	      pread(fd, data, sizeof(data), 0) == 3 && !memcmp(data, "old", 3),
@@ -2941,8 +2952,10 @@ static void paged_flush_fault(bool final)
 	if (final) {
 		check(pwrite(fd, "again", 5, 0) < 0 && errno == EIO &&
 		      syncfs(root) < 0 && errno == EIO &&
-		      fsync(fd) < 0 && errno == EIO,
+		      fsync(fd) < 0 && errno == flush_error,
 		      "uncertain paged publication blocks writes and reports sync errors");
+		check(fsync(fd) < 0 && errno == EIO,
+		      "later fsync still reports an uncertain paged checkpoint");
 	} else {
 		check(fsync(fd) == 0 && syncfs(root) == 0,
 		      "paged preflush failure leaves prior publication healthy");

@@ -18,6 +18,8 @@ case "$mode" in
   --nvme-flush-fault) nvme=1; mode=--flush-fault ;;
   --nvme-final-flush-fault) nvme=1; mode=--final-flush-fault ;;
   --nvme-v4-final-flush-fault) nvme=1; fault_v4=1; mode=--final-flush-fault ;;
+  --nvme-paged-preflush-fault) nvme=1; mode=--paged-preflush-fault ;;
+  --nvme-paged-final-flush-fault) nvme=1; mode=--paged-final-flush-fault ;;
   --nvme-sync-final-flush-fault) nvme=1; mode=--sync-final-flush-fault ;;
 esac
 case "$mode" in
@@ -310,8 +312,17 @@ state = "1"
 new_state = "2"
 RULE
   fi
+  attach_paged_disk() {
+    if (( nvme )); then
+      attach_nvme "$1"
+    else
+      qemu_args+=(-drive "if=virtio,format=raw,cache=writeback,werror=report,file=$1")
+    fi
+  }
+  restart_args=("${qemu_args[@]}")
+  restart_cmdline=$cmdline
+  attach_paged_disk "blkdebug:$work/blkdebug.conf:$drive"
   python3 tests/powercut.py "${VM_TIMEOUT:-180}" COMPRESSFS_PAGED_FLUSH_CUT "${qemu_args[@]}" \
-    -drive "if=virtio,format=raw,cache=writeback,werror=report,file=blkdebug:$work/blkdebug.conf:$drive" \
     -append "$cmdline compressfs_powercut=${mode#--}" 2>&1 | tee "$log"
   if rg -n "$faults" "$log"; then exit 1; fi
   "$mkfs" --paged read "$drive" sample 0 4 > "$work/recovered"
@@ -322,8 +333,10 @@ RULE
     cmp "$work/sample" "$work/recovered"
   fi
   "$fsck" -n "$drive" | tee -a "$log"
+  qemu_args=("${restart_args[@]}")
+  cmdline=$restart_cmdline
+  attach_paged_disk "$drive"
   timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
-    -drive "if=virtio,format=raw,cache=writeback,werror=report,file=$drive" \
     -append "$cmdline compressfs_io_probe=$recovery" 2>&1 | tee -a "$log"
   rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"
   if rg -n "$faults" "$log"; then exit 1; fi

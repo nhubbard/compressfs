@@ -430,8 +430,11 @@ size and leaves the added space sparse. Both operations publish through
 the same checkpoint protocol as writes. Namespace changes, background
 writeback and recompression, and a persistent allocation index remain
 pending for the paged format.
-The `vm-paged-flush-fault` target injects failures at both flushes
-on a disposable QEMU disk. It checks that the live mount keeps the
+The `vm-paged-flush-fault` and `vm-nvme-paged-flush-fault` targets
+inject failures at both flushes on disposable QEMU virtio and NVMe
+disks. The NVMe fault guest disables command retries so the one-shot
+failure reaches the filesystem. Both NVMe guests check that at least
+two blk-mq queues are available. It checks that the live mount keeps the
 previous generation visible, and that only an uncertain final flush
 blocks subsequent writes. After abruptly stopping each guest, the
 runner checks the detached image with fsck and mounts the recovered
