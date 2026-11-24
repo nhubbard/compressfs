@@ -555,26 +555,32 @@ mod tests {
             (20480, page(20480, 0, &[((2, 1), 36864)])),
             (24576, page(24576, 0, &[((3, 0), 40960)])),
         ]);
-        let mut reads = Vec::new();
-        let mut payloads = Vec::new();
-        crate::extent_wire::walk_inode(
-            8192,
-            Geometry::new(8192, 65536, 0).unwrap(),
-            2,
-            &mut [[0; PAGE_SIZE]; 2],
-            |offset, output| -> io::Result<()> {
-                reads.push(offset);
-                *output = disk[&offset];
-                Ok(())
-            },
-            |_, extent| {
-                payloads.push(extent.offset);
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(reads, [8192, 16384, 20480]);
-        assert_eq!(payloads, [32768, 36864]);
+        for (chunk, expected_reads, expected_payloads) in [
+            (0, &[8192, 16384, 20480][..], &[32768, 36864][..]),
+            (1, &[8192, 20480][..], &[36864][..]),
+            (2, &[8192, 20480][..], &[][..]),
+        ] {
+            let mut reads = Vec::new();
+            let mut payloads = Vec::new();
+            crate::extent_wire::walk_inode(
+                8192,
+                Geometry::new(8192, 65536, 0).unwrap(),
+                (2, chunk),
+                &mut [[0; PAGE_SIZE]; 2],
+                |offset, output| -> io::Result<()> {
+                    reads.push(offset);
+                    *output = disk[&offset];
+                    Ok(())
+                },
+                |_, extent| {
+                    payloads.push(extent.offset);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(reads, expected_reads);
+            assert_eq!(payloads, expected_payloads);
+        }
     }
 
     #[test]

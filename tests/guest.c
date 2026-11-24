@@ -2292,7 +2292,7 @@ static void verify_indexed_fiemap(int fd)
 	      !(map->fm_extents[0].fe_flags & FIEMAP_EXTENT_LAST),
 	      "bounded indexed FIEMAP reports encoding and preserves continuation");
 
-	map->fm_start = CHUNK;
+	map->fm_start = CHUNK + 1;
 	map->fm_extent_count = 3;
 	check(ioctl(fd, FS_IOC_FIEMAP, map) == 0 && map->fm_mapped_extents == 2 &&
 	      map->fm_extents[0].fe_logical == CHUNK && map->fm_extents[0].fe_length == CHUNK &&

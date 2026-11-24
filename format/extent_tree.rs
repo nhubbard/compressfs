@@ -398,17 +398,17 @@ pub(crate) fn walk_items<E: From<Invalid>>(
     walk_range(root, geometry, None, scratch, read, visit)
 }
 
-/// Visit mapped chunks for one inode without reading disjoint subtrees.
+/// Visit mapped chunks at or after the given key within its inode.
 #[allow(dead_code, reason = "used by the indexed kernel writer")]
 pub(crate) fn walk_inode<E: From<Invalid>>(
     root: u64,
     geometry: Geometry,
-    number: u64,
+    first: Key,
     scratch: &mut [Page],
     read: impl FnMut(u64, &mut Page) -> Result<(), E>,
     mut visit: impl FnMut(Key, Extent) -> Result<(), E>,
 ) -> Result<(), E> {
-    walk_range(root, geometry, Some(number), scratch, read, |item| {
+    walk_range(root, geometry, Some(first), scratch, read, |item| {
         if let Item::Payload(key, extent) = item {
             visit(key, extent)?;
         }
@@ -419,7 +419,7 @@ pub(crate) fn walk_inode<E: From<Invalid>>(
 fn walk_range<E: From<Invalid>>(
     root: u64,
     geometry: Geometry,
-    inode: Option<u64>,
+    first: Option<Key>,
     scratch: &mut [Page],
     mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
     mut visit: impl FnMut(Item) -> Result<(), E>,
@@ -427,14 +427,14 @@ fn walk_range<E: From<Invalid>>(
     fn descend<E: From<Invalid>>(
         reference: NodeRef,
         geometry: Geometry,
-        inode: Option<u64>,
+        first: Option<Key>,
         scratch: &mut [Page],
         read: &mut impl FnMut(u64, &mut Page) -> Result<(), E>,
         visit: &mut impl FnMut(Item) -> Result<(), E>,
     ) -> Result<(), E> {
-        if inode.is_some_and(|number| {
-            reference.lower.is_some_and(|key| key.0 > number)
-                || reference.upper.is_some_and(|key| key <= (number, 0))
+        if first.is_some_and(|first| {
+            reference.lower.is_some_and(|key| key.0 > first.0)
+                || reference.upper.is_some_and(|key| key <= first)
         }) {
             return Ok(());
         }
@@ -449,7 +449,7 @@ fn walk_range<E: From<Invalid>>(
         if node.level == 0 {
             for row in node.rows() {
                 let key = key(row);
-                if inode.is_some_and(|number| key.0 != number) {
+                if first.is_some_and(|first| key.0 != first.0 || key < first) {
                     continue;
                 }
                 visit(Item::Payload(
@@ -459,7 +459,7 @@ fn walk_range<E: From<Invalid>>(
             }
         } else {
             for child in node.children(reference.upper) {
-                descend(child, geometry, inode, remaining, read, visit)?;
+                descend(child, geometry, first, remaining, read, visit)?;
             }
         }
         Ok(())
@@ -472,7 +472,7 @@ fn walk_range<E: From<Invalid>>(
                 ..NodeRef::default()
             },
             geometry,
-            inode,
+            first,
             scratch,
             &mut read,
             &mut visit,

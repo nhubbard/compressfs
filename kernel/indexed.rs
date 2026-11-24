@@ -252,6 +252,10 @@ unsafe extern "C" fn cfs_fiemap_indexed(
         // SAFETY: The caller holds the snapshot lock and pins metadata and device.
         let mount = unsafe { &*metadata.cast::<IndexedMount>() };
         let inode = mount.inode(number)?;
+        if start >= inode.size {
+            return Ok(0);
+        }
+        let first = (number, (start / format::CHUNK as u64) as u32);
         let checkpoint = mount.checkpoint;
         let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
         let mut scratch = Buffer::new(PAGE * (usize::from(extent_wire::MAX_LEVEL) + 1))?;
@@ -269,7 +273,7 @@ unsafe extern "C" fn cfs_fiemap_indexed(
         let walked = extent_wire::walk_inode(
             checkpoint.extent_root,
             geometry,
-            number,
+            first,
             scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
             |offset, page| {
                 // SAFETY: C keeps the block device live and the walker owns scratch.
@@ -1071,7 +1075,7 @@ unsafe extern "C" fn cfs_resize_indexed(
                 extent_wire::walk_inode(
                     extent_root,
                     updated_geometry,
-                    number,
+                    (number, 0),
                     pages,
                     read,
                     |_, extent| {
