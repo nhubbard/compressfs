@@ -334,6 +334,59 @@ struct FiemapExtent {
 }
 
 #[no_mangle]
+unsafe extern "C" fn cfs_fiemap_v1(
+    metadata: *const u8,
+    metadata_len: usize,
+    capacity: u64,
+    index: usize,
+    start: u64,
+    end: u64,
+    records: *mut FiemapExtent,
+    limit: u32,
+    count: *mut u32,
+) -> i32 {
+    let result = (|| -> Result<u32> {
+        // SAFETY: C pins the immutable, validated metadata buffer.
+        let bytes = unsafe { slice::from_raw_parts(metadata, metadata_len) };
+        let image = super::Image::open(bytes, capacity).map_err(|_| EUCLEAN)?;
+        let file = image.record(index).map_err(|_| EUCLEAN)?;
+        let end = end.min(file.size);
+        if start >= end {
+            return Ok(0);
+        }
+        let chunk = format::CHUNK as u64;
+        let first = (start / chunk) as usize;
+        let last = end.div_ceil(chunk) as usize;
+        let total = u32::try_from(last - first).map_err(|_| EOVERFLOW)?;
+        if limit == 0 {
+            return Ok(total);
+        }
+        let emitted = total.min(limit);
+        for i in 0..emitted as usize {
+            let index = first + i;
+            let extent = image.extent(file.first + index).map_err(|_| EUCLEAN)?;
+            // SAFETY: C lends limit records, and emitted is at most limit.
+            unsafe { records.add(i).write(FiemapExtent {
+                logical: index as u64 * chunk,
+                physical: extent.offset,
+                length: extent.logical as u64,
+                encoded: true,
+                last: index + 1 == file.count,
+            }) };
+        }
+        Ok(emitted)
+    })();
+    match result {
+        Ok(value) => {
+            // SAFETY: C lends the count slot exclusively.
+            unsafe { count.write(value) };
+            0
+        }
+        Err(error) => error.to_errno(),
+    }
+}
+
+#[no_mangle]
 unsafe extern "C" fn cfs_fiemap_tree(
     sb: *mut c_void,
     metadata: *const u8,

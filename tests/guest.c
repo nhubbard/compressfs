@@ -308,6 +308,20 @@ static void verify_empty(void)
 	close(fd);
 	fd = open_file(ROOT "/sample");
 	verify_compression_attribute(fd, true);
+	struct fiemap *map = calloc(1, sizeof(*map) + sizeof(struct fiemap_extent));
+	check(map && fstat(fd, &st) == 0 && st.st_size > CHUNK, "prepare v1 FIEMAP request");
+	map->fm_length = UINT64_MAX;
+	check(ioctl(fd, FS_IOC_FIEMAP, map) == 0 &&
+	      map->fm_mapped_extents == (st.st_size + CHUNK - 1) / CHUNK,
+	      "v1 FIEMAP counts packed frames");
+	map->fm_start = CHUNK;
+	map->fm_extent_count = 1;
+	check(ioctl(fd, FS_IOC_FIEMAP, map) == 0 && map->fm_mapped_extents == 1 &&
+	      map->fm_extents[0].fe_logical == CHUNK &&
+	      (map->fm_extents[0].fe_flags & FIEMAP_EXTENT_ENCODED) &&
+	      (map->fm_extents[0].fe_flags & FIEMAP_EXTENT_NOT_ALIGNED),
+	      "v1 FIEMAP marks the packed mapping encoded and unaligned");
+	free(map);
 	close(fd);
 	check(statfs(ROOT, &fs) == 0 && fs.f_bsize == 4096 && fs.f_blocks > 1 &&
 	      fs.f_files == 4 && fs.f_bfree == 0 && fs.f_namelen == 63, "statfs");

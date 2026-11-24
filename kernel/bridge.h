@@ -53,6 +53,8 @@ struct cfs_fiemap_extent {
 	bool encoded;
 	bool last;
 };
+int cfs_fiemap_v1(const u8 *metadata, size_t metadata_len, u64 capacity, size_t index,
+		  u64 start, u64 end, struct cfs_fiemap_extent *records, u32 limit, u32 *count);
 int cfs_fiemap_tree(struct super_block *sb, const u8 *metadata, bool indexed, u64 number,
 			u64 start, u64 end, struct cfs_fiemap_extent *records,
 			u32 limit, u32 *count);

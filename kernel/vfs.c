@@ -1696,11 +1696,11 @@ static int cfs_fileattr_get(struct dentry *dentry, struct file_kattr *fa)
 	return ret;
 }
 
-static int cfs_tree_fiemap(struct inode *inode, struct fiemap_extent_info *info,
+static int cfs_fiemap(struct inode *inode, struct fiemap_extent_info *info,
 			   u64 start, u64 length);
 
 static const struct inode_operations cfs_rw_iops = {
-	.fiemap = cfs_tree_fiemap,
+	.fiemap = cfs_fiemap,
 	.getattr = cfs_getattr,
 	.fileattr_get = cfs_fileattr_get,
 	.setattr = cfs_rw_setattr,
@@ -1708,7 +1708,7 @@ static const struct inode_operations cfs_rw_iops = {
 };
 
 static const struct inode_operations cfs_ro_iops = {
-	.fiemap = cfs_tree_fiemap,
+	.fiemap = cfs_fiemap,
 	.getattr = cfs_getattr,
 	.fileattr_get = cfs_fileattr_get,
 	.listxattr = generic_listxattr,
@@ -1816,7 +1816,7 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	return ret;
 }
 
-static int cfs_tree_fiemap(struct inode *inode, struct fiemap_extent_info *info,
+static int cfs_fiemap(struct inode *inode, struct fiemap_extent_info *info,
 			       u64 start, u64 length)
 {
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
@@ -1826,7 +1826,7 @@ static int cfs_tree_fiemap(struct inode *inode, struct fiemap_extent_info *info,
 	bool indexed = s->commit.version == CFS_INDEXED_VERSION;
 	int ret;
 
-	if (!indexed && s->commit.version != CFS_PAGED_VERSION)
+	if (s->v2)
 		return -EOPNOTSUPP;
 	ret = fiemap_prep(inode, info, start, &length, 0);
 	if (ret)
@@ -1837,7 +1837,11 @@ static int cfs_tree_fiemap(struct inode *inode, struct fiemap_extent_info *info,
 			return -ENOMEM;
 	}
 	down_read(&s->snapshot_lock);
-	if (!indexed && s->verify_allocations && !limit && !start && length >= i_size_read(inode)) {
+	if (!s->commit.version) {
+		ret = cfs_fiemap_v1(s->metadata, s->length, s->info.image_len,
+				   inode->i_ino - CFS_FIRST_INO, start, start + length,
+				   records, limit, &count);
+	} else if (!indexed && s->verify_allocations && !limit && !start && length >= i_size_read(inode)) {
 		u64 mapped = s->paged_space.payload.raw + s->paged_space.payload.zstd;
 
 		if (mapped > U32_MAX)
@@ -1862,7 +1866,7 @@ static int cfs_tree_fiemap(struct inode *inode, struct fiemap_extent_info *info,
 
 		if (extent->last)
 			flags |= FIEMAP_EXTENT_LAST;
-		if (extent->length % CFS_BLOCK)
+		if ((extent->physical | extent->length) % CFS_BLOCK)
 			flags |= FIEMAP_EXTENT_NOT_ALIGNED;
 		ret = fiemap_fill_next_extent(info, extent->logical, extent->physical,
 					      extent->length, flags);
@@ -1878,7 +1882,7 @@ out:
 }
 
 static const struct inode_operations cfs_indexed_file_iops = {
-	.fiemap = cfs_tree_fiemap,
+	.fiemap = cfs_fiemap,
 	.getattr = cfs_getattr,
 	.fileattr_get = cfs_fileattr_get,
 	.setattr = cfs_indexed_setattr,
