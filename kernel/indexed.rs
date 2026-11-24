@@ -39,6 +39,11 @@ use inode_page::{InodeLeaf, InodeRecord};
 use namespace_tree::{Branch, Child, Index, Key};
 
 const PAGE: usize = extent_wire::PAGE_SIZE;
+const WALK_PAGES: usize = if namespace_tree::MAX_LEVEL > extent_wire::MAX_LEVEL {
+    namespace_tree::MAX_LEVEL as usize + 1
+} else {
+    extent_wire::MAX_LEVEL as usize + 1
+};
 const START: u64 = crate::paged_wire::DATA_START;
 
 struct MountedInode {
@@ -307,7 +312,7 @@ unsafe extern "C" fn cfs_fiemap_indexed(
         let first = (number, (start / format::CHUNK as u64) as u32);
         let checkpoint = mount.checkpoint;
         let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
-        let mut scratch = Buffer::new(PAGE * (usize::from(extent_wire::MAX_LEVEL) + 1))?;
+        let mut scratch = Buffer::new(PAGE * WALK_PAGES)?;
         let mut pending: Option<FiemapExtent> = None;
         let mut emitted = 0u32;
         let emit = |emitted: &mut u32, record: FiemapExtent| -> Result {
@@ -395,6 +400,7 @@ fn load_namespace(
     verify: bool,
     track_recompression: bool,
     verified_mount: Option<&IndexedMount>,
+    pages: &mut [extent_wire::Page],
 ) -> Result<(IndexedMount, PagedClaims)> {
     let mut claims = PagedClaims::default();
     let mut mount = IndexedMount {
@@ -415,8 +421,6 @@ fn load_namespace(
         encode_output: None,
     };
     let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
-    let mut scratch = Buffer::new(PAGE * (usize::from(namespace_tree::MAX_LEVEL) + 1))?;
-    let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
     let read = |offset, page: &mut extent_wire::Page| {
         // SAFETY: The block device and exclusive scratch remain live through I/O.
         kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
@@ -615,11 +619,12 @@ unsafe extern "C" fn cfs_load_indexed(
     degraded: *mut bool,
 ) -> i32 {
     let result = (|| -> Result {
-        let mut inode_page = Buffer::new(PAGE)?;
+        let mut scratch = Buffer::new(PAGE * WALK_PAGES)?;
+        let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
         let mut read_error = false;
         let selected = IndexedCheckpoints::load(
             capacity,
-            inode_page.bytes_mut().try_into().map_err(|_| EUCLEAN)?,
+            pages.first_mut().ok_or(EUCLEAN)?,
             |offset, page| {
                 // SAFETY: The block device stays live and page is exclusive.
                 let result = kernel::error::to_result(unsafe {
@@ -643,11 +648,11 @@ unsafe extern "C" fn cfs_load_indexed(
             return Err(EUCLEAN);
         }
         let recoverable = |error| !writable && (error == EUCLEAN || error == EIO);
-        let (mut mount, claims) = match load_namespace(sb, retained.current, verify, writable, None) {
+        let (mut mount, claims) = match load_namespace(sb, retained.current, verify, writable, None, pages) {
             Ok(loaded) => loaded,
             Err(error) if recoverable(error) => {
                 let previous = retained.previous.take().ok_or(error)?;
-                let loaded = load_namespace(sb, previous, verify, false, None)?;
+                let loaded = load_namespace(sb, previous, verify, false, None, pages)?;
                 retained.current = previous;
                 retained.degraded = true;
                 loaded
@@ -658,7 +663,7 @@ unsafe extern "C" fn cfs_load_indexed(
         let previous = if verify {
             match retained
                 .previous
-                .map(|previous| load_namespace(sb, previous, true, false, None))
+                .map(|previous| load_namespace(sb, previous, true, false, None, pages))
                 .transpose()
             {
                 Ok(previous) => previous,
@@ -767,7 +772,7 @@ unsafe extern "C" fn cfs_set_indexed_attrs(
         let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
         let current = mount.checkpoint;
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
-        let mut scratch = Buffer::new(PAGE * (usize::from(namespace_tree::MAX_LEVEL) + 1))?;
+        let mut scratch = Buffer::new(PAGE * WALK_PAGES)?;
         let mut free = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
         let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
         let edit = |inode: &mut InodeRecord| {
@@ -945,7 +950,8 @@ unsafe fn finish_indexed(
         let verified_mount = (next.extent_root == current.extent_root
             && next.capacity == current.capacity)
             .then_some(&*mount);
-        let (mut updated, claims) = load_namespace(sb, next, true, true, verified_mount)?;
+        let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
+        let (mut updated, claims) = load_namespace(sb, next, true, true, verified_mount, pages)?;
         let mut gaps = PagedGaps::new();
         updated.space =
             merge_paged_claims(&claims, &current_claims.sorted, next.capacity, |gap| {
@@ -1072,7 +1078,7 @@ unsafe extern "C" fn cfs_write_indexed(
             kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
         };
         let key = (number, (offset / CHUNK as u64) as u32);
-        let mut scratch = Buffer::new(PAGE * (2 + usize::from(extent_wire::MAX_LEVEL)))?;
+        let mut scratch = Buffer::new(PAGE * WALK_PAGES.max(2 + usize::from(extent_wire::MAX_LEVEL)))?;
         let [page, sibling, ancestors @ ..] = scratch.bytes_mut().as_chunks_mut::<PAGE>().0 else {
             return Err(EUCLEAN);
         };
@@ -1397,7 +1403,7 @@ unsafe extern "C" fn cfs_resize_indexed(
         let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
         let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
 
-        let mut scratch = Buffer::new(PAGE * (usize::from(extent_wire::MAX_LEVEL) + 1))?;
+        let mut scratch = Buffer::new(PAGE * WALK_PAGES)?;
         let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
         let read = |offset, page: &mut extent_wire::Page| {
             // SAFETY: C pins sb and the walker lends one writable page at a time.
@@ -1914,7 +1920,7 @@ unsafe fn stage_namespace(
 ) -> Result<(u64, u64, Buffer)> {
     let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
     let mut free = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
-    let mut scratch = Buffer::new(PAGE)?;
+    let mut scratch = Buffer::new(PAGE * WALK_PAGES)?;
     let mut batch = IndexedWriteBatch::new(INDEXED_METADATA_BATCH_PAGES, None)?;
     let current = mount.checkpoint;
     let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
@@ -1923,7 +1929,7 @@ unsafe fn stage_namespace(
         geometry,
         inodes,
         entries,
-        scratch.bytes_mut().try_into().map_err(|_| EUCLEAN)?,
+        scratch.bytes_mut().as_chunks_mut::<PAGE>().0.first_mut().ok_or(EUCLEAN)?,
         |offset, page| {
             // SAFETY: The current root pins this verified directory branch.
             kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
@@ -2303,7 +2309,7 @@ unsafe extern "C" fn cfs_reap_indexed(
         let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
         let mut offsets = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
         let mut reserve = || offsets.next().ok_or(ENOSPC);
-        let mut scratch = Buffer::new(PAGE * (usize::from(extent_wire::MAX_LEVEL) + 1))?;
+        let mut scratch = Buffer::new(PAGE * WALK_PAGES)?;
         let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
         let put = |offset, page: &extent_wire::Page| {
             // SAFETY: Reservations are exclusive to this transaction.
@@ -2768,7 +2774,7 @@ unsafe extern "C" fn cfs_recompress_publish_indexed(
             // SAFETY: The caller pins the device and the walker lends writable scratch.
             kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
         };
-        let mut scratch = Buffer::new(PAGE * (2 + usize::from(extent_wire::MAX_LEVEL)))?;
+        let mut scratch = Buffer::new(PAGE * WALK_PAGES.max(2 + usize::from(extent_wire::MAX_LEVEL)))?;
         let [page, sibling, ancestors @ ..] = scratch.bytes_mut().as_chunks_mut::<PAGE>().0 else {
             return Err(EUCLEAN);
         };
