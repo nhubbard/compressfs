@@ -7,6 +7,7 @@
 #include <linux/loop.h>
 #include <linux/fs.h>
 #include <stdint.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -515,8 +516,6 @@ static void verify_v2_writes(const char *image, const char *options)
 	check(mount(LOOP, ROOT, "compressfs", 0, options) == 0, "native v2 writable mount");
 	fd = open(ROOT "/sample", O_RDWR | (options ? 0 : O_SYNC));
 	check(fd >= 0, "open writable file");
-	check(mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0) == MAP_FAILED,
-	      "writable mount mmap disabled");
 	int root = open_file(ROOT);
 	int other = open(ROOT "/empty", O_RDWR);
 	unsigned long long decodes;
@@ -532,13 +531,40 @@ static void verify_v2_writes(const char *image, const char *options)
 	      "unrelated checkpoint preserves decoded allocation");
 	close(other);
 	close(root);
+	const volatile unsigned char *mapped =
+		mmap(NULL, 3 * CHUNK, PROT_READ, MAP_PRIVATE, fd, 0);
+	volatile unsigned char *private =
+		mmap(NULL, 3 * CHUNK, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+
+	check(mapped != MAP_FAILED && private != MAP_FAILED, "private mappings on writable mount");
+	check(mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) == MAP_FAILED,
+	      "shared writable mapping refused");
+	check(mapped[patch_at] == expected[patch_at], "read original mapped data");
+	private[2 * CHUNK] = 'C';
 	check_window(fd, expected, size, patch_at, sizeof(patch));
 	check(pwrite(fd, patch, sizeof(patch), patch_at) == sizeof(patch),
 	      "single write spans a chunk boundary");
 	memcpy(expected + patch_at, patch, sizeof(patch));
+	check(mapped[patch_at] == expected[patch_at] &&
+	      mapped[CHUNK] == expected[CHUNK], "mapped reads see committed or staged overwrite");
+	check(private[2 * CHUNK] == 'C' && mapped[2 * CHUNK] == expected[2 * CHUNK],
+	      "private COW stays isolated");
 	check_window(fd, expected, size, patch_at, sizeof(patch));
 
 	check(ftruncate(fd, 2 * CHUNK + 20) == 0, "native truncate");
+	check(mapped[2 * CHUNK + 20] == 0, "mapped tail zeroed on partial-page shrink");
+	check(ftruncate(fd, 2 * CHUNK) == 0, "shrink away privately copied page");
+	pid_t probe = fork();
+	int probe_status;
+
+	check(probe >= 0, "fork past-EOF mmap probe");
+	if (!probe)
+		_exit(private[2 * CHUNK]);
+	check(waitpid(probe, &probe_status, 0) == probe && WIFSIGNALED(probe_status) &&
+	      WTERMSIG(probe_status) == SIGBUS, "private COW faults past truncated EOF");
+	check(munmap((void *)private, 3 * CHUNK) == 0 &&
+	      munmap((void *)mapped, 3 * CHUNK) == 0, "unmap writable-mount views");
+	check(pwrite(fd, expected + 2 * CHUNK, 20, 2 * CHUNK) == 20, "restore original file prefix");
 	memset(expected + 2 * CHUNK + 20, 0, capacity - (2 * CHUNK + 20));
 	check(ftruncate(fd, capacity - 2) == 0, "native sparse extension");
 	check(fchmod(fd, 0600) < 0 && errno == EOPNOTSUPP, "unsupported mode change");

@@ -214,8 +214,15 @@ batch to the prefix that fits. If no chunk fits, the write returns `ENOSPC`.
 A commit writes raw copy-on-write data, the new
 snapshot, and a checkpoint with flushes on both sides of checkpoint
 publication. In-place metadata changes, file creation, directory operations
-that change the namespace, and writable-mount mmap remain outside this baseline. Foreground writes
-commit synchronously by default.
+that change the namespace remain outside v2. Foreground writes commit
+synchronously by default.
+
+Writable mounts support private mappings, including anonymous copy-on-write
+pages, and shared read-only mappings through a read-only descriptor. The
+kernel's read-only file mapping helper rejects shared mappings that could
+write to the file. Buffered writes and hole punches invalidate affected
+file-backed pages before publication. Shrinking also revokes private pages
+wholly beyond the new EOF.
 
 ## Deferred writeback
 

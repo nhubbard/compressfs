@@ -765,14 +765,14 @@ static ssize_t cfs_update_inode(struct inode *inode, u64 offset, const u8 *input
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	struct cfs_write_result written;
 	struct timespec64 stamp;
+	loff_t old_size = i_size_read(inode);
 	unsigned int nofs;
 	ssize_t ret;
 
 	/*
-	 * Shared RW reads hold i_rwsem. Writable mounts expose neither mmap
-	 * nor page-cache splice. Explicit readahead can bypass i_rwsem, so
-	 * also exclude page-cache population until the new view is visible.
-	 * Take invalidate_lock before the mount lock used by read_folio.
+	 * Buffered reads hold i_rwsem. Mapping faults and explicit readahead
+	 * can bypass it, so exclude cache fills until the new view is visible.
+	 * Take invalidate_lock before the snapshot lock used by read_folio.
 	 */
 	cfs_note_access(inode);
 	atomic_inc(&s->foreground);
@@ -823,6 +823,11 @@ static ssize_t cfs_update_inode(struct inode *inode, u64 offset, const u8 *input
 unlock_commit:
 	up_write(&s->snapshot_lock);
 	memalloc_nofs_restore(nofs);
+	/* Invalidation leaves anonymous MAP_PRIVATE copies alone. On shrink,
+	 * revoke them beyond the new EOF after publishing the new size.
+	 */
+	if (ret >= 0 && !input && !hole_end && offset < old_size)
+		truncate_pagecache(inode, offset);
 unlock_mapping:
 	filemap_invalidate_unlock(inode->i_mapping);
 	atomic_dec(&s->foreground);
@@ -1057,6 +1062,7 @@ static struct file_operations cfs_ro_fops;
 static const struct file_operations cfs_rw_fops = {
 	.llseek = cfs_file_llseek,
 	.read_iter = cfs_rw_read,
+	.mmap_prepare = generic_file_readonly_mmap_prepare,
 	.write_iter = cfs_rw_write,
 	.fallocate = cfs_fallocate,
 	.fsync = cfs_rw_fsync,
