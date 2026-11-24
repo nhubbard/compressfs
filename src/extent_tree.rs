@@ -1077,6 +1077,27 @@ mod tests {
     }
 
     #[test]
+    fn claim_count_includes_branches_leaves_and_payloads() {
+        let root = page(4096, 1, &[((5, 0), 8192), ((5, 10), 12288)]);
+        let left = page(8192, 0, &[((5, 0), 16384)]);
+        let right = page(12288, 0, &[((5, 10), 20480)]);
+        let geometry = Geometry::new(4096, 28672, 1).unwrap();
+        let mut scratch = [[0; PAGE_SIZE]; 2];
+        let read = |offset, dest: &mut Page| -> io::Result<()> {
+            *dest = match offset {
+                4096 => root,
+                8192 => left,
+                12288 => right,
+                _ => panic!("unexpected node address"),
+            };
+            Ok(())
+        };
+        assert_eq!(crate::extent_wire::count_claims(4096, geometry, &mut scratch, read, 1, 6).unwrap(), 6);
+        assert!(crate::extent_wire::count_claims(4096, geometry, &mut scratch, read, 1, 5).is_err());
+        assert!(crate::extent_wire::count_claims(0, geometry, &mut scratch, read, 1, 0).is_err());
+    }
+
+    #[test]
     fn walk_checks_both_children_and_rejects_shared_nodes() {
         let root = page(4096, 1, &[((5, 0), 8192), ((5, 10), 12288)]);
         let left = page(8192, 0, &[((5, 0), 16384)]);

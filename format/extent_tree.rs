@@ -395,7 +395,7 @@ pub(crate) fn walk_items<E: From<Invalid>>(
     read: impl FnMut(u64, &mut Page) -> Result<(), E>,
     visit: impl FnMut(Item) -> Result<(), E>,
 ) -> Result<(), E> {
-    walk_range(root, geometry, None, scratch, read, visit)
+    walk_entries(root, geometry, None, scratch, read, visit)
 }
 
 /// Visit mapped chunks at or after the given key within its inode.
@@ -408,7 +408,7 @@ pub(crate) fn walk_inode<E: From<Invalid>>(
     read: impl FnMut(u64, &mut Page) -> Result<(), E>,
     mut visit: impl FnMut(Key, Extent) -> Result<(), E>,
 ) -> Result<(), E> {
-    walk_range(root, geometry, Some(first), scratch, read, |item| {
+    walk_entries(root, geometry, Some(first), scratch, read, |item| {
         if let Item::Payload(key, extent) = item {
             visit(key, extent)?;
         }
@@ -416,36 +416,45 @@ pub(crate) fn walk_inode<E: From<Invalid>>(
     })
 }
 
-fn walk_range<E: From<Invalid>>(
+// Counting allocation claims needs the verified row count, without
+// materializing each extent and then passing it to a visitor.
+#[allow(dead_code, reason = "used by the indexed kernel mount")]
+pub(crate) fn count_claims<E: From<Invalid>>(
+    root: u64,
+    geometry: Geometry,
+    scratch: &mut [Page],
+    read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+    mut count: usize,
+    limit: u64,
+) -> Result<usize, E> {
+    if count as u64 > limit {
+        return Err(Invalid("extent claims exceed volume capacity").into());
+    }
+    walk_range(root, geometry, None, scratch, read, |step| {
+        let WalkStep::Decoded(node) = step else { return Ok(()) };
+        let payloads = if node.level == 0 { node.rows.len() / LEAF_ROW } else { 0 };
+        count = count.checked_add(1 + payloads).ok_or(Invalid("extent claim count overflow"))?;
+        if count as u64 > limit {
+            return Err(Invalid("extent claims exceed volume capacity").into());
+        }
+        Ok(())
+    })?;
+    Ok(count)
+}
+
+fn walk_entries<E: From<Invalid>>(
     root: u64,
     geometry: Geometry,
     first: Option<Key>,
     scratch: &mut [Page],
-    mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+    read: impl FnMut(u64, &mut Page) -> Result<(), E>,
     mut visit: impl FnMut(Item) -> Result<(), E>,
 ) -> Result<(), E> {
-    fn descend<E: From<Invalid>>(
-        reference: NodeRef,
-        geometry: Geometry,
-        first: Option<Key>,
-        scratch: &mut [Page],
-        read: &mut impl FnMut(u64, &mut Page) -> Result<(), E>,
-        visit: &mut impl FnMut(Item) -> Result<(), E>,
-    ) -> Result<(), E> {
-        if first.is_some_and(|first| {
-            reference.lower.is_some_and(|key| key.0 > first.0)
-                || reference.upper.is_some_and(|key| key <= first)
-        }) {
-            return Ok(());
-        }
-        if !geometry.contains_page(reference.offset) {
-            return Err(Invalid("extent node outside volume").into());
-        }
-        visit(Item::Node(reference.offset))?;
-        let (page, remaining) = scratch
-            .split_first_mut()
-            .ok_or(Invalid("extent walk scratch exhausted"))?;
-        let node = read_node(page, reference, geometry, read)?;
+    walk_range(root, geometry, first, scratch, read, |step| {
+        let node = match step {
+            WalkStep::Address(offset) => return visit(Item::Node(offset)),
+            WalkStep::Decoded(node) => node,
+        };
         if node.level == 0 {
             for row in node.rows() {
                 let key = key(row);
@@ -457,7 +466,48 @@ fn walk_range<E: From<Invalid>>(
                     extent(row, geometry.start, geometry.capacity, geometry.sequence)?,
                 ))?;
             }
-        } else {
+        }
+        Ok(())
+    })
+}
+
+enum WalkStep<'a, 'page> {
+    Address(u64),
+    Decoded(&'a Node<'page>),
+}
+
+fn walk_range<E: From<Invalid>>(
+    root: u64,
+    geometry: Geometry,
+    first: Option<Key>,
+    scratch: &mut [Page],
+    mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+    mut visit: impl FnMut(WalkStep<'_, '_>) -> Result<(), E>,
+) -> Result<(), E> {
+    fn descend<E: From<Invalid>>(
+        reference: NodeRef,
+        geometry: Geometry,
+        first: Option<Key>,
+        scratch: &mut [Page],
+        read: &mut impl FnMut(u64, &mut Page) -> Result<(), E>,
+        visit: &mut impl FnMut(WalkStep<'_, '_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if first.is_some_and(|first| {
+            reference.lower.is_some_and(|key| key.0 > first.0)
+                || reference.upper.is_some_and(|key| key <= first)
+        }) {
+            return Ok(());
+        }
+        if !geometry.contains_page(reference.offset) {
+            return Err(Invalid("extent node outside volume").into());
+        }
+        visit(WalkStep::Address(reference.offset))?;
+        let (page, remaining) = scratch
+            .split_first_mut()
+            .ok_or(Invalid("extent walk scratch exhausted"))?;
+        let node = read_node(page, reference, geometry, read)?;
+        visit(WalkStep::Decoded(&node))?;
+        if node.level != 0 {
             for child in node.children(reference.upper) {
                 descend(child, geometry, first, remaining, read, visit)?;
             }

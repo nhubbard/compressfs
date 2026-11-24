@@ -797,14 +797,9 @@ fn load_namespace(
                 bytes.saturating_add(inode.record.allocated)
             }) >= COUNT_THRESHOLD {
                 let limit = (checkpoint.capacity - START) / PAGE as u64;
-                let mut count = namespace.len();
-                extent_wire::walk_items(checkpoint.extent_root, geometry, pages, read, |_| {
-                    count = count.checked_add(1).ok_or(EOVERFLOW)?;
-                    if count as u64 > limit {
-                        return Err(EUCLEAN);
-                    }
-                    Ok(())
-                })?;
+                let count = extent_wire::count_claims(
+                    checkpoint.extent_root, geometry, pages, read, namespace.len(), limit,
+                )?;
                 claims.sorted = KVVec::with_capacity(count, GFP_KERNEL)?;
             }
         }

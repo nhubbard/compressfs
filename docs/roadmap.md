@@ -170,6 +170,8 @@ only selects the path. The tree count is bounded by the device geometry,
 and the subsequent walk checks the same ownership and allocation totals
 as before. This trades an extra extent-tree walk for avoiding a large
 temporary vector and spare capacity while the peer's map is resident.
+The counting walk uses each validated leaf's row count directly, so
+it does not expand every extent a second time just to count it.
 With this change, the same 1 GiB guest completed the 5,340,577-extent
 permuted probe, including all synced mutations and the verified remount.
 Offline fsck verified both retained checkpoints.
