@@ -6474,6 +6474,58 @@ static void nvme_trim_probe(int mounted)
 	puts("COMPRESSFS_NVME_TRIM_PASS");
 }
 
+static void expect_native_mkfs(const char *device, bool force, int expected)
+{
+	int status;
+	pid_t child = fork();
+
+	check(child >= 0, "fork native mkfs helper");
+	if (!child) {
+		if (force)
+			execl("/mkfs.compressfs", "mkfs.compressfs", "--force", device, NULL);
+		else
+			execl("/mkfs.compressfs", "mkfs.compressfs", device, NULL);
+		perror("exec native mkfs helper");
+		_exit(127);
+	}
+	check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+	      WEXITSTATUS(status) == expected, "native mkfs helper exit status");
+}
+
+static void verify_indexed_mkfs(void)
+{
+	struct stat info;
+	struct statfs space;
+	char target[8];
+	int fd;
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "native mkfs devtmpfs");
+	load("/compressfs.ko", "");
+	const char *device = probe_device();
+	expect_native_mkfs(device, false, 1);
+	expect_native_mkfs(device, true, 0);
+	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0 &&
+	      stat(ROOT, &info) == 0 && (info.st_mode & 0777) == 0755 &&
+	      info.st_uid == 0 && info.st_gid == 0 &&
+	      statfs(ROOT, &space) == 0 && space.f_blocks == 256 && space.f_files == 1,
+	      "mount the empty extended volume with a single root inode");
+	expect_native_mkfs(device, true, 1);
+	fd = open(ROOT "/file", O_CREAT | O_EXCL | O_WRONLY, 0644);
+	check(fd >= 0 && write(fd, "seed", 4) == 4 && fsync(fd) == 0 && close(fd) == 0 &&
+	      symlink("file", ROOT "/link") == 0,
+	      "create a file and symbolic link on the newly formatted volume");
+	check(umount(ROOT) == 0, "unmount the newly initialized volume");
+	expect_native_mkfs(device, true, 1);
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "remount after the refusal to format an existing volume");
+	fd = open_file(ROOT "/link");
+	check(read(fd, target, sizeof(target)) == 4 && !memcmp(target, "seed", 4),
+	      "check the existing volume remained intact");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount the checked mkfs volume");
+	puts("COMPRESSFS_INDEXED_MKFS_PASS");
+}
+
 static void verify_indexed_salvage(void)
 {
 	struct stat info;
@@ -6892,6 +6944,8 @@ int main(void)
 			paged_checkpoint_read_fault();
 		else if (probe && !strncmp(probe, "paged-recovered-", sizeof("paged-recovered-") - 1))
 			paged_flush_recovered(probe);
+		else if (probe && !strcmp(probe, "indexed-mkfs"))
+			verify_indexed_mkfs();
 		else if (probe && !strcmp(probe, "indexed-salvage"))
 			verify_indexed_salvage();
 		else if (probe && !strcmp(probe, "indexed-wide"))

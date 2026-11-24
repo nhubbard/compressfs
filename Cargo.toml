@@ -12,5 +12,9 @@ path = "src/main.rs"
 name = "fsck-compressfs"
 path = "src/bin/fsck.rs"
 
+[[bin]]
+name = "mkfs-compressfs"
+path = "src/bin/mkfs.rs"
+
 [dependencies]
 libc = "0.2.186"

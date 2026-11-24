@@ -1014,6 +1014,29 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     }
 }
 
+/// Claim and initialize a blank device with an empty extended indexed volume.
+pub fn format_empty_device(device: &Path, id: [u8; 16]) -> io::Result<()> {
+    let (image, capacity) = crate::check::open_blank_paged_device(device)?;
+    let mut tree = SourceTree::default();
+    tree.inputs.push(Input {
+        inode: InodeRecord {
+            number: 1,
+            size: 0,
+            allocated: 0,
+            uid: 0,
+            gid: 0,
+            links: 2,
+            mode: 0o040755,
+            atime_ns: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
+        },
+        source: None,
+        target: None,
+    });
+    write_image(&image, capacity, id, tree, IndexedFormat::Extended)
+}
+
 fn format(
     image: &File,
     capacity: u64,
@@ -1028,6 +1051,16 @@ fn format(
         ..SourceTree::default()
     };
     tree.collect(source, 0, OsStr::new(""))?;
+    write_image(image, capacity, id, tree, disk_format)
+}
+
+fn write_image(
+    image: &File,
+    capacity: u64,
+    id: [u8; 16],
+    mut tree: SourceTree,
+    disk_format: IndexedFormat,
+) -> io::Result<()> {
     let chunk_count = tree
         .inputs
         .iter()

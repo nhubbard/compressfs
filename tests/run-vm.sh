@@ -15,6 +15,7 @@ case "$mode" in
   --nvme-fitrim) nvme=1; mode=--fitrim ;;
   --nvme-trim) nvme=1; mode=--trim ;;
   --nvme-write) nvme=1; mode=--write-io-trace ;;
+  --nvme-indexed-mkfs) nvme=1; mode=--indexed-mkfs ;;
   --nvme-indexed-salvage) nvme=1; mode=--indexed-salvage ;;
   --nvme-indexed-wide) nvme=1; mode=--indexed-wide ;;
   --nvme-indexed-format) nvme=1; mode=--indexed-format ;;
@@ -33,14 +34,14 @@ case "$mode" in
   --nvme-sync-final-flush-fault) nvme=1; mode=--sync-final-flush-fault ;;
 esac
 case "$mode" in
-  ''|--concurrent|--concurrent-rw|--power-cut|--paged-power-cut|--indexed-power-cut|--indexed-punch-power-cut|--paged-unlink-power-cut|--indexed-unlink-power-cut|--indexed-symlink-power-cut|--indexed-format|--indexed-wide|--indexed-salvage|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--indexed-checkpoint-read-fault|--paged-older-root-read-fault|--paged-preflush-fault|--paged-final-flush-fault|--paged-slot-fault|--paged-batch-fault|--paged-truncate-batch-fault|--paged-create-final-flush-fault|--paged-rename-final-flush-fault|--v4-limit|--trim|--fitrim|--paged-fitrim) ;;
+  ''|--concurrent|--concurrent-rw|--power-cut|--paged-power-cut|--indexed-power-cut|--indexed-punch-power-cut|--paged-unlink-power-cut|--indexed-unlink-power-cut|--indexed-symlink-power-cut|--indexed-format|--indexed-wide|--indexed-salvage|--indexed-mkfs|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--indexed-checkpoint-read-fault|--paged-older-root-read-fault|--paged-preflush-fault|--paged-final-flush-fault|--paged-slot-fault|--paged-batch-fault|--paged-truncate-batch-fault|--paged-create-final-flush-fault|--paged-rename-final-flush-fault|--v4-limit|--trim|--fitrim|--paged-fitrim) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
 paged_flush=0
 case "$mode" in
   --paged*-preflush-fault|--paged*-final-flush-fault|--paged-slot-fault|--paged-batch-fault|--paged-truncate-batch-fault) paged_flush=1 ;;
 esac
-if [[ ( "$mode" == --concurrent* || "$mode" == --trim || "$mode" == --fitrim || "$mode" == --paged-fitrim || "$mode" == --paged-power-cut || "$mode" == --indexed-power-cut || "$mode" == --indexed-punch-power-cut || "$mode" == --paged-unlink-power-cut || "$mode" == --indexed-format || "$mode" == --indexed-wide || "$mode" == --indexed-salvage || "$mode" == --indexed-symlink-power-cut ) && "$nvme" == 0 ]]; then
+if [[ ( "$mode" == --concurrent* || "$mode" == --trim || "$mode" == --fitrim || "$mode" == --paged-fitrim || "$mode" == --paged-power-cut || "$mode" == --indexed-power-cut || "$mode" == --indexed-punch-power-cut || "$mode" == --paged-unlink-power-cut || "$mode" == --indexed-format || "$mode" == --indexed-wide || "$mode" == --indexed-salvage || "$mode" == --indexed-mkfs || "$mode" == --indexed-symlink-power-cut ) && "$nvme" == 0 ]]; then
   printf 'This probe requires the --nvme variant\n' >&2
   exit 2
 fi
@@ -236,6 +237,9 @@ with open(sys.argv[1], "r+b") as disk:
     disk.write(b"guard")
 PARTITION
   dd if="$work/powercut.cfs" of="$work/mbr" bs=512 count=1 status=none
+elif [[ "$mode" == --indexed-mkfs ]]; then
+  stage_tool "${MKFS_HELPER:-target/release/mkfs-compressfs}" /mkfs.compressfs
+  truncate -s 1048576 "$work/powercut.cfs"
 elif [[ "$mode" == --indexed-salvage ]]; then
   mkdir "$work/tree"
   python3 - "$work/tree/sample" <<'PYTHON_PAYLOAD'
@@ -1010,7 +1014,10 @@ RULE
 fi
 
 probe_marker=
-if [[ "$mode" == --indexed-salvage ]]; then
+if [[ "$mode" == --indexed-mkfs ]]; then
+  cmdline+=" compressfs_io_probe=indexed-mkfs"
+  probe_marker=COMPRESSFS_INDEXED_MKFS_PASS
+elif [[ "$mode" == --indexed-salvage ]]; then
   cmdline+=" compressfs_io_probe=indexed-salvage"
   probe_marker=COMPRESSFS_INDEXED_SALVAGE_PASS
 elif [[ "$mode" == --indexed-wide ]]; then
@@ -1150,7 +1157,7 @@ if [[ "$mode" == --write-io-trace ]]; then
   "$mkfs" --v2 verify "$work/powercut.cfs" | tee -a "$log"
 fi
 
-if [[ "$mode" == --v4-limit || "$mode" == --indexed-wide || "$mode" == --indexed-salvage ]]; then
+if [[ "$mode" == --v4-limit || "$mode" == --indexed-wide || "$mode" == --indexed-salvage || "$mode" == --indexed-mkfs ]]; then
   "$fsck" -n "$work/powercut.cfs" | tee -a "$log"
 fi
 

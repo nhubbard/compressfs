@@ -17,6 +17,7 @@ mod indexed_check;
 #[path = "../format/indexed_checkpoint.rs"]
 pub mod indexed_checkpoint;
 mod indexed_image;
+pub use indexed_image::format_empty_device;
 #[path = "../format/inode_page.rs"]
 pub mod inode_page;
 #[path = "../format/namespace_tree.rs"]
