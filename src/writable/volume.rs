@@ -442,6 +442,41 @@ impl<D: Device> Volume<D> {
         ))
     }
 
+    pub fn damaged_ranges(&self) -> io::Result<Vec<(u64, Range)>> {
+        let ranges = live_ranges(
+            &self.snapshot,
+            self.previous.as_ref(),
+            data_start(self.current.version),
+        )?;
+        let mut packed = vec![0; MAX_STORED as usize];
+        let mut decoded = vec![0; CHUNK];
+        let mut damaged = Vec::new();
+        for entry in ranges.values() {
+            match self.decode_extent(&entry.payload, &mut packed, &mut decoded) {
+                Ok(()) => continue,
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
+                Err(error) => return Err(error),
+            }
+            for (age, root) in [Some(&self.snapshot), self.previous.as_ref()]
+                .into_iter()
+                .enumerate()
+            {
+                if let Some(extent) = root.and_then(|root| root.extents.get(&entry.key)) {
+                    if extent.offset == entry.payload.offset {
+                        damaged.push((
+                            self.current.sequence - age as u64,
+                            Range {
+                                key: entry.key,
+                                extent: *extent,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(damaged)
+    }
+
     fn verify_payloads<'a>(&self, extents: impl IntoIterator<Item = &'a Extent>) -> io::Result<()> {
         let mut packed = vec![0; MAX_STORED as usize];
         let mut output = vec![0; CHUNK];

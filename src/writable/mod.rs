@@ -302,6 +302,19 @@ pub(super) fn check_image(file: &File, capacity: u64, repair: Repair<'_>) -> io:
         println!("Rebuilt checkpoint redundancy from sequence {sequence}");
         return Ok(1);
     }
+    if matches!(repair, Repair::Check)
+        && matches!(&verification, Err(error) if error.kind() == io::ErrorKind::InvalidData)
+    {
+        for (sequence, range) in volume.damaged_ranges()? {
+            let (inode, chunk) = range.key;
+            let offset = u64::from(chunk) * crate::format::CHUNK as u64;
+            eprintln!(
+                "fsck.compressfs: damaged payload at image offset {} in checkpoint {sequence}, inode slot {inode}, logical byte range {offset}..{}",
+                range.extent.offset,
+                offset + u64::from(range.extent.visible)
+            );
+        }
+    }
     let (sequence, roots, payloads) = verification?;
     println!("Verified v{} sequence {sequence}, {roots} valid checkpoint(s), {payloads} unique payload(s)", volume.current.version);
     if needs_repair {

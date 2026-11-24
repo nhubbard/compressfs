@@ -427,6 +427,14 @@ fn salvage_copy_omits_only_damaged_payloads() {
             .code(),
         Some(4)
     );
+    let check = scratch.fsck(&["-n", "source.img"]);
+    assert_eq!(check.status.code(), Some(4));
+    let findings = String::from_utf8(check.stderr).unwrap();
+    for sequence in [1, 2] {
+        assert!(findings.contains(&format!(
+            "in checkpoint {sequence}, inode slot 0, logical byte range 0..7"
+        )));
+    }
     let salvage = ["--salvage-copy", "salvage.img", "source.img"];
     let result = scratch.fsck(&salvage);
     assert_eq!(result.status.code(), Some(1));
@@ -442,6 +450,13 @@ fn salvage_copy_omits_only_damaged_payloads() {
     let mut expected = vec![0; 131072];
     expected.extend_from_slice(b"survives");
     assert_eq!(actual, expected);
+
+    image.write_all_at(b"X", 794624 + 4096).unwrap();
+    let check = scratch.fsck(&["-n", "source.img"]);
+    assert_eq!(check.status.code(), Some(4));
+    let findings = String::from_utf8(check.stderr).unwrap();
+    assert_eq!(findings.matches("in checkpoint ").count(), 3);
+    assert!(findings.contains("in checkpoint 2, inode slot 0, logical byte range 131072..131080"));
 }
 
 #[test]
