@@ -21,7 +21,7 @@ case "$mode" in
   --nvme-sync-final-flush-fault) nvme=1; mode=--sync-final-flush-fault ;;
 esac
 case "$mode" in
-  ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--v4-limit|--trim|--fitrim) ;;
+  ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--paged-preflush-fault|--paged-final-flush-fault|--v4-limit|--trim|--fitrim) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
 if [[ ( "$mode" == --concurrent* || "$mode" == --trim || "$mode" == --fitrim ) && "$nvme" == 0 ]]; then
@@ -176,6 +176,9 @@ elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
     "$mkfs" --v3 write "$work/powercut.cfs" sample 0 "$work/expected"
   done
   before_trim=$(stat -c %b "$work/powercut.cfs")
+elif [[ "$mode" == --paged-preflush-fault || "$mode" == --paged-final-flush-fault ]]; then
+  printf 'old' > "$work/sample"
+  "$mkfs" --paged format "$work/powercut.cfs" 65536 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/sample"
 elif [[ "$mode" == --paged-checkpoint-read-fault ]]; then
   stage_module "$LOOP_MODULE" "$work/root/loop.ko"
   stage_tool "$fsck" /fsck.compressfs
@@ -289,6 +292,43 @@ if [[ ( -z "$mode" || "$mode" == --checkpoint-read-fault || "$mode" == --read-fa
   cmdline+=" compressfs_fsck=1"
 fi
 faults='COMPRESSFS_VM_FAIL|BUG:|Oops:|WARNING:|Kernel panic|general protection fault|KASAN:|UBSAN:'
+if [[ "$mode" == --paged-preflush-fault || "$mode" == --paged-final-flush-fault ]]; then
+  drive=$work/powercut.cfs
+  cat > "$work/blkdebug.conf" <<'RULE'
+[inject-error]
+event = "flush_to_disk"
+errno = "5"
+once = "on"
+RULE
+  if [[ "$mode" == --paged-final-flush-fault ]]; then
+    cat >> "$work/blkdebug.conf" <<'RULE'
+state = "2"
+
+[set-state]
+event = "flush_to_disk"
+state = "1"
+new_state = "2"
+RULE
+  fi
+  python3 tests/powercut.py "${VM_TIMEOUT:-180}" COMPRESSFS_PAGED_FLUSH_CUT "${qemu_args[@]}" \
+    -drive "if=virtio,format=raw,cache=writeback,werror=report,file=blkdebug:$work/blkdebug.conf:$drive" \
+    -append "$cmdline compressfs_powercut=${mode#--}" 2>&1 | tee "$log"
+  if rg -n "$faults" "$log"; then exit 1; fi
+  "$mkfs" --paged read "$drive" sample 0 4 > "$work/recovered"
+  recovery=paged-recovered-old
+  if [[ "$mode" == --paged-final-flush-fault ]] && cmp -s <(printf 'new!') "$work/recovered"; then
+    recovery=paged-recovered-new
+  else
+    cmp "$work/sample" "$work/recovered"
+  fi
+  "$fsck" -n "$drive" | tee -a "$log"
+  timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
+    -drive "if=virtio,format=raw,cache=writeback,werror=report,file=$drive" \
+    -append "$cmdline compressfs_io_probe=$recovery" 2>&1 | tee -a "$log"
+  rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"
+  if rg -n "$faults" "$log"; then exit 1; fi
+  exit
+fi
 if [[ "$mode" == --power-cut || "$mode" == --writeback-fault || "$mode" == --flush-fault || "$mode" == *-final-flush-fault || "$mode" == --payload-write-fault || "$mode" == --punch-fault || "$mode" == --reclaim-fault || "$mode" == --orphan-recovery-fault || "$mode" == --create-fault || "$mode" == --rename-fault ]]; then
   drive=$work/powercut.cfs
   marker=COMPRESSFS_CUT_AFTER_FSYNC

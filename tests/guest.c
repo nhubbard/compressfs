@@ -2916,6 +2916,62 @@ static void punch_fault(void)
 		pause();
 }
 
+static void paged_flush_fault(bool final)
+{
+	char data[4];
+	struct stat st;
+	int fd, root;
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "paged flush devtmpfs");
+	load("/compressfs.ko", "");
+	check(mount(probe_device(), ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount paged image with injected flush fault");
+	fd = open(ROOT "/sample", O_RDWR);
+	root = open_file(ROOT);
+	check(fd >= 0 && pwrite(fd, "new!", 4, 0) < 0 && errno == EIO,
+	      "paged write returns its flush error");
+	check(fstat(fd, &st) == 0 && st.st_size == 3 &&
+	      report_metric(fd, STATS_XATTR, "sequence") == 0 &&
+	      pread(fd, data, sizeof(data), 0) == 3 && !memcmp(data, "old", 3),
+	      "failed paged write leaves old size, generation, and bytes visible");
+	check(io_metric(root, "flush_calls") == (final ? 2 : 1) &&
+	      io_metric(root, "preflush_errors") == !final &&
+	      io_metric(root, "final_flush_errors") == final,
+	      "paged write failed at the requested flush stage");
+	if (final) {
+		check(pwrite(fd, "again", 5, 0) < 0 && errno == EIO &&
+		      syncfs(root) < 0 && errno == EIO &&
+		      fsync(fd) < 0 && errno == EIO,
+		      "uncertain paged publication blocks writes and reports sync errors");
+	} else {
+		check(fsync(fd) == 0 && syncfs(root) == 0,
+		      "paged preflush failure leaves prior publication healthy");
+	}
+	puts("COMPRESSFS_PAGED_FLUSH_CUT");
+	for (;;)
+		pause();
+}
+
+static void paged_flush_recovered(bool published)
+{
+	const char *expected = published ? "new!" : "old";
+	size_t count = strlen(expected);
+	char data[4];
+	int fd;
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "paged recovery devtmpfs");
+	load("/compressfs.ko", "");
+	check(mount(probe_device(), ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "verify recovered paged checkpoint on a fresh mount");
+	fd = open_file(ROOT "/sample");
+	check(report_metric(fd, STATS_XATTR, "sequence") == published &&
+	      pread(fd, data, sizeof(data), 0) == (ssize_t)count &&
+	      !memcmp(data, expected, count), "recovery mounts the complete fsck-verified generation");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount recovered paged image");
+	puts("VM: mounted the recovered paged generation after abrupt stop");
+}
+
 static const char powercut_suffix[] = "native checkpoint before abrupt VM stop";
 
 static void verify_powercut_mount(const char *mode)
@@ -4200,6 +4256,9 @@ int main(void)
 		const char *mode = getenv("compressfs_powercut");
 		const char *probe = getenv("compressfs_io_probe");
 
+		if (mode && (!strcmp(mode, "paged-preflush-fault") ||
+			     !strcmp(mode, "paged-final-flush-fault")))
+			paged_flush_fault(!strcmp(mode, "paged-final-flush-fault"));
 		if (mode && (!strcmp(mode, "create-error") || !strcmp(mode, "rename-error")))
 			namespace_fault(!strcmp(mode, "rename-error"));
 		if (mode && !strcmp(mode, "orphan-recovery-error"))
@@ -4222,6 +4281,9 @@ int main(void)
 			checkpoint_read_fault();
 		else if (probe && !strcmp(probe, "paged-checkpoint-error"))
 			paged_checkpoint_read_fault();
+		else if (probe && (!strcmp(probe, "paged-recovered-old") ||
+				   !strcmp(probe, "paged-recovered-new")))
+			paged_flush_recovered(!strcmp(probe, "paged-recovered-new"));
 		else if (probe && !strcmp(probe, "v4-limit"))
 			verify_v4_extent_limit();
 		else if (probe && (!strcmp(probe, "recovered-published") || !strcmp(probe, "recovered-old")))

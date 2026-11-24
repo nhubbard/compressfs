@@ -430,6 +430,13 @@ size and leaves the added space sparse. Both operations publish through
 the same checkpoint protocol as writes. Namespace changes, background
 writeback and recompression, and a persistent allocation index remain
 pending for the paged format.
+The `vm-paged-flush-fault` target injects failures at both flushes
+on a disposable QEMU disk. It checks that the live mount keeps the
+previous generation visible, and that only an uncertain final flush
+blocks subsequent writes. After abruptly stopping each guest, the
+runner checks the detached image with fsck and mounts the recovered
+generation in a new guest.
+
 The guest regression mounts a multileaf image after an offline
 overwrite and checks both its new data and its unchanged leaf. It
 then mounts a copy with a damaged newest checkpoint and checks the
