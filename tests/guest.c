@@ -3318,12 +3318,14 @@ static void concurrent_nvme_probe(int writable)
 			unsigned long long drains = io_metric(root, "writeback_drains");
 			unsigned long long drain_ns = io_metric(root, "writeback_drain_ns");
 			unsigned long long fsync_skips = io_metric(root, "writeback_fsync_skips");
+			unsigned long long fsync_wait = io_metric(root, "writeback_fsync_wait_ns");
 			unsigned long long preflush_ns = io_metric(root, "preflush_ns");
 			unsigned long long final_flush_ns = io_metric(root, "final_flush_ns");
 
 			check(starts == (deferred ? 64U : 0U) && (queue_ns > 0) == deferred &&
 			      (drains > 0) == (drain_ns > 0) && (deferred || !drains),
 			      "mixed workload attributes work to the deferred worker only");
+			check((fsync_wait > 0) == deferred, "regular file fsync waits for its own deferred checkpoint");
 			check((fsync_skips > 0) == deferred,
 			      "clean file fsync skips unrelated deferred publication");
 			check(preflush_ns && final_flush_ns &&

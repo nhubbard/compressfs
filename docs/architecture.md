@@ -276,6 +276,9 @@ operations can contain values from slightly different instants.
   time.
   `writeback_fsync_skips` counts regular-file sync calls that see an
   unrelated pending checkpoint and can return without draining it.
+  `writeback_fsync_wait_ns` sums regular-file sync wait time for the
+  associated checkpoint to publish or fail. The worker wakes those
+  callers once the outcome is visible under the snapshot lock.
 - `file_prepare_calls` and `file_prepare_ns` cover checkpoint preparation
   for writes, truncates, and hole punches. Timing starts after acquiring
   the snapshot lock and includes old payload reads required by the change.

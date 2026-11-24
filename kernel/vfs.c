@@ -80,6 +80,7 @@ enum cfs_metric {
 	CFS_WRITEBACK_DRAINS,
 	CFS_WRITEBACK_DRAIN_NS,
 	CFS_WRITEBACK_FSYNC_SKIPS,
+	CFS_WRITEBACK_FSYNC_WAIT_NS,
 	CFS_DISCARD_CALLS,
 	CFS_DISCARD_BYTES,
 	CFS_DISCARD_NS,
@@ -157,6 +158,7 @@ struct cfs_sb {
 	struct cfs_prepared *pending;
 	struct inode *pending_inode;
 	u64 pending_since;
+	u32 writeback_generation;
 	u32 cold_seconds;
 	atomic_t foreground;
 	struct workqueue_struct *recompress_wq;
@@ -755,6 +757,7 @@ static void cfs_writeback_work(struct work_struct *work)
 	unsigned int nofs;
 	u32 stage;
 	int ret;
+	bool completed = false;
 
 	/* Freeze drains sync_fs before blocking internal writers. */
 	sb_start_intwrite(sb);
@@ -781,8 +784,12 @@ static void cfs_writeback_work(struct work_struct *work)
 			s->pending = NULL;
 			s->pending_inode = NULL;
 		}
+		WRITE_ONCE(s->writeback_generation, s->writeback_generation + 1);
+		completed = true;
 	}
 	up_write(&s->snapshot_lock);
+	if (completed)
+		wake_up_all(&s->checkpoint_wait);
 	if (finished)
 		cfs_drop_pending(finished);
 	if (inode)
@@ -1403,9 +1410,17 @@ static int cfs_rw_fsync(struct file *file, loff_t start, loff_t end, int datasyn
 	 * i_rwsem excludes a new write to this file while fsync runs.
 	 * Directory fsync keeps its mount-wide drain behavior.
 	 */
-	if (s->pending && (s->pending_inode == inode || S_ISDIR(inode->i_mode))) {
+	if (s->pending && S_ISDIR(inode->i_mode)) {
 		up_read(&s->snapshot_lock);
 		cfs_drain_writeback(s);
+		down_read(&s->snapshot_lock);
+	} else if (s->pending_inode == inode && !s->commit.frozen) {
+		u32 generation = s->writeback_generation;
+		u64 started = ktime_get_ns();
+
+		up_read(&s->snapshot_lock);
+		wait_event(s->checkpoint_wait, READ_ONCE(s->writeback_generation) != generation);
+		atomic64_add(ktime_get_ns() - started, &s->metrics[CFS_WRITEBACK_FSYNC_WAIT_NS]);
 		down_read(&s->snapshot_lock);
 	} else if (s->pending && !s->commit.frozen) {
 		atomic64_inc(&s->metrics[CFS_WRITEBACK_FSYNC_SKIPS]);
@@ -2078,6 +2093,7 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_WRITEBACK_DRAINS] = "writeback_drains",
 		[CFS_WRITEBACK_DRAIN_NS] = "writeback_drain_ns",
 		[CFS_WRITEBACK_FSYNC_SKIPS] = "writeback_fsync_skips",
+		[CFS_WRITEBACK_FSYNC_WAIT_NS] = "writeback_fsync_wait_ns",
 		[CFS_DISCARD_CALLS] = "discard_calls",
 		[CFS_DISCARD_BYTES] = "discard_bytes",
 		[CFS_DISCARD_NS] = "discard_ns",
