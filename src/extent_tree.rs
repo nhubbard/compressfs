@@ -55,11 +55,15 @@ pub fn walk(
     read: impl FnMut(u64, &mut Page) -> io::Result<()>,
     mut visit: impl FnMut(Key, Extent) -> io::Result<()>,
 ) -> io::Result<()> {
+    let mut nodes = BTreeSet::new();
     walk_items(
         root,
         Geometry::new(start, capacity, sequence)?,
         read,
         |item| match item {
+            Item::Node(offset) if !nodes.insert(offset) => {
+                Err(invalid("repeated extent node address"))
+            }
             Item::Node(_) => Ok(()),
             Item::Payload(key, extent) => visit(key, extent),
         },
@@ -80,16 +84,15 @@ fn walk_items(
     fn descend(
         reference: NodeRef,
         geometry: Geometry,
-        seen: &mut BTreeSet<u64>,
         read: &mut impl FnMut(u64, &mut Page) -> io::Result<()>,
         visit: &mut impl FnMut(Item) -> io::Result<()>,
     ) -> io::Result<()> {
-        if !seen.insert(reference.offset) {
-            return Err(invalid("repeated extent node address"));
+        if !geometry.contains_page(reference.offset) {
+            return Err(invalid("extent node outside volume"));
         }
+        visit(Item::Node(reference.offset))?;
         let mut page = [0; PAGE_SIZE];
         let node = read_node(&mut page, reference, geometry, read)?;
-        visit(Item::Node(reference.offset))?;
         if node.level == 0 {
             for row in node.rows() {
                 visit(Item::Payload(
@@ -99,7 +102,7 @@ fn walk_items(
             }
         } else {
             for child in node.children(reference.upper) {
-                descend(child, geometry, seen, read, visit)?;
+                descend(child, geometry, read, visit)?;
             }
         }
         Ok(())
@@ -112,7 +115,6 @@ fn walk_items(
                 ..NodeRef::default()
             },
             geometry,
-            &mut BTreeSet::new(),
             &mut read,
             &mut visit,
         )?;
@@ -636,6 +638,16 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "repeated extent node address");
+
+        let mut reads = Vec::new();
+        let error = verify_allocations(4096, 4096, 24576, 1, |offset, dest| {
+            reads.push(offset);
+            *dest = if offset == 4096 { aliased } else { left };
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "overlapping extent tree allocations");
+        assert_eq!(reads, [4096, 8192]);
     }
 
     #[test]
