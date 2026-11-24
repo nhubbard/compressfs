@@ -53,10 +53,12 @@ directory, deleted them out of key order, and synced again. The guest
 measured 392 ms for creation and 734 ms for deletion before directory
 page reuse. The current workload uses 240 maximum-length names to
 exercise two levels of directory branches. Its final creation writes
-at most 36 KiB of metadata by reusing unchanged leaves and one unchanged
-branch. Branch reuse requires matching the level and every child pointer
-and key against the current checkpoint. Inode pages still get repacked,
-and staged checkpoints still go through full validation. The workflow
+at most 28 KiB of metadata by reusing unchanged inode and directory leaves
+and a directory branch. Branch reuse requires matching the level and
+every child pointer and key against the current checkpoint. The test
+changes the mode of a file on a reused inode leaf before the final create
+and checks that the mode survives remount. Inode branches still get
+repacked, and staged checkpoints still go through full validation. The workflow
 continues through unmount, offline verification, and checkpoint recovery
 on the same partition.
 

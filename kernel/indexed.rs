@@ -43,6 +43,7 @@ const START: u64 = crate::paged_wire::DATA_START;
 
 struct MountedInode {
     record: InodeRecord,
+    leaf: u64,
     fits_timestamps: bool,
     parent: Option<usize>,
     links: u32,
@@ -386,6 +387,7 @@ fn load_namespace(
                     mount.inodes.push(
                         MountedInode {
                             record,
+                            leaf: address,
                             fits_timestamps: leaf.fits_timestamps(),
                             parent: None,
                             links: if directory(record) { 2 } else { 0 },
@@ -710,6 +712,8 @@ unsafe fn finish_indexed_attrs(
 ) -> Result {
     let current = mount.checkpoint;
     let edited = mount.inode_index(expected.number)?;
+    let old_leaf = mount.inodes[edited].leaf;
+    let mut new_leaf = None;
     let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
     let geometry = extent_wire::Geometry::new(START, next.capacity, next.sequence)?;
     // SAFETY: The timestamp helper takes no pointers.
@@ -757,6 +761,13 @@ unsafe fn finish_indexed_attrs(
                         if record != wanted || leaf.fits_timestamps() != cached.fits_timestamps {
                             return Err(EUCLEAN);
                         }
+                        if cached.leaf == old_leaf {
+                            if *new_leaf.get_or_insert(address) != address {
+                                return Err(EUCLEAN);
+                            }
+                        } else if cached.leaf != address {
+                            return Err(EUCLEAN);
+                        }
                         seen += 1;
                     }
                 }
@@ -777,10 +788,16 @@ unsafe fn finish_indexed_attrs(
     // SAFETY: The caller pins the device until accounting and publication complete.
     unsafe { super::cfs_account_indexed_checkpoint(sb, started, true) };
     let (claims, gaps, space) = checked?;
+    let new_leaf = new_leaf.ok_or(EUCLEAN)?;
     // SAFETY: The transaction pins the device, scratch, and result slot.
     unsafe { publish_indexed_checkpoint(sb, current, next, scratch, failure_stage)? };
     mount.checkpoint = next;
     mount.inodes[edited].record = expected;
+    for inode in &mut mount.inodes {
+        if inode.leaf == old_leaf {
+            inode.leaf = new_leaf;
+        }
+    }
     mount.allocator = Some((claims, gaps));
     mount.space = space;
     mount.roots = 2;
@@ -1439,6 +1456,7 @@ fn edit_inode_tree(
         inodes.push(record, GFP_KERNEL)?;
     }
     pack_inodes(
+        mount,
         geometry,
         &inodes,
         pages.first_mut().ok_or(EUCLEAN)?,
@@ -1494,6 +1512,7 @@ fn pack_branches(
 }
 
 fn pack_inodes(
+    mount: &IndexedMount,
     geometry: extent_wire::Geometry,
     inodes: &[InodeRecord],
     page: &mut extent_wire::Page,
@@ -1502,9 +1521,15 @@ fn pack_inodes(
 ) -> Result<u64> {
     let mut children = KVVec::new();
     for records in inodes.chunks(inode_page::MAX_RECORDS) {
-        let address = reserve()?;
-        InodeLeaf::encode(page, address, START, geometry.capacity, records).map_err(|_| EUCLEAN)?;
-        put(address, page)?;
+        let address = if let Some(address) = mount.unchanged_inode_leaf(records) {
+            address
+        } else {
+            let address = reserve()?;
+            InodeLeaf::encode(page, address, START, geometry.capacity, records)
+                .map_err(|_| EUCLEAN)?;
+            put(address, page)?;
+            address
+        };
         children.push(
             Child {
                 lower: Key {
@@ -1537,7 +1562,7 @@ fn pack_namespace(
     mut reserve: impl FnMut() -> Result<u64>,
     mut put: impl FnMut(u64, &extent_wire::Page) -> Result,
 ) -> Result<(u64, u64)> {
-    let inode_root = pack_inodes(geometry, inodes, page, &mut reserve, &mut put)?;
+    let inode_root = pack_inodes(mount, geometry, inodes, page, &mut reserve, &mut put)?;
     let mut children = KVVec::new();
     let mut remaining = entries;
     while !remaining.is_empty() {
@@ -1598,6 +1623,23 @@ impl IndexedMount {
         let branches = &self.directory_branches[usize::from(level - 1)];
         let index = branches.binary_search_by_key(&first, |branch| branch.first_entry).ok()?;
         Some(branches[index].address)
+    }
+
+    fn unchanged_inode_leaf(&self, records: &[InodeRecord]) -> Option<u64> {
+        let start = self.inode_index(records.first()?.number).ok()?;
+        let end = start.checked_add(records.len())?;
+        let address = self.inodes[start].leaf;
+        if (start > 0 && self.inodes[start - 1].leaf == address)
+            || self.inodes.get(end).is_some_and(|inode| inode.leaf == address)
+        {
+            return None;
+        }
+        self.inodes
+            .get(start..end)?
+            .iter()
+            .zip(records)
+            .all(|(inode, record)| inode.leaf == address && inode.record == *record)
+            .then_some(address)
     }
 
     // The staged group must cover the entire verified leaf in the current root.
@@ -2058,6 +2100,7 @@ unsafe extern "C" fn cfs_reap_indexed(
             inodes.push(inode.record, GFP_KERNEL)?;
         }
         let inode_root = pack_inodes(
+            mount,
             geometry,
             &inodes,
             pages.first_mut().ok_or(EUCLEAN)?,

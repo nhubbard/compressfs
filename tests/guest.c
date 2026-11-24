@@ -3878,32 +3878,40 @@ static void run_partition_command(char *const argv[])
 	check(WIFEXITED(status) && WEXITSTATUS(status) == 0, argv[0]);
 }
 
-static void partition_namespace_churn(void)
+static void partition_namespace_churn(const char *device)
 {
 	enum { FILES = 240, NAME_BYTES = 255 };
 	struct timespec start, end;
-	char path[NAME_BYTES + 1];
+	char path[NAME_BYTES + 1], changed[NAME_BYTES + 1];
 	int dir, root = open_file(ROOT);
+	struct stat info;
 
 	check(mkdir(ROOT "/churn", 0755) == 0, "create NVMe churn directory");
 	dir = open_file(ROOT "/churn");
 	check(clock_gettime(CLOCK_MONOTONIC, &start) == 0, "start NVMe create timer");
 	for (unsigned int i = 0; i < FILES; i++) {
-		unsigned long long written = i == FILES - 1 ? io_metric(root, "write_bytes") : 0;
+		unsigned long long written;
+
+		if (i == FILES - 1)
+			check(fchmodat(dir, changed, 0640, 0) == 0,
+			      "edit a middle inode leaf before namespace staging");
+		written = i == FILES - 1 ? io_metric(root, "write_bytes") : 0;
 
 		int length = snprintf(path, sizeof(path), "entry-%03u", i);
 
 		memset(path + length, 'x', NAME_BYTES - length);
 		path[NAME_BYTES] = 0;
+		if (i == FILES / 2)
+			memcpy(changed, path, sizeof(changed));
 		int fd = openat(dir, path, O_CREAT | O_EXCL | O_WRONLY, 0600);
 
 		check(fd >= 0 && close(fd) == 0, "create file in expanding NVMe namespace");
-		/* Four inode leaves, an inode branch, one directory leaf,
+		/* Two inode leaves, an inode branch, one directory leaf,
 		 * two directory branches, and the checkpoint slot.
 		 */
 		if (i == FILES - 1)
-			check(io_metric(root, "write_bytes") - written <= 9 * 4096,
-			      "appending a name reuses unchanged directory leaves and the first branch");
+			check(io_metric(root, "write_bytes") - written <= 7 * 4096,
+			      "appending a name reuses unchanged inode leaves, directory leaves, and a branch");
 	}
 	check(fsync(dir) == 0 && clock_gettime(CLOCK_MONOTONIC, &end) == 0,
 	      "sync the expanded NVMe namespace");
@@ -3911,6 +3919,12 @@ static void partition_namespace_churn(void)
 	       (long long)(end.tv_sec - start.tv_sec) * 1000 +
 	       (end.tv_nsec - start.tv_nsec) / 1000000);
 
+	check(close(dir) == 0 && close(root) == 0 && umount(ROOT) == 0 &&
+	      mount(device, ROOT, "compressfs", 0, "verify_allocations,pair_readahead") == 0,
+	      "remount the expanded NVMe namespace");
+	dir = open_file(ROOT "/churn");
+	check(fstatat(dir, changed, &info, 0) == 0 && (info.st_mode & 0777) == 0640,
+	      "remount preserves a chmod on a reused inode leaf");
 	check(clock_gettime(CLOCK_MONOTONIC, &start) == 0, "start NVMe unlink timer");
 	/* Delete out of key order to exercise the first, middle and last leaves. */
 	for (unsigned int i = 0; i < FILES; i++) {
@@ -3925,7 +3939,7 @@ static void partition_namespace_churn(void)
 	printf("VM: indexed NVMe unlink and sync %u files in %lld ms\n", FILES,
 	       (long long)(end.tv_sec - start.tv_sec) * 1000 +
 	       (end.tv_nsec - start.tv_nsec) / 1000000);
-	check(close(root) == 0 && close(dir) == 0 && rmdir(ROOT "/churn") == 0, "remove empty NVMe churn directory");
+	check(close(dir) == 0 && rmdir(ROOT "/churn") == 0, "remove empty NVMe churn directory");
 }
 
 static void partition_sparse_copy(void)
@@ -4352,7 +4366,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	struct timespec epoch[] = {{0, UTIME_OMIT}, {0, 0}};
 	struct stat dir;
 
-	partition_namespace_churn();
+	partition_namespace_churn(device);
 	partition_sparse_copy();
 	partition_file_commands();
 	punch_indexed_fixture();
