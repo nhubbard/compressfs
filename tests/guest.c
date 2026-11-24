@@ -3103,28 +3103,28 @@ static void paged_flush_recovered(const char *mode)
 	bool renamed = !strcmp(mode, "paged-recovered-renamed");
 	bool empty = !strcmp(mode, "paged-recovered-empty");
 	bool written = !strcmp(mode, "paged-recovered-new");
-	const char *expected = written ? "new!" : "old";
+	bool created = !strcmp(mode, "paged-recovered-created");
+	const char *expected = empty || created ? "" : written ? "new!" : "old";
+	const char *path = empty || created ? ROOT "/created" :
+			   renamed ? ROOT "/renamed" : ROOT "/sample";
+	const char *device;
 	size_t count = strlen(expected);
-	char data[4];
+	uint64_t sequence = renamed || written || created;
+	char data[5];
 	int fd;
 
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "paged recovery devtmpfs");
 	load("/compressfs.ko", "");
-	check(mount(probe_device(), ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	device = probe_device();
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "verify recovered paged checkpoint on a fresh mount");
 	if (empty) {
 		list(ROOT, 1 | 2);
 		check(access(ROOT "/created", F_OK) < 0 && errno == ENOENT,
 		      "failed create remains absent after restart");
-	} else if (!strcmp(mode, "paged-recovered-created")) {
-		fd = open_file(ROOT "/created");
-		check(report_metric(fd, STATS_XATTR, "sequence") == 1 &&
-		      pread(fd, data, sizeof(data), 0) == 0,
-		      "recovered create exposes an empty file");
-		close(fd);
 	} else {
-		fd = open_file(renamed ? ROOT "/renamed" : ROOT "/sample");
-		check(report_metric(fd, STATS_XATTR, "sequence") == (renamed || written) &&
+		fd = open_file(path);
+		check(report_metric(fd, STATS_XATTR, "sequence") == sequence &&
 		      pread(fd, data, sizeof(data), 0) == (ssize_t)count &&
 		      !memcmp(data, expected, count), "recovery mounts the complete fsck-verified generation");
 		if (renamed)
@@ -3133,7 +3133,17 @@ static void paged_flush_recovered(const char *mode)
 		close(fd);
 	}
 	check(umount(ROOT) == 0, "unmount recovered paged image");
-	puts("VM: mounted the recovered paged generation after abrupt stop");
+	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "reopen recovered paged image for writing");
+	fd = open(path, empty ? O_CREAT | O_EXCL | O_RDWR : O_RDWR, 0644);
+	check(fd >= 0 && pwrite(fd, "R", 1, count) == 1 && fsync(fd) == 0 &&
+	      report_metric(fd, STATS_XATTR, "sequence") == sequence + 1 + empty &&
+	      pread(fd, data, sizeof(data), 0) == (ssize_t)count + 1 &&
+	      !memcmp(data, expected, count) && data[count] == 'R',
+	      "publish another paged generation after abrupt-stop recovery");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount recovered paged writer");
+	puts("VM: verified and resumed writes on the recovered paged generation");
 }
 
 static const char powercut_suffix[] = "native checkpoint before abrupt VM stop";

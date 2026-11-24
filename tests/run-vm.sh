@@ -383,6 +383,18 @@ RULE
     -append "$cmdline compressfs_io_probe=$recovery" 2>&1 | tee -a "$log"
   rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"
   if rg -n "$faults" "$log"; then exit 1; fi
+  case "$recovery" in
+    paged-recovered-created|paged-recovered-empty)
+      recovered_name=created
+      : > "$work/recovered"
+      ;;
+    paged-recovered-renamed) recovered_name=renamed ;;
+    *) recovered_name=sample ;;
+  esac
+  printf R >> "$work/recovered"
+  "$mkfs" --paged read "$drive" "$recovered_name" 0 6 > "$work/resumed"
+  cmp "$work/recovered" "$work/resumed"
+  "$fsck" -n "$drive" | tee -a "$log"
   exit
 fi
 if [[ "$mode" == --power-cut || "$mode" == --writeback-fault || "$mode" == --flush-fault || "$mode" == *-final-flush-fault || "$mode" == --payload-write-fault || "$mode" == --punch-fault || "$mode" == --reclaim-fault || "$mode" == --orphan-recovery-fault || "$mode" == --create-fault || "$mode" == --rename-fault ]]; then

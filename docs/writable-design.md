@@ -465,7 +465,9 @@ two blk-mq queues are available. It checks that the live mount keeps the
 previous generation visible, and that only an uncertain final flush
 blocks subsequent writes. After abruptly stopping each guest, the
 runner checks the detached image with fsck and mounts the recovered
-generation in a new guest.
+generation in a new guest. The guest then remounts writable, publishes
+another checkpoint, and unmounts so the runner can compare the bytes
+and verify the new checkpoint pair offline.
 
 `vm-paged-namespace-fault` fails the final flush during create and
 rename. The live mount keeps its previous namespace and freezes
