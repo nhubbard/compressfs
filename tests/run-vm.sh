@@ -434,7 +434,7 @@ fi
 
 probe_marker=
 if [[ "$mode" == --v4-limit ]]; then
-  qemu_args+=(-drive "if=virtio,format=raw,readonly=on,file=$work/powercut.cfs")
+  qemu_args+=(-drive "if=virtio,format=raw,cache=writeback,werror=report,file=$work/powercut.cfs")
   cmdline+=" compressfs_io_probe=v4-limit"
   probe_marker=COMPRESSFS_V4_LIMIT_PASS
 elif [[ "$mode" == --checkpoint-read-fault ]]; then
@@ -525,6 +525,10 @@ if [[ "$mode" == --write-io-trace ]]; then
   "$mkfs" --v2 read "$work/powercut.cfs" sample > "$work/recovered"
   cmp "$work/expected" "$work/recovered"
   "$mkfs" --v2 verify "$work/powercut.cfs" | tee -a "$log"
+fi
+
+if [[ "$mode" == --v4-limit ]]; then
+  "$fsck" -n "$work/powercut.cfs" | tee -a "$log"
 fi
 
 if [[ "$mode" == --checkpoint-read-fault && "${GUEST_FSCK:-0}" == 1 ]]; then

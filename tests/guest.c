@@ -3604,14 +3604,18 @@ static void nvme_trim_probe(int mounted)
 static void verify_v4_extent_limit(void)
 {
 	const off_t extent_count = 131072;
+	const off_t last = (extent_count - 1) * CHUNK;
+	const char *device;
 	struct stat st;
 	unsigned char byte;
 
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "v4 limit devtmpfs");
 	load("/compressfs.ko", "");
-	check(mount(probe_device(), ROOT, "compressfs", MS_RDONLY, NULL) == 0, "mount v4 extent limit");
-	int fd = open_file(ROOT "/sample");
+	device = probe_device();
+	check(mount(device, ROOT, "compressfs", 0, NULL) == 0, "mount v4 extent limit writable");
+	int fd = open(ROOT "/sample", O_RDWR);
 
+	check(fd >= 0, "open v4 file at the extent limit");
 	struct space_stats stats = space_stats(fd);
 	check(stats.format == 4 && stats.sequence == 1 && stats.raw == extent_count &&
 	      stats.mapped == extent_count && fstat(fd, &st) == 0 &&
@@ -3619,8 +3623,26 @@ static void verify_v4_extent_limit(void)
 	for (off_t index = extent_count / 2; index < extent_count; index += extent_count / 2 - 1)
 		check(pread(fd, &byte, 1, index * CHUNK) == 1 && byte == index % 251,
 		      "read a marker from the full v4 checkpoint");
+	int root = open_file(ROOT);
+
+	check(report_metric(root, STATS_XATTR, "allocatable_data_bytes") >= 4096,
+	      "v4 fixture still has free payload blocks");
+	close(root);
+	check(pwrite(fd, "X", 1, extent_count * CHUNK) < 0 && errno == ENOSPC &&
+	      fstat(fd, &st) == 0 && st.st_size == last + 1 &&
+	      space_stats(fd).sequence == 1, "extent exhaustion leaves the old checkpoint intact");
+	check(pwrite(fd, "Y", 1, last) == 1 && fsync(fd) == 0,
+	      "overwrite an existing extent at the v4 limit");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount v4 extent limit");
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "remount v4 extent limit");
+	fd = open_file(ROOT "/sample");
+	stats = space_stats(fd);
+	check(stats.sequence == 2 && stats.raw == extent_count && stats.logical == last + 1 &&
+	      pread(fd, &byte, 1, last) == 1 && byte == 'Y',
+	      "overwrite persists without increasing the extent count");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount verified extent-limit overwrite");
 	puts("COMPRESSFS_V4_LIMIT_PASS");
 }
 
