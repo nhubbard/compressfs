@@ -2,7 +2,7 @@
 
 use crate::{
     check::read_paged_payload,
-    directory_page::DirectoryLeaf,
+    directory_page::{DirectoryLeaf, DirectoryRecord},
     extent_tree::{self, PAGE_SIZE},
     extent_wire::Geometry,
     format::{CHUNK, MAX_STORED},
@@ -534,6 +534,164 @@ pub(crate) fn repair(
             checkpoint.sequence
         );
     }
+    Ok(1)
+}
+
+/// Recover readable payloads from the newest structurally readable generation.
+/// Only regular-file payload damage can be converted into a hole.
+pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> io::Result<u8> {
+    let (retained, _, _) = readable_layout(file, capacity)?;
+    let selected = retained.current;
+    let capacity = selected.capacity;
+    let mut metadata = BTreeMap::new();
+    let mut inodes = namespace(file, selected, &mut metadata)?;
+    for inode in inodes.values_mut() {
+        inode.record.allocated = 0;
+    }
+    let geometry = Geometry::new(DATA_START, capacity, selected.sequence)?;
+    let mut entries = Vec::new();
+    namespace_tree::walk(
+        selected.directory_root,
+        Index::Directory,
+        geometry,
+        &mut vec![[0; PAGE_SIZE]; usize::from(namespace_tree::MAX_LEVEL) + 1],
+        |offset, page| file.read_exact_at(page, offset),
+        |address, page| {
+            if let Some(page) = page {
+                let leaf = DirectoryLeaf::decode(page, address, DATA_START, capacity)
+                    .map_err(|_| malformed("invalid directory index leaf"))?;
+                entries.extend(
+                    leaf.records()
+                        .map(|record| (record.parent, record.inode, record.name.to_vec())),
+                );
+            }
+            Ok::<_, io::Error>(())
+        },
+    )?;
+    let mut entries: Vec<_> = entries
+        .iter()
+        .map(|(parent, inode, name)| DirectoryRecord {
+            parent: *parent,
+            inode: *inode,
+            name,
+        })
+        .collect();
+
+    let mut damage = Vec::new();
+    crate::publish(output, |destination| {
+        destination.set_len(capacity)?;
+        let mut offset = DATA_START;
+        let mut records = Vec::new();
+        let mut packed = vec![0; MAX_STORED];
+        let mut decoded = vec![0; CHUNK];
+        extent_tree::walk(
+            selected.extent_root,
+            DATA_START,
+            capacity,
+            selected.sequence,
+            |offset, page| file.read_exact_at(page, offset),
+            |(number, chunk), extent| {
+                let inode = &mut inodes
+                    .get_mut(&number)
+                    .ok_or_else(|| malformed("salvage extent has no inode"))?
+                    .record;
+                if let Err(error) = read_paged_payload(file, extent, &mut packed, &mut decoded) {
+                    if !recoverable(&error) || inode.is_symlink() {
+                        return Err(error);
+                    }
+                    damage.push((number, chunk, extent, error));
+                    return Ok(());
+                }
+                let blocks = crate::disk_v2::blocks(u64::from(extent.stored));
+                let end = offset
+                    .checked_add(blocks)
+                    .filter(|&end| end <= capacity)
+                    .ok_or(io::ErrorKind::StorageFull)?;
+                destination.write_all_at(&packed[..extent.stored as usize], offset)?;
+                records.push(Ok((
+                    (number, chunk),
+                    extent_tree::Extent {
+                        offset,
+                        generation: 0,
+                        ..extent
+                    },
+                )));
+                inode.allocated = inode
+                    .allocated
+                    .checked_add(blocks)
+                    .ok_or_else(|| malformed("salvage inode allocation count overflow"))?;
+                offset = end;
+                Ok(())
+            },
+        )?;
+        if damage.is_empty() {
+            return Err(crate::invalid("no damaged regular-file extents to salvage"));
+        }
+        let extent_end = offset
+            .checked_add(extent_tree::pages_for_records(records.len() as u64) * PAGE_SIZE as u64)
+            .filter(|&end| end <= capacity)
+            .ok_or(io::ErrorKind::StorageFull)?;
+        let extent_root = extent_tree::build(
+            offset,
+            extent_end,
+            DATA_START,
+            capacity,
+            0,
+            records,
+            |offset, page| destination.write_all_at(page, offset),
+        )?;
+        let inodes: Vec<_> = inodes.values().map(|inode| inode.record).collect();
+        let mut page = [0; PAGE_SIZE];
+        let (inode_root, directory_root) = crate::indexed_image::write_namespace(
+            destination,
+            &inodes,
+            &mut entries,
+            &Cell::new(extent_end),
+            capacity,
+            &mut page,
+        )?;
+        let first = IndexedCheckpoint {
+            sequence: 0,
+            inode_root,
+            directory_root,
+            extent_root,
+            ..selected
+        };
+        let current = IndexedCheckpoint {
+            sequence: 1,
+            ..first
+        };
+        let expected = IndexedCheckpoints {
+            current,
+            previous: Some(first),
+            degraded: false,
+        };
+        first.encode(&mut page)?;
+        let write = |offset, page: &[u8; PAGE_SIZE]| destination.write_all_at(page, offset);
+        let flush = || destination.sync_all();
+        crate::paged_wire::publish_slot(0, &page, write, flush)
+            .map_err(crate::paged_wire::PublishFailure::into_error)?;
+        current
+            .publish_successor(first, &mut page, write, flush)
+            .map_err(crate::paged_wire::PublishFailure::into_error)?;
+        let published = load(destination, capacity)?;
+        if published != expected {
+            return Err(malformed("indexed salvage readback mismatch"));
+        }
+        verify(destination, &published)?;
+        Ok(())
+    })?;
+    for (number, chunk, extent, error) in &damage {
+        let start = u64::from(*chunk) * CHUNK as u64;
+        eprintln!(
+            "fsck.compressfs: sequence {}, inode {number}, logical bytes {start}..{} replaced with a hole (payload at byte {}): {error}",
+            selected.sequence, start + u64::from(extent.visible), extent.offset
+        );
+    }
+    println!(
+        "Published an indexed salvage copy with {} damaged extent(s) omitted",
+        damage.len()
+    );
     Ok(1)
 }
 

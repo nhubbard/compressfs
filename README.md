@@ -420,7 +420,11 @@ paged, or indexed volumes.
 `--repair-in-place SOURCE` rebuilds redundancy directly on an unmounted
 block device or detached image. It supports v2 through v4 and indexed volumes.
 `--salvage-copy OUTPUT SOURCE` can preserve readable data and replace
-damaged extents with holes in a new image.
+damaged regular-file extents with holes in a new image. On indexed
+volumes, it selects a structurally readable checkpoint, preserves file
+sizes and names, and verifies both checkpoints in the output before
+publishing it. The source is read-only. Damaged symbolic-link targets
+and unrecoverable namespace corruption still require separate recovery.
 [Recovery behavior and exit statuses](docs/format-v2.md#offline-checking-and-checkpoint-recovery)
 
 The system checker can dispatch through `fsck -t compressfs -a -f SOURCE`

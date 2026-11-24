@@ -278,15 +278,15 @@ fn build_branches(
     Err(invalid("indexed namespace exceeds maximum tree level"))
 }
 
-fn write_namespace(
+pub(crate) fn write_namespace(
     image: &File,
-    tree: &SourceTree,
+    inodes: &[InodeRecord],
+    entries: &mut [DirectoryRecord<'_>],
     offset: &Cell<u64>,
     capacity: u64,
     page: &mut [u8; PAGE_SIZE],
 ) -> io::Result<(u64, u64)> {
     let mut children = Vec::new();
-    let inodes: Vec<_> = tree.inputs.iter().map(|input| input.inode).collect();
     for records in inodes.chunks(MAX_RECORDS) {
         let address = reserve_page(offset, capacity)?;
         InodeLeaf::encode(page, address, DATA_START, capacity, records)
@@ -301,18 +301,9 @@ fn write_namespace(
         });
     }
     let inode_root = build_branches(image, page, offset, capacity, Index::Inode, children)?;
-    let mut entries: Vec<_> = tree
-        .entries
-        .iter()
-        .map(|input| DirectoryRecord {
-            parent: input.parent,
-            name: input.name.as_bytes(),
-            inode: input.inode,
-        })
-        .collect();
     entries.sort_unstable_by(|a, b| (a.parent, a.name).cmp(&(b.parent, b.name)));
     let mut children = Vec::new();
-    let mut remaining = entries.as_slice();
+    let mut remaining: &[_] = entries;
     while !remaining.is_empty() {
         let count = DirectoryLeaf::fit(remaining);
         let (records, rest) = remaining.split_at(count);
@@ -1121,8 +1112,18 @@ fn format(
             |address, page| image.write_all_at(page, address),
         )?;
     }
+    let inodes: Vec<_> = tree.inputs.iter().map(|input| input.inode).collect();
+    let mut entries: Vec<_> = tree
+        .entries
+        .iter()
+        .map(|input| DirectoryRecord {
+            parent: input.parent,
+            name: input.name.as_bytes(),
+            inode: input.inode,
+        })
+        .collect();
     (checkpoint.inode_root, checkpoint.directory_root) =
-        write_namespace(image, &tree, &offset, capacity, &mut page)?;
+        write_namespace(image, &inodes, &mut entries, &offset, capacity, &mut page)?;
     let expected = IndexedCheckpoints {
         current: checkpoint,
         previous: None,

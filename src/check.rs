@@ -96,6 +96,9 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
                     Repair::Copy(output) if IndexedFormat::from_header(&magic).is_some() => {
                         return crate::indexed_check::repair(&file, capacity, Some(output));
                     }
+                    Repair::Salvage(output) if IndexedFormat::from_header(&magic).is_some() => {
+                        return crate::indexed_check::salvage(&file, capacity, output);
+                    }
                     Repair::InPlace if IndexedFormat::from_header(&magic).is_some() => {
                         return crate::indexed_check::repair(&file, capacity, None);
                     }
@@ -136,7 +139,7 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             Repair::Check => crate::indexed_check::check(&file, capacity),
             Repair::Copy(output) => crate::indexed_check::repair(&file, capacity, Some(output)),
             Repair::InPlace => crate::indexed_check::repair(&file, capacity, None),
-            Repair::Salvage(_) => Err(invalid("indexed images do not support salvage")),
+            Repair::Salvage(output) => crate::indexed_check::salvage(&file, capacity, output),
         };
     }
     if header.starts_with(paged_checkpoint::MAGIC) || &alternate == paged_checkpoint::MAGIC {

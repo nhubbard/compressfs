@@ -1565,6 +1565,20 @@ fn fsck_checks_indexed_namespace_and_extents_together() {
     let damaged_chunk = run(&["read-chunk", "indexed", "3", "0"]);
     assert!(!damaged_chunk.status.success());
     assert!(damaged_chunk.stdout.is_empty());
+    let before = fs::read(scratch.0.join("indexed")).unwrap();
+    let salvaged = scratch.fsck(&["--salvage-copy", "salvaged", "indexed"]);
+    assert_eq!(salvaged.status.code(), Some(1), "{:?}", salvaged.stderr);
+    let diagnostic = String::from_utf8_lossy(&salvaged.stderr);
+    assert!(diagnostic.contains("sequence 0, inode 3, logical bytes 0..8192"));
+    assert!(diagnostic.contains("replaced with a hole"));
+    assert_eq!(scratch.fsck(&["-n", "salvaged"]).status.code(), Some(0));
+    let hole = run(&["read", "salvaged", "3", "0", "8192"]);
+    assert!(hole.status.success(), "{:?}", hole.stderr);
+    assert_eq!(hole.stdout, [0; 8192]);
+    let sibling = run(&["read", "salvaged", "4", "0", "1"]);
+    assert!(sibling.status.success(), "{:?}", sibling.stderr);
+    assert_eq!(sibling.stdout, b"x");
+    assert_eq!(fs::read(scratch.0.join("indexed")).unwrap(), before);
     let refused = run(&["recompress", "indexed", "3", "0", "19"]);
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("payload checksum mismatch"));
@@ -1921,6 +1935,7 @@ fn indexed_formatter_imports_links_only_in_the_extended_format() {
     let source = scratch.0.join("tree");
     fs::create_dir(&source).unwrap();
     symlink(std::ffi::OsStr::from_bytes(target), source.join("link")).unwrap();
+    fs::write(source.join("sample"), b"salvage-payload").unwrap();
     let run = |args: &[&str]| scratch.run_version("--indexed", args);
     let args = [
         "format",
@@ -1945,6 +1960,19 @@ fn indexed_formatter_imports_links_only_in_the_extended_format() {
     assert_eq!(previous.stdout, target);
     let path = scratch.0.join("index");
     let mut bytes = fs::read(&path).unwrap();
+    let mut damaged_payload = bytes.clone();
+    let payload = damaged_payload
+        .windows(b"salvage-payload".len())
+        .position(|window| window == b"salvage-payload")
+        .unwrap();
+    damaged_payload[payload] ^= 1;
+    fs::write(scratch.0.join("damaged-payload"), damaged_payload).unwrap();
+    let salvage = scratch.fsck(&["--salvage-copy", "with-link", "damaged-payload"]);
+    assert_eq!(salvage.status.code(), Some(1), "{:?}", salvage.stderr);
+    let link = run(&["readlink", "with-link", "2"]);
+    assert!(link.status.success());
+    assert_eq!(link.stdout, target);
+
     let offset = bytes
         .windows(target.len())
         .position(|window| window == target)
@@ -1961,6 +1989,9 @@ fn indexed_formatter_imports_links_only_in_the_extended_format() {
     assert!(diagnostic.contains(&format!(
         "checkpoint sequence 0, inode 2, chunk 0, byte offset {offset}"
     )));
+    let salvage = scratch.fsck(&["--salvage-copy", "salvaged", "index"]);
+    assert_eq!(salvage.status.code(), Some(4));
+    assert!(!scratch.0.join("salvaged").exists());
 }
 
 #[test]
