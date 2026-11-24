@@ -1513,6 +1513,24 @@ static void verify_block_format(void)
 	expect_device_maintenance(LOOP, "inspect", 0);
 	expect_device_maintenance(LOOP, "grow", 0);
 	expect_fsck_status("-n", 0);
+	detach(loop);
+	check(truncate("/fixtures/format-device", 2 * 1024 * 1024) == 0,
+	      "temporarily shorten the grown fixed-layout device");
+	loop = attach("format-device", 1);
+	check(mount(LOOP, ROOT, "compressfs", 0, NULL) < 0 && errno == EUCLEAN,
+	      "refuse a writable mount that would overwrite the larger checkpoint");
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+	      "read the older fixed-layout checkpoint on the short device");
+	root = open_file(ROOT);
+	check(report_metric(root, STATS_XATTR, "checkpoint_degraded") == 1 &&
+	      close(root) == 0 && umount(ROOT) == 0,
+	      "identify the old fixed-layout checkpoint as degraded");
+	expect_fsck_status("--repair-in-place", 4);
+	detach(loop);
+	check(truncate("/fixtures/format-device", 3 * 1024 * 1024) == 0,
+	      "restore the fixed-layout device size");
+	loop = attach("format-device", 1);
+	expect_fsck_status("-n", 0);
 	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "mount grown device");
 	check(statfs(ROOT, &space) == 0 && space.f_blocks == 768, "publish grown geometry");
 	verify_capacity_report(3 * 1024 * 1024, 3 * 1024 * 1024);

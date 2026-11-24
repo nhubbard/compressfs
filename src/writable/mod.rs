@@ -26,6 +26,24 @@ use std::{
 
 struct ImageFile<'a>(&'a File);
 
+fn open_for_mutation(file: &File, capacity: u64) -> io::Result<Volume<ImageFile<'_>>> {
+    use crate::disk_v2::{Checkpoint, BLOCK};
+
+    let mut header = [0; BLOCK as usize];
+    for slot in 0..2 {
+        file.read_exact_at(&mut header, slot * BLOCK)?;
+        if Checkpoint::decode(&header, slot, u64::MAX)
+            .is_ok_and(|checkpoint| checkpoint.capacity > capacity)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "checkpoint extends beyond the backing device; restore its size before modifying it",
+            ));
+        }
+    }
+    Volume::open(ImageFile(file), capacity)
+}
+
 impl Device for ImageFile<'_> {
     fn read(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
         self.0.read_exact_at(bytes, offset)
@@ -181,7 +199,7 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
             return Err(invalid("trim-device requires --force"));
         }
         let (file, capacity) = open_block_device(Path::new(path), true)?;
-        let volume = Volume::open(ImageFile(&file), capacity)?;
+        let volume = open_for_mutation(&file, capacity)?;
         if volume.current.version != version {
             return Err(invalid("image format does not match the selected version"));
         }
@@ -198,7 +216,7 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
 
     if (command == "grow" || command == "reclaim") && params.is_empty() {
         let (file, capacity) = open_source(Path::new(path), true)?;
-        let mut volume = Volume::open(ImageFile(&file), capacity)?;
+        let mut volume = open_for_mutation(&file, capacity)?;
         if volume.current.version != version {
             return Err(invalid("image format does not match the selected version"));
         }
@@ -224,7 +242,11 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
         _ => return Err(invalid(USAGE)),
     };
     let (file, capacity) = open_image(Path::new(path), writable)?;
-    let mut volume = Volume::open(ImageFile(&file), capacity)?;
+    let mut volume = if writable {
+        open_for_mutation(&file, capacity)?
+    } else {
+        Volume::open(ImageFile(&file), capacity)?
+    };
     if volume.current.version != version {
         return Err(invalid("image format does not match the selected version"));
     }
@@ -409,7 +431,7 @@ pub(super) fn check_image(file: &File, capacity: u64, repair: Repair<'_>) -> io:
     let (mut volume, unreadable) = if repair.can_read_degraded() {
         Volume::open_for_inspection(ImageFile(file), capacity)?
     } else {
-        (Volume::open(ImageFile(file), capacity)?, None)
+        (open_for_mutation(file, capacity)?, None)
     };
     if let Some(slot) = unreadable {
         eprintln!(

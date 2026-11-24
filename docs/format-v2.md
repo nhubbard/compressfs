@@ -205,6 +205,9 @@ An indexed in-place repair requires both checkpoint slots to be
 readable. It also refuses to overwrite an intact checkpoint header
 whose committed capacity exceeds the visible backing size. Restore
 the original device geometry before attempting an in-place repair.
+Fixed-layout volumes also reject a writable mount or offline mutation
+when a valid checkpoint extends beyond the backing device. Read-only
+inspection can still use the older checkpoint if it fits.
 
 ### Recover after a failed checkpoint flush
 

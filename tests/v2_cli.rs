@@ -668,6 +668,22 @@ fn offline_growth_publishes_capacity_and_preserves_the_previous_root() {
     scratch.expect(&["grow", "grow.img"]);
     let already_grown = scratch.expect(&["grow", "grow.img"]);
     assert_eq!(already_grown, b"Filesystem already spans 3145728 bytes\n");
+    let grown = fs::read(scratch.0.join("grow.img")).unwrap();
+    image.set_len(2 * 1024 * 1024).unwrap();
+    let repaired = scratch.fsck(&["--repair-in-place", "grow.img"]);
+    assert_eq!(repaired.status.code(), Some(4), "{:?}", repaired.stderr);
+    assert!(String::from_utf8_lossy(&repaired.stderr).contains("restore its size"));
+    for args in [
+        &["grow", "grow.img"][..],
+        &["write", "grow.img", "sample", "0", "input"],
+        &["trim-image", "grow.img"],
+    ] {
+        let refused = scratch.run(args);
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("restore its size"));
+    }
+    image.set_len(3 * 1024 * 1024).unwrap();
+    assert_eq!(fs::read(scratch.0.join("grow.img")).unwrap(), grown);
     assert_eq!(scratch.fsck(&["-n", "grow.img"]).status.code(), Some(0));
     assert_eq!(scratch.expect(&["read", "grow.img", "sample"]), b"keep me");
 }

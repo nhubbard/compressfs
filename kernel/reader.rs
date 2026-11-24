@@ -1852,12 +1852,19 @@ struct Root {
     sorted: Buffer,
 }
 
-fn load_root(sb: *mut c_void, device: u64, slot: u64, header: &mut Buffer) -> Result<Option<Root>> {
+fn load_root(
+    sb: *mut c_void, device: u64, slot: u64, header: &mut Buffer, readonly: bool,
+) -> Result<Option<Root>> {
     header.read(sb, slot * disk_v2::BLOCK)?;
     let header = header.bytes().try_into().map_err(|_| EIO)?;
-    let Ok(checkpoint) = Checkpoint::decode(header, slot, device) else {
+    let Ok(checkpoint) = Checkpoint::decode(header, slot, u64::MAX) else {
         return Ok(None);
     };
+    if checkpoint.capacity > device {
+        // A temporarily shortened partition must not turn a newer durable
+        // checkpoint into writable free space.
+        return if readonly { Ok(None) } else { Err(EUCLEAN) };
+    }
     let mut data = Buffer::new(checkpoint.length)?;
     data.read(sb, checkpoint.bank())?;
     let Ok(view) = View::open(data.bytes(), &checkpoint) else {
@@ -1880,7 +1887,7 @@ fn select_v2(sb: *mut c_void, device: u64, readonly: bool) -> Result<(Root, Opti
     }
     let mut header = Buffer::new(disk_v2::BLOCK as usize)?;
     let mut read_error = false;
-    let mut load = |slot, header: &mut Buffer| match load_root(sb, device, slot, header) {
+    let mut load = |slot, header: &mut Buffer| match load_root(sb, device, slot, header, readonly) {
         Err(error) if readonly && error == EIO => {
             read_error = true;
             Ok(None)
