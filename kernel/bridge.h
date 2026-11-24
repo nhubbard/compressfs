@@ -21,6 +21,8 @@ struct cfs_entry {
 	u16 mode;
 	u32 uid;
 	u32 gid;
+	u16 parent;
+	u32 subdirs;
 };
 
 struct cfs_mount_info {
@@ -145,7 +147,7 @@ void cfs_drop_pending(struct cfs_prepared *pending);
 ssize_t cfs_pending_span(const struct cfs_prepared *pending, size_t index,
 			 u64 offset, size_t span_len, const u8 **out);
 int cfs_entry(bool v2, const u8 *bytes, size_t length, size_t selector,
-	      const u8 *name, struct cfs_entry *out);
+	      u16 parent, const u8 *name, struct cfs_entry *out);
 ssize_t cfs_read_span(bool v2, struct cfs_read_state *state, const u8 *bytes,
 		      size_t length, size_t index, u64 offset, size_t span_len,
 		      const u8 **out);

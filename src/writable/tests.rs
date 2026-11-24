@@ -465,3 +465,29 @@ fn v3_reuses_retired_inode_only_when_the_table_is_full() {
     let recovered = Volume::open(recovered.device.crash(), capacity).unwrap();
     assert_eq!(bytes(&recovered, 0), b"replacement");
 }
+
+#[test]
+fn v3_validates_tree_edges_and_sibling_names() {
+    let capacity = DATA + 8 * BLOCK;
+    let mut vol = Volume::format(Disk::new(capacity), capacity, 3, [1; 16], vec![]).unwrap();
+    vol.create_node(b"parent", 1, true).unwrap();
+    vol.create_node(b"parent/child", 2, true).unwrap();
+    vol.create_node(b"parent/file", 3, false).unwrap();
+    vol.create_node(b"parent/child/file", 4, false).unwrap();
+    let file = vol.inode(b"parent/child/file").unwrap();
+    vol.write(file, 0, b"nested payload", 5).unwrap();
+    assert_eq!(bytes(&vol, file), b"nested payload");
+    assert_eq!(vol.inode(b"parent/file").unwrap(), 2);
+    assert_eq!(vol.size(0).unwrap_err().kind(), io::ErrorKind::IsADirectory);
+
+    for (index, parent) in [(0, 2), (3, 3), (3, 100), (3, 1)] {
+        let mut invalid = vol.snapshot.clone();
+        invalid.files[index].parent = parent;
+        let metadata = invalid.encode();
+        let checkpoint = Checkpoint {
+            snapshot_crc: crc32(&metadata),
+            ..vol.current.clone()
+        };
+        assert!(Snapshot::decode(&metadata, &checkpoint).is_err());
+    }
+}

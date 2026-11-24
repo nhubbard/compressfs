@@ -254,6 +254,15 @@ set32(rotation, slot + 4092, 0)
 set32(rotation, slot + 4092, zlib.crc32(rotation[slot:slot + 4096]))
 interrupted.write_bytes(rotation)
 
+nested = out / "v3-nested"
+v3("format", nested, 2 * 1024 * 1024,
+   "1e24db07136942ed8fcc716e97ac8326")
+v3("mkdir", nested, "outer")
+v3("create", nested, "outer/shared")
+source.write_bytes(b"offline child")
+v3("write", nested, "outer/shared", 0, source)
+source.unlink()
+
 v3("format", out / "v3-full", 2 * 1024 * 1024,
    "6cc2f6e3dce24f6186623a9b6f71242e", *(f"file-{i}" for i in range(256)))
 

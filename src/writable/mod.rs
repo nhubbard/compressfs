@@ -65,7 +65,7 @@ fn now() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-const USAGE: &str = "Usage: mkcompressfs <--v2|--v3> <command>\n  format IMAGE CAPACITY UUID [NAME ...]\n  create IMAGE NAME (v3)\n  rename IMAGE OLD NEW (v3)\n  remove IMAGE NAME (v3)\n  exchange IMAGE FIRST SECOND (v3)\n  write IMAGE NAME OFFSET SOURCE\n  truncate IMAGE NAME SIZE\n  read IMAGE NAME [OFFSET LENGTH]\n  verify IMAGE\n  recompress IMAGE NAME CHUNK LEVEL";
+const USAGE: &str = "Usage: mkcompressfs <--v2|--v3> <command>\n  format IMAGE CAPACITY UUID [NAME ...]\n  create IMAGE NAME (v3)\n  mkdir IMAGE PATH (v3)\n  rename IMAGE OLD NEW (v3)\n  remove IMAGE NAME (v3)\n  exchange IMAGE FIRST SECOND (v3)\n  write IMAGE NAME OFFSET SOURCE\n  truncate IMAGE NAME SIZE\n  read IMAGE NAME [OFFSET LENGTH]\n  verify IMAGE\n  recompress IMAGE NAME CHUNK LEVEL";
 
 pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
@@ -92,9 +92,10 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
 
     let writable = match command.to_str() {
         Some("read" | "verify") => false,
-        Some("create" | "exchange" | "rename" | "remove" | "write" | "truncate" | "recompress") => {
-            true
-        }
+        Some(
+            "create" | "exchange" | "mkdir" | "rename" | "remove" | "write" | "truncate"
+            | "recompress",
+        ) => true,
         _ => return Err(invalid(USAGE)),
     };
     let (file, capacity) = open_image(Path::new(path), writable)?;
@@ -110,8 +111,8 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
     let [name, arguments @ ..] = params else {
         return Err(invalid(USAGE));
     };
-    if command == "create" && arguments.is_empty() {
-        return volume.create(name.as_os_str().as_bytes(), now());
+    if (command == "create" || command == "mkdir") && arguments.is_empty() {
+        return volume.create_node(name.as_os_str().as_bytes(), now(), command == "mkdir");
     }
     let inode = volume.inode(name.as_os_str().as_bytes())?;
 

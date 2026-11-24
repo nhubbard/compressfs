@@ -20,6 +20,7 @@ pub(crate) const MAGIC: &[u8; 8] = b"CFS2COW\0";
 pub(crate) const FILE: usize = 88;
 pub(crate) const RETIRED: u8 = 1;
 pub(crate) const ORPHAN: u8 = 2;
+pub(crate) const DIRECTORY: u8 = 3;
 pub(crate) const OWNED_FILE: usize = 100;
 pub(crate) const OWNED_RECORDS: u32 = 1 << 31;
 pub(crate) const TIMED_RECORDS: u32 = 1 << 30;
@@ -270,10 +271,11 @@ impl<'a> View<'a> {
         let size = n64(row, 0);
         let valid = match row[17] {
             0 => valid_name(name),
-            ORPHAN => name.is_empty(),
+            DIRECTORY => valid_name(name) && size == 0,
+            ORPHAN => name.is_empty() && self.parent(index) == 0,
             _ => false,
         };
-        if !valid || !zero(&row[18..24]) || !zero(&row[24 + length..]) || size > MAX_SIZE {
+        if !valid || !zero(&row[20..24]) || !zero(&row[24 + length..]) || size > MAX_SIZE {
             return Err(Invalid("invalid inode record"));
         }
         Ok((name, size, n64(row, 8)))
@@ -285,6 +287,12 @@ impl<'a> View<'a> {
 
     pub(crate) fn inode_state(&self, index: usize) -> u8 {
         self.bytes[self.file_offset(index) + 17]
+    }
+
+    // Zero denotes the implicit root. Other values are inode slots plus one.
+    pub(crate) fn parent(&self, index: usize) -> u16 {
+        let at = self.file_offset(index) + 18;
+        u16::from_le_bytes(self.bytes[at..at + 2].try_into().unwrap())
     }
 
     pub(crate) fn attrs(&self, index: usize) -> Result<FileAttrs> {
@@ -380,7 +388,9 @@ impl<'a> View<'a> {
         for i in 0..self.files {
             let (name, _, _) = self.file(i)?;
             self.attrs(i)?;
-            if version == 2 && name <= last_name {
+            if version == 2
+                && (name <= last_name || self.inode_state(i) != 0 || self.parent(i) != 0)
+            {
                 return Err(Invalid("file names out of order"));
             }
             last_name = name;
@@ -394,9 +404,24 @@ impl<'a> View<'a> {
                 if name.is_empty() {
                     continue;
                 }
-                let mut slot = crc32(name) as usize % names.len();
+                let parent = self.parent(i);
+                let mut ancestor = parent;
+                let mut depth = 0;
+                while ancestor != 0 {
+                    let key = usize::from(ancestor - 1);
+                    if key >= self.files
+                        || self.inode_state(key) != DIRECTORY
+                        || depth == self.files
+                    {
+                        return Err(Invalid("invalid directory parent or cycle"));
+                    }
+                    ancestor = self.parent(key);
+                    depth += 1;
+                }
+                let mut slot = (crc32(name) as usize ^ usize::from(parent)) % names.len();
                 while names[slot] != 0 {
-                    if self.file(usize::from(names[slot] - 1))?.0 == name {
+                    let other = usize::from(names[slot] - 1);
+                    if self.parent(other) == parent && self.file(other)?.0 == name {
                         return Err(Invalid("duplicate file name"));
                     }
                     slot = (slot + 1) % names.len();
@@ -449,6 +474,9 @@ pub(crate) fn validate_retained(
         if (version == 2 && old != new)
             || (old_state == ORPHAN && !new.is_empty())
             || (old_state == RETIRED && (new_state == ORPHAN || new_size != 0))
+            || (old_state != RETIRED
+                && new_state != RETIRED
+                && (old_state == DIRECTORY) != (new_state == DIRECTORY))
         {
             return Err(Invalid("conflicting namespaces"));
         }

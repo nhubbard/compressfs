@@ -1166,6 +1166,56 @@ static void verify_orphan_space_reuse(void)
 	puts("VM: orphan cleanup releases pinned space even on a full device");
 }
 
+static void verify_nested_directories(void)
+{
+	int loop = attach("v3-nested", 1);
+	int fd;
+	struct stat st, parent;
+	DIR *dir;
+	struct dirent *entry;
+	unsigned int names = 0;
+
+	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "mount nested namespace");
+	fd = open_file(ROOT "/outer/shared");
+	check_window(fd, (const unsigned char *)"offline child", 13, 0, 13);
+	close(fd);
+	check(mkdir(ROOT "/outer/inner", 0750) == 0, "create nested directory");
+	check(stat(ROOT "/outer", &parent) == 0 && parent.st_nlink == 3,
+	      "parent directory link count");
+	fd = open(ROOT "/outer/inner/shared", O_CREAT | O_RDWR, 0600);
+	check(fd >= 0 && write(fd, "nested child", 12) == 12, "write nested child");
+	close(fd);
+	check(rename(ROOT "/outer/inner/shared", ROOT "/outer/inner/result") == 0,
+	      "rename nested regular file");
+	check(stat(ROOT "/outer/inner/..", &st) == 0 && st.st_ino == parent.st_ino,
+	      "resolve nested parent");
+	dir = opendir(ROOT "/outer");
+	check(dir != NULL, "open nested directory");
+	while ((entry = readdir(dir))) {
+		if (!strcmp(entry->d_name, "inner") && entry->d_type == DT_DIR)
+			names |= 1;
+		else if (!strcmp(entry->d_name, "shared") && entry->d_type == DT_REG)
+			names |= 2;
+		else
+			check(!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."),
+			      "readdir only emits immediate children");
+	}
+	check(names == 3 && closedir(dir) == 0, "nested readdir");
+	check(umount(ROOT) == 0, "unmount nested namespace");
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "reopen nested namespace");
+	check(stat(ROOT "/outer", &st) == 0 && st.st_nlink == 3 && st.st_ino == parent.st_ino,
+	      "persistent nested link count and inode");
+	fd = open_file(ROOT "/outer/inner/result");
+	check_window(fd, (const unsigned char *)"nested child", 12, 0, 12);
+	close(fd);
+	fd = open_file(ROOT "/outer/shared");
+	check_window(fd, (const unsigned char *)"offline child", 13, 0, 13);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount reopened directories");
+	detach(loop);
+	puts("VM: v3 nested mkdir, create, lookup, readdir, rename and remount verified");
+}
+
 static void run(void)
 {
 	struct stat st;
@@ -1254,6 +1304,7 @@ static void run(void)
 	verify_retired_inode();
 	verify_live_unlink();
 	verify_orphan_space_reuse();
+	verify_nested_directories();
 	puts("VM: compression accounting verified across v1, sparse v2, repair and online recompression");
 	puts("VM: v2 native writes, append, truncate, fsync, remount and ENOSPC verified");
 	puts("VM: v2 raw, Zstd, sparse and clipped reads, checkpoint fallback, fsck repair and errors verified");

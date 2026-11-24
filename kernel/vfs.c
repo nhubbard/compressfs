@@ -726,7 +726,7 @@ static int cfs_rw_getattr(struct mnt_idmap *idmap, const struct path *path, stru
 	generic_fillattr(idmap, request_mask, inode, stat);
 	if (s->cold_seconds && s->pending_inode != inode) {
 		ret = cfs_entry(true, s->metadata, s->length, inode->i_ino - CFS_FIRST_INO,
-				NULL, &entry);
+				0, NULL, &entry);
 		if (ret > 0)
 			stat->blocks = entry.blocks;
 	}
@@ -816,46 +816,46 @@ static const struct address_space_operations cfs_aops = {
 static const struct inode_operations cfs_root_iops;
 static const struct file_operations cfs_root_fops;
 
+static u16 cfs_parent_key(const struct inode *dir)
+{
+	return dir->i_ino == CFS_ROOT_INO ? 0 : dir->i_ino - CFS_FIRST_INO + 1;
+}
+
 static struct inode *cfs_iget(struct super_block *sb, unsigned long ino,
 				  const struct cfs_entry *entry)
 {
 	struct cfs_sb *s = sb->s_fs_info;
 	struct inode *inode = iget_locked(sb, ino);
-	struct timespec64 epoch = {};
 
 	if (!inode || !(inode_state_read_once(inode) & I_NEW))
 		return inode;
-	i_uid_write(inode, 0);
-	i_gid_write(inode, 0);
-	inode_set_atime_to_ts(inode, epoch);
-	inode_set_mtime_to_ts(inode, epoch);
-	inode_set_ctime_to_ts(inode, epoch);
+	i_uid_write(inode, entry && s->commit.version == 3 ? entry->uid : 0);
+	i_gid_write(inode, entry && s->commit.version == 3 ? entry->gid : 0);
+	inode_set_atime_to_ts(inode, (struct timespec64) {
+		.tv_sec = entry ? entry->atime_ns / NSEC_PER_SEC : 0,
+		.tv_nsec = entry ? entry->atime_ns % NSEC_PER_SEC : 0,
+	});
+	inode_set_mtime_to_ts(inode, (struct timespec64) {
+		.tv_sec = entry ? entry->mtime_ns / NSEC_PER_SEC : 0,
+		.tv_nsec = entry ? entry->mtime_ns % NSEC_PER_SEC : 0,
+	});
+	inode_set_ctime_to_ts(inode, (struct timespec64) {
+		.tv_sec = entry ? entry->ctime_ns / NSEC_PER_SEC : 0,
+		.tv_nsec = entry ? entry->ctime_ns % NSEC_PER_SEC : 0,
+	});
 	if (!entry || entry->directory) {
 		inode->i_mode = S_IFDIR | (!entry && s->commit.version == 3 ? 0755 : 0555);
-		set_nlink(inode, entry ? 2 : 2 + s->info.subdirs);
-		inode->i_op = entry ? &simple_dir_inode_operations : &cfs_root_iops;
-		inode->i_fop = entry ? &simple_dir_operations : &cfs_root_fops;
+		if (entry && s->commit.version == 3)
+			inode->i_mode = S_IFDIR | entry->mode;
+		set_nlink(inode, 2 + (entry ? entry->subdirs : s->info.subdirs));
+		inode->i_op = entry && !s->v2 ? &simple_dir_inode_operations : &cfs_root_iops;
+		inode->i_fop = entry && !s->v2 ? &simple_dir_operations : &cfs_root_fops;
 	} else {
 		inode->i_mode = S_IFREG | (s->mounted_writable ? 0644 : 0444);
-		if (s->commit.version == 3) {
+		if (s->commit.version == 3)
 			inode->i_mode = S_IFREG | entry->mode;
-			i_uid_write(inode, entry->uid);
-			i_gid_write(inode, entry->gid);
-		}
 		i_size_write(inode, entry->size);
-		inode_set_mtime_to_ts(inode, (struct timespec64) {
-			.tv_sec = entry->mtime_ns / NSEC_PER_SEC,
-			.tv_nsec = entry->mtime_ns % NSEC_PER_SEC,
-		});
 		inode->i_blocks = entry->blocks;
-		inode_set_atime_to_ts(inode, (struct timespec64) {
-			.tv_sec = entry->atime_ns / NSEC_PER_SEC,
-			.tv_nsec = entry->atime_ns % NSEC_PER_SEC,
-		});
-		inode_set_ctime_to_ts(inode, (struct timespec64) {
-			.tv_sec = entry->ctime_ns / NSEC_PER_SEC,
-			.tv_nsec = entry->ctime_ns % NSEC_PER_SEC,
-		});
 		inode->i_fop = s->mounted_writable ? &cfs_rw_fops : &generic_ro_fops;
 		if (s->mounted_writable)
 			inode->i_op = &cfs_rw_iops;
@@ -875,7 +875,7 @@ static struct dentry *cfs_lookup(struct inode *dir, struct dentry *dentry,
 
 	mutex_lock(&s->lock);
 	ret = cfs_entry(s->v2, s->metadata, s->length, dentry->d_name.len,
-			dentry->d_name.name, &entry);
+			cfs_parent_key(dir), dentry->d_name.name, &entry);
 	if (ret > 0)
 		inode = cfs_iget(dir->i_sb, entry.index + CFS_FIRST_INO, &entry);
 	mutex_unlock(&s->lock);
@@ -890,6 +890,7 @@ static struct dentry *cfs_lookup(struct inode *dir, struct dentry *dentry,
 static int cfs_iterate(struct file *file, struct dir_context *ctx)
 {
 	struct cfs_sb *s = file_inode(file)->i_sb->s_fs_info;
+	u16 parent = cfs_parent_key(file_inode(file));
 	struct cfs_entry entry;
 	u8 name[64];
 	int ret;
@@ -898,14 +899,14 @@ static int cfs_iterate(struct file *file, struct dir_context *ctx)
 		return 0;
 	while (true) {
 		mutex_lock(&s->lock);
-		ret = cfs_entry(s->v2, s->metadata, s->length, ctx->pos - 2, NULL, &entry);
+		ret = cfs_entry(s->v2, s->metadata, s->length, ctx->pos - 2, parent, NULL, &entry);
 		if (ret > 0) {
 			if (entry.len > sizeof(name))
 				ret = -EUCLEAN;
 			else
 				memcpy(name, entry.name, entry.len);
 		}
-		if ((ret == 0 || (ret > 0 && !entry.len)) && ctx->pos - 2 < s->info.entries) {
+		if ((ret == 0 || (ret > 0 && (!entry.len || entry.parent != parent))) && ctx->pos - 2 < s->info.entries) {
 			/* A retired v3 key still occupies its directory cookie. */
 			ctx->pos++;
 			mutex_unlock(&s->lock);
@@ -926,8 +927,8 @@ static int cfs_dir_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struc
 	return -EOPNOTSUPP;
 }
 
-static int cfs_create(struct mnt_idmap *idmap, struct inode *dir,
-		      struct dentry *dentry, umode_t mode)
+static int cfs_create_node(struct mnt_idmap *idmap, struct inode *dir,
+			   struct dentry *dentry, umode_t mode, bool directory)
 {
 	struct super_block *sb = dir->i_sb;
 	struct cfs_sb *s = sb->s_fs_info;
@@ -935,6 +936,8 @@ static int cfs_create(struct mnt_idmap *idmap, struct inode *dir,
 		.name = dentry->d_name.name,
 		.len = dentry->d_name.len,
 		.mode = mode & S_IALLUGO,
+		.parent = cfs_parent_key(dir),
+		.directory = directory,
 	};
 	struct inode *inode = NULL;
 	struct timespec64 now = current_time(dir);
@@ -968,7 +971,7 @@ static int cfs_create(struct mnt_idmap *idmap, struct inode *dir,
 		ret = -ENOMEM;
 		goto out;
 	}
-	inode_init_owner(idmap, inode, dir, S_IFREG | entry.mode);
+	inode_init_owner(idmap, inode, dir, (directory ? S_IFDIR : S_IFREG) | entry.mode);
 	entry.mode = inode->i_mode & S_IALLUGO;
 	entry.uid = i_uid_read(inode);
 	entry.gid = i_gid_read(inode);
@@ -982,6 +985,8 @@ static int cfs_create(struct mnt_idmap *idmap, struct inode *dir,
 		s->orphan_ready[entry.index] = 0;
 		spin_unlock(&s->orphan_lock);
 		cfs_note_access(inode);
+		if (directory)
+			inc_nlink(dir);
 	}
 out:
 	mutex_unlock(&s->lock);
@@ -993,6 +998,20 @@ out:
 	}
 	memalloc_nofs_restore(nofs);
 	return ret;
+}
+
+static int cfs_create(struct mnt_idmap *idmap, struct inode *dir,
+		      struct dentry *dentry, umode_t mode)
+{
+	return cfs_create_node(idmap, dir, dentry, mode, false);
+}
+
+static struct dentry *cfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
+			      struct dentry *dentry, umode_t mode)
+{
+	int ret = cfs_create_node(idmap, dir, dentry, mode, true);
+
+	return ret ? ERR_PTR(ret) : NULL;
 }
 
 static int cfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
@@ -1010,7 +1029,8 @@ static int cfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 	unsigned int nofs;
 	int ret;
 
-	if (s->commit.version != 3 || old_dir != new_dir || flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE))
+	if (s->commit.version != 3 || old_dir != new_dir || d_is_dir(old) || d_is_dir(new) ||
+	    flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE))
 		return -EOPNOTSUPP;
 	if (flags & RENAME_EXCHANGE) {
 		if (d_really_is_negative(new))
@@ -1067,6 +1087,7 @@ static int cfs_unlink(struct inode *dir, struct dentry *dentry)
 
 static const struct inode_operations cfs_root_iops = {
 	.create = cfs_create,
+	.mkdir = cfs_mkdir,
 	.rename = cfs_rename,
 	.unlink = cfs_unlink,
 	.setattr = cfs_dir_setattr,

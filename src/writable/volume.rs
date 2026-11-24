@@ -112,6 +112,8 @@ impl<D: Device> Volume<D> {
                     mtime_ns: 0,
                     attrs: FileAttrs::default(),
                     orphan: false,
+                    directory: false,
+                    parent: 0,
                 })
                 .collect(),
             ..Snapshot::default()
@@ -170,6 +172,9 @@ impl<D: Device> Volume<D> {
                     || old.1.files.iter().zip(&latest.1.files).any(|(old, new)| {
                         (old.orphan && !new.name.is_empty())
                             || (old.name.is_empty() && !old.orphan && (new.orphan || new.size != 0))
+                            || (!old.name.is_empty()
+                                && (!new.name.is_empty() || new.orphan)
+                                && old.directory != new.directory)
                     })
                 {
                     return Err(corrupt("conflicting checkpoints"));
@@ -189,20 +194,49 @@ impl<D: Device> Volume<D> {
         })
     }
 
-    pub fn inode(&self, name: &[u8]) -> io::Result<u32> {
+    fn child(&self, parent: u16, name: &[u8]) -> Option<usize> {
         self.snapshot
             .files
             .iter()
-            .position(|file| !file.name.is_empty() && file.name == name)
-            .map(|i| i as u32)
-            .ok_or_else(|| io::ErrorKind::NotFound.into())
+            .position(|file| file.parent == parent && !file.name.is_empty() && file.name == name)
     }
 
+    pub fn inode(&self, path: &[u8]) -> io::Result<u32> {
+        let mut parent = 0;
+        let mut parts = path.split(|&byte| byte == b'/').peekable();
+        while let Some(part) = parts.next() {
+            let index = self.child(parent, part).ok_or(io::ErrorKind::NotFound)?;
+            if parts.peek().is_none() {
+                return Ok(index as u32);
+            }
+            if !self.snapshot.files[index].directory {
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
+            parent = index as u16 + 1;
+        }
+        Err(io::ErrorKind::NotFound.into())
+    }
+
+    #[cfg(test)]
     pub fn create(&mut self, name: &[u8], mtime_ns: u64) -> io::Result<()> {
+        self.create_node(name, mtime_ns, false)
+    }
+
+    pub fn create_node(&mut self, path: &[u8], mtime_ns: u64, directory: bool) -> io::Result<()> {
+        let (parent, name) = match path.iter().rposition(|&byte| byte == b'/') {
+            Some(split) => {
+                let index = self.inode(&path[..split])? as usize;
+                if !self.snapshot.files[index].directory {
+                    return Err(io::ErrorKind::NotADirectory.into());
+                }
+                (index as u16 + 1, &path[split + 1..])
+            }
+            None => (0, path),
+        };
         if self.current.version != 3 || !valid_name(name) {
             return Err(bad_input("creation requires a v3 image and a valid name"));
         }
-        if self.inode(name).is_ok() {
+        if self.child(parent, name).is_some() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         let slot = if self.snapshot.files.len() < MAX_FILES {
@@ -219,10 +253,13 @@ impl<D: Device> Volume<D> {
         let record = FileRecord {
             name: name.to_vec(),
             orphan: false,
+            directory,
+            parent,
             size: 0,
             mtime_ns,
             attrs: FileAttrs {
                 ctime_ns: mtime_ns,
+                mode: if directory { 0o755 } else { 0o644 },
                 ..FileAttrs::default()
             },
         };
@@ -238,8 +275,12 @@ impl<D: Device> Volume<D> {
         if self.current.version != 3 || !valid_name(name) {
             return Err(bad_input("rename requires a v3 image and a valid name"));
         }
-        if let Ok(existing) = self.inode(name) {
-            return if existing == file {
+        let record = &self.snapshot.files[file as usize];
+        if record.directory {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        if let Some(existing) = self.child(record.parent, name) {
+            return if existing == file as usize {
                 Ok(())
             } else {
                 Err(io::ErrorKind::AlreadyExists.into())
@@ -253,6 +294,11 @@ impl<D: Device> Volume<D> {
     pub fn exchange(&mut self, first: u32, second: u32) -> io::Result<()> {
         if self.current.version != 3 {
             return Err(bad_input("exchange requires a v3 image"));
+        }
+        let a = &self.snapshot.files[first as usize];
+        let b = &self.snapshot.files[second as usize];
+        if a.directory || b.directory || a.parent != b.parent {
+            return Err(io::ErrorKind::Unsupported.into());
         }
         if first == second {
             return Ok(());
@@ -275,7 +321,11 @@ impl<D: Device> Volume<D> {
             .get_mut(file as usize)
             .filter(|record| !record.name.is_empty())
             .ok_or(io::ErrorKind::NotFound)?;
+        if record.directory {
+            return Err(io::ErrorKind::IsADirectory.into());
+        }
         record.name.clear();
+        record.parent = 0;
         record.size = 0;
         record.mtime_ns = 0;
         record.attrs = FileAttrs::default();
@@ -287,8 +337,14 @@ impl<D: Device> Volume<D> {
         self.snapshot
             .files
             .get(file as usize)
-            .map(|file| file.size)
             .ok_or_else(|| io::ErrorKind::NotFound.into())
+            .and_then(|file| {
+                if file.directory {
+                    Err(io::ErrorKind::IsADirectory.into())
+                } else {
+                    Ok(file.size)
+                }
+            })
     }
 
     fn decode_extent(

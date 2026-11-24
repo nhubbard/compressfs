@@ -5,10 +5,14 @@ The checkpoint version field at byte offset 8 is 3. Both retained
 checkpoints must have the same version. Format v3 explicitly when
 creating an image. There is no in-place conversion from v2.
 
-File records are in inode-key order. A new record is appended, and
-its zero-based record index is its extent key for that inode's lifetime. VFS inode
-numbers are this index plus two. Names are unique byte strings and
-may appear in any lexical order. Readdir follows inode-key order.
+Records are in inode-key order. A record's zero-based index is its
+extent key for that inode's lifetime. VFS inode numbers are this index
+plus two. Byte 17 is three for a directory. Bytes 18–19 contain a
+little-endian parent key, with zero denoting the implicit root and
+other values denoting a directory record index plus one. Directories
+have no payload or extents. The validator checks parent types and
+cycles. Names are unique within each directory and may appear in any
+lexical order. Readdir follows inode-key order for immediate children.
 Recovery requires the newer checkpoint to retain at least as many
 inode keys as the older one. Names can differ at the same key after
 rename. Earlier development builds that required identical names in
@@ -46,13 +50,15 @@ tool=target/release/mkcompressfs
 
 The offline tools can append empty files to a detached image. On a
 writable v3 mount, the root directory is owned by root with mode 0755
-and supports regular-file creation. The kernel writes and flushes the
+and supports directory and regular-file creation. Use `--v3 mkdir IMAGE
+PATH` and `--v3 create IMAGE PATH` to populate a detached image. The
+kernel writes and flushes the
 checkpoint before instantiating the directory entry. Newly created
 files retain the mode and owner assigned at creation. A root-directory
 fsync also drains queued writes. The `vm-create-fault` probe verifies
 recovery after a failed checkpoint write.
 
-A v3 file can be renamed within the root directory to an unused name.
+A v3 regular file can be renamed within its parent directory.
 The rename commits before the VFS moves the directory entry. Existing
 descriptors keep the original inode. The offline tool supports the
 same operation with `--v3 rename IMAGE OLD NEW`. The
@@ -93,6 +99,7 @@ reusable. This also works when there is no free data space. A writable
 mount resumes interrupted retirement or checkpoint rotation. A
 read-only mount leaves both checkpoints untouched. The snapshot is
 limited to 256 inode slots and 4096 extents. Writable `statfs` counts
-retired slots as available. Nested directories remain pending. Earlier
-development builds must be upgraded before using images with orphan or
+retired slots as available. Directory removal, directory rename, and
+cross-directory rename remain pending. Earlier development builds must
+be upgraded before using images with directories, orphan records, or
 reused records.

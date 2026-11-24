@@ -76,6 +76,8 @@ struct Entry {
     mode: u16,
     uid: u32,
     gid: u32,
+    parent: u16,
+    subdirs: u32,
 }
 
 #[repr(C)]
@@ -187,6 +189,8 @@ fn entry(image: &Image<'_>, index: usize) -> format::Result<Option<Entry>> {
         mode: 0,
         uid: 0,
         gid: 0,
+        parent: 0,
+        subdirs: 0,
     }))
 }
 
@@ -211,13 +215,16 @@ fn find_index<K: Ord>(
 fn v2_entry(
     bytes: &[u8],
     selector: usize,
+    parent: u16,
     query: Option<&[u8]>,
 ) -> core::result::Result<Option<Entry>, disk_v2::Invalid> {
     let view = View::tables(bytes, u64::MAX, u64::MAX)?;
     let index = match query {
         Some(name) => {
             let mut index = 0;
-            while index < view.files && view.file(index)?.0 != name {
+            while index < view.files
+                && (view.parent(index) != parent || view.file(index)?.0 != name)
+            {
                 index += 1;
             }
             index
@@ -249,10 +256,21 @@ fn v2_entry(
         ctime_ns: attrs.ctime_ns,
         atime_ns: attrs.atime_ns,
         index,
-        directory: false,
+        directory: view.inode_state(index) == disk_v2::DIRECTORY,
         mode: attrs.mode,
         uid: attrs.uid,
         gid: attrs.gid,
+        parent: view.parent(index),
+        subdirs: if view.inode_state(index) == disk_v2::DIRECTORY {
+            (0..view.files)
+                .filter(|&i| {
+                    view.inode_state(i) == disk_v2::DIRECTORY
+                        && view.parent(i) as usize == index + 1
+                })
+                .count() as u32
+        } else {
+            0
+        },
     }))
 }
 
@@ -262,6 +280,7 @@ unsafe extern "C" fn cfs_entry(
     bytes: *const u8,
     length: usize,
     selector: usize,
+    parent: u16,
     name: *const u8,
     out: *mut Entry,
 ) -> i32 {
@@ -275,7 +294,7 @@ unsafe extern "C" fn cfs_entry(
         Some(unsafe { slice::from_raw_parts(name, selector) })
     };
     let result = if v2 {
-        v2_entry(bytes, selector, query).map_err(|_| EUCLEAN)
+        v2_entry(bytes, selector, parent, query).map_err(|_| EUCLEAN)
     } else {
         Image::open(bytes, u64::MAX)
             .and_then(|image| match query {
@@ -590,7 +609,9 @@ unsafe extern "C" fn cfs_load_v2(
             } else {
                 view.files as u32
             },
-            subdirs: 0,
+            subdirs: (0..view.files)
+                .filter(|&i| view.inode_state(i) == disk_v2::DIRECTORY && view.parent(i) == 0)
+                .count() as u32,
             max_stored: format::MAX_STORED,
             chunk_size: CHUNK,
             write_batch: MAX_BATCH_CHUNKS * CHUNK,
@@ -946,7 +967,7 @@ fn append_file(bytes: &[u8], view: &View<'_>, name: &[u8], entry: &Entry) -> Res
         disk_v2::extent_count_word(width, view.extents).to_le_bytes(),
     );
     for i in 0..view.files {
-        if view.file(i).map_err(|_| EUCLEAN)?.0 == name {
+        if view.parent(i) == entry.parent && view.file(i).map_err(|_| EUCLEAN)?.0 == name {
             return Err(EEXIST);
         }
         let old = view.file_offset(i);
@@ -963,6 +984,12 @@ fn append_file(bytes: &[u8], view: &View<'_>, name: &[u8], entry: &Entry) -> Res
     row.fill(0);
     disk_v2::put(row, 8, entry.mtime_ns.to_le_bytes());
     row[16] = name.len() as u8;
+    row[17] = if entry.directory {
+        disk_v2::DIRECTORY
+    } else {
+        0
+    };
+    disk_v2::put(row, 18, entry.parent.to_le_bytes());
     row[24..24 + name.len()].copy_from_slice(name);
     disk_v2::FileAttrs {
         mode: entry.mode,
@@ -985,6 +1012,7 @@ fn append_file(bytes: &[u8], view: &View<'_>, name: &[u8], entry: &Entry) -> Res
 fn orphan_name(bytes: &mut [u8], at: usize) {
     bytes[at + 16] = 0;
     bytes[at + 17] = disk_v2::ORPHAN;
+    bytes[at + 18..at + 20].fill(0);
     bytes[at + 24..at + disk_v2::FILE].fill(0);
 }
 
@@ -1006,7 +1034,10 @@ fn rename_file(
         }
     } else {
         for i in 0..view.files {
-            if i != index && view.file(i).map_err(|_| EUCLEAN)?.0 == name {
+            if i != index
+                && view.parent(i) == view.parent(index)
+                && view.file(i).map_err(|_| EUCLEAN)?.0 == name
+            {
                 return Err(EEXIST);
             }
         }

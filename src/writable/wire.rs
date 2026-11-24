@@ -14,6 +14,8 @@ pub struct FileRecord {
     pub mtime_ns: u64,
     pub attrs: FileAttrs,
     pub orphan: bool,
+    pub directory: bool,
+    pub parent: u16,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -52,7 +54,10 @@ impl Snapshot {
             out[at + 16] = file.name.len() as u8;
             if file.orphan {
                 out[at + 17] = ORPHAN;
+            } else if file.directory {
+                out[at + 17] = DIRECTORY;
             }
+            put(&mut out, at + 18, file.parent.to_le_bytes());
             out[at + 24..at + 24 + file.name.len()].copy_from_slice(&file.name);
             if width != FILE {
                 file.attrs.encode(&mut out[at..at + width]);
@@ -86,6 +91,8 @@ impl Snapshot {
                 mtime_ns,
                 attrs: view.attrs(i).map_err(|e| corrupt(e.0))?,
                 orphan: view.inode_state(i) == ORPHAN,
+                directory: view.inode_state(i) == DIRECTORY,
+                parent: view.parent(i),
             });
         }
         for range in ranges {
