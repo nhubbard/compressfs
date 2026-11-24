@@ -340,6 +340,10 @@ The formatter verifies the unpublished image with the same indexed
 checker used by fsck. It packs inode and directory records across
 leaves and builds as many branch levels as needed within the
 format's depth limit.
+`mkcompressfs --indexed grow SOURCE` adopts an aligned increase in
+the backing image or unmounted device's size. It verifies both roots,
+flushes before and after publishing the alternate slot, and verifies
+the resulting pair. The older generation retains its original capacity.
 
 Header selection accepts an older readable slot when its alternate
 has invalid metadata. An I/O error is returned to the caller because

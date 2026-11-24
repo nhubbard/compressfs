@@ -611,9 +611,6 @@ with TemporaryDirectory(dir=out) as directory:
         (tree / name).write_bytes(b"W" * 131072 + b"last" if index == 249 else b"")
     subprocess.run([mkfs, "--indexed", "format", out / "indexed-branched", "1048576",
                     "829e2b2fcbcd49d7a1dfbd492dfb4320", tree], check=True)
-indexed = bytearray((out / "indexed-branched").read_bytes())
-newer = bytearray(indexed[:4096])
-struct.pack_into("<Q", newer, 32, 1)
-set32(newer, 4092, zlib.crc32(newer[:4092]))
-indexed[4096:8192] = newer
-save("indexed-branched", indexed)
+with (out / "indexed-branched").open("r+b") as image:
+    image.truncate(2 * 1048576)
+subprocess.run([mkfs, "--indexed", "grow", out / "indexed-branched"], check=True)

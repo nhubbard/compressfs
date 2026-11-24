@@ -36,6 +36,31 @@ impl IndexedCheckpoint {
         (self.sequence % 2) * PAGE_SIZE as u64
     }
 
+    fn follows(self, previous: Self) -> bool {
+        previous.uuid == self.uuid
+            && previous.sequence.checked_add(1) == Some(self.sequence)
+            && previous.capacity <= self.capacity
+            && previous.next_inode <= self.next_inode
+    }
+
+    #[allow(dead_code, reason = "used by the indexed writer")]
+    pub(crate) fn publish_successor<E: From<InvalidIndexedCheckpoint>>(
+        self,
+        previous: Self,
+        page: &mut [u8; PAGE_SIZE],
+        write: impl FnMut(u64, &[u8; PAGE_SIZE]) -> Result<(), E>,
+        flush: impl FnMut() -> Result<(), E>,
+    ) -> Result<(), crate::paged_wire::PublishFailure<E>> {
+        use crate::paged_wire::{publish_slot, PublishFailure};
+
+        if !self.follows(previous) {
+            return Err(PublishFailure::BeforeSlot(InvalidIndexedCheckpoint.into()));
+        }
+        self.encode(page)
+            .map_err(|error| PublishFailure::BeforeSlot(error.into()))?;
+        publish_slot(self.slot_offset(), page, write, flush)
+    }
+
     fn validate(self, device_capacity: u64) -> Result<(), InvalidIndexedCheckpoint> {
         if self.uuid == [0; 16]
             || self.capacity > device_capacity
@@ -133,11 +158,7 @@ impl IndexedCheckpoints {
                 } else {
                     (right, left)
                 };
-                if previous.uuid != current.uuid
-                    || previous.sequence.checked_add(1) != Some(current.sequence)
-                    || previous.capacity > current.capacity
-                    || previous.next_inode > current.next_inode
-                {
+                if !current.follows(previous) {
                     return Err(InvalidIndexedCheckpoint.into());
                 }
                 Ok(Self {
@@ -220,5 +241,42 @@ mod tests {
         };
         next.encode(&mut pages[1]).unwrap();
         assert!(load(&pages).is_err());
+    }
+
+    #[test]
+    fn successor_publication_orders_flushes_and_classifies_failures() {
+        use crate::paged_wire::PublishFailure;
+        use core::cell::Cell;
+
+        let next = IndexedCheckpoint {
+            sequence: 1,
+            ..FIRST
+        };
+        for failing_flush in [0, 1, 3] {
+            let stage = Cell::new(0);
+            let result = next.publish_successor(
+                FIRST,
+                &mut [0; PAGE_SIZE],
+                |offset, _| {
+                    assert_eq!(stage.replace(2), 1);
+                    assert_eq!(offset, PAGE_SIZE as u64);
+                    Ok(())
+                },
+                || {
+                    let now = stage.get() + 1;
+                    stage.set(now);
+                    if now == failing_flush {
+                        Err(InvalidIndexedCheckpoint)
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            match failing_flush {
+                1 => assert!(matches!(result, Err(PublishFailure::BeforeSlot(_)))),
+                3 => assert!(matches!(result, Err(PublishFailure::SlotUncertain(_)))),
+                _ => assert!(result.is_ok()),
+            }
+        }
     }
 }

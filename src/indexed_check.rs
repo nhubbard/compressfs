@@ -150,9 +150,14 @@ fn namespace(
     Ok(inodes)
 }
 
-pub(crate) fn check(file: &File, capacity: u64) -> io::Result<u8> {
+pub(crate) fn load(file: &File, capacity: u64) -> io::Result<IndexedCheckpoints> {
+    IndexedCheckpoints::load(capacity, &mut [0; PAGE_SIZE], |offset, page| {
+        file.read_exact_at(page, offset)
+    })
+}
+
+pub(crate) fn verify(file: &File, retained: &IndexedCheckpoints) -> io::Result<(usize, u64)> {
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
-    let retained = IndexedCheckpoints::load(capacity, &mut [0; PAGE_SIZE], read)?;
     let checkpoints: Vec<_> = retained
         .previous
         .into_iter()
@@ -223,6 +228,12 @@ pub(crate) fn check(file: &File, capacity: u64) -> io::Result<u8> {
             "indexed inode allocation total does not match its extents",
         ));
     }
+    Ok((namespaces.last().map_or(0, BTreeMap::len), usage.payloads))
+}
+
+pub(crate) fn check(file: &File, capacity: u64) -> io::Result<u8> {
+    let retained = load(file, capacity)?;
+    let (inodes, payloads) = verify(file, &retained)?;
     let sequence = retained.current.sequence;
     if retained.degraded {
         eprintln!(
@@ -231,9 +242,7 @@ pub(crate) fn check(file: &File, capacity: u64) -> io::Result<u8> {
         Ok(4)
     } else {
         println!(
-            "Verified indexed sequence {sequence}, {} inode(s), {} unique payload(s)",
-            namespaces.last().map_or(0, BTreeMap::len),
-            usage.payloads
+            "Verified indexed sequence {sequence}, {inodes} inode(s), {payloads} unique payload(s)"
         );
         Ok(0)
     }

@@ -5,12 +5,13 @@ use crate::{
     extent_tree::{self, Extent, PAGE_SIZE},
     extent_wire::Geometry,
     format::{crc32, CHUNK, MAX_STORED},
+    indexed_check,
     indexed_checkpoint::IndexedCheckpoint,
     inode_page::{InodeLeaf, InodeRecord, MAX_RECORDS},
     invalid,
     namespace_tree::{Branch, Child, Index, Key, MAX_LEVEL},
     paged_image::{encode_payload, mapped_chunks},
-    paged_wire::DATA_START,
+    paged_wire::{PublishFailure, DATA_START},
     publish, same_source,
     writable::{number, uuid},
 };
@@ -27,7 +28,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed grow SOURCE";
 
 struct Input {
     inode: InodeRecord,
@@ -197,11 +198,65 @@ fn write_namespace(
     Ok((inode_root, directory_root))
 }
 
+fn grow(path: &Path) -> io::Result<()> {
+    let (file, capacity) = crate::check::open_source(path, true)?;
+    if !capacity.is_multiple_of(PAGE_SIZE as u64) {
+        return Err(invalid(
+            "backing storage size must be aligned to 4096 bytes",
+        ));
+    }
+    let retained = indexed_check::load(&file, capacity)?;
+    if retained.degraded {
+        return Err(invalid("repair indexed checkpoints before growing"));
+    }
+    indexed_check::verify(&file, &retained)?;
+    let current = retained.current;
+    if current.capacity == capacity {
+        println!("Indexed filesystem already uses {capacity} bytes");
+        return Ok(());
+    }
+    let next = IndexedCheckpoint {
+        capacity,
+        sequence: current
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| invalid("indexed checkpoint sequence exhausted"))?,
+        ..current
+    };
+    next.publish_successor(
+        current,
+        &mut [0; PAGE_SIZE],
+        |offset, page| file.write_all_at(page, offset),
+        || file.sync_all(),
+    )
+    .map_err(|failure| match failure {
+        PublishFailure::BeforeSlot(error) => error,
+        PublishFailure::SlotUncertain(error) => io::Error::other(format!(
+            "indexed growth checkpoint may have been published: {error}"
+        )),
+    })?;
+    let reopened = indexed_check::load(&file, capacity)?;
+    if reopened.degraded || reopened.current != next || reopened.previous != Some(current) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "indexed growth readback mismatch",
+        ));
+    }
+    indexed_check::verify(&file, &reopened)?;
+    println!("Grew indexed filesystem to {capacity} bytes");
+    Ok(())
+}
+
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
     if args.as_slice() == ["--help"] {
         println!("{USAGE}");
         return Ok(());
+    }
+    if let [command, target] = args.as_slice() {
+        if command == "grow" {
+            return grow(Path::new(target));
+        }
     }
     let [command, output, capacity, id, source] = args.as_slice() else {
         return Err(invalid(USAGE));

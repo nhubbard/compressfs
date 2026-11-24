@@ -286,13 +286,22 @@ impl<E> PublishFailure<E> {
 pub(crate) fn publish<E: From<Invalid>>(
     checkpoint: &Checkpoint,
     page: &mut Page,
-    mut write: impl FnMut(u64, &Page) -> Result<(), E>,
-    mut flush: impl FnMut() -> Result<(), E>,
+    write: impl FnMut(u64, &Page) -> Result<(), E>,
+    flush: impl FnMut() -> Result<(), E>,
 ) -> Result<(), PublishFailure<E>> {
     checkpoint
         .encode_wire(page)
         .map_err(|error| PublishFailure::BeforeSlot(error.into()))?;
+    publish_slot(checkpoint.slot() * PAGE_SIZE as u64, page, write, flush)
+}
+
+pub(crate) fn publish_slot<E>(
+    offset: u64,
+    page: &Page,
+    mut write: impl FnMut(u64, &Page) -> Result<(), E>,
+    mut flush: impl FnMut() -> Result<(), E>,
+) -> Result<(), PublishFailure<E>> {
     flush().map_err(PublishFailure::BeforeSlot)?;
-    write(checkpoint.slot() * PAGE_SIZE as u64, page).map_err(PublishFailure::SlotUncertain)?;
+    write(offset, page).map_err(PublishFailure::SlotUncertain)?;
     flush().map_err(PublishFailure::SlotUncertain)
 }

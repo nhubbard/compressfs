@@ -2281,6 +2281,8 @@ static void verify_indexed(void)
 	loop = attach("indexed-branched", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "mount branched indexed image");
+	check(statfs(ROOT, &space) == 0 && space.f_blocks == 2 * 1048576 / 4096,
+	      "indexed mount uses the grown checkpoint capacity");
 	DIR *dir = opendir(ROOT);
 	struct dirent *entry;
 	unsigned int files = 0;
