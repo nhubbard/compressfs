@@ -331,17 +331,12 @@ static struct space_stats space_stats(int fd)
 	return stats;
 }
 
-static unsigned long long report_metric(int fd, const char *attribute, const char *key)
+static unsigned long long metric_value(const char *report, const char *key)
 {
-	char report[2048];
-	char *line, *next;
+	const char *line, *next;
 	size_t name_len = strlen(key);
-	ssize_t len = fgetxattr(fd, attribute, report, sizeof(report) - 1);
 
-	check(len > 0 && (size_t)len < sizeof(report), "read statistics report");
-	report[len] = 0;
-	check(!strncmp(report, "version=1\n", 10), "statistics report version");
-	for (line = report + 10; (next = strchr(line, '\n')); line = next + 1) {
+	for (line = report; (next = strchr(line, '\n')); line = next + 1) {
 		if ((size_t)(next - line) > name_len && line[name_len] == '=' &&
 		    !strncmp(line, key, name_len)) {
 			char *end;
@@ -353,6 +348,17 @@ static unsigned long long report_metric(int fd, const char *attribute, const cha
 	}
 	check(0, "find statistics field");
 	return 0;
+}
+
+static unsigned long long report_metric(int fd, const char *attribute, const char *key)
+{
+	char report[2048];
+	ssize_t len = fgetxattr(fd, attribute, report, sizeof(report) - 1);
+
+	check(len > 0 && (size_t)len < sizeof(report), "read statistics report");
+	report[len] = 0;
+	check(!strncmp(report, "version=1\n", 10), "statistics report version");
+	return metric_value(report, key);
 }
 
 static unsigned long long io_metric(int root, const char *key)
@@ -1189,8 +1195,42 @@ static void expect_format_device(int expected)
 	      WEXITSTATUS(status) == expected, "device formatter exit status");
 }
 
+static void inspect_device(char *report, size_t capacity)
+{
+	int output[2], status;
+	size_t bytes;
+	FILE *stream;
+	pid_t child;
+
+	check(pipe(output) == 0, "capture offline volume inspection");
+	child = fork();
+	check(child >= 0, "fork offline volume inspection");
+	if (!child) {
+		close(output[0]);
+		check(dup2(output[1], STDOUT_FILENO) == STDOUT_FILENO, "redirect inspect output");
+		close(output[1]);
+		execl("/mkcompressfs", "mkcompressfs", "--v3", "inspect", LOOP, NULL);
+		_exit(127);
+	}
+	close(output[1]);
+	stream = fdopen(output[0], "r");
+	check(stream != NULL, "open inspect output");
+	bytes = fread(report, 1, capacity - 1, stream);
+	check(bytes > 0 && feof(stream) && fclose(stream) == 0, "read complete inspect output");
+	report[bytes] = 0;
+	check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+	      WEXITSTATUS(status) == 0, "inspect unmounted volume");
+}
+
 static void verify_block_format(void)
 {
+	static const char * const fields[] = {
+		"sequence", "checkpoint_roots", "filesystem_bytes", "backing_device_bytes",
+		"logical_bytes", "mapped_bytes", "stored_bytes", "allocated_bytes",
+		"retained_only_bytes", "free_data_bytes",
+	};
+	unsigned long long mounted[sizeof(fields) / sizeof(fields[0])];
+	char offline[1024];
 	int loop = attach("format-device", 1);
 	struct statfs space;
 	int fd;
@@ -1203,6 +1243,7 @@ static void verify_block_format(void)
 	expect_device_maintenance(LOOP, "grow", 1);
 	expect_device_maintenance(LOOP, "reclaim", 1);
 	expect_device_maintenance(LOOP, "trim-device", 1);
+	expect_device_maintenance(LOOP, "inspect", 1);
 	int root = open_file(ROOT);
 
 	check(report_metric(root, STATS_XATTR, "checkpoint_roots") == 1 &&
@@ -1216,9 +1257,17 @@ static void verify_block_format(void)
 	      "commits establish checkpoint redundancy");
 	check(report_metric(root, STATS_XATTR, "retained_only_bytes") == 4096,
 	      "old checkpoint pins overwritten block");
+	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
+		mounted[i] = report_metric(root, STATS_XATTR, fields[i]);
 	close(root);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount newly formatted device");
+	inspect_device(offline, sizeof(offline));
+	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
+		check(metric_value(offline, fields[i]) == mounted[i], fields[i]);
+	check(strstr(offline, "\nvolume_uuid=82a67fe781144c36aa19f4817be3dd3b\n") != NULL,
+	      "offline inspection reports the formatted volume UUID");
+	puts("VM: mounted and offline accounting agree for the same retained checkpoints");
 	expect_device_maintenance(LOOP, "trim-device", 0);
 	expect_fsck_status("-n", 0);
 	expect_device_maintenance(LOOP, "reclaim", 0);
