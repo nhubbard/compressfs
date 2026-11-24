@@ -47,15 +47,16 @@ impl Decoder {
         self.workspace.is_some()
     }
 
-    pub(crate) fn decode(&mut self, src: &[u8], dst: &mut [MaybeUninit<u8>]) -> Result {
+    /// Return whether the successful decode used the Rust block decoder.
+    pub(crate) fn decode(&mut self, src: &[u8], dst: &mut [MaybeUninit<u8>]) -> Result<bool> {
         match zstd_frame::decode_simple(src, dst).ok_or(EIO)? {
-            zstd_frame::SimpleDecode::Decoded { checksum: None } => return Ok(()),
+            zstd_frame::SimpleDecode::Decoded { checksum: None } => return Ok(true),
             #[cfg(CONFIG_XXHASH)]
             zstd_frame::SimpleDecode::Decoded { checksum: Some(expected) } => {
                 // SAFETY: Decoded means the entire output was initialized. The
                 // kernel hash reads it synchronously and retains no pointer.
                 let actual = unsafe { xxh64(dst.as_ptr().cast(), dst.len(), 0) } as u32;
-                return if actual == expected { Ok(()) } else { Err(EIO) };
+                return if actual == expected { Ok(true) } else { Err(EIO) };
             }
             _ => {}
         }
@@ -81,6 +82,7 @@ impl Decoder {
                 dst.len(),
             )
         })
+        .map(|()| false)
     }
 }
 

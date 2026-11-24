@@ -120,6 +120,8 @@ enum cfs_metric {
 	CFS_DECODE_INPUT_BYTES,
 	CFS_DECODE_NS,
 	CFS_DECODE_ERRORS,
+	CFS_DECODE_SIMPLE_SUCCESSES,
+	CFS_DECODE_SIMPLE_NS,
 	CFS_READAHEAD_LOCK_SKIPS,
 	CFS_READAHEAD_PAIRS,
 	CFS_READAHEAD_PAIR_BYTES,
@@ -823,15 +825,21 @@ void cfs_account_payload_crc(struct super_block *sb, u64 start, size_t len, bool
 		atomic64_inc(&s->metrics[CFS_PAYLOAD_CRC_ERRORS]);
 }
 
-void cfs_account_decode(struct super_block *sb, u64 start, size_t len, bool failed, bool initialized)
+void cfs_account_decode(struct super_block *sb, u64 start, size_t len, bool failed, bool initialized,
+			bool simple)
 {
 	struct cfs_sb *s = sb->s_fs_info;
+	u64 elapsed = ktime_get_ns() - start;
 
 	if (initialized)
 		atomic64_inc(&s->metrics[CFS_DECODE_WORKSPACE_INITS]);
 	atomic64_inc(&s->metrics[CFS_DECODE_ATTEMPTS]);
 	atomic64_add(len, &s->metrics[CFS_DECODE_INPUT_BYTES]);
-	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_DECODE_NS]);
+	atomic64_add(elapsed, &s->metrics[CFS_DECODE_NS]);
+	if (simple) {
+		atomic64_inc(&s->metrics[CFS_DECODE_SIMPLE_SUCCESSES]);
+		atomic64_add(elapsed, &s->metrics[CFS_DECODE_SIMPLE_NS]);
+	}
 	if (failed)
 		atomic64_inc(&s->metrics[CFS_DECODE_ERRORS]);
 }
@@ -3274,6 +3282,8 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_DECODE_INPUT_BYTES] = "decode_input_bytes",
 		[CFS_DECODE_NS] = "decode_ns",
 		[CFS_DECODE_ERRORS] = "decode_errors",
+		[CFS_DECODE_SIMPLE_SUCCESSES] = "decode_simple_successes",
+		[CFS_DECODE_SIMPLE_NS] = "decode_simple_ns",
 		[CFS_READAHEAD_LOCK_SKIPS] = "readahead_lock_skips",
 		[CFS_READAHEAD_PAIRS] = "readahead_pairs",
 		[CFS_READAHEAD_PAIR_BYTES] = "readahead_pair_bytes",

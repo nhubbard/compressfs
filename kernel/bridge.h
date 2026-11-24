@@ -180,7 +180,8 @@ u64 cfs_measure_start(void);
 void cfs_account_indexed_checkpoint(struct super_block *sb, u64 start, bool validation);
 void cfs_account_write_allocation(struct super_block *sb, u64 start);
 void cfs_account_payload_crc(struct super_block *sb, u64 start, size_t len, bool failed);
-void cfs_account_decode(struct super_block *sb, u64 start, size_t len, bool failed, bool initialized);
+void cfs_account_decode(struct super_block *sb, u64 start, size_t len, bool failed, bool initialized,
+			bool simple);
 struct cfs_write_segment {
 	u64 offset;
 	const u8 *src;

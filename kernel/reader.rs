@@ -91,7 +91,9 @@ unsafe extern "C" {
     fn cfs_account_indexed_checkpoint(sb: *mut c_void, start: u64, validation: bool);
     fn cfs_account_write_allocation(sb: *mut c_void, start: u64);
     fn cfs_account_payload_crc(sb: *mut c_void, start: u64, len: usize, failed: bool);
-    fn cfs_account_decode(sb: *mut c_void, start: u64, len: usize, failed: bool, initialized: bool);
+    fn cfs_account_decode(
+        sb: *mut c_void, start: u64, len: usize, failed: bool, initialized: bool, simple: bool,
+    );
     fn crc32_le(crc: u32, data: *const c_void, len: usize) -> u32;
 }
 
@@ -1773,6 +1775,7 @@ unsafe fn fill_chunk(state: &mut ReadState, ext: ChunkRead) -> Result {
             cfs_account_decode(
                 state.sb, start, stored.len(), decoded.is_err(),
                 !was_initialized && decoder.initialized(),
+                matches!(&decoded, Ok(true)),
             )
         };
         decoded?;

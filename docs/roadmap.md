@@ -67,6 +67,9 @@ targets and references whose extent does not fit its inode.
 The `vm-nvme-indexed-wide` probe mounts an indexed volume with 131,073
 extents, appends one more, remounts, and verifies the volume offline.
 The sparse fixture has one visible byte in each mapped 128 KiB chunk.
+Set `VM_INDEXED_WIDE_PAYLOAD=compressed` to use full RLE chunks. In that
+mode, a 32 MiB sequential read reports successful Rust decodes and
+decoder time separately from block I/O and the file read itself.
 It exercises tree depth and extent count with a logical file size above
 16 GiB. In one emulated run the verified mount took 956 ms. Insertion
 and fsync took 957 ms, of which 943 ms was staged checkpoint validation

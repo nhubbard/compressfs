@@ -1164,6 +1164,9 @@ static void verify_codec(void)
 
 		check(io_metric(root, "decode_workspace_inits") == 0,
 		      "simple frames decode without a kernel Zstd workspace");
+		check(io_metric(root, "decode_simple_successes") == 1 &&
+		      io_metric(root, "decode_simple_ns") == io_metric(root, "decode_ns"),
+		      "account successful Rust decoding separately");
 		close(root);
 		close(fd);
 		check(umount(ROOT) == 0, accepted[i]);
@@ -7043,11 +7046,29 @@ static void verify_indexed_wide(void)
 	check(pread(fd, &marker, 1, (count / 2) * CHUNK) == 1 && marker == 'M' &&
 	      pread(fd, &marker, 1, (count - 1) * CHUNK) == 1 && marker == 'T',
 	      "read markers from separate extent branches at and beyond 8 GiB");
-	if (compressed)
+	if (compressed) {
 		check(pread(fd, pair, sizeof(pair), (count / 2) * CHUNK - 1) == sizeof(pair) &&
 		      !memcmp(pair, "AM", sizeof(pair)) &&
 		      !io_metric(root, "decode_workspace_inits"),
 		      "decode across the Rust RLE chunk boundary at 8 GiB without Zstd scratch");
+		unsigned char *data = malloc(CHUNK);
+		uint64_t decoded = io_metric(root, "decode_simple_successes");
+		uint64_t elapsed = io_metric(root, "decode_simple_ns");
+
+		check(data != NULL, "allocate compressed scan buffer");
+		for (off_t chunk = 0; chunk < 256; chunk++) {
+			check(pread(fd, data, CHUNK, chunk * CHUNK) == CHUNK &&
+			      data[0] == 'A' && data[CHUNK - 1] == 'A',
+			      "read the sequential Rust RLE scan");
+		}
+		free(data);
+		decoded = io_metric(root, "decode_simple_successes") - decoded;
+		elapsed = io_metric(root, "decode_simple_ns") - elapsed;
+		check(decoded >= 256 && !io_metric(root, "decode_workspace_inits"),
+		      "account all 32 MiB of the sequential Rust RLE scan");
+		printf("VM: 32 MiB RLE scan recorded %llu native decodes and %llu ns of decoder time\n",
+		       (unsigned long long)decoded, (unsigned long long)elapsed);
+	}
 	uint64_t expected_raw = compressed ? 1 : (uint64_t)count + 1;
 	unsigned long long reads = io_metric(root, "read_windows");
 	unsigned long long validation = io_metric(root, "indexed_validation_ns");

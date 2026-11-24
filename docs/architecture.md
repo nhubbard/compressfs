@@ -382,6 +382,9 @@ a volume sample.
   `decode_errors` count Zstd decoder calls, their compressed input bytes,
   time spent in the decoder, and decoder failures. Raw copies and failures
   detected before the decoder, such as payload CRC mismatches, are excluded.
+- `decode_simple_successes` and `decode_simple_ns` count successful Rust
+  raw/RLE frame decodes and their total decoder time, including checksum
+  verification when applicable.
 - `encode_workspace_bytes` is the retained encoder workspace size.
   `encode_workspace_allocs` counts successful initial allocations and
   growth. Comparing it with encoding attempts shows how often the
