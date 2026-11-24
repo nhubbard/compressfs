@@ -134,6 +134,12 @@ snapshot-lock wait with synchronous writes and 89 ms with deferred
 writes followed by `fsync`. These samples use a different workload
 from the earlier single-writer measurements.
 
+One mixed run with immediate writeback scheduling recorded 64 deferred
+worker starts and 8.0 ms of cumulative queue time. Its callers spent
+149.5 ms across 121 drains, which can include callers waiting on the
+same checkpoint. The preflush and final flush accumulated 22.4 ms
+and 18.1 ms, respectively.
+
 The regular VM suite also prints preparation and checkpoint I/O times
 for an append and a short overwrite on a 4,098-extent v4 table. The
 append uses a bank with unknown contents. The overwrite follows bank

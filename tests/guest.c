@@ -3299,6 +3299,23 @@ static void concurrent_nvme_probe(int writable)
 			      "first checkpoint completed during the read workload");
 			check(space_stats(root).sequence == sequence + 64,
 			      "mixed workload published 64 checkpoints");
+			unsigned long long starts = io_metric(root, "writeback_starts");
+			unsigned long long queue_ns = io_metric(root, "writeback_queue_ns");
+			unsigned long long drains = io_metric(root, "writeback_drains");
+			unsigned long long drain_ns = io_metric(root, "writeback_drain_ns");
+			unsigned long long preflush_ns = io_metric(root, "preflush_ns");
+			unsigned long long final_flush_ns = io_metric(root, "final_flush_ns");
+
+			check(starts == (deferred ? 64U : 0U) && (queue_ns > 0) == deferred &&
+			      (drains > 0) == (drain_ns > 0) && (deferred || !drains),
+			      "mixed workload attributes work to the deferred worker only");
+			check(preflush_ns && final_flush_ns &&
+			      preflush_ns + final_flush_ns == io_metric(root, "flush_ns"),
+			      "both checkpoint flush stages account for total flush time");
+			printf("VM: %s checkpoints, %llu writeback starts, %llu ns in queue, "
+			       "%llu drains, %llu ns draining, %llu ns preflush, %llu ns final flush\n",
+			       deferred ? "deferred" : "synchronous", starts, queue_ns, drains,
+			       drain_ns, preflush_ns, final_flush_ns);
 			close(root);
 			check(umount(ROOT) == 0, "unmount mixed NVMe image");
 			check(mount(device, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
