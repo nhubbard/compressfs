@@ -3737,7 +3737,10 @@ static void verify_partition_archive_file(void)
 	close(fd);
 }
 
-static void indexed_format_device(bool recovered)
+static void expect_offline_check(const char *device, const char *option,
+				 const char *output, int expected);
+
+static void indexed_format_device(bool recovered, bool repair_in_place)
 {
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed format devtmpfs");
 	load("/compressfs.ko", "");
@@ -3745,9 +3748,16 @@ static void indexed_format_device(bool recovered)
 	const char *device = "/dev/nvme0n1p1";
 
 	if (recovered) {
+		if (repair_in_place)
+			expect_offline_check(device, "--repair-in-place", NULL, 1);
 		check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 		      "mount recovered indexed partition");
-		verify_indexed_partition_file(0644);
+		expect_offline_check(device, "--repair-in-place", NULL, 8);
+		verify_indexed_partition_file(0600);
+		struct stat root, tree;
+		check(stat(ROOT, &root) == 0 && stat("/tree", &tree) == 0 &&
+		      (root.st_mode & 0777) == (tree.st_mode & 0777),
+		      "recovery restores the earlier root permissions");
 		verify_partition_archive_file();
 		check(access(ROOT "/temporary", F_OK) < 0 && errno == ENOENT,
 		      "recovery preserves the earlier unlink");
@@ -5455,9 +5465,11 @@ int main(void)
 		else if (probe && !strcmp(probe, "indexed-unlink-recovered"))
 			unlink_powercut(true, true);
 		else if (probe && !strcmp(probe, "indexed-format"))
-			indexed_format_device(false);
+			indexed_format_device(false, false);
 		else if (probe && !strcmp(probe, "indexed-partition-recovered"))
-			indexed_format_device(true);
+			indexed_format_device(true, false);
+		else if (probe && !strcmp(probe, "indexed-partition-in-place"))
+			indexed_format_device(true, true);
 		else if (probe && !strcmp(probe, "paged-fitrim"))
 			paged_fitrim_probe();
 		else if (probe && (!strcmp(probe, "trim") || !strcmp(probe, "fitrim")))

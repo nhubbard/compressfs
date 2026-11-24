@@ -34,9 +34,11 @@ changes its permissions, remounts, and checks it offline. The runner also
 checks the partition table and a guard after the partition. It then
 damages the newest inode root in an extracted copy, repairs from the
 preceding checkpoint, and boots the guest again to verify the recovered
-file and permissions on the NVMe partition. The guest runs `cp`, `mv`,
-`rm`, and `tar` and checks the extracted file byte for byte after both
-remounts. Archive extraction uses `--touch --no-same-owner` because
+file and permissions on the NVMe partition. The guest also repairs the
+damaged checkpoint directly on the unmounted partition and verifies
+that the checker refuses in-place repair once it is mounted. The guest runs `cp`, `mv`,
+`rm`, and `tar` and checks the extracted file byte for byte after remount and
+after both repair paths. Archive extraction uses `--touch --no-same-owner` because
 indexed mounts currently support permission changes and truncate, with
 timestamp and ownership changes still pending.
 
@@ -346,9 +348,9 @@ supports staging with `DESTDIR`. Run the checker on a detached regular
 image or an unmounted block device. Use `-n` for a read-only check, or
 `--repair-copy OUTPUT SOURCE`
 to restore redundancy from a verified surviving checkpoint on v2 through v4,
-paged, or indexed volumes. Indexed recovery currently uses copy repair.
+paged, or indexed volumes.
 `--repair-in-place SOURCE` rebuilds redundancy directly on an unmounted
-block device or detached image.
+block device or detached image. It supports v2 through v4 and indexed volumes.
 `--salvage-copy OUTPUT SOURCE` can preserve readable data and replace
 damaged extents with holes in a new image.
 [Recovery behavior and exit statuses](docs/format-v2.md#offline-checking-and-checkpoint-recovery)

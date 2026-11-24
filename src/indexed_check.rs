@@ -241,7 +241,11 @@ pub(crate) fn check(file: &File, capacity: u64) -> io::Result<u8> {
     }
 }
 
-pub(crate) fn repair_copy(file: &File, capacity: u64, output: &std::path::Path) -> io::Result<u8> {
+pub(crate) fn repair(
+    file: &File,
+    capacity: u64,
+    output: Option<&std::path::Path>,
+) -> io::Result<u8> {
     let recoverable = |error: &io::Error| {
         matches!(
             error.kind(),
@@ -294,6 +298,7 @@ pub(crate) fn repair_copy(file: &File, capacity: u64, output: &std::path::Path) 
             .sequence
             .checked_add(1)
             .ok_or_else(|| crate::invalid("indexed checkpoint sequence exhausted"))?,
+        next_inode: retained.current.next_inode.max(checkpoint.next_inode),
         ..checkpoint
     };
     let expected = IndexedCheckpoints {
@@ -301,44 +306,57 @@ pub(crate) fn repair_copy(file: &File, capacity: u64, output: &std::path::Path) 
         previous: Some(checkpoint),
         degraded: false,
     };
-    crate::publish(output, |destination| {
-        destination.set_len(checkpoint.capacity)?;
-        let mut buffer = vec![0; CHUNK];
-        for range in usage.copy_ranges() {
-            let mut offset = range.start;
-            while offset < range.end {
-                let len = (range.end - offset).min(buffer.len() as u64) as usize;
-                file.read_exact_at(&mut buffer[..len], offset)?;
-                destination.write_all_at(&buffer[..len], offset)?;
-                offset += len as u64;
-            }
-        }
-        verify(destination, &expected)?;
-        let mut page = [0; PAGE_SIZE];
-        checkpoint.encode(&mut page)?;
-        crate::paged_wire::publish_slot(
-            checkpoint.slot_offset(),
-            &page,
-            |offset, page| destination.write_all_at(page, offset),
-            || destination.sync_all(),
-        )
-        .map_err(crate::paged_wire::PublishFailure::into_error)?;
+    let publish_successor = |destination: &File, backing_capacity, page: &mut [u8; PAGE_SIZE]| {
         current
             .publish_successor(
                 checkpoint,
-                &mut page,
+                page,
                 |offset, page| destination.write_all_at(page, offset),
                 || destination.sync_all(),
             )
             .map_err(crate::paged_wire::PublishFailure::into_error)?;
-        if load(destination, checkpoint.capacity)? != expected {
+        if load(destination, backing_capacity)? != expected {
             return Err(malformed("indexed repair readback mismatch"));
         }
         Ok(())
-    })?;
-    println!(
-        "Published a repaired indexed copy from sequence {}",
-        checkpoint.sequence
-    );
+    };
+    if let Some(output) = output {
+        crate::publish(output, |destination| {
+            destination.set_len(checkpoint.capacity)?;
+            let mut buffer = vec![0; CHUNK];
+            for range in usage.copy_ranges() {
+                let mut offset = range.start;
+                while offset < range.end {
+                    let len = (range.end - offset).min(buffer.len() as u64) as usize;
+                    file.read_exact_at(&mut buffer[..len], offset)?;
+                    destination.write_all_at(&buffer[..len], offset)?;
+                    offset += len as u64;
+                }
+            }
+            verify(destination, &expected)?;
+            let mut page = [0; PAGE_SIZE];
+            checkpoint.encode(&mut page)?;
+            crate::paged_wire::publish_slot(
+                checkpoint.slot_offset(),
+                &page,
+                |offset, page| destination.write_all_at(page, offset),
+                || destination.sync_all(),
+            )
+            .map_err(crate::paged_wire::PublishFailure::into_error)?;
+            publish_successor(destination, checkpoint.capacity, &mut page)
+        })?;
+        println!(
+            "Published a repaired indexed copy from sequence {}",
+            checkpoint.sequence
+        );
+    } else {
+        // The caller holds an exclusive writable claim. Keep the verified slot
+        // intact and publish only to its peer, with the usual ordered flushes.
+        publish_successor(file, capacity, &mut [0; PAGE_SIZE])?;
+        println!(
+            "Repaired indexed checkpoints from sequence {}",
+            checkpoint.sequence
+        );
+    }
     Ok(1)
 }

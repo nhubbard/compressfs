@@ -374,7 +374,11 @@ verifies the newest checkpoint independently
 and falls back to the older checkpoint if its trees or payloads are damaged.
 It copies only reachable metadata and stored payload bytes. It verifies
 the destination before writing two checkpoints and publishing the new
-image. The source stays unmodified.
+image. The source stays unmodified. Indexed `fsck.compressfs --repair-in-place`
+takes an exclusive writable claim and publishes a replacement in the other
+checkpoint slot. The verified checkpoint and all extent data stay in place.
+When the latest header is readable, recovery preserves its inode-number
+high-water mark even if its trees are damaged.
 
 `mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY`
 uses the same formatter on an exclusively claimed, unmounted block

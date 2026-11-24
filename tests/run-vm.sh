@@ -202,6 +202,7 @@ elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
   before_trim=$(stat -c %b "$work/powercut.cfs")
 elif [[ "$mode" == --indexed-format ]]; then
   stage_tool "$mkfs" /mkcompressfs
+  stage_tool "$fsck" /fsck.compressfs
   for tool in cp mv rm tar; do
     if [[ -n "${GUEST_PARTITION_TOOLS:-}" ]]; then
       stage_tool "$GUEST_PARTITION_TOOLS/$tool" "/bin/$tool"
@@ -377,6 +378,9 @@ if [[ "$mode" == --indexed-format ]]; then
   dd if="$drive" of="$work/partition.cfs" bs=1M skip=1 count=1 status=none
   "$fsck" -n "$work/partition.cfs" | tee -a "$log"
   cmp <(head -c 5 /dev/zero) <(dd if="$work/partition.cfs" bs=4096 skip=255 count=1 status=none | head -c 5)
+  # Publish a mode change after the last unmount, when orphan retirement
+  # can no longer race with the checkpoint we intend to damage.
+  "$mkfs" --indexed chmod "$work/partition.cfs" 1 700
   # Damage the last inode root, so the preceding checkpoint must supply the file.
   python3 - "$work/partition.cfs" <<'DAMAGE'
 import struct
@@ -400,6 +404,13 @@ DAMAGE
     -append "$cmdline compressfs_io_probe=indexed-partition-recovered" 2>&1 | tee -a "$log"
   rg -q '^COMPRESSFS_INDEXED_PARTITION_RECOVERY_PASS[[:space:]]*$' "$log"
   if rg -n "$faults" "$log"; then exit 1; fi
+  dd if="$work/partition.cfs" of="$drive" bs=1M seek=1 conv=notrunc status=none
+  timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
+    -append "$cmdline compressfs_io_probe=indexed-partition-in-place" 2>&1 | tee -a "$log"
+  [[ $(rg -c '^COMPRESSFS_INDEXED_PARTITION_RECOVERY_PASS[[:space:]]*$' "$log") == 2 ]]
+  if rg -n "$faults" "$log"; then exit 1; fi
+  dd if="$drive" of="$work/in-place.cfs" bs=1M skip=1 count=1 status=none
+  "$fsck" -n "$work/in-place.cfs" | tee -a "$log"
   exit
 fi
 if [[ "$mode" == --indexed-unlink-power-cut ]]; then

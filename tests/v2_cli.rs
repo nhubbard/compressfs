@@ -1738,7 +1738,7 @@ fn indexed_formatter_preserves_imported_hard_links() {
 }
 
 #[test]
-fn fsck_repairs_indexed_copies_from_either_surviving_checkpoint() {
+fn fsck_repairs_indexed_from_either_surviving_checkpoint() {
     use compressfs::indexed_checkpoint::IndexedCheckpoint;
     use std::os::unix::fs::FileExt;
 
@@ -1771,6 +1771,14 @@ fn fsck_repairs_indexed_copies_from_either_surviving_checkpoint() {
             .open(&source)
             .unwrap();
         let mut page = [0; 4096];
+        file.read_exact_at(&mut page, 4096).unwrap();
+        let latest = IndexedCheckpoint::decode(&page, 4096, 65536).unwrap();
+        let latest = IndexedCheckpoint {
+            next_inode: latest.next_inode + 1,
+            ..latest
+        };
+        latest.encode(&mut page).unwrap();
+        file.write_all_at(&page, 4096).unwrap();
         file.read_exact_at(&mut page, damaged_sequence * 4096)
             .unwrap();
         let checkpoint = IndexedCheckpoint::decode(&page, damaged_sequence * 4096, 65536).unwrap();
@@ -1787,5 +1795,26 @@ fn fsck_repairs_indexed_copies_from_either_surviving_checkpoint() {
             .contains(&format!("from sequence {surviving_sequence}")));
         assert_eq!(scratch.fsck(&["-n", &output]).status.code(), Some(0));
         assert_eq!(fs::read(&source).unwrap(), before);
+
+        let repaired = scratch.fsck(&["--repair-in-place", "damaged"]);
+        assert_eq!(repaired.status.code(), Some(1), "{:?}", repaired.stderr);
+        assert!(String::from_utf8_lossy(&repaired.stdout)
+            .contains(&format!("from sequence {surviving_sequence}")));
+        assert_eq!(scratch.fsck(&["-n", "damaged"]).status.code(), Some(0));
+        let after = fs::read(&source).unwrap();
+        let slot = damaged_sequence as usize * 4096;
+        assert_eq!(&after[..slot], &before[..slot]);
+        assert_eq!(&after[slot + 4096..], &before[slot + 4096..]);
+        file.read_exact_at(&mut page, slot as u64).unwrap();
+        let replacement = IndexedCheckpoint::decode(&page, slot as u64, 65536).unwrap();
+        assert_eq!(replacement.next_inode, latest.next_inode);
+        assert_eq!(
+            scratch
+                .fsck(&["--repair-in-place", "damaged"])
+                .status
+                .code(),
+            Some(16)
+        );
+        assert_eq!(fs::read(&source).unwrap(), after);
     }
 }

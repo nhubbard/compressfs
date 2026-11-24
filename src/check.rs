@@ -68,19 +68,26 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     let mut header = [0; format::HEADER];
     match file.read_exact_at(&mut header, 0) {
         Ok(()) => {}
-        Err(error) if repair.can_read_degraded() && error.raw_os_error() == Some(libc::EIO) => {
-            if let Repair::Copy(output) = repair {
-                let mut magic = [0; 8];
-                if file.read_exact_at(&mut magic, PAGE_SIZE as u64).is_ok() {
-                    if &magic == paged_checkpoint::MAGIC {
+        Err(error) if error.raw_os_error() == Some(libc::EIO) => {
+            let mut magic = [0; 8];
+            if file.read_exact_at(&mut magic, PAGE_SIZE as u64).is_ok() {
+                match repair {
+                    Repair::Copy(output) if &magic == paged_checkpoint::MAGIC => {
                         return repair_paged_copy(&file, capacity, output);
                     }
-                    if &magic == crate::indexed_checkpoint::MAGIC {
-                        return crate::indexed_check::repair_copy(&file, capacity, output);
+                    Repair::Copy(output) if &magic == crate::indexed_checkpoint::MAGIC => {
+                        return crate::indexed_check::repair(&file, capacity, Some(output));
                     }
+                    Repair::InPlace if &magic == crate::indexed_checkpoint::MAGIC => {
+                        return crate::indexed_check::repair(&file, capacity, None);
+                    }
+                    _ => {}
                 }
             }
-            return writable::check_image(&file, capacity, repair);
+            if repair.can_read_degraded() {
+                return writable::check_image(&file, capacity, repair);
+            }
+            return Err(error);
         }
         Err(error) => return Err(error),
     }
@@ -109,8 +116,9 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     {
         return match repair {
             Repair::Check => crate::indexed_check::check(&file, capacity),
-            Repair::Copy(output) => crate::indexed_check::repair_copy(&file, capacity, output),
-            _ => Err(invalid("indexed images support only copy repair")),
+            Repair::Copy(output) => crate::indexed_check::repair(&file, capacity, Some(output)),
+            Repair::InPlace => crate::indexed_check::repair(&file, capacity, None),
+            Repair::Salvage(_) => Err(invalid("indexed images do not support salvage")),
         };
     }
     if header.starts_with(paged_checkpoint::MAGIC) || &alternate == paged_checkpoint::MAGIC {
