@@ -154,6 +154,12 @@ different allocation and metadata costs.
   per pass. The order-two passes filled 1,022 large folios and took
   226 and 213 ms. The base-page passes took 389 and 237 ms.
   The elapsed times include emulation and host-cache effects.
+  A follow-up run timed the read stages separately. All four passes
+  used 128 backing windows. Cumulative backing-window time was
+  82–91 ms, payload CRC time was 10–12 ms, and decode time was
+  24–27 ms. The final base-page pass and the two order-two passes
+  finished within about 16 ms of each other. These runs leave a
+  folio-size throughput advantage unverified.
 - Evaluate direct multi-page bios and bounded in-flight chunks against the
   existing plugged read batches. Preserve buffer-cache coherence and use
   multiple bios for parallelism when the underlying queue can use them. Keep sleeping decode

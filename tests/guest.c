@@ -2944,6 +2944,8 @@ static void compare_sequential_nvme_folios(const char *device)
 		      "mount sequential NVMe fixture");
 		int root = open_file(ROOT);
 		int fd = open_file(ROOT "/file0");
+		unsigned long long read_start = io_metric(root, "read_ns");
+		unsigned long long windows_start = io_metric(root, "read_windows");
 
 		sectors = nvme_sectors_read();
 		start = monotonic_ns();
@@ -2966,6 +2968,11 @@ static void compare_sequential_nvme_folios(const char *device)
 		      "sequential NVMe pass decodes each cold chunk once");
 		printf("VM: sequential NVMe order %u, %llu large folios, %llu device bytes, %llu ns elapsed\n",
 		       order, large_folios, sectors * 512, (unsigned long long)elapsed);
+		printf("VM: sequential NVMe order %u, %llu backing windows, %llu ns backing reads, "
+		       "%llu ns payload checksums, %llu ns decoding\n",
+		       order, io_metric(root, "read_windows") - windows_start,
+		       io_metric(root, "read_ns") - read_start, io_metric(root, "payload_crc_ns"),
+		       io_metric(root, "decode_ns"));
 		close(fd);
 		close(root);
 		check(umount(ROOT) == 0, "unmount sequential NVMe fixture");
