@@ -1013,3 +1013,26 @@ fn format(image: &File, capacity: u64, id: [u8; 16], source: &Path) -> io::Resul
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexed_formatter_detects_a_replaced_source_directory() {
+        let scratch = crate::tests::Scratch::new();
+        let source = scratch.0.join("source");
+        fs::create_dir(&source).unwrap();
+
+        let mut tree = SourceTree::default();
+        tree.collect(&source, 0, OsStr::new("")).unwrap();
+        tree.verify_sources().unwrap();
+
+        // Retain the old directory so the new one cannot reuse its inode.
+        fs::rename(&source, scratch.0.join("original")).unwrap();
+        fs::create_dir(&source).unwrap();
+        let error = tree.verify_sources().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("changed during format"));
+    }
+}
