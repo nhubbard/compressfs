@@ -442,7 +442,10 @@ Writable paged mounts support `FITRIM` using the cached free ranges.
 Each discard batch pins the checkpoint slot until submission completes,
 so a writer cannot allocate a range while discard is in flight.
 `vm-nvme-paged-fitrim` tests both retained roots, bounded discard
-batches, and a subsequent write on an emulated NVMe namespace.
+batches, and writes to reclaimed space on an emulated NVMe namespace.
+It requires observed overlap between discard and synchronized
+overwrites, compares the full final payload, and checks both retained
+generations with offline fsck.
 
 The `vm-paged-flush-fault` and `vm-nvme-paged-flush-fault` targets
 inject failures at both flushes on disposable QEMU virtio and NVMe

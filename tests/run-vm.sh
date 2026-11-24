@@ -171,7 +171,7 @@ elif [[ "$mode" == --orphan-recovery-fault ]]; then
 elif [[ "$mode" == --paged-fitrim ]]; then
   printf 'first' > "$work/sample"
   printf 'other' > "$work/updated"
-  printf 'third' > "$work/expected"
+  python3 -c 'import sys; sys.stdout.buffer.write(b"p" * 4096)' > "$work/expected"
   "$mkfs" --paged format "$work/powercut.cfs" "$((72 * 1024 * 1024))" 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/sample"
   "$mkfs" --paged overwrite-chunk "$work/powercut.cfs" sample 0 "$work/updated"
   fallocate -l "$((72 * 1024 * 1024))" "$work/powercut.cfs"
@@ -605,7 +605,7 @@ if [[ "$mode" == --trim || "$mode" == --fitrim || "$mode" == --paged-fitrim ]]; 
   printf 'NVMe discard reduced backing allocation from %s to %s sectors\n' \
     "$before_trim" "$after_trim" | tee -a "$log"
   if [[ "$mode" == --paged-fitrim ]]; then
-    "$mkfs" --paged read "$work/powercut.cfs" sample 0 5 > "$work/recovered"
+    "$mkfs" --paged read "$work/powercut.cfs" sample 0 4096 > "$work/recovered"
   else
     "$mkfs" --v3 read "$work/powercut.cfs" sample > "$work/recovered"
   fi

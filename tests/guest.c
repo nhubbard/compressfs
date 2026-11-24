@@ -3953,22 +3953,16 @@ static void sample_trim_writes(int fd, struct trim_interval *writes, const char 
 	       (unsigned long long)elapsed[TRIM_RACE_SAMPLES - 1]);
 }
 
-static void verify_trim_with_writes(int root)
+static void verify_trim_with_writes(int root, int fd)
 {
 	struct trim_interval *trims = mmap(NULL, TRIM_RACE_SAMPLES * sizeof(*trims),
 				     PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 	struct trim_interval writes[TRIM_RACE_SAMPLES];
-	unsigned char payload[4096];
-	int gate[2], status, fd;
+	int gate[2], status;
 	bool overlap = false;
 	pid_t child;
 
 	check(trims != MAP_FAILED && pipe(gate) == 0, "allocate FITRIM race state");
-	fd = open(ROOT "/writer", O_RDWR | O_CREAT | O_EXCL, 0600);
-	check(fd >= 0, "create FITRIM race file");
-	memset(payload, 'Z', sizeof(payload));
-	check(write(fd, payload, sizeof(payload)) == sizeof(payload) && fsync(fd) == 0,
-	      "seed the FITRIM overwrite workload");
 	sample_trim_writes(fd, writes, "without concurrent FITRIM");
 	child = fork();
 	check(child >= 0, "fork FITRIM competitor");
@@ -3990,7 +3984,6 @@ static void verify_trim_with_writes(int root)
 	close(gate[0]);
 	close(gate[1]);
 	sample_trim_writes(fd, writes, "with concurrent FITRIM");
-	close(fd);
 	check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
 	      WEXITSTATUS(status) == 0, "join FITRIM competitor");
 	for (int i = 0; i < TRIM_RACE_SAMPLES; i++)
@@ -4033,6 +4026,11 @@ static void paged_fitrim_probe(void)
 	close(raw);
 	check(pwrite(fd, "third", 5, 0) == 5 && fsync(fd) == 0,
 	      "write into reclaimed paged space after discard");
+	verify_trim_with_writes(root, fd);
+	unsigned char expected[4096];
+
+	memset(expected, 'a' + TRIM_RACE_SAMPLES - 1, sizeof(expected));
+	check_window(fd, expected, sizeof(expected), 0, sizeof(expected));
 	close(fd);
 	close(root);
 	check(umount(ROOT) == 0, "unmount paged trim fixture");
@@ -4078,7 +4076,14 @@ static void nvme_trim_probe(int mounted)
 		      tail.len == 72 * 1024 * 1024 - tail.start &&
 		      io_metric(root, "discard_calls") == 5,
 		      "minimum length applies to the full gap across batches");
-		verify_trim_with_writes(root);
+		unsigned char payload[4096];
+		fd = open(ROOT "/writer", O_RDWR | O_CREAT | O_EXCL, 0600);
+		check(fd >= 0, "create FITRIM race file");
+		memset(payload, 'Z', sizeof(payload));
+		check(write(fd, payload, sizeof(payload)) == sizeof(payload) && fsync(fd) == 0,
+		      "seed the FITRIM overwrite workload");
+		verify_trim_with_writes(root, fd);
+		close(fd);
 		close(root);
 		check(umount(ROOT) == 0, "unmount after mounted discard");
 	} else {
