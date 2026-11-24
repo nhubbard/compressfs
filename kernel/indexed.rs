@@ -1748,6 +1748,33 @@ unsafe extern "C" fn cfs_reclaim_indexed(
     result.map_or_else(|error| error.to_errno(), i32::from)
 }
 
+fn recompress_attempt_slot(
+    attempts: &[super::RecompressAttempt],
+    id: u64,
+    index: u64,
+    chunk: u32,
+) -> (usize, u8) {
+    const WAYS: usize = 4;
+    let hash = index.wrapping_mul(0x9e3779b97f4a7c15) ^ u64::from(chunk).rotate_left(32);
+    let hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    let hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d049bb133111eb);
+    let hash = hash ^ (hash >> 31);
+    let bucket = (hash as usize % (attempts.len() / WAYS)) * WAYS;
+    let slots = &attempts[bucket..bucket + WAYS];
+    if let Some((offset, attempt)) = slots
+        .iter()
+        .enumerate()
+        .find(|(_, attempt)| (attempt.id, attempt.index, attempt.chunk) == (id, index, chunk))
+    {
+        return (bucket + offset, attempt.levels);
+    }
+    let offset = slots
+        .iter()
+        .position(|attempt| attempt.levels == 0)
+        .unwrap_or((hash >> 32) as usize % WAYS);
+    (bucket + offset, 0)
+}
+
 #[no_mangle]
 unsafe extern "C" fn cfs_recompress_pick_indexed(
     state: *mut ReadState,
@@ -1769,7 +1796,7 @@ unsafe extern "C" fn cfs_recompress_pick_indexed(
         };
         let (claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
         let claims = &claims.sorted;
-        if attempts.is_empty() {
+        if attempts.len() < 4 {
             return Err(EUCLEAN);
         }
         for _ in 0..claims.len().min(256) {
@@ -1786,31 +1813,24 @@ unsafe extern "C" fn cfs_recompress_pick_indexed(
                 continue;
             }
             let index = number.checked_sub(2).ok_or(EUCLEAN)?;
-            let slot =
-                index.wrapping_mul(65537).wrapping_add(u64::from(chunk)) as usize % attempts.len();
-            let attempt = &mut attempts[slot];
-            if (attempt.id, attempt.index, attempt.chunk) != (extent.generation, index, chunk) {
-                *attempt = super::RecompressAttempt {
-                    id: extent.generation,
-                    index,
-                    chunk,
-                    levels: 0,
-                };
-            }
-            let (level, bit) = if extent.codec == super::disk_v2::RAW && attempt.levels & 1 == 0 {
+            let (slot, levels) = recompress_attempt_slot(attempts, extent.generation, index, chunk);
+            let (level, bit) = if extent.codec == super::disk_v2::RAW && levels & 1 == 0 {
                 (10, 1)
             } else {
                 (19, 2)
             };
             // SAFETY: The worker pins the superblock and uses a verified inode number.
-            if attempt.levels & bit != 0
-                || !unsafe { super::cfs_recompress_cold(state.sb, index, level) }
-            {
+            if levels & bit != 0 || !unsafe { super::cfs_recompress_cold(state.sb, index, level) } {
                 continue;
             }
             // SAFETY: The worker exclusively owns the scratch and the extent is verified.
             unsafe { fill_paged_chunk(state, extent)? };
-            attempt.levels |= bit;
+            attempts[slot] = super::RecompressAttempt {
+                id: extent.generation,
+                index,
+                chunk,
+                levels: levels | bit,
+            };
             // SAFETY: The caller owns the output slot.
             unsafe {
                 candidate.write(super::RecompressCandidate {

@@ -3827,6 +3827,12 @@ static void verify_indexed_cold_write(const char *device)
 	      fstatfs(root, &space) == 0 && space.f_bavail > raw_free &&
 	      report_metric(root, STATS_XATTR, "retained_only_bytes") == 0,
 	      "indexed background reclaim makes the saved blocks available");
+	/* Let the worker scan the adjacent incompressible extents at both levels. */
+	usleep(2200000);
+	uint64_t attempts = io_metric(root, "encode_attempts");
+	usleep(2200000);
+	check(io_metric(root, "encode_attempts") == attempts,
+	      "indexed worker stops retrying unchanged incompressible chunks");
 	char *record[] = {"/cfsstat", "--record", "/cold.sqlite", ROOT, NULL};
 	char *line = NULL;
 	size_t line_capacity = 0;

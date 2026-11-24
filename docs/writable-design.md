@@ -380,7 +380,10 @@ worker checks the inode, extent generation, and access age again.
 It publishes only when compression saves at least one allocation block,
 preserving timestamps and logical contents. Indexed access tracking uses
 a bounded hash table. Collisions postpone compression of the affected
-inodes. Indexed recompression normally retains the previous generation.
+inodes. A separate bounded cache groups recent encoding attempts by inode,
+chunk, and extent generation. Multiple entries per bucket prevent nearby
+files from routinely evicting each other's attempt history.
+Indexed recompression normally retains the previous generation.
 When free space falls to two raw chunks or less, the idle worker can
 publish the current roots again to release payload blocks pinned by
 its preceding recompression. It skips the reclaim if another transaction
