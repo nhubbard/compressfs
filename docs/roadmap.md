@@ -62,10 +62,10 @@ and checks that the mode survives remount. Inode branches still get
 repacked. When the extent root and capacity stay the same, staged namespace
 validation reuses its verified allocation claims instead of reading the
 extent tree again. It sorts only the staged namespace claims, then merges
-them with the cached extent claims in physical order. When the orphan set
-also stays the same, it checks the cached allocation totals and greatest
-visible extent end once per inode. A changed orphan set triggers the
-per-extent check and rebuilds recompression eligibility. Both paths
+them with the cached extent claims in physical order. It checks the
+cached allocation totals and greatest visible extent end once per inode.
+A changed orphan set rebuilds recompression eligibility by looking up
+the owners of multi-block extents. Both paths
 check allocation overlaps. The workflow continues through
 unmount, offline verification, and checkpoint recovery
 on the same partition.

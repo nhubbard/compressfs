@@ -513,8 +513,7 @@ fn load_namespace(
             sort_paged_claims(&mut sorted);
             sorted
         });
-        if reuse_candidates {
-            let previous = verified_mount.ok_or(EUCLEAN)?;
+        if let Some(previous) = verified_mount {
             let mut staged = mount.inodes.iter_mut();
             let mut next = staged.next();
             for prior in previous.inodes.iter().filter(|inode| inode.payload_end != 0) {
@@ -535,22 +534,29 @@ fn load_namespace(
             claims.payload = verified_extents.ok_or(EUCLEAN)?.payload;
         }
         let mut record_claim = |claim: PagedClaim| -> Result {
-            if let Some((key, extent)) = claim.payload.filter(|_| !reuse_candidates) {
-                let index = mount.inode_index(key.0)?;
-                let inode = &mut mount.inodes[index];
-                let end = u64::from(key.1) * format::CHUNK as u64 + u64::from(extent.visible);
-                if directory(inode.record) || end > inode.record.size {
-                    return Err(EUCLEAN);
-                }
-                inode.payload_end = inode.payload_end.max(end);
-                let totals = extent_wire::PayloadTotals::from_extent(extent);
-                if let Some(candidates) = &mut mount.recompressible_offsets {
-                    if inode.links != 0 && totals.allocated > PAGE as u64 {
-                        candidates.push(claim.offset, GFP_KERNEL)?;
+            if let Some((key, extent)) = claim.payload {
+                let candidate = mount.recompressible_offsets.is_some()
+                    && extent.stored as usize > PAGE;
+                if verified_mount.is_none() || candidate {
+                    let index = mount.inode_index(key.0)?;
+                    let inode = &mut mount.inodes[index];
+                    if verified_mount.is_none() {
+                        let end = u64::from(key.1) * format::CHUNK as u64
+                            + u64::from(extent.visible);
+                        if directory(inode.record) || end > inode.record.size {
+                            return Err(EUCLEAN);
+                        }
+                        inode.payload_end = inode.payload_end.max(end);
+                        let totals = extent_wire::PayloadTotals::from_extent(extent);
+                        inode.payload.add(totals)?;
+                        claims.payload.add(totals)?;
+                    }
+                    if candidate && inode.links != 0 {
+                        if let Some(candidates) = &mut mount.recompressible_offsets {
+                            candidates.push(claim.offset, GFP_KERNEL)?;
+                        }
                     }
                 }
-                inode.payload.add(totals)?;
-                claims.payload.add(totals)?;
             }
             claims.sorted.push(claim, GFP_KERNEL)?;
             Ok(())
