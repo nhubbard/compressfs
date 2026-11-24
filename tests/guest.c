@@ -4249,6 +4249,12 @@ static void verify_partition_lean(void)
 
 		check(fstat(fd, &st) == 0 && st.st_size > 0 && fsync(fd) == 0 && close(fd) == 0,
 		      "sync a nonempty Lean output on CompressFS");
+		if (i == 0) {
+			check(st.st_size > CHUNK && st.st_blocks > 0 && st.st_blocks * 512 < st.st_size,
+			      "the Lean object spans compression chunks and saves disk blocks");
+			printf("VM: Lean object occupies %lld bytes for %lld logical bytes\n",
+			       (long long)st.st_blocks * 512, (long long)st.st_size);
+		}
 	}
 	int directory = open_file(ROOT "/work/lean");
 	check(fsync(directory) == 0 && close(directory) == 0, "sync the Lean output directory");

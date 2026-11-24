@@ -236,6 +236,15 @@ elif [[ "$mode" == --indexed-format ]]; then
       install -Dm644 "$file" "$work/root/opt/lean/lib/lean/Init/${file##*/}"
     done
     install -Dm644 tests/lean/Fixture.lean "$work/root/fixtures/Fixture.lean"
+    python3 - "$work/root/fixtures/Fixture.lean" <<'LEAN_FIXTURE'
+import pathlib
+import sys
+
+# Force the compiler's object and generated C to span multiple chunks.
+with pathlib.Path(sys.argv[1]).open("a") as fixture:
+    for index in range(512):
+        fixture.write(f"\ndef generated{index} : Nat := stages {index % 4}\n")
+LEAN_FIXTURE
     install -Dm644 tests/lean/Consumer.lean "$work/root/fixtures/Consumer.lean"
   fi
   stage_tool "$mkfs" /mkcompressfs

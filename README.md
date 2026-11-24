@@ -143,8 +143,11 @@ To exercise a real Lean compiler on the disposable partition, set
 `make vm-nvme-indexed-format` with `VM_MEMORY_MIB=1536`. Use a
 guest-compatible `GUEST_FSCK_RUNTIME` containing Lean's shared libraries
 and their dependencies alongside the partition tools' runtime. The guest
-compiles `tests/lean/Fixture.lean` into `.olean`, `.ilean`, and C files on
-CompressFS, then imports the object to check a theorem. It repeats the
+adds 512 declarations to `tests/lean/Fixture.lean` inside the guest
+fixture, then compiles it into `.olean`, `.ilean`, and C files on
+CompressFS. The probe checks that the `.olean` spans compression chunks
+and occupies fewer disk blocks than its logical size. A second module
+imports the object to check two theorems. It repeats the
 import after remount and both offline repair modes. The probe uses the
 two checked-in modules and the disposable VM image.
 
