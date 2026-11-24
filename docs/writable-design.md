@@ -405,7 +405,10 @@ Use trim separately to discard the resulting free ranges.
 `mkcompressfs --indexed trim-device DEVICE --force` punch or discard
 verified free ranges within the committed capacity. Both retain every
 namespace, extent, and payload allocation reachable from either
-checkpoint. Device trim holds an exclusive block-device claim.
+checkpoint. Device trim holds an exclusive block-device claim. On a writable
+indexed mount, `FITRIM` uses the same verified free-space map. Checkpoint
+publication waits for each discard batch to complete, and reads can
+continue during the batch.
 `mkcompressfs --indexed chmod SOURCE INODE MODE` updates octal
 permissions on a detached volume. It copies only the inode leaf and
 its ancestors into blocks free under both checkpoints, verifies the

@@ -123,8 +123,9 @@ release allocations held solely by the
 older checkpoint while the volume is unmounted. Use `trim-image IMAGE` on
 a detached regular image to punch holes in its free data ranges, or
 `trim-device DEVICE --force` to discard free ranges on an unmounted
-block device. On a writable mount backed by a discard-capable device,
-`fstrim MOUNT` discards free ranges while readers continue.
+block device. On supported writable mounts, including indexed volumes on a
+discard-capable device, `fstrim MOUNT` discards free ranges while readers
+continue.
 [Offline reclaim](docs/format-v2.md#release-older-checkpoint-allocations) ·
 [Trim detached images](docs/format-v2.md#reclaim-host-space-from-a-detached-image)
 

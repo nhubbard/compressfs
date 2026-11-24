@@ -50,6 +50,30 @@ struct MountedInode {
     payload: extent_wire::PayloadTotals,
 }
 
+#[no_mangle]
+unsafe extern "C" fn cfs_find_indexed_trim_range(
+    state: *const u8,
+    start: u64,
+    length: u64,
+    minlen: u64,
+    resume: u64,
+    offset: *mut u64,
+) -> u64 {
+    // SAFETY: The caller pins the mount and holds the snapshot lock.
+    let mount = unsafe { &*state.cast::<IndexedMount>() };
+    let Some((_, gaps)) = &mount.allocator else {
+        return 0;
+    };
+    if let Some(range) = super::find_paged_trim_range(
+        gaps, mount.checkpoint.capacity, start, length, minlen, resume,
+    ) {
+        // SAFETY: C exclusively owns the output slot.
+        unsafe { offset.write(range.start) };
+        return range.end - range.start;
+    }
+    0
+}
+
 struct Name {
     parent: u64,
     inode: u64,

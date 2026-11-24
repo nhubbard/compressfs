@@ -2557,6 +2557,9 @@ static int cfs_trim(struct cfs_sb *s, struct fstrim_range *range)
 			ret = -EIO;
 		else if (s->remounting_ro)
 			ret = -EROFS;
+		else if (s->commit.version == CFS_INDEXED_VERSION)
+			length = cfs_find_indexed_trim_range(s->metadata, range->start, range->len,
+							     range->minlen, cursor, &offset);
 		else if (s->commit.version == CFS_PAGED_VERSION)
 			length = cfs_find_paged_trim_range(s->metadata, range->start, range->len,
 							   range->minlen, cursor, &offset);
@@ -2601,7 +2604,8 @@ static long cfs_dir_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		return -ENOTTY;
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
-	if ((!s->v2 && s->commit.version != CFS_PAGED_VERSION) ||
+	if ((!s->v2 && s->commit.version != CFS_PAGED_VERSION &&
+	     s->commit.version != CFS_INDEXED_VERSION) ||
 	    !bdev_max_discard_sectors(sb->s_bdev))
 		return -EOPNOTSUPP;
 	if (copy_from_user(&range, user, sizeof(range)))

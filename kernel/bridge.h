@@ -223,6 +223,8 @@ int cfs_recompress_publish_paged(struct super_block *sb, u8 *metadata,
 				 const struct cfs_recompress_candidate *candidate,
 				 const u8 *encoded, size_t stored, u64 budget, struct cfs_paged_space *space,
 				 u32 *failure_stage);
+u64 cfs_find_indexed_trim_range(const u8 *state, u64 start, u64 length, u64 minlen,
+				u64 resume, u64 *offset);
 u64 cfs_find_paged_trim_range(const u8 *state, u64 start, u64 length, u64 minlen,
 			     u64 resume, u64 *offset);
 int cfs_overwrite_paged(struct cfs_read_state *read, u8 *state, u64 offset,

@@ -3776,14 +3776,30 @@ unsafe extern "C" fn cfs_find_paged_trim_range(
 ) -> u64 {
     // SAFETY: C holds the snapshot lock and lends the result slot exclusively.
     let mount = unsafe { &*state.cast::<PagedMount>() };
+    if let Some(range) = find_paged_trim_range(
+        &mount.index.gaps, mount.index.retained.current.capacity, start, length, minlen, resume,
+    ) {
+        // SAFETY: C exclusively owns the output slot.
+        unsafe { offset.write(range.start) };
+        return range.end - range.start;
+    }
+    0
+}
+
+fn find_paged_trim_range(
+    gaps: &[core::ops::Range<u64>],
+    capacity: u64,
+    start: u64,
+    length: u64,
+    minlen: u64,
+    resume: u64,
+) -> Option<core::ops::Range<u64>> {
     let block = extent_wire::PAGE_SIZE as u64;
-    let Some(start_aligned) = start.checked_next_multiple_of(block) else {
-        return 0;
-    };
-    let end = start.saturating_add(length).min(mount.index.retained.current.capacity) / block * block;
+    let start_aligned = start.checked_next_multiple_of(block)?;
+    let end = start.saturating_add(length).min(capacity) / block * block;
     let cursor = start_aligned.max(resume);
-    let first = mount.index.gaps.partition_point(|gap| gap.end <= cursor);
-    for gap in &mount.index.gaps[first..] {
+    let first = gaps.partition_point(|gap| gap.end <= cursor);
+    for gap in &gaps[first..] {
         let last = gap.end.min(end);
         let next = gap.start.max(cursor);
         if next >= end {
@@ -3791,10 +3807,8 @@ unsafe extern "C" fn cfs_find_paged_trim_range(
         }
         // Keep the original gap start for the minlen check on later batches.
         if last > next && last - gap.start.max(start_aligned) >= minlen {
-            // SAFETY: C exclusively owns the output slot.
-            unsafe { offset.write(next) };
-            return last - next;
+            return Some(next..last);
         }
     }
-    0
+    None
 }

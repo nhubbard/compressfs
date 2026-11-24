@@ -3823,6 +3823,25 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	check(umount(ROOT) == 0, "unmount indexed NVMe partition");
 	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
 	      "mount the NVMe partition writable");
+	int root_fd = open_file(ROOT);
+	struct fstrim_range protected = { .start = 0, .len = 12288 };
+	struct fstrim_range stale = { .start = 255 * 4096, .len = 4096 };
+	void *aligned = NULL;
+	int raw = open(device, O_RDONLY | O_DIRECT);
+
+	check(raw >= 0 && posix_memalign(&aligned, 4096, 4096) == 0 &&
+	      pread(raw, aligned, 4096, stale.start) == 4096 &&
+	      !memcmp(aligned, "stale", 5), "read stale indexed free block before FITRIM");
+	check(ioctl(root_fd, FITRIM, &protected) == 0 && !protected.len,
+	      "indexed FITRIM skips checkpoint and live metadata");
+	check(ioctl(root_fd, FITRIM, &stale) == 0 && stale.len == 4096 &&
+	      io_metric(root_fd, "discard_bytes") == 4096 &&
+	      pread(raw, aligned, 4096, stale.start) == 4096 &&
+	      !memcmp(aligned, "\0\0\0\0\0", 5),
+	      "indexed FITRIM discards the selected free block");
+	free(aligned);
+	close(raw);
+	close(root_fd);
 	struct timespec legacy_times[] = {{0, UTIME_OMIT}, {4321, 123}};
 	check(utimensat(AT_FDCWD, ROOT "/sample", legacy_times, 0) == 0 &&
 	      stat(ROOT "/sample", &source) == 0 && source.st_mtim.tv_sec == 4321 &&
@@ -3879,7 +3898,14 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	       (after_attrs.st_ctim.tv_sec == before_attrs.st_ctim.tv_sec &&
 		after_attrs.st_ctim.tv_nsec > before_attrs.st_ctim.tv_nsec)),
 	      "chown advances indexed ctime");
+	root_fd = open_file(ROOT);
+	struct fstrim_range all = { .len = UINT64_MAX };
+
+	check(ioctl(root_fd, FITRIM, &all) == 0 && all.len > 4096,
+	      "trim the indexed volume after live updates");
+	close(root_fd);
 	check(umount(ROOT) == 0, "unmount the written NVMe partition");
+	expect_offline_check(device, "-n", NULL, 0);
 	expect_device_maintenance_format(device, "reclaim", "--indexed", NULL, 0);
 	expect_device_maintenance_format(device, "trim-device", "--indexed", "--force", 0);
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
