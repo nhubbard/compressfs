@@ -89,6 +89,14 @@ write error. It verifies guest error reporting and opens the durable image
 with the offline tool. See `build/vm-powercut.log`,
 `build/vm-writeback-fault.log`, and [native v2 write behavior](docs/format-v2.md).
 
+`make vm-flush-fault` fails the flush before the checkpoint write and
+verifies that the previous checkpoint remains active on disk.
+`make vm-final-flush-fault` fails the flush after the checkpoint write.
+Both require `fsync` to return `EIO` and the running mount to freeze
+publication. After a final flush error, offline recovery can find either
+complete checkpoint depending on what reached storage. QEMU process
+termination leaves the host page cache intact.
+
 The optional `make vm-io-trace` target needs built-in virtio block and guest
 tracefs block events. It uses `block_rq_issue` to count requests for one
 cold 128 KiB extent. `make vm-read-fault` injects a block read error inside

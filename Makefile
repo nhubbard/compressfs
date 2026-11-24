@@ -32,6 +32,13 @@ vm-powercut: tools module
 vm-writeback-fault: tools module
 	VM_LOG="$${VM_LOG:-build/vm-writeback-fault.log}" ./tests/run-vm.sh --writeback-fault
 
+.PHONY: vm-flush-fault vm-final-flush-fault
+vm-flush-fault: tools module
+	VM_LOG="$${VM_LOG:-build/vm-flush-fault.log}" ./tests/run-vm.sh --flush-fault
+
+vm-final-flush-fault: tools module
+	VM_LOG="$${VM_LOG:-build/vm-final-flush-fault.log}" ./tests/run-vm.sh --final-flush-fault
+
 vm-io-trace: tools module
 	VM_LOG="$${VM_LOG:-build/vm-io-trace.log}" ./tests/run-vm.sh --io-trace
 
@@ -64,7 +71,7 @@ check: test vm-test
 .NOTPARALLEL: check-full
 check-full: override export VM_LOG :=
 check-full: override export GUEST_FSCK := 1
-check-full: test vm-fsck-block vm-powercut vm-writeback-fault \
+check-full: test vm-fsck-block vm-powercut vm-writeback-fault vm-flush-fault vm-final-flush-fault \
 	vm-io-trace vm-write-io-trace vm-read-fault vm-checkpoint-read-fault \
 	vm-payload-write-fault vm-punch-fault vm-reclaim-fault \
 	vm-orphan-recovery-fault vm-create-fault vm-rename-fault \

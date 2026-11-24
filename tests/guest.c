@@ -2194,7 +2194,7 @@ static void punch_fault(void)
 		pause();
 }
 
-static void powercut(int inject_error, int reclaim_error)
+static void powercut(int inject_error, int reclaim_error, int failed_flush)
 {
 	int fd;
 	const char suffix[] = "native checkpoint before abrupt VM stop";
@@ -2223,7 +2223,13 @@ static void powercut(int inject_error, int reclaim_error)
 		      "frozen accounting retains durable checkpoint");
 		int root = open_file(ROOT);
 
-		check(io_metric(root, "write_errors") > 0, "write failure counted");
+		if (failed_flush)
+			check(io_metric(root, "flush_calls") == (unsigned int)failed_flush &&
+			      io_metric(root, "flush_errors") == 1 &&
+			      io_metric(root, "write_errors") == 0,
+			      "expected checkpoint flush failed after successful writes");
+		else
+			check(io_metric(root, "write_errors") > 0, "write failure counted");
 		check(report_metric(root, STATS_XATTR, "pending_reserved_bytes") == CHUNK + 4096 &&
 		      !report_metric(root, STATS_XATTR, "retained_only_bytes"),
 		      "frozen pending payloads remain reserved");
@@ -2234,10 +2240,12 @@ static void powercut(int inject_error, int reclaim_error)
 		check(lseek(fd, CHUNK, SEEK_DATA) == CHUNK &&
 		      lseek(fd, 0, SEEK_HOLE) == (off_t)size,
 		      "failed writeback retains the same sparse seek view");
-		close(fd);
-		check(mount(NULL, ROOT, "compressfs", MS_REMOUNT | MS_RDONLY, NULL) < 0 &&
-		      errno == EIO, "read-only remount reports failed writeback");
-		check(umount(ROOT) == 0, "failed writeback unmount");
+		if (!failed_flush) {
+			close(fd);
+			check(mount(NULL, ROOT, "compressfs", MS_REMOUNT | MS_RDONLY, NULL) < 0 &&
+			      errno == EIO, "read-only remount reports failed writeback");
+			check(umount(ROOT) == 0, "failed writeback unmount");
+		}
 		puts("COMPRESSFS_CUT_AFTER_WRITEBACK_ERROR");
 	} else {
 		struct stat st;
@@ -2687,8 +2695,13 @@ int main(void)
 			orphan_recovery_fault();
 		if (mode && !strcmp(mode, "punch-error"))
 			punch_fault();
-		if (mode)
-			powercut(!strcmp(mode, "error"), !strcmp(mode, "reclaim-error"));
+		if (mode) {
+			int failed_flush = !strcmp(mode, "flush-error") ? 1 :
+					   !strcmp(mode, "final-flush-error") ? 2 : 0;
+
+			powercut(!strcmp(mode, "error") || failed_flush,
+				 !strcmp(mode, "reclaim-error"), failed_flush);
+		}
 		if (probe && (!strcmp(probe, "concurrent") || !strcmp(probe, "concurrent-rw")))
 			concurrent_nvme_probe(!strcmp(probe, "concurrent-rw"));
 		else if (probe && !strcmp(probe, "checkpoint-error"))
