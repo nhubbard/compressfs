@@ -425,7 +425,9 @@ affected objects until the durable snapshot and in-memory state agree.
 Last-close orphan cleanup and writable mount recovery use the same gate.
 When the previous root still pins a retired orphan’s blocks, cleanup
 prepares a second checkpoint under the exclusive lock before any other
-publisher can reuse the retired inode slot.
+publisher can reuse the retired inode slot. The VFS rejects a regular
+read-only remount while an unlinked inode is still open. Orphan cleanup
+resumes after a successful writable remount.
 
 ## Mounted discard
 

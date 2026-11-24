@@ -1636,6 +1636,34 @@ static void verify_live_unlink(void)
 	check(open(ROOT "/sample", O_RDONLY) < 0 && errno == ENOENT &&
 	      open(ROOT "/source", O_RDONLY) < 0 && errno == ENOENT,
 	      "namespace survives orphan recovery");
+	source = open(ROOT "/last-close", O_CREAT | O_EXCL | O_WRONLY, 0600);
+	check(source >= 0 && write(source, "keep", 4) == 4 && close(source) == 0,
+	      "seed file for orphan remount check");
+	old = open_file(ROOT "/last-close");
+	check(unlink(ROOT "/last-close") == 0, "orphan read-only descriptor");
+	root = open_file(ROOT);
+	before = space_stats(root);
+	check(before.logical == 7 &&
+	      mount(LOOP, ROOT, "compressfs", MS_REMOUNT | MS_RDONLY, NULL) < 0 &&
+	      errno == EBUSY, "VFS refuses a read-only remount with an open orphan");
+	check_window(old, (const unsigned char *)"keep", 4, 0, 4);
+	close(old);
+	recovered = wait_for_orphan_bytes(root, 3);
+	check(recovered.sequence == before.sequence + 2, "last close releases orphan space");
+
+	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT | MS_RDONLY, NULL) == 0 &&
+	      mount(LOOP, ROOT, "compressfs", MS_REMOUNT, NULL) == 0,
+	      "complete a read-only and writable remount cycle");
+	source = open(ROOT "/last-close", O_CREAT | O_EXCL | O_RDWR, 0600);
+	check(source >= 0 && write(source, "again", 5) == 5 &&
+	      unlink(ROOT "/last-close") == 0, "unlink a new file after resuming writes");
+	before = space_stats(root);
+	check(before.logical == 8, "new open orphan retains data after remount");
+	close(source);
+	recovered = wait_for_orphan_bytes(root, 3);
+	check(recovered.sequence == before.sequence + 2,
+	      "resumed cleanup retires the orphan and rotates the older root");
+	close(root);
 	check(umount(ROOT) == 0, "unmount recovered orphan image");
 	detach(loop);
 	puts("VM: last-close orphan cleanup, surviving descriptors and durable replacement verified");
