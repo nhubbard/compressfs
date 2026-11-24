@@ -110,6 +110,7 @@ struct IndexedMount {
     space: PagedSpace,
     totals: Option<(u64, u64)>,
     orphans: IndexedOrphans,
+    has_recompressible_payload: bool,
     roots: u32,
     allocator: Option<(PagedClaims, PagedGaps)>,
     encoder: super::zstd::Encoder,
@@ -383,6 +384,7 @@ fn load_namespace(
         space: PagedSpace::default(),
         totals: None,
         orphans: IndexedOrphans::default(),
+        has_recompressible_payload: false,
         roots: 1,
         allocator: None,
         encoder: super::zstd::Encoder::default(),
@@ -493,6 +495,7 @@ fn load_namespace(
                     return Err(EUCLEAN);
                 }
                 let totals = extent_wire::PayloadTotals::from_extent(extent);
+                mount.has_recompressible_payload |= inode.links != 0 && totals.allocated > PAGE as u64;
                 inode.payload.add(totals)?;
                 claims.payload.add(totals)?;
             }
@@ -2495,7 +2498,7 @@ unsafe extern "C" fn cfs_recompress_pick_indexed(
         // Even a one-block result needs an extent page, its inode path,
         // and the final free data block reserved by the worker.
         let minimum = (u64::from(mount.inode_height) + 3) * PAGE as u64;
-        if mount.space.free_bytes < minimum {
+        if !mount.has_recompressible_payload || mount.space.free_bytes < minimum {
             return Ok(false);
         }
         for _ in 0..claims.len().min(256) {
