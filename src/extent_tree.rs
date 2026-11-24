@@ -581,6 +581,46 @@ mod tests {
             .kind(),
             io::ErrorKind::StorageFull
         );
+        // Exercise failures at both levels, including a write that reaches
+        // disk only in part. The live root must stay readable in every case.
+        for failing_write in 1..=2 {
+            let mut disk = old.clone();
+            let mut writes = 0;
+            let error = replace_extent(
+                &checkpoint,
+                (1, 0),
+                replacement,
+                &[28672, 40960],
+                read_old,
+                |offset, page| {
+                    writes += 1;
+                    assert!(!disk.contains_key(&offset));
+                    if writes == failing_write {
+                        let mut torn = [0; PAGE_SIZE];
+                        torn[..PAGE_SIZE / 2].copy_from_slice(&page[..PAGE_SIZE / 2]);
+                        disk.insert(offset, torn);
+                        return Err(io::Error::from_raw_os_error(libc::EIO));
+                    }
+                    disk.insert(offset, *page);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EIO));
+            assert_eq!(writes, failing_write);
+            let read = |offset, output: &mut Page| {
+                *output = disk[&offset];
+                Ok(())
+            };
+            assert_eq!(
+                checkpoint.lookup((1, 0), read).unwrap().unwrap().offset,
+                20480
+            );
+            assert_eq!(
+                checkpoint.lookup((1, 1), read).unwrap().unwrap().offset,
+                24576
+            );
+        }
         let mut written = BTreeMap::new();
         let root = replace_extent(
             &checkpoint,
