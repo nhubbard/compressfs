@@ -187,14 +187,7 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
         }
         let mut discarded = 0;
         volume.visit_free_ranges(|offset, length| {
-            let range = [offset, length];
-            // SAFETY: The block device is exclusively claimed. BLKDISCARD takes a
-            // pointer to two u64 byte counts and the ranges exclude both roots.
-            let result =
-                unsafe { libc::ioctl(file.as_raw_fd(), libc::_IO(0x12, 119), range.as_ptr()) };
-            if result != 0 {
-                return Err(io::Error::last_os_error());
-            }
+            discard_device_range(&file, offset, length)?;
             discarded += length;
             Ok(())
         })?;
@@ -353,6 +346,16 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
 }
 
 /// Punch a free range in a detached regular image held under an exclusive lock.
+pub(super) fn discard_device_range(file: &File, offset: u64, length: u64) -> io::Result<()> {
+    let range = [offset, length];
+    // SAFETY: BLKDISCARD reads two u64 byte counts from a live buffer.
+    let result = unsafe { libc::ioctl(file.as_raw_fd(), libc::_IO(0x12, 119), range.as_ptr()) };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub(super) fn punch_image_range(file: &File, offset: u64, length: u64) -> io::Result<()> {
     let offset = libc::off_t::try_from(offset).map_err(|_| invalid("image offset too large"))?;
     let size = libc::off_t::try_from(length).map_err(|_| invalid("image range too large"))?;

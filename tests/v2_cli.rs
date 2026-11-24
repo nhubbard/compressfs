@@ -1300,6 +1300,8 @@ fn paged_trim_image_releases_backing_blocks_without_changing_retained_data() {
     let before = fs::read(&path).unwrap();
     let allocated = file.metadata().unwrap().blocks();
 
+    assert!(!run(&["trim-device", "image"]).status.success());
+    assert!(!run(&["trim-device", "image", "--force"]).status.success());
     let trim = run(&["trim-image", "image"]);
     assert!(
         trim.status.success(),

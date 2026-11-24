@@ -1310,20 +1310,26 @@ static void verify_stats_history(const uint64_t counters[2][HISTORY_METRICS])
 	puts("VM: SQLite history preserves backing-buffer and flush counters after unmount");
 }
 
-static void expect_device_maintenance(const char *device, const char *operation, int expected)
+static void expect_device_maintenance_format(const char *device, const char *operation,
+					     const char *format, int expected)
 {
 	int status;
 	pid_t child = fork();
 
 	check(child >= 0, "fork device maintenance tool");
 	if (!child) {
-		execl("/mkcompressfs", "mkcompressfs", "--v3", operation, device,
+		execl("/mkcompressfs", "mkcompressfs", format, operation, device,
 		      !strcmp(operation, "trim-device") ? "--force" : NULL, NULL);
 		perror("exec guest device maintenance tool");
 		_exit(127);
 	}
 	check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
 	      WEXITSTATUS(status) == expected, "device maintenance exit status");
+}
+
+static void expect_device_maintenance(const char *device, const char *operation, int expected)
+{
+	expect_device_maintenance_format(device, operation, "--v3", expected);
 }
 
 static void expect_format_device(int expected)
@@ -4473,8 +4479,19 @@ static void paged_fitrim_probe(void)
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "paged trim devtmpfs");
 	load("/compressfs.ko", "");
 	device = probe_device();
+	raw = open(device, O_RDONLY | O_DIRECT);
+	check(raw >= 0 && posix_memalign(&block, 4096, 4096) == 0 &&
+	      pread(raw, block, 4096, 24576) == 4096 && !memcmp(block, "stale", 5),
+	      "read stale bytes from a free paged allocation");
+	close(raw);
+	expect_device_maintenance_format(device, "trim-device", "--paged", 0);
+	raw = open(device, O_RDONLY | O_DIRECT);
+	check(raw >= 0 && pread(raw, block, 4096, 24576) == 4096 &&
+	      !memcmp(block, "\0\0\0\0\0", 5), "offline paged trim discarded the free allocation");
+	close(raw);
 	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
 	      "mount NVMe paged trim fixture");
+	expect_device_maintenance_format(device, "trim-device", "--paged", 1);
 	root = open_file(ROOT);
 	fd = open(ROOT "/sample", O_RDWR);
 	check(fd >= 0 && ioctl(root, FITRIM, &live) == 0 && !live.len,
@@ -4485,7 +4502,7 @@ static void paged_fitrim_probe(void)
 	check(pread(fd, bytes, sizeof(bytes), 0) == sizeof(bytes) && !memcmp(bytes, "other", 5),
 	      "current paged payload survives online discard");
 	raw = open(device, O_RDONLY | O_DIRECT);
-	check(raw >= 0 && posix_memalign(&block, 4096, 4096) == 0 &&
+	check(raw >= 0 &&
 	      pread(raw, block, 4096, 12288) == 4096 && !memcmp(block, "first", 5),
 	      "retained paged payload survives discard on the underlying device");
 	free(block);
