@@ -3782,7 +3782,8 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 		expect_offline_check(device, "--repair-in-place", NULL, 8);
 		verify_indexed_partition_file(0600);
 		struct stat root, tree;
-		check(stat(ROOT, &root) == 0 && stat("/tree", &tree) == 0 &&
+		check(stat(ROOT, &root) == 0 && root.st_mtim.tv_sec > 0 &&
+		      stat("/tree", &tree) == 0 &&
 		      (root.st_mode & 0777) == (tree.st_mode & 0777),
 		      "recovery restores the earlier root permissions");
 		verify_partition_archive_file();
@@ -3822,15 +3823,33 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
 	      "mount the NVMe partition writable");
 	check(mkdir(ROOT "/work", 0755) == 0, "mkdir on the NVMe partition");
+	struct timespec epoch[] = {{0, UTIME_OMIT}, {0, 0}};
+	struct stat dir;
+
 	partition_file_commands();
+	check(mkdir(ROOT "/work/empty", 0755) == 0 &&
+	      utimensat(AT_FDCWD, ROOT "/work", epoch, 0) == 0 &&
+	      rmdir(ROOT "/work/empty") == 0 &&
+	      stat(ROOT "/work", &dir) == 0 && dir.st_mtim.tv_sec > 0,
+	      "rmdir updates the parent directory time");
 	fd = open(ROOT "/work/input", O_CREAT | O_EXCL | O_WRONLY, 0644);
 	check(fd >= 0 && write(fd, "persist", 7) == 7 && fsync(fd) == 0,
 	      "create, write and sync a file on the NVMe partition");
 	close(fd);
-	check(rename(ROOT "/work/input", ROOT "/work/output") == 0 &&
+	check(utimensat(AT_FDCWD, ROOT "/work", epoch, 0) == 0 &&
+	      rename(ROOT "/work/input", ROOT "/work/output") == 0 &&
+	      stat(ROOT "/work", &dir) == 0 && dir.st_mtim.tv_sec > 0,
+	      "rename updates the parent directory time");
+	check(utimensat(AT_FDCWD, ROOT, epoch, 0) == 0 &&
 	      link(ROOT "/work/output", ROOT "/temporary") == 0 &&
-	      unlink(ROOT "/temporary") == 0 && chmod(ROOT "/work/output", 0600) == 0,
-	      "rename, link, unlink and chmod on the NVMe partition");
+	      stat(ROOT, &dir) == 0 && dir.st_mtim.tv_sec > 0,
+	      "link updates the destination directory time");
+	check(utimensat(AT_FDCWD, ROOT, epoch, 0) == 0 &&
+	      unlink(ROOT "/temporary") == 0 &&
+	      stat(ROOT, &dir) == 0 && dir.st_mtim.tv_sec > 0,
+	      "unlink updates the parent directory time");
+	check(chmod(ROOT "/work/output", 0600) == 0,
+	      "chmod on the NVMe partition");
 	check(umount(ROOT) == 0, "unmount the written NVMe partition");
 	expect_device_maintenance_format(device, "trim-device", "--indexed", "--force", 0);
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,

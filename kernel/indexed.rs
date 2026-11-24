@@ -1085,6 +1085,12 @@ unsafe extern "C" fn cfs_add_indexed_name(
             {
                 record.links = record.links.checked_add(1).ok_or(ENOSPC)?;
             }
+            if record.number == parent {
+                record.mtime_ns = entry.ctime_ns as i64;
+                record.ctime_ns = entry.ctime_ns as i64;
+            } else if link && record.number == number {
+                record.ctime_ns = entry.ctime_ns as i64;
+            }
             inodes.push(record, GFP_KERNEL)?;
         }
         if !link {
@@ -1225,6 +1231,13 @@ unsafe extern "C" fn cfs_rename_indexed(
                 0
             };
             record.links = record.links.checked_add_signed(delta).ok_or(EUCLEAN)?;
+            if record.number == old_parent || record.number == new_parent {
+                record.mtime_ns = source.ctime_ns as i64;
+                record.ctime_ns = source.ctime_ns as i64;
+            }
+            if record.number == number || Some(record.number) == other {
+                record.ctime_ns = source.ctime_ns as i64;
+            }
             inodes.push(record, GFP_KERNEL)?;
         }
         let moved = DirectoryRecord {
@@ -1307,6 +1320,12 @@ unsafe extern "C" fn cfs_remove_indexed(
                 record.links = record.links.checked_sub(1).ok_or(EUCLEAN)?;
             } else if is_dir && record.number == parent {
                 record.links = record.links.checked_sub(1).ok_or(EUCLEAN)?;
+            }
+            if record.number == parent {
+                record.mtime_ns = entry.ctime_ns as i64;
+                record.ctime_ns = entry.ctime_ns as i64;
+            } else if record.number == number {
+                record.ctime_ns = entry.ctime_ns as i64;
             }
             inodes.push(record, GFP_KERNEL)?;
         }

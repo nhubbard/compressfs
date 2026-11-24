@@ -2121,6 +2121,12 @@ out:
 	return ret;
 }
 
+static void cfs_indexed_update_dir_times(struct inode *dir, struct timespec64 now)
+{
+	inode_set_mtime_to_ts(dir, now);
+	inode_set_ctime_to_ts(dir, now);
+}
+
 static int cfs_indexed_create_node(struct mnt_idmap *idmap, struct inode *dir,
 				   struct dentry *dentry, umode_t mode, bool directory)
 {
@@ -2172,6 +2178,7 @@ static int cfs_indexed_create_node(struct mnt_idmap *idmap, struct inode *dir,
 	if (!ret) {
 		s->commit.sequence++;
 		s->info.entries++;
+		cfs_indexed_update_dir_times(dir, now);
 		if (directory)
 			inc_nlink(dir);
 	} else if (failure_stage) {
@@ -2255,6 +2262,7 @@ static int cfs_indexed_rename(struct inode *old_dir, struct dentry *old,
 	struct cfs_entry source = { .name = old->d_name.name, .len = old->d_name.len };
 	struct cfs_entry target = { .name = new->d_name.name, .len = new->d_name.len };
 	bool exchange = flags & RENAME_EXCHANGE;
+	struct timespec64 now;
 	unsigned int nofs;
 	u32 failure_stage = 0;
 	int ret;
@@ -2270,6 +2278,8 @@ static int cfs_indexed_rename(struct inode *old_dir, struct dentry *old,
 
 	nofs = memalloc_nofs_save();
 	cfs_lock_checkpoint(s);
+	now = current_time(old_dir);
+	source.ctime_ns = timespec64_to_ns(&now);
 	if (s->remounting_ro || sb_rdonly(sb))
 		ret = -EROFS;
 	else if (s->commit.frozen)
@@ -2279,6 +2289,12 @@ static int cfs_indexed_rename(struct inode *old_dir, struct dentry *old,
 					 &source, &target, exchange, &s->info.free_blocks, &failure_stage);
 	if (!ret) {
 		s->commit.sequence++;
+		cfs_indexed_update_dir_times(old_dir, now);
+		if (new_dir != old_dir)
+			cfs_indexed_update_dir_times(new_dir, now);
+		inode_set_ctime_to_ts(d_inode(old), now);
+		if (d_really_is_positive(new))
+			inode_set_ctime_to_ts(d_inode(new), now);
 		if (!exchange && d_really_is_positive(new)) {
 			if (d_is_dir(new)) {
 				clear_nlink(d_inode(new));
@@ -2398,6 +2414,9 @@ static int cfs_remove_name(struct inode *dir, struct dentry *dentry)
 			cfs_unlink_paged(dir->i_sb, s->metadata, &s->paged_space, &failure_stage);
 		cfs_paged_commit_result(inode, ret, failure_stage);
 	} else if (indexed) {
+		struct timespec64 now = current_time(dir);
+
+		entry.ctime_ns = timespec64_to_ns(&now);
 		entry.name = dentry->d_name.name;
 		entry.len = dentry->d_name.len;
 		ret = s->commit.frozen ? -EIO :
@@ -2405,6 +2424,8 @@ static int cfs_remove_name(struct inode *dir, struct dentry *dentry)
 					   &s->info.free_blocks, &failure_stage);
 		if (!ret) {
 			s->commit.sequence++;
+			cfs_indexed_update_dir_times(dir, now);
+			inode_set_ctime_to_ts(inode, now);
 			if (S_ISDIR(inode->i_mode))
 				s->info.entries--;
 		} else if (failure_stage) {
@@ -2448,6 +2469,7 @@ static int cfs_indexed_link(struct dentry *source, struct inode *dir, struct den
 		.len = target->d_name.len,
 		.index = inode->i_ino - CFS_FIRST_INO,
 	};
+	struct timespec64 now;
 	unsigned int nofs;
 	u32 failure_stage = 0;
 	int ret;
@@ -2456,6 +2478,8 @@ static int cfs_indexed_link(struct dentry *source, struct inode *dir, struct den
 		return -ENAMETOOLONG;
 	nofs = memalloc_nofs_save();
 	cfs_lock_checkpoint(s);
+	now = current_time(dir);
+	entry.ctime_ns = timespec64_to_ns(&now);
 	if (s->remounting_ro || sb_rdonly(sb))
 		ret = -EROFS;
 	else if (s->commit.frozen)
@@ -2465,6 +2489,8 @@ static int cfs_indexed_link(struct dentry *source, struct inode *dir, struct den
 					   &s->info.free_blocks, &failure_stage);
 	if (!ret) {
 		s->commit.sequence++;
+		cfs_indexed_update_dir_times(dir, now);
+		inode_set_ctime_to_ts(inode, now);
 		inc_nlink(inode);
 		ihold(inode);
 	} else if (failure_stage) {
