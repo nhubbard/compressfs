@@ -3181,6 +3181,7 @@ static void verify_paged(void)
 	unsigned char *chunk = malloc(CHUNK);
 	check(chunk != NULL, "allocate paged test chunk");
 	memset(chunk, 'Z', CHUNK);
+	memset(chunk + CHUNK / 4, 'Y', CHUNK / 4);
 	root = open_file(ROOT);
 	uint64_t path_reads = io_metric(root, "read_windows");
 	uint64_t write_windows = io_metric(root, "write_windows");
@@ -3192,7 +3193,9 @@ static void verify_paged(void)
 	check(io_metric(root, "write_windows") - write_windows == 2,
 	      "paged overwrite batches payload and metadata before a separate slot write");
 	check(io_metric(root, "encode_workspace_allocs") == 0,
-	      "uniform overwrite encodes without allocating codec scratch");
+	      "overwrite with three long runs encodes without codec scratch");
+	check(pread(fd, cross, 2, CHUNK / 4 - 1) == 2 && !memcmp(cross, "ZY", 2),
+	      "read across the boundary between encoded runs");
 	close(root);
 	free(chunk);
 	check(pwrite(fd, "XY", 2, CHUNK - 3) == 2 && fsync(fd) == 0,

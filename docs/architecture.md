@@ -454,9 +454,10 @@ zero-length blocks, and checksums on builds without kernel XXH64.
 The offline checker decodes through libzstd. The kernel's
 `kernel/zstd.rs` wrapper owns a reusable decoder workspace and exposes
 bounded Rust slice operations. `kernel/zstd_glue.c` calls Linux's
-Zstd API with a workspace borrowed from Rust. Uniform chunks encode as
-single-block Zstd RLE frames in Rust without scratch allocation. Other
-chunks use the Linux encoder. The background worker owns one encoder
+Zstd API with a workspace borrowed from Rust. Rust encodes uniform
+chunks and chunks with up to four long runs as Zstd RLE frames without
+scratch allocation. Mixed runs must each contain at least 32 bytes.
+Other chunks use the Linux encoder. The background worker owns one encoder
 workspace, allocates it on the first encode that needs it, grows it
 when the level or input requires more space, and reuses it until unmount.
 The kernel codec's requirement is capped at 32 MiB. Allocation

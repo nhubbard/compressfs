@@ -20,27 +20,36 @@ fn little_endian(field: &[u8]) -> u64 {
 
 /// Encode one single-segment, dictionary-free RLE frame if it saves bytes.
 #[allow(dead_code, reason = "used by the native kernel encoder")]
-pub(crate) fn encode_rle(input: &[u8]) -> Option<([u8; 13], usize)> {
-    let (&byte, rest) = input.split_first()?;
+pub(crate) fn encode_rle(mut input: &[u8]) -> Option<([u8; 25], usize)> {
     let size = input.len();
     let (descriptor, size_len, encoded_size) = match size {
-        0..=255 => (0x20, 1, size),
+        11..=255 => (0x20, 1, size),
         256..=65791 => (0x60, 2, size - 256),
         65792..=CHUNK => (0xa0, 4, size),
         _ => return None,
     };
-    let block_at = 5 + size_len;
-    let length = block_at + 4;
-    if length >= size || rest.iter().any(|&other| other != byte) {
-        return None;
-    }
-    let mut frame = [0; 13];
+    let mut block_at = 5 + size_len;
+    let mut frame = [0; 25];
     frame[..5].copy_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, descriptor]);
     frame[5..block_at].copy_from_slice(&(encoded_size as u32).to_le_bytes()[..size_len]);
-    let block = ((size as u32) << 3) | 3;
-    frame[block_at..block_at + 3].copy_from_slice(&block.to_le_bytes()[..3]);
-    frame[block_at + 3] = byte;
-    Some((frame, length))
+    while let Some((&byte, rest)) = input.split_first() {
+        let output = frame.get_mut(block_at..block_at + 4)?;
+        let run = rest
+            .iter()
+            .position(|&other| other != byte)
+            .map_or(input.len(), |end| end + 1);
+        input = &input[run..];
+        // Leave short mixed runs to the general encoder, where matches can
+        // also span transitions. A uniform chunk needs just one block.
+        if run < 32 && run != size {
+            return None;
+        }
+        let block = ((run as u32) << 3) | 2 | u32::from(input.is_empty());
+        output[..3].copy_from_slice(&block.to_le_bytes()[..3]);
+        output[3] = byte;
+        block_at += output.len();
+    }
+    (block_at < size).then_some((frame, block_at))
 }
 
 /// Check that the extent is exactly one dictionary-free frame with a known,

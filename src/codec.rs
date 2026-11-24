@@ -108,6 +108,17 @@ mod tests {
         }
         assert!(zstd_frame::encode_rle(&[0; 10]).is_none());
         assert!(zstd_frame::encode_rle(b"aaaaaaaaaaaaab").is_none());
+        let input: Vec<_> = (1..=4)
+            .flat_map(|byte| std::iter::repeat_n(byte, 8192))
+            .collect();
+        let (frame, length) = zstd_frame::encode_rle(&input).unwrap();
+        assert_eq!(length, 23);
+        let mut output = vec![0; input.len()];
+        decode(&frame[..length], &mut output).unwrap();
+        assert_eq!(output, input);
+        let mut five_runs = input;
+        five_runs.extend([5; 32]);
+        assert!(zstd_frame::encode_rle(&five_runs).is_none());
     }
 
     #[test]
