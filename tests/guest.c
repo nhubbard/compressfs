@@ -4002,6 +4002,25 @@ static void partition_sparse_copy(void)
 	puts("VM: cp and cross-filesystem mv preserve sparse files on NVMe");
 }
 
+static void partition_range_copy(void)
+{
+	const off_t start = CHUNK - 4;
+	off_t from = start, to = start;
+	char bytes[8];
+	int source = open_file(ROOT "/sample");
+	int target = open(ROOT "/work/range-copy", O_CREAT | O_EXCL | O_RDWR, 0644);
+
+	check(target >= 0 && copy_file_range(source, &from, target, &to, sizeof(bytes), 0) ==
+	      sizeof(bytes) && from == start + sizeof(bytes) && to == from,
+	      "copy_file_range crosses compressed chunks on NVMe");
+	check(fsync(target) == 0 &&
+	      pread(target, bytes, sizeof(bytes), start) == sizeof(bytes) &&
+	      !memcmp(bytes, "IIIItail", sizeof(bytes)),
+	      "range copy preserves decoded data in the indexed destination");
+	check(close(target) == 0 && close(source) == 0 &&
+	      unlink(ROOT "/work/range-copy") == 0, "remove the range copy fixture");
+}
+
 static void partition_file_commands(void)
 {
 	char *copy[] = {"/bin/cp", ROOT "/sample", ROOT "/work/copied", NULL};
@@ -4513,6 +4532,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	check(fd >= 0 && fchmod(fd, 01644) < 0 && errno == EOPNOTSUPP &&
 	      close(fd) == 0, "reject the sticky bit on a regular indexed file");
 	verify_partition_shared_directory(true);
+	partition_range_copy();
 	partition_file_commands();
 	punch_indexed_fixture();
 	check(mkdir(ROOT "/work/empty", 0755) == 0 &&
