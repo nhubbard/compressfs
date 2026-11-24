@@ -4578,6 +4578,9 @@ static void create_live_indexed_symlink(void)
 {
 	char *copy[] = {"/bin/cp", "-a", ROOT "/work/original-symlink",
 			ROOT "/work/copied-symlink", NULL};
+	char *archive[] = {"/bin/tar", "-cf", "/symlink.tar", "-C", ROOT "/work",
+			   "live-symlink", NULL};
+	char *extract[] = {"/bin/tar", "-xf", "/symlink.tar", "-C", ROOT "/work", NULL};
 	char target[16];
 
 	check(symlink("../sample", ROOT "/work/original-symlink") == 0,
@@ -4593,6 +4596,9 @@ static void create_live_indexed_symlink(void)
 	      !memcmp(target, "missing", 7) &&
 	      access(ROOT "/work/dangling-symlink", F_OK) < 0 && errno == ENOENT &&
 	      unlink(ROOT "/work/dangling-symlink") == 0, "handle a dangling symbolic link");
+	run_partition_command(archive);
+	check(unlink(ROOT "/work/live-symlink") == 0, "remove the archived symlink");
+	run_partition_command(extract);
 	verify_live_indexed_symlink();
 }
 

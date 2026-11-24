@@ -1906,12 +1906,13 @@ fn indexed_formatter_preserves_imported_hard_links() {
 
 #[test]
 fn indexed_formatter_imports_links_only_in_the_extended_format() {
-    use std::os::unix::fs::symlink;
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    let target = b"../dangling\xff";
 
     let scratch = Scratch::create();
     let source = scratch.0.join("tree");
     fs::create_dir(&source).unwrap();
-    symlink("../dangling", source.join("link")).unwrap();
+    symlink(std::ffi::OsStr::from_bytes(target), source.join("link")).unwrap();
     let run = |args: &[&str]| scratch.run_version("--indexed", args);
     let args = [
         "format",
@@ -1926,17 +1927,25 @@ fn indexed_formatter_imports_links_only_in_the_extended_format() {
         .status
         .success());
     assert_eq!(scratch.fsck(&["-n", "index"]).status.code(), Some(0));
-    let read = run(&["read-chunk", "index", "2", "0"]);
+    let read = run(&["readlink", "index", "2"]);
     assert!(read.status.success());
-    assert_eq!(read.stdout, b"../dangling");
+    assert_eq!(read.stdout, target);
+    assert!(!run(&["readlink", "index", "1"]).status.success());
+    assert!(run(&["chmod", "index", "1", "700"]).status.success());
+    let previous = run(&["readlink", "index", "2", "--previous"]);
+    assert!(previous.status.success());
+    assert_eq!(previous.stdout, target);
     let path = scratch.0.join("index");
     let mut bytes = fs::read(&path).unwrap();
     let offset = bytes
-        .windows(b"../dangling".len())
-        .position(|window| window == b"../dangling")
+        .windows(target.len())
+        .position(|window| window == target)
         .unwrap();
     bytes[offset] = 0;
     fs::write(&path, bytes).unwrap();
+    let read = run(&["readlink", "index", "2"]);
+    assert!(!read.status.success());
+    assert!(read.stdout.is_empty());
     let check = scratch.fsck(&["-n", "index"]);
     assert_eq!(check.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&check.stderr).contains("invalid symbolic link target"));

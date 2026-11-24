@@ -48,6 +48,9 @@ The formatter accepts `--extended-format` for new indexed volumes.
 This selects checkpoint magic `CFSPG003` and requires updated kernel
 and offline tools. Formatting imports symbolic links, and writable
 mounts support creating them with `ln -s`.
+On an unmounted volume, `mkcompressfs --indexed readlink SOURCE INODE`
+prints the exact target bytes without a trailing newline. Pass
+`--previous` to read from the previous checkpoint.
 
 The QEMU `make vm-nvme-indexed-format` test formats an actual NVMe
 partition with `--preserve-mtime` and verifies imported file and

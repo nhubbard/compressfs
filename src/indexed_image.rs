@@ -29,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed readlink SOURCE INODE [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
 
 struct Input {
     inode: InodeRecord,
@@ -513,6 +513,27 @@ fn select_read_checkpoint(
     }
 }
 
+fn read_link(source: &Path, number: u64, previous: bool) -> io::Result<()> {
+    let (file, capacity) = crate::check::open_source(source, false)?;
+    let checkpoint = select_read_checkpoint(&file, capacity, previous)?;
+    let inode = find_inode(&file, checkpoint, number)?;
+    if !inode.is_symlink() {
+        return Err(invalid("indexed inode is not a symbolic link"));
+    }
+    let extent = extent_tree::lookup(
+        checkpoint.extent_root,
+        DATA_START,
+        checkpoint.capacity,
+        checkpoint.sequence,
+        (number, 0),
+        |offset, page| file.read_exact_at(page, offset),
+    )?
+    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing symbolic link extent"))?;
+    let mut target = [0; PAGE_SIZE];
+    let length = indexed_check::read_link_target(&file, inode, 0, extent, &mut target)?;
+    io::stdout().lock().write_all(&target[..length])
+}
+
 fn read_chunk(source: &Path, inode: u64, chunk: u32, previous: bool) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(source, false)?;
     let checkpoint = select_read_checkpoint(&file, capacity, previous)?;
@@ -878,6 +899,16 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         }
         if command == "trim-image" {
             return trim(Path::new(target), false);
+        }
+    }
+    if let [command, target, inode, options @ ..] = args.as_slice() {
+        if command == "readlink" {
+            let previous = match options {
+                [] => false,
+                [flag] if flag == "--previous" => true,
+                _ => return Err(invalid(USAGE)),
+            };
+            return read_link(Path::new(target), number(inode)?, previous);
         }
     }
     if let [command, target, force] = args.as_slice() {

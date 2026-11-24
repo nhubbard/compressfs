@@ -217,6 +217,25 @@ pub(crate) fn verify(
     })
 }
 
+pub(crate) fn read_link_target(
+    file: &File,
+    inode: InodeRecord,
+    chunk: u32,
+    extent: extent_tree::Extent,
+    page: &mut [u8; PAGE_SIZE],
+) -> io::Result<usize> {
+    if !inode.is_symlink() || !inode.symlink_extent_valid(chunk, extent) {
+        return Err(malformed("invalid symbolic link extent"));
+    }
+    let length = extent.stored as usize;
+    let target = &mut page[..length];
+    file.read_exact_at(target, extent.offset)?;
+    if target.contains(&0) || crate::crc32(target) != extent.crc {
+        return Err(malformed("invalid symbolic link target"));
+    }
+    Ok(length)
+}
+
 pub(crate) fn verify_layout(
     file: &File,
     retained: &IndexedCheckpoints,
@@ -263,15 +282,7 @@ pub(crate) fn verify_layout(
                 return Err(malformed("extent lies outside its inode"));
             }
             if inode.record.is_symlink() {
-                if !inode.record.symlink_extent_valid(chunk, extent) {
-                    return Err(malformed("invalid symbolic link extent"));
-                }
-                let mut target = [0; PAGE_SIZE];
-                let target = &mut target[..extent.stored as usize];
-                file.read_exact_at(target, extent.offset)?;
-                if target.contains(&0) || crate::crc32(target) != extent.crc {
-                    return Err(malformed("invalid symbolic link target"));
-                }
+                read_link_target(file, inode.record, chunk, extent, &mut [0; PAGE_SIZE])?;
             }
             let allocated = u64::from(extent.stored).next_multiple_of(PAGE_SIZE as u64);
             if index == current_index && inode.record.links != 0 && allocated > PAGE_SIZE as u64 {
