@@ -600,8 +600,8 @@ fn v4_extent_limits_and_metadata_boundaries_follow_geometry() {
     let start = data_start(4);
     let max = max_extents(4) as u32;
     assert_eq!(max, 131_072);
-    let capacity = start + (u64::from(max) + 1) * BLOCK;
-    let vol = Volume::format(
+    let capacity = start + (u64::from(max) + 1) * BLOCK + CHUNK as u64;
+    let mut vol = Volume::format(
         Disk::new(start + BLOCK),
         start + BLOCK,
         4,
@@ -634,6 +634,25 @@ fn v4_extent_limits_and_metadata_boundaries_follow_geometry() {
         ..vol.current
     };
     assert_eq!(Snapshot::decode(&bytes, &cp).unwrap(), snapshot);
+    vol.snapshot = snapshot.clone();
+    vol.current = cp.clone();
+    let operations = vol.device.operation;
+    // Stage a full overwrite before crossing into a chunk with no extent slot.
+    // Both changes must be discarded, even though there is room for the payload.
+    assert_eq!(
+        vol.write(
+            0,
+            u64::from(max - 1) * CHUNK as u64,
+            &vec![7; CHUNK + 1],
+            42,
+        )
+        .unwrap_err()
+        .kind(),
+        io::ErrorKind::StorageFull
+    );
+    assert_eq!(vol.device.operation, operations);
+    assert_eq!(vol.current.sequence, cp.sequence);
+    assert_eq!(vol.snapshot, snapshot);
     assert_eq!(
         Checkpoint::decode(&cp.encode(), 1, capacity)
             .unwrap()
