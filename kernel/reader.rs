@@ -1120,12 +1120,29 @@ unsafe extern "C" fn cfs_load_paged(
                 offset: checkpoint.extent_root,
                 ..Default::default()
             };
-            extent_wire::read_node(scratch, reference, geometry, &mut |offset, page| {
+            let root = extent_wire::read_node(scratch, reference, geometry, &mut |offset, page| {
                 // SAFETY: Mount owns the live block device and page scratch.
                 kernel::error::to_result(unsafe {
                     cfs_read_bytes(sb, offset, page.as_mut_ptr(), page.len())
                 })
             })?;
+            if root.level == 0 {
+                let mut allocated = 0;
+                for row in root.rows() {
+                    let extent = extent_wire::extent(
+                        row, paged_wire::DATA_START, checkpoint.capacity, checkpoint.sequence,
+                    )?;
+                    checkpoint.validate_extent(extent_wire::key(row), extent)?;
+                    allocated += u64::from(extent.stored)
+                        .next_multiple_of(extent_wire::PAGE_SIZE as u64);
+                }
+                if checkpoint.inode.and_then(|inode| inode.allocated_bytes)
+                    .is_some_and(|bytes| bytes != allocated)
+                    || checkpoint.extent_pages.is_some_and(|pages| pages != 1)
+                {
+                    return Err(EUCLEAN);
+                }
+            }
             Ok(())
         };
         let retained = match validate_root(&newest) {

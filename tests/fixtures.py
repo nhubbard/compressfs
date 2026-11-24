@@ -509,6 +509,16 @@ struct.pack_into("<Q", paged, 136, 0)
 set32(paged, 4092, zlib.crc32(paged[:4092]))
 save("paged-full-leaf", paged)
 
+leaf = paged.copy()
+struct.pack_into("<Q", leaf, 48, 1)
+set32(leaf, 4092, zlib.crc32(leaf[:4092]))
+save("paged-leaf-past-eof", leaf)
+
+leaf = paged.copy()
+struct.pack_into("<Q", leaf, 128, 4096 + 1)
+set32(leaf, 4092, zlib.crc32(leaf[:4092]))
+save("paged-leaf-bad-allocation-total", leaf)
+
 # A newer checkpoint shares the unchanged tree and extends the inode sparsely.
 paged = bytearray((out / "paged").read_bytes())
 newer = bytearray(paged[:4096])

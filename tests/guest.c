@@ -2756,6 +2756,7 @@ static void verify_paged(void)
 	const char *const invalid_geometry[] = {
 		"paged-inode-less-root", "paged-root-with-zero-allocation",
 		"paged-allocation-without-root", "paged-allocation-without-metadata-space",
+		"paged-leaf-past-eof", "paged-leaf-bad-allocation-total",
 	};
 	for (size_t i = 0; i < sizeof(invalid_geometry) / sizeof(invalid_geometry[0]); i++) {
 		loop = attach(invalid_geometry[i], 0);

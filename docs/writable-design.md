@@ -350,8 +350,11 @@ With a blank alternate slot, `statfs` reports free blocks from the
 sequence-zero summary while reporting zero blocks available for writes.
 Later or degraded checkpoint sets need offline inspection for free
 space. Mount checks the checkpoint headers and the selected extent
-root page. If that page is structurally invalid and an older valid
-header survives, mount checks and can use the older root page. This
+root page. When the root is a leaf, mount also checks each extent
+against the inode size and reconciles any recorded payload and
+metadata allocation totals directly from that page. If the root is
+invalid and an older valid header survives, mount checks and can use
+the older root page. This
 path propagates block I/O errors. Offline fsck validates the entire
 extent tree and checks the recorded metadata page count.
 The mount retains the decoded checkpoint in memory. Inode lookup and
