@@ -3216,7 +3216,14 @@ static void verify_paged(void)
 	      report_metric(root, STATS_XATTR, "metadata_allocated_bytes") +
 	      report_metric(root, STATS_XATTR, "checkpoint_slot_bytes"),
 	      "paged accounting reconciles current and retained payload and metadata blocks");
+	const char *const capacity_keys[] = {
+		"filesystem_bytes", "allocated_bytes", "free_data_bytes", "retained_only_bytes",
+		"metadata_allocated_bytes", "retained_metadata_bytes", "checkpoint_slot_bytes",
+	};
+	uint64_t mounted_capacity[sizeof(capacity_keys) / sizeof(capacity_keys[0])];
 	if (getenv("compressfs_fsck")) {
+		for (size_t i = 0; i < sizeof(mounted_capacity) / sizeof(mounted_capacity[0]); i++)
+			mounted_capacity[i] = report_metric(root, STATS_XATTR, capacity_keys[i]);
 		int status;
 		pid_t child = fork();
 
@@ -3230,6 +3237,14 @@ static void verify_paged(void)
 	}
 	close(root);
 	check(umount(ROOT) == 0, "unmount verified paged allocation map");
+	if (getenv("compressfs_fsck")) {
+		char offline[2048];
+
+		inspect_device("--paged", LOOP, NULL, offline, sizeof(offline));
+		for (size_t i = 0; i < sizeof(mounted_capacity) / sizeof(mounted_capacity[0]); i++)
+			check(metric_value(offline, capacity_keys[i]) == mounted_capacity[i],
+			      "offline paged inspection matches mounted capacity accounting");
+	}
 	detach(loop);
 	if (getenv("compressfs_fsck")) {
 		char *line = NULL;
