@@ -665,8 +665,12 @@ fn v4_extent_limits_and_metadata_boundaries_follow_geometry() {
         ..vol.current
     };
     assert_eq!(Snapshot::decode(&bytes, &cp).unwrap(), snapshot);
-    vol.snapshot = snapshot.clone();
-    vol.current = cp.clone();
+    // Only metadata is accessed by this rejected transaction. Keep the
+    // in-memory device small while advertising the fixture's full geometry.
+    vol.device.write(cp.bank(), &bytes).unwrap();
+    vol.device.write(cp.slot() * BLOCK, &cp.encode()).unwrap();
+    vol.device.flush().unwrap();
+    let mut vol = Volume::open(vol.device, capacity).unwrap();
     let operations = vol.device.operation;
     // Stage a full overwrite before crossing into a chunk with no extent slot.
     // Both changes must be discarded, even though there is room for the payload.

@@ -1075,14 +1075,10 @@ impl<D: Device> Volume<D> {
     fn payload_transaction(&self) -> io::Result<Transaction> {
         let mut txn = self.transaction()?;
         txn.ranges = Some(
-            live_ranges(
-                &self.snapshot,
-                self.previous.as_ref(),
-                data_start(self.current.version),
-            )?
-            .into_iter()
-            .map(|(start, entry)| (start, entry.end))
-            .collect(),
+            self.retained_ranges()?
+                .iter()
+                .map(|(&start, entry)| (start, entry.end))
+                .collect(),
         );
         Ok(txn)
     }
