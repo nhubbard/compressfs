@@ -72,7 +72,7 @@ static void detach(int loop)
 
 static void reject_mount(const char *name, unsigned long flags, int error)
 {
-	int loop = attach(name, 0);
+	int loop = attach(name, !(flags & MS_RDONLY));
 
 	check(mount(LOOP, ROOT, "compressfs", flags, NULL) < 0 && errno == error, name);
 	detach(loop);
@@ -310,10 +310,110 @@ static void verify_v2_faults(void)
 	close(fd);
 	check(umount(ROOT) == 0, "v2 corrupt payload unmount");
 	detach(loop);
-	reject_mount("v2", 0, EROFS);
 	reject_mount("v2-no-valid-root", MS_RDONLY, EUCLEAN);
 	reject_mount("v2-conflicting-uuid", MS_RDONLY, EUCLEAN);
 	reject_mount("v2-overlapping-roots", MS_RDONLY, EUCLEAN);
+}
+
+static void verify_v2_writes(void)
+{
+	int loop = attach("v2", 1);
+	int source = open_file("/fixtures/v2-expected");
+	struct stat st;
+	size_t size, capacity = 2 * CHUNK + 211;
+	unsigned char *expected = calloc(capacity, 1);
+	const char patch[] = "overwritten across chunks";
+	const off_t patch_at = CHUNK - 5;
+	char byte;
+	int fd;
+
+	check(expected && fstat(source, &st) == 0, "writable fixture stat");
+	size = st.st_size;
+	check(read(source, expected, size) == (ssize_t)size, "writable fixture data");
+	close(source);
+	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "native v2 writable mount");
+	fd = open(ROOT "/sample", O_RDWR | O_SYNC);
+	check(fd >= 0, "open writable file");
+	check(mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0) == MAP_FAILED,
+	      "writable mount mmap disabled");
+	check_window(fd, expected, size, patch_at, sizeof(patch));
+	check(pwrite(fd, patch, sizeof(patch), patch_at) == 5, "short write at chunk boundary");
+	check(pwrite(fd, patch + 5, sizeof(patch) - 5, CHUNK) == sizeof(patch) - 5,
+	      "complete boundary write");
+	memcpy(expected + patch_at, patch, sizeof(patch));
+	check_window(fd, expected, size, patch_at, sizeof(patch));
+
+	check(ftruncate(fd, 2 * CHUNK + 20) == 0, "native truncate");
+	memset(expected + 2 * CHUNK + 20, 0, capacity - (2 * CHUNK + 20));
+	check(ftruncate(fd, capacity - 2) == 0, "native sparse extension");
+	check(fchmod(fd, 0600) < 0 && errno == EOPNOTSUPP, "unsupported mode change");
+	check(fsync(fd) == 0 && fdatasync(fd) == 0, "native sync");
+	close(fd);
+
+	pid_t writers[2];
+	for (size_t i = 0; i < 2; i++) {
+		writers[i] = fork();
+		check(writers[i] >= 0, "fork append writer");
+		if (writers[i] == 0) {
+			int out = open(ROOT "/sample", O_WRONLY | O_APPEND);
+			char tag = 'A' + i;
+
+			check(out >= 0 && write(out, &tag, 1) == 1, "serialized append");
+			check(fsync(out) == 0, "append fsync");
+			close(out);
+			_exit(0);
+		}
+	}
+	for (size_t i = 0; i < 2; i++) {
+		int status;
+
+		check(waitpid(writers[i], &status, 0) == writers[i] &&
+		      WIFEXITED(status) && WEXITSTATUS(status) == 0, "append exit");
+	}
+	fd = open_file(ROOT "/sample");
+	check(pread(fd, &byte, 1, capacity - 2) == 1 && (byte == 'A' || byte == 'B'),
+	      "first append");
+	expected[capacity - 2] = byte;
+	expected[capacity - 1] = byte == 'A' ? 'B' : 'A';
+	check_window(fd, expected, capacity, 2 * CHUNK, 250);
+	close(fd);
+
+	check(umount(ROOT) == 0, "writable unmount");
+	detach(loop);
+	loop = attach("v2", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "committed v2 remount");
+	fd = open_file(ROOT "/sample");
+	check(fstat(fd, &st) == 0 && st.st_size == (off_t)capacity, "durable v2 size");
+	for (size_t offset = 0; offset < capacity; offset += 4093)
+		check_window(fd, expected, capacity, offset, 4099);
+	close(fd);
+	check(umount(ROOT) == 0, "committed v2 unmount");
+	detach(loop);
+	free(expected);
+}
+
+static void verify_v2_space(void)
+{
+	struct statfs fs;
+	int loop = attach("v2-small", 1);
+	int fd;
+	char byte;
+
+	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "disk-full fixture mount");
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0, "disk-full fixture open");
+	check(fstatfs(fd, &fs) == 0 && fs.f_bfree == 2, "two free data blocks");
+	check(pwrite(fd, "old!", 4, 0) == 4 && pwrite(fd, "new!", 4, 0) == 4, "fill retained roots");
+	check(fstatfs(fd, &fs) == 0 && fs.f_bavail == 0, "no free data blocks");
+	check(pwrite(fd, "bad!", 4, 0) < 0 && errno == ENOSPC, "retained roots prevent reuse");
+	check(pread(fd, &byte, 1, 0) == 1 && byte == 'n', "ENOSPC preserves committed data");
+	check(ftruncate(fd, 1) == 0 && ftruncate(fd, 4) == 0, "metadata-only shrink at ENOSPC");
+	check(pread(fd, &byte, 1, 1) == 1 && byte == 0, "discarded data stays hidden");
+	check(pwrite(fd, "reused", 6, 0) == 6, "checkpoint rotation reclaims space");
+	check(fsync(fd) == 0, "disk-full fixture sync");
+	close(fd);
+	check(umount(ROOT) == 0, "disk-full fixture unmount");
+	detach(loop);
 }
 
 static void run(void)
@@ -377,12 +477,32 @@ static void run(void)
 	verify_v2("v2-bad-latest-snapshot", "/fixtures/v2-fallback-expected");
 	verify_v2("v2-bad-slot-zero", "/fixtures/v2-slot-one-expected");
 	verify_v2_faults();
+	verify_v2_writes();
+	verify_v2_space();
+	puts("VM: v2 native writes, append, truncate, fsync, remount and ENOSPC verified");
 	puts("VM: v2 raw, Zstd, sparse and clipped reads, checkpoint fallback and errors verified");
 	munmap((void *)expected, size);
 	check(syscall(SYS_delete_module, "compressfs", O_NONBLOCK) == 0, "module unload");
 	check(syscall(SYS_delete_module, "loop", O_NONBLOCK) == 0, "loop unload");
 	puts("VM: five mount cycles, concurrent/boundary reads, sequential CRC32, mmap and empty entries verified");
 	puts("VM: concurrent reads across two files and module pinning verified");
+}
+
+static void powercut(void)
+{
+	int fd;
+	const char payload[] = "native checkpoint before abrupt VM stop";
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "power-cut devtmpfs");
+	load("/compressfs.ko", "");
+	check(mount("/dev/vda", ROOT, "compressfs", 0, NULL) == 0, "power-cut drive mount");
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0, "power-cut file open");
+	check(write(fd, payload, sizeof(payload) - 1) == sizeof(payload) - 1, "power-cut write");
+	check(fsync(fd) == 0, "power-cut fsync");
+	puts("COMPRESSFS_CUT_AFTER_FSYNC");
+	for (;;)
+		pause();
 }
 
 int main(void)
@@ -394,6 +514,8 @@ int main(void)
 	child = fork();
 	check(child >= 0, "fork guest tests");
 	if (!child) {
+		if (getenv("compressfs_powercut"))
+			powercut();
 		run();
 		_exit(0);
 	}

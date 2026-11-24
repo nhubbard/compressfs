@@ -179,3 +179,6 @@ set32(buf, 60, zlib.crc32(buf[bank2:bank2 + length]))
 set32(buf, 4092, 0)
 set32(buf, 4092, zlib.crc32(buf[:4096]))
 save("v2-overlapping-roots", buf)
+
+v2("format", out / "v2-small", 794624 + 2 * 4096,
+   "a4f36019712f4b8eb026fee3df4472e4", "sample")

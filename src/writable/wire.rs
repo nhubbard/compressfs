@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
-use crate::format::crc32;
 use std::{collections::BTreeMap, io};
 
 pub(crate) use crate::disk_v2::*;
 
 pub fn corrupt(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
-}
-
-fn put<const N: usize>(b: &mut [u8], i: usize, value: [u8; N]) {
-    b[i..i + N].copy_from_slice(&value);
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -28,17 +23,7 @@ pub struct Snapshot {
 impl Checkpoint {
     pub fn encode(&self) -> [u8; BLOCK as usize] {
         let mut out = [0; BLOCK as usize];
-        put(&mut out, 0, *MAGIC);
-        put(&mut out, 8, 2u32.to_le_bytes());
-        put(&mut out, 12, (self.slot() as u32).to_le_bytes());
-        put(&mut out, 16, self.uuid);
-        put(&mut out, 32, self.capacity.to_le_bytes());
-        put(&mut out, 40, self.sequence.to_le_bytes());
-        put(&mut out, 48, self.bank().to_le_bytes());
-        put(&mut out, 56, (self.length as u32).to_le_bytes());
-        put(&mut out, 60, self.snapshot_crc.to_le_bytes());
-        let crc = crc32(&out);
-        put(&mut out, BLOCK as usize - 4, crc.to_le_bytes());
+        self.encode_into(&mut out);
         out
     }
 }
@@ -57,15 +42,11 @@ impl Snapshot {
         }
         for (i, (&(file, chunk), extent)) in self.extents.iter().enumerate() {
             let at = 8 + self.files.len() * FILE + i * EXTENT;
-            put(&mut out, at, file.to_le_bytes());
-            put(&mut out, at + 4, chunk.to_le_bytes());
-            put(&mut out, at + 8, extent.offset.to_le_bytes());
-            put(&mut out, at + 16, extent.id.to_le_bytes());
-            put(&mut out, at + 24, extent.stored.to_le_bytes());
-            put(&mut out, at + 28, extent.logical.to_le_bytes());
-            put(&mut out, at + 32, extent.codec.to_le_bytes());
-            put(&mut out, at + 36, extent.crc.to_le_bytes());
-            put(&mut out, at + 40, extent.visible.to_le_bytes());
+            Range {
+                key: (file, chunk),
+                extent: *extent,
+            }
+            .encode(&mut out[at..at + EXTENT]);
         }
         out
     }

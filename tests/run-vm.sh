@@ -4,7 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 : "${KERNEL_IMAGE:?set KERNEL_IMAGE to a bzImage or vmlinuz matching the module}"
-: "${LOOP_MODULE:?set LOOP_MODULE to the matching loop.ko (or loop.ko.zst/xz/gz)}"
+mode=${1:-}
+if [[ "$mode" != --power-cut ]]; then
+  : "${LOOP_MODULE:?set LOOP_MODULE to the matching loop.ko (or loop.ko.zst/xz/gz)}"
+fi
 qemu=${QEMU:-qemu-system-x86_64}
 cc=${GUEST_CC:-cc}
 log=${VM_LOG:-build/vm.log}
@@ -17,24 +20,43 @@ trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/root/"{dev,mnt,fixtures}
 TMPDIR="$work" "$cc" -static -O2 -Wall -Wextra -Werror tests/guest.c -o "$work/root/init"
 cp "$module" "$work/root/compressfs.ko"
-case "$LOOP_MODULE" in
-  *.zst) zstd -qdc -- "$LOOP_MODULE" > "$work/root/loop.ko" ;;
-  *.xz) xz -dc -- "$LOOP_MODULE" > "$work/root/loop.ko" ;;
-  *.gz) gzip -dc -- "$LOOP_MODULE" > "$work/root/loop.ko" ;;
-  *) cp "$LOOP_MODULE" "$work/root/loop.ko" ;;
-esac
-python3 tests/fixtures.py "$work/root/fixtures" "$mkfs"
+if [[ "$mode" == --power-cut ]]; then
+  "$mkfs" --v2 format "$work/powercut.cfs" 2097152 829e2b2fcbcd49d7a1dfbd492dfb4320 sample
+else
+  case "$LOOP_MODULE" in
+    *.zst) zstd -qdc -- "$LOOP_MODULE" > "$work/root/loop.ko" ;;
+    *.xz) xz -dc -- "$LOOP_MODULE" > "$work/root/loop.ko" ;;
+    *.gz) gzip -dc -- "$LOOP_MODULE" > "$work/root/loop.ko" ;;
+    *) cp "$LOOP_MODULE" "$work/root/loop.ko" ;;
+  esac
+  python3 tests/fixtures.py "$work/root/fixtures" "$mkfs"
+fi
 (
   cd "$work/root"
   find . -print0 | cpio --null --quiet -o -H newc | gzip > "$work/initramfs.gz"
 )
-# The VM receives only this disposable initramfs. It has no network or host drives.
-if ! timeout --kill-after=10s "${VM_TIMEOUT:-180}" "$qemu" \
-  -no-user-config -nodefaults \
-  -machine "${QEMU_MACHINE:-q35}" -accel "${QEMU_ACCEL:-tcg}" -cpu "${QEMU_CPU:-max}" \
-  -m 768M -smp 2 -display none -serial stdio -monitor none -nic none -no-reboot \
-  -kernel "$KERNEL_IMAGE" -initrd "$work/initramfs.gz" \
-  -append "console=ttyS0 rdinit=/init panic=-1 ${VM_CMDLINE:-}" 2>&1 | tee "$log"; then
+qemu_args=(
+  "$qemu" -no-user-config -nodefaults
+  -machine "${QEMU_MACHINE:-q35}" -accel "${QEMU_ACCEL:-tcg}" -cpu "${QEMU_CPU:-max}"
+  -m 768M -smp 2 -display none -serial stdio -monitor none -nic none -no-reboot
+  -kernel "$KERNEL_IMAGE" -initrd "$work/initramfs.gz"
+)
+cmdline="console=ttyS0 rdinit=/init panic=-1 ${VM_CMDLINE:-}"
+faults='COMPRESSFS_VM_FAIL|BUG:|Oops:|WARNING:|Kernel panic|general protection fault|KASAN:|UBSAN:'
+if [[ "$mode" == --power-cut ]]; then
+  python3 tests/powercut.py "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
+    -drive "if=virtio,format=raw,cache=writeback,file=$work/powercut.cfs" \
+    -append "$cmdline compressfs_powercut=1" 2>&1 | tee "$log"
+  if rg -n "$faults" "$log"; then exit 1; fi
+  "$mkfs" --v2 read "$work/powercut.cfs" sample > "$work/recovered"
+  printf 'native checkpoint before abrupt VM stop' | cmp - "$work/recovered"
+  printf 'COMPRESSFS_POWER_CUT_PASS\n' | tee -a "$log"
+  exit
+fi
+
+# The ordinary VM receives only the disposable initramfs and no drives.
+if ! timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
+  -append "$cmdline" 2>&1 | tee "$log"; then
   printf 'CompressFS VM did not complete successfully. See %s\n' "$log" >&2
   exit 1
 fi
@@ -42,6 +64,6 @@ if ! rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"; then
   printf 'CompressFS guest did not report a pass. See %s\n' "$log" >&2
   exit 1
 fi
-if rg -n 'COMPRESSFS_VM_FAIL|BUG:|Oops:|WARNING:|Kernel panic|general protection fault|KASAN:|UBSAN:' "$log"; then
+if rg -n "$faults" "$log"; then
   exit 1
 fi

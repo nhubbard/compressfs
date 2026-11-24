@@ -1,8 +1,8 @@
 # CompressFS v2 offline format
 
 The v2 image tool implements the transactional data model from the
-[writable design](writable-design.md). The native module mounts v2 images read-only and selects the same validated
-checkpoint as the offline tool. Edit disposable regular images while
+[writable design](writable-design.md). The native module selects the same validated checkpoint as the offline
+tool. It can mount v2 read-only or read-write. Edit disposable regular images while
 unmounted. The advisory file lock coordinates instances of the tool. A
 mounted loop device does not participate in that lock.
 
@@ -105,6 +105,17 @@ only one valid root, it can resume from that root. Device read errors
 during root selection are reported as I/O errors. A payload checksum
 failure fails the affected read.
 
+## Native writable baseline
+
+A read-write v2 mount supports overwrite, append, sparse extension, shrink,
+and sync of existing files. Writes finish synchronously and may return a short
+count at a chunk boundary. A commit writes raw copy-on-write data, the new
+snapshot, and a checkpoint with flushes on both sides of checkpoint
+publication. In-place metadata changes, file creation, directory operations
+that change the namespace, writable-mount mmap, and online recompression
+remain outside this baseline. The batch scheduler, page-cache dirty writeback,
+and adaptive compression policy are planned separately.
+
 ## Test coverage
 
 `cargo test` covers offline image operations across separate processes,
@@ -116,4 +127,9 @@ commit must survive recovery. A failed transaction must recover a
 complete old or new version of the data. The QEMU suite covers both
 format versions. For v2 it checks raw and Zstd reads, sparse and
 truncate-generated zeros, checkpoint fallback, checksum and UUID errors,
-and conflicting physical allocations across checkpoints.
+and conflicting physical allocations across checkpoints. The writable VM case
+covers cache invalidation, short boundary writes, concurrent append, truncate,
+sync, remount, and ENOSPC. The separate power-cut test kills QEMU after guest
+`fsync` without unmounting and retrieves the expected bytes through the host
+image tool. That test exercises abrupt guest termination. The fault model
+covers intermediate commit boundaries independently.

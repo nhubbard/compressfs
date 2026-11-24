@@ -99,9 +99,9 @@ Explicit readahead and async submission are future work. [VFS folio contracts](h
 ## Unsafe boundaries
 
 - FFI callbacks get live kernel-owned pointers with explicit lengths. Only
-  initialized, immutable bytes become Rust shared slices. The mount snapshot
-  and directory name pointers live until the VFS operations that use them
-  return. Header, mount info, and entry result slots have exclusive writers.
+  initialized, immutable bytes become Rust shared slices. The snapshot remains live
+  while the mount mutex is held. Directory iteration copies the name to
+  a local buffer before dropping the mutex. Header, mount info, and entry result slots have exclusive writers.
 - `repr(C)` bridge structures use fixed-width fields and native `size_t`
   where indicated. Rust returns the scratch capacities and chunk size from
   the validated format as part of the mount result. The C adapter rejects
@@ -133,8 +133,26 @@ publishing the root.
 
 The VFS page-cache path looks up sparse v2 extent keys, verifies raw or
 compressed payload CRCs, and only exposes the extent's visible prefix.
-Missing extents and clipped tails are zero-filled. V1 and v2 both require
-read-only mounts.
+Missing extents and clipped tails are zero-filled. V1 requires a read-only mount. V2 supports the experimental write path below.
+
+## Native v2 synchronous writes
+
+The kernel admits writes to existing files and commits at most one affected
+128 KiB chunk per write call. Crossing a chunk boundary can return a short
+write. Partial overwrites preserve the old visible bytes and initialize holes
+to zero. New payloads are raw, and truncate changes only metadata. Each
+commit protects allocations from both retained checkpoints. Rust publishes a
+new in-memory snapshot only after the final block-device flush has succeeded.
+A failed submission or flush freezes further mutations until recovery.
+
+Writable mounts use the page cache for reads. An inode write lock excludes
+read entry points during cache invalidation and publication. The mount
+mutex protects metadata, scratch, and commit ordering. The C shim submits
+whole blocks and asks the block layer to flush before and after the
+checkpoint write. Writes return after durable completion, so `fsync`
+waits for in-progress work and reports any recorded error. The current
+writable file operations omit mmap and page-cache splice. Mount mode is
+fixed for the life of the superblock.
 
 ## Upstream Rust API candidates
 

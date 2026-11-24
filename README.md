@@ -1,6 +1,6 @@
 # CompressFS
 
-CompressFS is a native, read-only Linux filesystem prototype. It registers the
+CompressFS is a native Linux filesystem prototype. It registers the
 `compressfs` VFS type and reads independent Zstandard frames from a block
 device. Normal file reads, positioned reads, and read-only mappings see the
 uncompressed bytes through the Linux page cache.
@@ -32,7 +32,8 @@ abrupt process kill can leave the private staging directory.
 The experimental [offline v2 image tool](docs/format-v2.md) supports
 transactional raw writes, truncate, recovery, and manual Zstd recompression.
 It requires userspace Rust 1.89 or newer for file locking. The native
-module mounts v1 and v2 images read-only. Edit v2 images while unmounted.
+module mounts v1 read-only and supports experimental synchronous writes to
+existing files on v2. Edit images with the offline tool while unmounted.
 
 ## Build the module and run the VM tests
 
@@ -60,5 +61,11 @@ emulation and removes its staging directory under `build/` when it exits.
 executable path if your environment needs a wrapper. Use `VM_LOG` to choose a log
 path. A successful run reports `COMPRESSFS_VM_PASS`. The runner fails if QEMU
 exits with an error, times out, or shuts down without that marker.
+
+The optional `make vm-powercut` target uses the same kernel and toolchain
+settings and requires built-in virtio PCI and block drivers. The guest
+writes and syncs a disposable v2 image. The runner kills QEMU before
+unmount, then verifies the recovered bytes with the offline tool.
+See `build/vm-powercut.log` and [native v2 write behavior](docs/format-v2.md).
 
 [On-disk format](docs/format-v1.md) · [Architecture and verified environment](docs/architecture.md) · [Writable design](docs/writable-design.md) · [I/O roadmap](docs/roadmap.md) · [GPL-2.0-only](LICENSE)

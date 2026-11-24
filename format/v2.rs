@@ -24,6 +24,10 @@ pub(crate) fn blocks(n: u64) -> u64 {
     n.div_ceil(BLOCK) * BLOCK
 }
 
+pub(crate) fn put<const N: usize>(b: &mut [u8], i: usize, value: [u8; N]) {
+    b[i..i + N].copy_from_slice(&value);
+}
+
 fn n32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
@@ -45,6 +49,22 @@ pub(crate) struct Extent {
     pub(crate) visible: u32,
     pub(crate) codec: u32,
     pub(crate) crc: u32,
+}
+
+impl Range {
+    pub(crate) fn encode(&self, row: &mut [u8]) {
+        row.fill(0);
+        let extent = self.extent;
+        put(row, 0, self.key.0.to_le_bytes());
+        put(row, 4, self.key.1.to_le_bytes());
+        put(row, 8, extent.offset.to_le_bytes());
+        put(row, 16, extent.id.to_le_bytes());
+        put(row, 24, extent.stored.to_le_bytes());
+        put(row, 28, extent.logical.to_le_bytes());
+        put(row, 32, extent.codec.to_le_bytes());
+        put(row, 36, extent.crc.to_le_bytes());
+        put(row, 40, extent.visible.to_le_bytes());
+    }
 }
 
 impl Extent {
@@ -69,6 +89,21 @@ impl Checkpoint {
 
     pub(crate) fn bank(&self) -> u64 {
         2 * BLOCK + self.sequence % 3 * BANK
+    }
+
+    pub(crate) fn encode_into(&self, out: &mut [u8; BLOCK as usize]) {
+        out.fill(0);
+        put(out, 0, *MAGIC);
+        put(out, 8, 2u32.to_le_bytes());
+        put(out, 12, (self.slot() as u32).to_le_bytes());
+        put(out, 16, self.uuid);
+        put(out, 32, self.capacity.to_le_bytes());
+        put(out, 40, self.sequence.to_le_bytes());
+        put(out, 48, self.bank().to_le_bytes());
+        put(out, 56, (self.length as u32).to_le_bytes());
+        put(out, 60, self.snapshot_crc.to_le_bytes());
+        let crc = crc32(out);
+        put(out, BLOCK as usize - 4, crc.to_le_bytes());
     }
 
     pub(crate) fn decode(block: &[u8; BLOCK as usize], slot: u64, device: u64) -> Result<Self> {
@@ -275,4 +310,51 @@ pub(crate) fn validate_retained(
         }
     }
     Ok(())
+}
+
+// Each input is sorted by physical offset and was validated independently.
+fn merged<'a>(
+    mut current: &'a [Range],
+    mut previous: &'a [Range],
+) -> impl Iterator<Item = &'a Range> {
+    core::iter::from_fn(move || {
+        let first = match (current.first(), previous.first()) {
+            (Some(a), Some(b)) => a.extent.offset <= b.extent.offset,
+            (None, _) => false,
+            (_, None) => true,
+        };
+        let source = if first { &mut current } else { &mut previous };
+        let (head, rest) = source.split_first()?;
+        *source = rest;
+        Some(head)
+    })
+}
+
+#[allow(dead_code, reason = "native allocation")]
+pub(crate) fn allocate(
+    current: &[Range],
+    previous: &[Range],
+    capacity: u64,
+    length: u64,
+) -> Option<u64> {
+    let length = blocks(length);
+    let mut cursor = DATA;
+    for range in merged(current, previous) {
+        if range.extent.offset.saturating_sub(cursor) >= length {
+            break;
+        }
+        cursor = cursor.max(range.extent.end());
+    }
+    (capacity.saturating_sub(cursor) >= length).then_some(cursor)
+}
+
+#[allow(dead_code, reason = "native statfs")]
+pub(crate) fn free_blocks(current: &[Range], previous: &[Range], capacity: u64) -> u64 {
+    let mut cursor = DATA;
+    let mut free = 0;
+    for range in merged(current, previous) {
+        free += range.extent.offset.saturating_sub(cursor);
+        cursor = cursor.max(range.extent.end());
+    }
+    (free + capacity.saturating_sub(cursor)) / BLOCK
 }
