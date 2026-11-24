@@ -1384,6 +1384,20 @@ static const struct inode_operations cfs_ro_iops = {
 	.listxattr = generic_listxattr,
 };
 
+/* Called with snapshot_lock held exclusively after synchronous publication. */
+static void cfs_paged_commit_result(struct inode *inode, int ret, bool uncertain)
+{
+	struct cfs_sb *s = inode->i_sb->s_fs_info;
+
+	if (!ret) {
+		s->commit.sequence++;
+		s->info.free_blocks = s->paged_space.free_bytes / CFS_BLOCK;
+	} else if (uncertain) {
+		s->commit.frozen = true;
+		mapping_set_error(inode->i_mapping, ret);
+	}
+}
+
 /* The caller holds i_rwsem exclusively. Paged writes publish synchronously. */
 static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input, size_t len)
 {
@@ -1413,17 +1427,13 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 	else
 		ret = cfs_truncate_paged(inode->i_sb, s->metadata, offset,
 					 &s->paged_space, &uncertain);
+	cfs_paged_commit_result(inode, ret, uncertain);
 	if (!ret) {
 		u64 logical, allocated;
 
-		s->commit.sequence++;
-		s->info.free_blocks = s->paged_space.free_bytes / CFS_BLOCK;
 		cfs_paged_totals(s->metadata, &logical, &allocated);
 		i_size_write(inode, logical);
 		inode->i_blocks = allocated == U64_MAX ? 0 : allocated / 512;
-	} else if (uncertain) {
-		s->commit.frozen = true;
-		mapping_set_error(inode->i_mapping, ret);
 	}
 	up_write(&s->snapshot_lock);
 	memalloc_nofs_restore(nofs);
@@ -1810,6 +1820,37 @@ static struct dentry *cfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
 	return ret ? ERR_PTR(ret) : NULL;
 }
 
+static int cfs_paged_rename(struct inode *old_dir, struct dentry *old,
+			    struct inode *new_dir, struct dentry *new, unsigned int flags)
+{
+	struct super_block *sb = old_dir->i_sb;
+	struct cfs_sb *s = sb->s_fs_info;
+	bool uncertain = false;
+	unsigned int nofs;
+	int ret;
+
+	if (old_dir != new_dir || d_is_dir(old) || flags & ~RENAME_NOREPLACE)
+		return -EOPNOTSUPP;
+	if (d_really_is_positive(new))
+		return -EEXIST;
+	if (new->d_name.len > s->info.name_max)
+		return -ENAMETOOLONG;
+
+	nofs = memalloc_nofs_save();
+	cfs_lock_checkpoint(s);
+	if (s->remounting_ro)
+		ret = -EROFS;
+	else if (s->commit.frozen)
+		ret = -EIO;
+	else
+		ret = cfs_rename_paged(sb, s->metadata, new->d_name.name, new->d_name.len,
+				       &s->paged_space, &uncertain);
+	cfs_paged_commit_result(d_inode(old), ret, uncertain);
+	up_write(&s->snapshot_lock);
+	memalloc_nofs_restore(nofs);
+	return ret;
+}
+
 static int cfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 		      struct dentry *old, struct inode *new_dir, struct dentry *new,
 		      unsigned int flags)
@@ -1829,6 +1870,8 @@ static int cfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 	unsigned int nofs;
 	int ret;
 
+	if (s->commit.version == CFS_PAGED_VERSION)
+		return cfs_paged_rename(old_dir, old, new_dir, new, flags);
 	if (!s->v2 || s->commit.version < 3 || flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE))
 		return -EOPNOTSUPP;
 	if (exchange) {

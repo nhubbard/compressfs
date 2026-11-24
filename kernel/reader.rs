@@ -887,6 +887,38 @@ unsafe fn finish_paged(
 }
 
 #[no_mangle]
+unsafe extern "C" fn cfs_rename_paged(
+    sb: *mut c_void,
+    state: *mut u8,
+    name: *const u8,
+    length: usize,
+    verified_space: *mut PagedSpace,
+    uncertain: *mut bool,
+) -> i32 {
+    let result = (|| -> Result {
+        // SAFETY: VFS pins the name and holds the snapshot lock exclusively.
+        let (mount, name) = unsafe {
+            (&mut *state.cast::<PagedMount>(), slice::from_raw_parts(name, length))
+        };
+        let mut updated = mount.retained.current;
+        let old = updated.inode.ok_or(ENXIO)?;
+        let mut inode = paged_wire::Inode::from_parts(name, old.size).map_err(|_| EINVAL)?;
+        inode.allocated_bytes = old.allocated_bytes;
+        updated.inode = Some(inode);
+        updated.sequence = updated.sequence.checked_add(1).ok_or(ENOSPC)?;
+        updated.extent_pages = None;
+        let mut scratch = Buffer::new(extent_wire::PAGE_SIZE)?;
+        let page: &mut extent_wire::Page = scratch.bytes_mut().try_into().map_err(|_| EUCLEAN)?;
+        // SAFETY: VFS pins the device and serializes the transaction.
+        let space = unsafe { finish_paged(sb, mount, updated, None, page, uncertain)? };
+        // SAFETY: The caller lends the accounting output exclusively.
+        unsafe { verified_space.write(space) };
+        Ok(())
+    })();
+    result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+#[no_mangle]
 unsafe extern "C" fn cfs_truncate_paged(
     sb: *mut c_void,
     state: *mut u8,

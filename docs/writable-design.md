@@ -439,9 +439,12 @@ it changes the root. Sparse growth reuses the claims without reading
 tree pages. The cache changes only after the final flush. Truncate prunes mappings past EOF and clips the
 boundary extent's visible length. Growing by truncate changes the inode
 size and leaves the added space sparse. Both operations publish through
-the same checkpoint protocol as writes. Namespace changes, background
-writeback and recompression, and a persistent allocation index remain
-pending for the paged format.
+the same checkpoint protocol as writes. Renaming the existing file
+within the root directory publishes a metadata-only checkpoint.
+Its inode and extent root stay stable, which preserves open file
+descriptors. Additional namespace operations, background writeback
+and recompression, and a persistent allocation index remain pending
+for the paged format.
 Writable paged mounts support `FITRIM` using the cached free ranges.
 Each discard batch pins the checkpoint slot until submission completes,
 so a writer cannot allocate a range while discard is in flight.

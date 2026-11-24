@@ -194,6 +194,8 @@ u64 cfs_find_paged_trim_range(const u8 *state, u64 start, u64 length, u64 minlen
 int cfs_overwrite_paged(struct cfs_read_state *read, u8 *state, u64 offset,
 			const u8 *input, size_t length,
 			struct cfs_paged_space *verified_space, bool *uncertain);
+int cfs_rename_paged(struct super_block *sb, u8 *state, const u8 *name, size_t length,
+		     struct cfs_paged_space *verified_space, bool *uncertain);
 int cfs_truncate_paged(struct super_block *sb, u8 *state, u64 size,
 		       struct cfs_paged_space *verified_space, bool *uncertain);
 void cfs_paged_totals(const u8 *state, u64 *logical, u64 *allocated);

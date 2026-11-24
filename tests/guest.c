@@ -2344,10 +2344,30 @@ static void verify_paged(void)
 	      pread(fd, cross, 4, 0) == 4 && !memcmp(cross, "left", 4) &&
 	      pread(fd, cross, 5, CHUNK) == 5 && !memcmp(cross, "first", 5),
 	      "insert before the first paged extent");
+	struct stat before_rename, after_rename;
+	check(fstat(fd, &before_rename) == 0 &&
+	      rename(ROOT "/sample", ROOT "/renamed") == 0 &&
+	      access(ROOT "/sample", F_OK) < 0 && errno == ENOENT &&
+	      stat(ROOT "/renamed", &after_rename) == 0 &&
+	      before_rename.st_ino == after_rename.st_ino &&
+	      pread(fd, cross, 5, CHUNK) == 5 && !memcmp(cross, "first", 5),
+	      "paged rename keeps the inode and open descriptor");
+	root = open_file(ROOT);
+	check(fsync(root) == 0, "sync paged directory after rename");
+	close(root);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount paged tree initialized by writes");
 	if (getenv("compressfs_fsck"))
 		expect_fsck_status("-n", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "remount after paged rename");
+	fd = open_file(ROOT "/renamed");
+	check(report_metric(fd, STATS_XATTR, "sequence") == 3 &&
+	      fstat(fd, &after_rename) == 0 && before_rename.st_ino == after_rename.st_ino &&
+	      pread(fd, cross, 4, 0) == 4 && !memcmp(cross, "left", 4),
+	      "paged rename and contents persist after remount");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount paged rename readback");
 	detach(loop);
 
 	loop = attach("paged-full-leaf", 1);
