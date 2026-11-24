@@ -575,7 +575,8 @@ static int cfs_start_recompress(struct cfs_sb *s, u32 delay)
 	nofs = memalloc_nofs_save();
 	touch = kvcalloc(max_t(u32, 1, touch_count), sizeof(*touch), GFP_KERNEL);
 	attempts = kvcalloc(count, sizeof(*attempts), GFP_KERNEL);
-	output = vmalloc(round_up(s->info.max_stored, CFS_BLOCK));
+	/* The Rust encoder borrows this as an initialized byte slice. */
+	output = vzalloc(round_up(s->info.max_stored, CFS_BLOCK));
 	encoder = cfs_encoder_create();
 	if (!touch || !attempts || !output || !encoder || cfs_init_read_state(s, &read))
 		goto free_resources;

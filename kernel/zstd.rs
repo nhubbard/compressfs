@@ -95,13 +95,10 @@ impl Encoder {
     }
 
     pub(crate) fn encode_chunk(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize> {
-        // SAFETY: MaybeUninit<u8> has the same layout, and the encoder
-        // either writes bytes or leaves the already initialized bytes intact.
-        let dst = unsafe { slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len()) };
         self.encode(src, dst, 10)
     }
 
-    fn encode(&mut self, src: &[u8], dst: &mut [MaybeUninit<u8>], level: u32) -> Result<usize> {
+    fn encode(&mut self, src: &[u8], dst: &mut [u8], level: u32) -> Result<usize> {
         if src.is_empty() || src.len() > crate::format::CHUNK || !matches!(level, 10 | 19) {
             return Ok(0);
         }
@@ -109,7 +106,7 @@ impl Encoder {
             let Some(output) = dst.get_mut(..stored) else {
                 return Ok(0);
             };
-            output.write_copy_of_slice(&frame[..stored]);
+            output.copy_from_slice(&frame[..stored]);
             return Ok(stored);
         }
         // SAFETY: The capacity query takes validated scalar parameters.
@@ -133,17 +130,15 @@ impl Encoder {
                 workspace.len,
                 src.as_ptr(),
                 src.len(),
-                dst.as_mut_ptr().cast(),
+                dst.as_mut_ptr(),
                 dst.len(),
                 level,
             )
         };
-        if stored == 0 || stored > dst.len() {
+        let Some(frame) = dst.get(..stored) else {
             return Ok(0);
-        }
-        // SAFETY: The codec initialized and bounds-checked the prefix above.
-        let frame = unsafe { slice::from_raw_parts(dst.as_ptr().cast(), stored) };
-        Ok(if zstd_frame::valid(frame, src.len()) {
+        };
+        Ok(if !frame.is_empty() && zstd_frame::valid(frame, src.len()) {
             stored
         } else {
             0
@@ -188,13 +183,13 @@ unsafe extern "C" fn cfs_encode_frame(
     level: u32,
     workspace_bytes: *mut usize,
 ) -> isize {
-    // SAFETY: The single worker lends initialized input and exclusive output
-    // scratch buffers for the duration of the call.
+    // SAFETY: The single worker lends initialized input and zero-allocated,
+    // exclusive output scratch buffers for the duration of the call.
     let (encoder, src, dst) = unsafe {
         (
             &mut *encoder,
             slice::from_raw_parts(src, src_len),
-            slice::from_raw_parts_mut(dst.cast::<MaybeUninit<u8>>(), dst_len),
+            slice::from_raw_parts_mut(dst, dst_len),
         )
     };
     let result = encoder.encode(src, dst, level);
