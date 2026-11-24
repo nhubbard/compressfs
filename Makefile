@@ -89,6 +89,7 @@ vm-nvme: tools module
 	VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme}-read.log" ./tests/run-vm.sh --nvme-read
 	VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme}-write.log" ./tests/run-vm.sh --nvme-write
 	VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme}-powercut.log" ./tests/run-vm.sh --nvme-power-cut
+	VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme}-final-flush-fault.log" ./tests/run-vm.sh --nvme-final-flush-fault
 
 vm-nvme-concurrent: tools module
 	VM_LOG="$${VM_LOG:-build/vm-nvme-concurrent.log}" ./tests/run-vm.sh --nvme-concurrent

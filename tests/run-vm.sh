@@ -14,6 +14,7 @@ case "$mode" in
   --nvme-trim) nvme=1; mode=--trim ;;
   --nvme-write) nvme=1; mode=--write-io-trace ;;
   --nvme-power-cut) nvme=1; mode=--power-cut ;;
+  --nvme-final-flush-fault) nvme=1; mode=--final-flush-fault ;;
 esac
 case "$mode" in
   ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--trim|--fitrim) ;;
@@ -239,15 +240,15 @@ fi
 if [[ -n "${VM_READ_WORKSPACES:-}" ]]; then
   cmdline+=" compressfs_read_workspaces=$VM_READ_WORKSPACES"
 fi
-if (( nvme )); then
-  discard=ignore
+attach_nvme() {
+  local backing=$1 discard=ignore
   if [[ "$mode" == --trim || "$mode" == --fitrim ]]; then discard=unmap; fi
   qemu_args+=(
-    -drive "if=none,id=cfs,format=raw,cache=$nvme_cache,werror=report,rerror=report,discard=$discard,file=$work/powercut.cfs"
+    -drive "if=none,id=cfs,format=raw,cache=$nvme_cache,werror=report,rerror=report,discard=$discard,file=$backing"
     -device nvme,drive=cfs,serial=compressfs-test
   )
   cmdline+=" compressfs_nvme=1"
-fi
+}
 if [[ ( -z "$mode" || "$mode" == --checkpoint-read-fault || "$mode" == --read-fault ) && "${GUEST_FSCK:-0}" == 1 ]]; then
   cmdline+=" compressfs_fsck=1"
 fi
@@ -275,8 +276,12 @@ RULE
 [inject-error]
 event = "flush_to_disk"
 errno = "5"
-once = "on"
 RULE
+    # NVMe can retry a failed command. Keep failing the final flush on
+    # that transport so a successful retry cannot mask the guest test.
+    if (( !nvme )); then
+      printf 'once = "on"\n' >> "$work/blkdebug.conf"
+    fi
     drive=blkdebug:$work/blkdebug.conf:$drive
     marker=COMPRESSFS_CUT_AFTER_WRITEBACK_ERROR
     if [[ "$mode" == *-final-flush-fault ]]; then
@@ -346,7 +351,9 @@ RULE
       cp "$work/before-punch" "$work/expected"
     fi
   fi
-  if (( !nvme )); then
+  if (( nvme )); then
+    attach_nvme "$drive"
+  else
     qemu_args+=(-drive "if=virtio,format=raw,cache=writeback,werror=report,file=$drive")
   fi
   python3 tests/powercut.py "${VM_TIMEOUT:-180}" "$marker" "${qemu_args[@]}" \
@@ -436,6 +443,9 @@ elif [[ "$mode" == --write-io-trace ]]; then
 fi
 
 # The ordinary VM receives only the disposable initramfs and no drives.
+if (( nvme )); then
+  attach_nvme "$work/powercut.cfs"
+fi
 if ! timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
   -append "$cmdline" 2>&1 | tee -a "$log"; then
   printf 'CompressFS VM did not complete successfully. See %s\n' "$log" >&2

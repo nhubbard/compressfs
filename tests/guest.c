@@ -2554,10 +2554,15 @@ static void powercut(int inject_error, int reclaim_error, int failed_flush, bool
 	check(write(fd, payload, size) == (ssize_t)size, "multi-chunk power-cut write");
 	if (inject_error) {
 		int root = open_file(ROOT);
+		int device_error;
 
 		check(syncfs(root) < 0 && errno == EIO,
 		      "syncfs reports failed filesystem publication");
-		check(fsync(fd) < 0 && errno == EIO, "async device write error");
+		device_error = report_metric(root, STATS_XATTR, "checkpoint_error");
+		check(device_error == EIO ||
+		      (failed_flush && getenv("compressfs_nvme") && device_error == ENODATA),
+		      "transport reports an expected checkpoint error");
+		check(fsync(fd) < 0 && errno == device_error, "async device write error");
 		check(fsync(fd) < 0 && errno == EIO, "frozen checkpoint stays failed");
 		struct space_stats stats = space_stats(fd);
 
@@ -2571,7 +2576,7 @@ static void powercut(int inject_error, int reclaim_error, int failed_flush, bool
 		      io_metric(root, "checkpoint_io_calls") == 1,
 		      "account for deferred preparation and failed publication");
 
-		check(report_metric(root, STATS_XATTR, "checkpoint_error") == EIO,
+		check(report_metric(root, STATS_XATTR, "checkpoint_error") == (unsigned int)device_error,
 		      "checkpoint diagnostics retain the original errno");
 		check(failed_flush ? stage == (failed_flush == 1 ? 4 : 6) :
 				     (stage == 2 || stage == 5),

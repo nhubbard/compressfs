@@ -165,8 +165,8 @@ mount tries to finish orphan cleanup. It checks that mount returns `EIO`,
 a read-only mount keeps the old allocation pinned, and both checkpoints
 still verify offline.
 
-The optional `make vm-nvme` target runs the read, write, and abrupt-exit
-probes against a QEMU NVMe namespace backed by a disposable image. It
+The optional `make vm-nvme` target runs read, write, abrupt-exit, and
+final-flush failure probes against a QEMU NVMe namespace backed by a disposable image. It
 requires a guest with tracefs block events and an NVMe PCI driver.
 For a modular guest, set `NVME_MODULES` to colon-separated paths to
 matching modules in dependency order. For the tested CachyOS guest
