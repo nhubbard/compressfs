@@ -1746,6 +1746,12 @@ static const struct file_operations cfs_root_fops = {
 	.compat_ioctl = compat_ptr_ioctl,
 };
 
+/* Call under snapshot_lock so the availability and checkpoint state agree. */
+static bool cfs_can_allocate(struct super_block *sb, const struct cfs_sb *s)
+{
+	return !sb_rdonly(sb) && !s->remounting_ro && !s->commit.frozen;
+}
+
 static int cfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 {
 	struct cfs_sb *s = dentry->d_sb->s_fs_info;
@@ -1767,7 +1773,7 @@ static int cfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 				buf->f_ffree = s->info.file_slots - s->info.entries + retired;
 		}
 		buf->f_bfree = s->info.free_blocks;
-		buf->f_bavail = s->commit.frozen ? 0 : buf->f_bfree;
+		buf->f_bavail = cfs_can_allocate(dentry->d_sb, s) ? buf->f_bfree : 0;
 	}
 	up_read(&s->snapshot_lock);
 	return ret;
@@ -1851,10 +1857,12 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 
 		ret += scnprintf(value + ret, sizeof(value) - ret,
 				 "retained_only_bytes=%llu\npending_reserved_bytes=%llu\n"
-				 "free_data_bytes=%llu\ncheckpoint_roots=%u\ncheckpoint_degraded=%u\n"
+				 "free_data_bytes=%llu\nallocatable_data_bytes=%llu\n"
+				 "checkpoint_roots=%u\ncheckpoint_degraded=%u\n"
 				 "checkpoint_error=%u\ncheckpoint_error_stage=%u\n",
 				 stats.retained, stats.committed_free - min(stats.committed_free, available),
-				 available, s->commit.previous ? 2 : 1, s->commit.degraded,
+				 available, cfs_can_allocate(inode->i_sb, s) ? available : 0,
+				 s->commit.previous ? 2 : 1, s->commit.degraded,
 				 (unsigned int)-s->checkpoint_error, s->checkpoint_error_stage);
 	}
 	up_read(&s->snapshot_lock);

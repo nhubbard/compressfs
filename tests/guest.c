@@ -1300,7 +1300,7 @@ static void verify_readonly_remount(void)
 	size_t capacity = 0;
 	struct space_stats stats;
 	FILE *mountinfo;
-	int fd;
+	int fd, root;
 	int found = 0;
 
 	check(payload != NULL, "allocate remount payload");
@@ -1332,6 +1332,10 @@ static void verify_readonly_remount(void)
 	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT | MS_RDONLY,
 		    "writeback,recompress=2") == 0, "read-only remount drains writes");
 	check(open(ROOT "/sample", O_WRONLY) < 0 && errno == EROFS, "write open after remount");
+	root = open_file(ROOT);
+	check(report_metric(root, STATS_XATTR, "free_data_bytes") > 0 &&
+	      !report_metric(root, STATS_XATTR, "allocatable_data_bytes"),
+	      "read-only mount exposes capacity without advertising write space");
 	sleep(3);
 	fd = open_file(ROOT "/sample");
 	stats = space_stats(fd);
@@ -1341,6 +1345,11 @@ static void verify_readonly_remount(void)
 	close(fd);
 	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT, NULL) == 0,
 	      "resume writes on an originally writable mount");
+	check(report_metric(root, STATS_XATTR, "allocatable_data_bytes") ==
+	      report_metric(root, STATS_XATTR, "free_data_bytes") &&
+	      report_metric(root, STATS_XATTR, "allocatable_data_bytes") > 0,
+	      "writable remount advertises allocatable data again");
+	close(root);
 	fd = open(ROOT "/sample", O_RDWR);
 	check(fd >= 0 && pwrite(fd, "W", 1, 0) == 1 && fsync(fd) == 0,
 	      "publish another checkpoint after resuming");
@@ -2362,6 +2371,9 @@ static void powercut(int inject_error, int reclaim_error, int failed_flush)
 		check(report_metric(root, STATS_XATTR, "pending_reserved_bytes") == CHUNK + 4096 &&
 		      !report_metric(root, STATS_XATTR, "retained_only_bytes"),
 		      "frozen pending payloads remain reserved");
+		check(report_metric(root, STATS_XATTR, "free_data_bytes") > 0 &&
+		      !report_metric(root, STATS_XATTR, "allocatable_data_bytes"),
+		      "frozen mount exposes capacity without advertising write space");
 		close(root);
 		check(pwrite(fd, "x", 1, 0) < 0 && errno == EIO, "frozen mount rejects writes");
 		check_window(fd, (const unsigned char *)payload, size, 0, 4096);
@@ -2722,6 +2734,7 @@ static void checkpoint_read_fault(void)
 	root = open_file(ROOT);
 	check(space_stats(root).sequence == 1 &&
 	      report_metric(root, STATS_XATTR, "checkpoint_degraded") == 1 &&
+	      !report_metric(root, STATS_XATTR, "allocatable_data_bytes") &&
 	      io_metric(root, "read_errors") > 0, "report degraded checkpoint after read fault");
 	fd = open_file(ROOT "/sample");
 	check_window(fd, (const unsigned char *)"old", 3, 0, 3);
