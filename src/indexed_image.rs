@@ -574,7 +574,7 @@ fn find_inode(file: &File, checkpoint: IndexedCheckpoint, inode: u64) -> io::Res
     record.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "indexed inode not found"))
 }
 
-fn inspect_file(source: &Path, inode: u64) -> io::Result<()> {
+pub fn inspect_indexed_file(source: &Path, inode: u64) -> io::Result<String> {
     let (file, capacity) = crate::check::open_source(source, false)?;
     let (retained, record, totals) = indexed_check::readable_file_totals(&file, capacity, inode)?;
     let checkpoint = retained.current;
@@ -587,14 +587,13 @@ fn inspect_file(source: &Path, inode: u64) -> io::Result<()> {
     if record.mode & 0o170000 != 0o100000 {
         return Err(invalid("indexed inode is not a regular file"));
     }
-    println!(
-        "sequence={}\nvolume_uuid_hi={}\nvolume_uuid_lo={}\ninode_number={inode}\nlogical_bytes={}\nmapped_bytes={}\nstored_bytes={}\nallocated_bytes={}\nraw_extents={}\nzstd_extents={}",
+    Ok(format!(
+        "version=1\nsequence={}\nvolume_uuid_hi={}\nvolume_uuid_lo={}\ninode_number={inode}\nlogical_bytes={}\nmapped_bytes={}\nstored_bytes={}\nallocated_bytes={}\nraw_extents={}\nzstd_extents={}\n",
         checkpoint.sequence,
         u64::from_be_bytes(checkpoint.uuid[..8].try_into().unwrap()),
         u64::from_be_bytes(checkpoint.uuid[8..].try_into().unwrap()),
         record.size, totals.mapped, totals.stored, totals.allocated, totals.raw, totals.zstd,
-    );
-    Ok(())
+    ))
 }
 
 fn list(source: &Path, parent: u64) -> io::Result<()> {
@@ -934,7 +933,9 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             return inspect(Path::new(target), true);
         }
         if command == "inspect-file" {
-            return inspect_file(Path::new(target), number(force)?);
+            return io::stdout()
+                .lock()
+                .write_all(inspect_indexed_file(Path::new(target), number(force)?)?.as_bytes());
         }
         if command == "ls" {
             return list(Path::new(target), number(force)?);

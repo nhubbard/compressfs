@@ -5068,6 +5068,23 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	inspect_device("--indexed", device, inode, offline, sizeof(offline));
 	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
 		check(metric_value(offline, fields[i]) == live[i], fields[i]);
+	char *record[] = {"/cfsstat", "--record-offline-file", "/offline.sqlite",
+			  (char *)device, inode, NULL};
+	run_partition_command(record);
+	export_stats("/offline.sqlite", "/offline.jsonl", false);
+	FILE *history = fopen("/offline.jsonl", "r");
+	char row[2048];
+	check(history && fgets(row, sizeof(row), history) &&
+	      strstr(row, "\"source_path_hex\":\"2f6465762f6e766d65306e317031\"") &&
+	      strstr(row, "\"offline\":\"1\"") && strstr(row, "\"io\":{}") &&
+	      fgetc(history) == EOF && fclose(history) == 0,
+	      "export one offline SQLite sample with its source identity");
+	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+		char field[64];
+
+		snprintf(field, sizeof(field), "\"%s\":\"%llu\"", fields[i], live[i]);
+		check(strstr(row, field) != NULL, fields[i]);
+	}
 	puts("VM: mounted and offline indexed file accounting agree");
 }
 

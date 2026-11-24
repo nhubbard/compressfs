@@ -466,6 +466,11 @@ Run `cfsstat --record history.sqlite /path/to/mount` to persist both
 reports in SQLite. Use `cfsstat --record-file history.sqlite PATH` to
 save a regular file’s compression accounting. File samples carry
 `file_path_hex` and an empty `io` object in the history export.
+Use `cfsstat --record-offline-file history.sqlite SOURCE INODE` to
+append a file sample from an unmounted indexed volume to the same
+database. Offline samples carry `source_path_hex`, an `offline` marker,
+and the checkpoint sequence and inode number. They include space and
+compression savings from metadata.
 The userspace build of `cfsstat` links against SQLite.
 Volume recording checks that the allocation and I/O reports refer to
 the same committed checkpoint. It retries up to eight times when

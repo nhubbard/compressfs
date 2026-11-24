@@ -16,6 +16,7 @@ use std::{
 const USAGE: &str = "Usage: cfsstat PATH | cfsstat --summary PATH | cfsstat --io MOUNT-ROOT | \
                      cfsstat --record DATABASE MOUNT-ROOT | \
                      cfsstat --record-file DATABASE FILE | \
+                     cfsstat --record-offline-file DATABASE SOURCE INODE | \
                      cfsstat --history DATABASE [--after-id ID] [--limit COUNT] | \
                      cfsstat --delta DATABASE FROM-ID TO-ID";
 const SQLITE_READONLY: c_int = 0x01;
@@ -322,7 +323,11 @@ fn write_history(
     // outer fields. Hex retains mount paths that are not valid UTF-8.
     let sql = format!(
         "SELECT json_object('id', CAST(id AS TEXT), 'captured_ns', CAST(captured_ns AS TEXT),
-                           CASE WHEN io_json='{{}}' THEN 'file_path_hex' ELSE 'mount_path_hex' END,
+                           CASE
+                               WHEN json_extract(space_json, '$.offline')='1' THEN 'source_path_hex'
+                               WHEN io_json='{{}}' THEN 'file_path_hex'
+                               ELSE 'mount_path_hex'
+                           END,
                            lower(hex(mount_path)),
                            'space', json(space_json), 'io', json(io_json))
         FROM compressfs_samples_v1 WHERE id > {after_id} ORDER BY id LIMIT {}",
@@ -432,6 +437,27 @@ fn run() -> io::Result<()> {
                 io_stats.as_deref(),
             )
         }
+        [flag, db, source, inode] if flag == "--record-offline-file" => {
+            let inode = inode
+                .to_str()
+                .and_then(|number| number.parse().ok())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "invalid inode number")
+                })?;
+            let source = Path::new(source);
+            let mut space = compressfs::inspect_indexed_file(source, inode)?;
+            space.push_str("offline=1\n");
+            let captured = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(io::Error::other)?;
+            save_sample(
+                Path::new(db),
+                source,
+                captured.as_nanos(),
+                space.as_bytes(),
+                None,
+            )
+        }
         [flag, db, from, to] if flag == "--delta" => {
             let id = |value: &std::ffi::OsStr| {
                 value.to_str().and_then(|value| value.parse::<i64>().ok())
@@ -481,6 +507,7 @@ fn run() -> io::Result<()> {
                 && path != "--summary"
                 && path != "--record"
                 && path != "--record-file"
+                && path != "--record-offline-file"
                 && path != "--history"
                 && path != "--delta" =>
         {
