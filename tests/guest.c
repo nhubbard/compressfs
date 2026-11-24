@@ -3364,6 +3364,48 @@ static void punch_fault(void)
 		pause();
 }
 
+static void paged_unlink_powercut(bool recovered)
+{
+	const char *device;
+	int fd, root;
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "paged unlink devtmpfs");
+	load("/compressfs.ko", "");
+	device = probe_device();
+	if (!recovered) {
+		check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
+		      "mount before the unlink power cut");
+		fd = open(ROOT "/sample", O_RDWR);
+		check(fd >= 0 && unlink(ROOT "/sample") == 0 &&
+		      pwrite(fd, "held", 4, 0) == 4 && fsync(fd) == 0,
+		      "sync data through an open descriptor after unlink");
+		puts("COMPRESSFS_PAGED_UNLINK_CUT");
+		for (;;)
+			pause();
+	}
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "mount the crashed orphan read-only");
+	root = open_file(ROOT);
+	check(report_metric(root, STATS_XATTR, "sequence") == 2 &&
+	      access(ROOT "/sample", F_OK) < 0 && errno == ENOENT,
+	      "read-only remount preserves the unlink and orphan checkpoint");
+	close(root);
+	check(umount(ROOT) == 0, "unmount the crashed orphan read-only");
+	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "recover the crashed orphan on writable mount");
+	root = open_file(ROOT);
+	check(report_metric(root, STATS_XATTR, "sequence") == 3 &&
+	      report_metric(root, STATS_XATTR, "retained_only_bytes") > 0 &&
+	      access(ROOT "/sample", F_OK) < 0 && errno == ENOENT,
+	      "retirement preserves the unlink and protects the prior checkpoint");
+	fd = open(ROOT "/replacement", O_RDWR | O_CREAT | O_EXCL, 0644);
+	check(fd >= 0 && write(fd, "new!", 4) == 4 && fsync(fd) == 0,
+	      "reuse the paged inode slot after recovery");
+	close(fd);
+	close(root);
+	check(umount(ROOT) == 0, "unmount paged replacement after recovery");
+}
+
 static void paged_raw_powercut(bool recovered)
 {
 	unsigned char *expected = malloc(CHUNK);
@@ -4921,6 +4963,8 @@ int main(void)
 
 		if (mode && !strcmp(mode, "paged-raw"))
 			paged_raw_powercut(false);
+		if (mode && !strcmp(mode, "paged-unlink"))
+			paged_unlink_powercut(false);
 		if (mode && (!strcmp(mode, "paged-create-final-flush-fault") ||
 			     !strcmp(mode, "paged-rename-final-flush-fault")))
 			paged_namespace_fault(!strcmp(mode, "paged-create-final-flush-fault"));
@@ -4952,6 +4996,8 @@ int main(void)
 			concurrent_nvme_probe(!strcmp(probe, "concurrent-rw"));
 		else if (probe && !strcmp(probe, "paged-cold-after-cut"))
 			paged_raw_powercut(true);
+		else if (probe && !strcmp(probe, "paged-unlink-recovered"))
+			paged_unlink_powercut(true);
 		else if (probe && !strcmp(probe, "paged-fitrim"))
 			paged_fitrim_probe();
 		else if (probe && (!strcmp(probe, "trim") || !strcmp(probe, "fitrim")))

@@ -575,6 +575,11 @@ during a shrinking truncate and checks that the old file size and
 bytes survive, that fsck accepts the image, and that writes resume
 after a fresh mount.
 
+`vm-nvme-paged-unlink-powercut` stops the guest with a synced,
+unlinked inode still open. It verifies the orphan payload offline,
+then checks that the name stays absent and the inode slot can be reused
+after writable mount recovery.
+
 `vm-paged-slot-fault` injects an error writing the alternate slot
 and checks that the mount reports stage 5. A failed final flush reports
 stage 6. The first flush can fail before the slot is touched, leaving
