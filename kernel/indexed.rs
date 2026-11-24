@@ -1472,6 +1472,7 @@ unsafe extern "C" fn cfs_indexed_entry(
             gid: inode.gid,
             parent: 0,
             subdirs: if is_dir { inode.links - 2 } else { 0 },
+            links: inode.links,
         }))
     })();
     match result {

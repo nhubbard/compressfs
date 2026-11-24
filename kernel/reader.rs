@@ -111,6 +111,7 @@ struct Entry {
     gid: u32,
     parent: u16,
     subdirs: u32,
+    links: u32,
 }
 
 #[repr(C)]
@@ -226,6 +227,7 @@ fn entry(image: &Image<'_>, index: usize) -> format::Result<Option<Entry>> {
         gid: 0,
         parent: 0,
         subdirs: 0,
+        links: 1,
     }))
 }
 
@@ -360,6 +362,7 @@ fn v2_entry(
         uid: attrs.uid,
         gid: attrs.gid,
         parent: view.parent(index),
+        links: 1,
         subdirs: if with_inode_stats && view.inode_state(index) == disk_v2::DIRECTORY {
             (0..view.files)
                 .filter(|&i| {
@@ -431,6 +434,7 @@ fn paged_entry(
         gid: 0,
         parent: 0,
         subdirs: 0,
+        links: 1,
     })
 }
 

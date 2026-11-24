@@ -17,6 +17,7 @@ use crate::{
 };
 use std::{
     cell::Cell,
+    collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs::{self, File, Metadata, OpenOptions},
     io,
@@ -32,60 +33,125 @@ const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SO
 
 struct Input {
     inode: InodeRecord,
-    parent: u64,
-    name: OsString,
     source: Option<(PathBuf, Metadata, Vec<Range<u64>>)>,
 }
 
-fn collect(path: &Path, parent: u64, name: &OsStr, inputs: &mut Vec<Input>) -> io::Result<()> {
-    let metadata = path.symlink_metadata()?;
-    let directory = metadata.is_dir();
-    if !directory && !metadata.is_file() {
-        return Err(invalid(
-            "indexed source entries must be regular files or directories",
-        ));
-    }
-    let inode_number = inputs.len() as u64 + 1;
-    let inode = InodeRecord {
-        number: inode_number,
-        mode: (metadata.mode() & 0o170777) as u16,
-        uid: metadata.uid(),
-        gid: metadata.gid(),
-        links: if directory { 2 } else { 1 },
-        size: if directory { 0 } else { metadata.len() },
-        allocated: 0,
-    };
-    let source = if directory {
-        None
-    } else {
-        if inode.size > crate::disk_v2::MAX_SIZE {
-            return Err(invalid("input exceeds the indexed file size limit"));
+struct Name {
+    parent: u64,
+    inode: u64,
+    name: OsString,
+}
+
+#[derive(Default)]
+struct SourceTree {
+    inputs: Vec<Input>,
+    entries: Vec<Name>,
+    hardlinks: BTreeMap<(u64, u64), usize>,
+    aliases: Vec<(PathBuf, usize)>,
+}
+
+impl SourceTree {
+    fn collect(&mut self, path: &Path, parent: u64, name: &OsStr) -> io::Result<()> {
+        let metadata = path.symlink_metadata()?;
+        let directory = metadata.is_dir();
+        if !directory && !metadata.is_file() {
+            return Err(invalid(
+                "indexed source entries must be regular files or directories",
+            ));
         }
-        let file = open_file(path, &metadata)?;
-        let mapped = mapped_chunks(&file, inode.size)?;
-        Some((path.to_owned(), metadata, mapped))
-    };
-    inputs.push(Input {
-        inode,
-        parent,
-        name: name.to_owned(),
-        source,
-    });
-    if directory {
-        let mut entries = Vec::new();
-        for entry in fs::read_dir(path)? {
-            entries.push(entry?);
-        }
-        entries.sort_unstable_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let child = inputs.len();
-            collect(&entry.path(), inode_number, &entry.file_name(), inputs)?;
-            if inputs[child].source.is_none() {
-                inputs[(inode_number - 1) as usize].inode.links += 1;
+        let identity = (metadata.dev(), metadata.ino());
+        if !directory {
+            if let Some(&index) = self.hardlinks.get(&identity) {
+                let input = &mut self.inputs[index];
+                let (_, expected, _) = input
+                    .source
+                    .as_ref()
+                    .ok_or_else(|| invalid("indexed hard link has no source"))?;
+                if !same_source(expected, &metadata) {
+                    return Err(invalid("indexed hard link changed during collection"));
+                }
+                input.inode.links = input
+                    .inode
+                    .links
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("indexed file has too many links"))?;
+                self.entries.push(Name {
+                    parent,
+                    inode: input.inode.number,
+                    name: name.to_owned(),
+                });
+                self.aliases.push((path.to_owned(), index));
+                return Ok(());
             }
         }
+        let index = self.inputs.len();
+        let number = index as u64 + 1;
+        let inode = InodeRecord {
+            number,
+            mode: (metadata.mode() & 0o170777) as u16,
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            links: if directory { 2 } else { 1 },
+            size: if directory { 0 } else { metadata.len() },
+            allocated: 0,
+        };
+        let source = if directory {
+            None
+        } else {
+            if inode.size > crate::disk_v2::MAX_SIZE {
+                return Err(invalid("input exceeds the indexed file size limit"));
+            }
+            let file = open_file(path, &metadata)?;
+            let mapped = mapped_chunks(&file, inode.size)?;
+            if metadata.nlink() > 1 {
+                self.hardlinks.insert(identity, index);
+            }
+            Some((path.to_owned(), metadata, mapped))
+        };
+        self.inputs.push(Input { inode, source });
+        if parent != 0 {
+            self.entries.push(Name {
+                parent,
+                inode: number,
+                name: name.to_owned(),
+            });
+        }
+        if directory {
+            let parent = parent.checked_sub(1).map(|parent| parent as usize);
+            if let Some(parent) = parent {
+                let links = &mut self.inputs[parent].inode.links;
+                *links = links
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("indexed directory has too many links"))?;
+            }
+            let mut entries = fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?;
+            entries.sort_unstable_by_key(|entry| entry.file_name());
+            for entry in entries {
+                self.collect(&entry.path(), number, &entry.file_name())?;
+            }
+        }
+        Ok(())
     }
-    Ok(())
+
+    fn verify_sources(&self) -> io::Result<()> {
+        for input in &self.inputs {
+            if let Some((path, expected, _)) = &input.source {
+                if !same_source(expected, &path.symlink_metadata()?) {
+                    return Err(invalid("indexed input changed during format"));
+                }
+            }
+        }
+        for (path, index) in &self.aliases {
+            let (_, expected, _) = self.inputs[*index]
+                .source
+                .as_ref()
+                .ok_or_else(|| invalid("indexed hard link has no source"))?;
+            if !same_source(expected, &path.symlink_metadata()?) {
+                return Err(invalid("indexed hard link changed during format"));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn open_file(path: &Path, expected: &Metadata) -> io::Result<File> {
@@ -146,13 +212,13 @@ fn build_branches(
 
 fn write_namespace(
     image: &File,
-    inputs: &[Input],
+    tree: &SourceTree,
     offset: &Cell<u64>,
     capacity: u64,
     page: &mut [u8; PAGE_SIZE],
 ) -> io::Result<(u64, u64)> {
     let mut children = Vec::new();
-    let inodes: Vec<_> = inputs.iter().map(|input| input.inode).collect();
+    let inodes: Vec<_> = tree.inputs.iter().map(|input| input.inode).collect();
     for records in inodes.chunks(MAX_RECORDS) {
         let address = reserve_page(offset, capacity)?;
         InodeLeaf::encode(page, address, DATA_START, capacity, records)
@@ -167,12 +233,13 @@ fn write_namespace(
         });
     }
     let inode_root = build_branches(image, page, offset, capacity, Index::Inode, children)?;
-    let mut entries: Vec<_> = inputs[1..]
+    let mut entries: Vec<_> = tree
+        .entries
         .iter()
         .map(|input| DirectoryRecord {
             parent: input.parent,
             name: input.name.as_bytes(),
-            inode: input.inode.number,
+            inode: input.inode,
         })
         .collect();
     entries.sort_unstable_by(|a, b| (a.parent, a.name).cmp(&(b.parent, b.name)));
@@ -383,9 +450,10 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
 }
 
 fn format(image: &File, capacity: u64, id: [u8; 16], source: &Path) -> io::Result<()> {
-    let mut inputs = Vec::new();
-    collect(source, 0, OsStr::new(""), &mut inputs)?;
-    let chunk_count = inputs
+    let mut tree = SourceTree::default();
+    tree.collect(source, 0, OsStr::new(""))?;
+    let chunk_count = tree
+        .inputs
         .iter()
         .filter_map(|input| input.source.as_ref())
         .flat_map(|(_, _, runs)| runs)
@@ -402,13 +470,14 @@ fn format(image: &File, capacity: u64, id: [u8; 16], source: &Path) -> io::Resul
         inode_root: DATA_START,
         directory_root: 0,
         extent_root: 0,
-        next_inode: inputs.len() as u64 + 1,
+        next_inode: tree.inputs.len() as u64 + 1,
     };
     let mut page = [0; PAGE_SIZE];
     checkpoint.encode(&mut page)?;
     let offset = Cell::new(metadata_end);
     if chunk_count != 0 {
-        let records = inputs
+        let records = tree
+            .inputs
             .iter_mut()
             .filter_map(|input| {
                 let (path, expected, runs) = input.source.as_ref()?;
@@ -461,15 +530,9 @@ fn format(image: &File, capacity: u64, id: [u8; 16], source: &Path) -> io::Resul
             |address, page| image.write_all_at(page, address),
         )?;
     }
-    for input in &inputs {
-        if let Some((path, expected, _)) = &input.source {
-            if !same_source(expected, &path.symlink_metadata()?) {
-                return Err(invalid("indexed input changed during format"));
-            }
-        }
-    }
+    tree.verify_sources()?;
     (checkpoint.inode_root, checkpoint.directory_root) =
-        write_namespace(image, &inputs, &offset, capacity, &mut page)?;
+        write_namespace(image, &tree, &offset, capacity, &mut page)?;
     let expected = IndexedCheckpoints {
         current: checkpoint,
         previous: None,

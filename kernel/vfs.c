@@ -1842,6 +1842,8 @@ static struct inode *cfs_iget(struct super_block *sb, unsigned long ino,
 		inode->i_mode = S_IFREG | (s->mounted_writable ? 0644 : 0444);
 		if ((s->v2 && s->commit.version >= 3) || s->commit.version == CFS_INDEXED_VERSION)
 			inode->i_mode = S_IFREG | entry->mode;
+		if (s->commit.version == CFS_INDEXED_VERSION)
+			set_nlink(inode, entry->links);
 		i_size_write(inode, entry->size);
 		inode->i_blocks = entry->blocks;
 		inode->i_fop = s->mounted_writable ? &cfs_rw_fops : &cfs_ro_fops;
@@ -2079,6 +2081,7 @@ static int cfs_indexed_create_node(struct mnt_idmap *idmap, struct inode *dir,
 		.len = dentry->d_name.len,
 		.mode = mode & S_IALLUGO,
 		.directory = directory,
+		.links = 1,
 	};
 	struct inode *inode = NULL;
 	unsigned int nofs;

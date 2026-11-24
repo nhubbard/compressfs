@@ -1708,3 +1708,31 @@ fn indexed_trim_preserves_namespace_pages_from_the_previous_checkpoint() {
     assert_eq!(&after[16384..20480], &[0; 4096]);
     assert_eq!(scratch.fsck(&["-n", "index"]).status.code(), Some(0));
 }
+
+#[test]
+fn indexed_formatter_preserves_imported_hard_links() {
+    let scratch = Scratch::create();
+    let tree = scratch.0.join("tree");
+    fs::create_dir_all(tree.join("nested")).unwrap();
+    fs::write(tree.join("sample"), b"shared").unwrap();
+    fs::hard_link(tree.join("sample"), tree.join("nested/alias")).unwrap();
+    fs::hard_link(tree.join("sample"), scratch.0.join("outside")).unwrap();
+    let output = scratch.run_version(
+        "--indexed",
+        &[
+            "format",
+            "index",
+            "65536",
+            "1bfb0449885b9ae2ce530fa87a304326",
+            "tree",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let checked = scratch.fsck(&["-n", "index"]);
+    assert_eq!(checked.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("3 inode(s), 1 unique payload(s)"));
+}

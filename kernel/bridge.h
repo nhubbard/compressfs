@@ -23,6 +23,7 @@ struct cfs_entry {
 	u32 gid;
 	u16 parent;
 	u32 subdirs;
+	u32 links;
 };
 
 struct cfs_mount_info {

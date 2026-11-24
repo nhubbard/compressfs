@@ -3679,6 +3679,8 @@ static void indexed_format_device(void)
 	load("/compressfs.ko", "");
 	const char *device = probe_device();
 
+	check(link("/tree/sample", "/tree/inside/alias") == 0,
+	      "create a source hard link in the guest");
 	expect_format_device_at(device, "--indexed", "/tree", 0);
 	expect_format_device_at(device, "--indexed", "/tree", 1);
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
@@ -3691,6 +3693,10 @@ static void indexed_format_device(void)
 	check(pread(fd, data, sizeof(data), CHUNK - 4) == sizeof(data) &&
 	      !memcmp(data, "IIIItail", sizeof(data)),
 	      "read compressed indexed source from NVMe");
+	struct stat source, alias;
+	check(fstat(fd, &source) == 0 && stat(ROOT "/inside/alias", &alias) == 0 &&
+	      source.st_ino == alias.st_ino && source.st_nlink == 2,
+	      "indexed direct formatter preserves imported hard links");
 	close(fd);
 	fd = open_file(ROOT "/inside/sample");
 	check(pread(fd, data, sizeof(data), 0) == 6 && !memcmp(data, "nested", 6),

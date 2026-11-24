@@ -362,7 +362,8 @@ per file, plus free and retained-only space at the root.
 
 `mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY`
 builds an offline-testable indexed image from a directory tree.
-It preserves sparse files and compresses independently stored chunks.
+It preserves sparse files and hard links within the imported tree and
+compresses independently stored chunks.
 The formatter verifies the unpublished image with the same indexed
 checker used by fsck. It packs inode and directory records across
 leaves and builds as many branch levels as needed within the
