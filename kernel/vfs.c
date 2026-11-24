@@ -23,6 +23,7 @@
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
+#include <linux/seq_buf.h>
 #include <linux/seq_file.h>
 #include <linux/statfs.h>
 #include <linux/uaccess.h>
@@ -1861,15 +1862,17 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 	size_t index = root ? SIZE_MAX : inode->i_ino - CFS_FIRST_INO;
 	struct cfs_space_stats stats;
 	char value[768];
+	struct seq_buf report;
 	int ret;
 
 	if (!root && !S_ISREG(inode->i_mode))
 		return -ENODATA;
+	seq_buf_init(&report, value, sizeof(value));
 	down_read(&s->snapshot_lock);
 	ret = cfs_space_stats(&s->commit, s->metadata, s->length, s->info.image_len,
 			      index, &stats);
 	if (!ret)
-		ret = scnprintf(value, sizeof(value),
+		seq_buf_printf(&report,
 				"version=1\nformat=%u\nsequence=%llu\n"
 				"logical_bytes=%llu\nmapped_bytes=%llu\n"
 				"stored_bytes=%llu\nallocated_bytes=%llu\n"
@@ -1879,31 +1882,31 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 				stats.logical, stats.mapped, stats.stored, stats.allocated,
 				stats.raw_extents, stats.zstd_extents,
 				s->pending && (root || inode == s->pending_inode), s->commit.frozen);
-	if (ret > 0 && root) {
+	if (!ret && root) {
 		u64 device_bytes = bdev_nr_bytes(inode->i_sb->s_bdev);
 		u64 growable = 0;
 
 		if (s->v2 && device_bytes > s->info.image_len &&
 		    IS_ALIGNED(device_bytes, CFS_BLOCK))
 			growable = device_bytes - s->info.image_len;
-		ret += scnprintf(value + ret, sizeof(value) - ret,
+		seq_buf_printf(&report,
 				 "filesystem_bytes=%llu\nbacking_device_bytes=%llu\n"
 				 "growable_bytes=%llu\n",
 				 s->info.image_len, device_bytes, growable);
 	}
-	if (ret > 0 && !root)
-		ret += scnprintf(value + ret, sizeof(value) - ret,
+	if (!ret && !root)
+		seq_buf_printf(&report,
 				 "inode_number=%llu\nmount_id_hi=%llu\nmount_id_lo=%llu\n",
 				 (u64)inode->i_ino, s->mount_id[0], s->mount_id[1]);
-	if (ret > 0 && s->v2)
-		ret += scnprintf(value + ret, sizeof(value) - ret,
+	if (!ret && s->v2)
+		seq_buf_printf(&report,
 				 "volume_uuid_hi=%llu\nvolume_uuid_lo=%llu\n",
 				 get_unaligned_be64(s->commit.uuid),
 				 get_unaligned_be64(s->commit.uuid + 8));
-	if (ret > 0 && root && s->v2) {
+	if (!ret && root && s->v2) {
 		u64 available = s->info.free_blocks * CFS_BLOCK;
 
-		ret += scnprintf(value + ret, sizeof(value) - ret,
+		seq_buf_printf(&report,
 				 "retained_only_bytes=%llu\npending_reserved_bytes=%llu\n"
 				 "free_data_bytes=%llu\nallocatable_data_bytes=%llu\n"
 				 "checkpoint_roots=%u\ncheckpoint_degraded=%u\n"
@@ -1914,7 +1917,12 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 				 (unsigned int)-s->checkpoint_error, s->checkpoint_error_stage);
 	}
 	up_read(&s->snapshot_lock);
-	if (ret < 0 || !buffer)
+	if (ret)
+		return ret;
+	if (seq_buf_has_overflowed(&report))
+		return -EOVERFLOW;
+	ret = seq_buf_used(&report);
+	if (!buffer)
 		return ret;
 	if (size < ret)
 		return -ERANGE;

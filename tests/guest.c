@@ -1286,6 +1286,7 @@ static void verify_block_format(void)
 	};
 	unsigned long long mounted[sizeof(fields) / sizeof(fields[0])];
 	char offline[1024];
+	char live_report[1024];
 	int loop = attach("format-device", 1);
 	struct statfs space;
 	int fd;
@@ -1300,6 +1301,13 @@ static void verify_block_format(void)
 	expect_device_maintenance(LOOP, "trim-device", 1);
 	expect_device_maintenance(LOOP, "inspect", 1);
 	int root = open_file(ROOT);
+	ssize_t report_size = fgetxattr(root, STATS_XATTR, NULL, 0);
+
+	check(report_size > 1 && (size_t)report_size <= sizeof(live_report), "query exact stats report size");
+	check(fgetxattr(root, STATS_XATTR, live_report, report_size - 1) < 0 && errno == ERANGE,
+	      "short stats buffer is rejected");
+	check(fgetxattr(root, STATS_XATTR, live_report, report_size) == report_size &&
+	      live_report[report_size - 1] == '\n', "exact stats buffer receives whole report");
 
 	check(report_metric(root, STATS_XATTR, "checkpoint_roots") == 1 &&
 	      !report_metric(root, STATS_XATTR, "checkpoint_degraded"),
