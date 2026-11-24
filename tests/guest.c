@@ -4011,7 +4011,17 @@ static void partition_file_commands(void)
 	      pread(old_fd, old_bytes, sizeof(old_bytes), 0) == sizeof(old_bytes) &&
 	      !memcmp(old_bytes, "old", sizeof(old_bytes)),
 	      "mv leaves the old destination readable through its open descriptor");
-	check(close(old_fd) == 0, "close the replaced mv destination");
+	check(pwrite(old_fd, "new", sizeof(old_bytes), 0) == sizeof(old_bytes) &&
+	      fsync(old_fd) == 0 &&
+	      pread(old_fd, old_bytes, sizeof(old_bytes), 0) == sizeof(old_bytes) &&
+	      !memcmp(old_bytes, "new", sizeof(old_bytes)),
+	      "write and sync the replaced inode through its open descriptor");
+	int new_fd = open_file(ROOT "/work/moved");
+
+	check(pread(new_fd, old_bytes, sizeof(old_bytes), 0) == sizeof(old_bytes) &&
+	      !memcmp(old_bytes, "III", sizeof(old_bytes)),
+	      "writes to the replaced inode leave the named file intact");
+	check(close(new_fd) == 0 && close(old_fd) == 0, "close both mv destination inodes");
 	check(chown(ROOT "/work/moved", 1234, 2345) == 0, "set archive source ownership");
 	pid_t child = fork();
 	int status;
