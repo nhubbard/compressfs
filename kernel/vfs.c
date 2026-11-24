@@ -817,12 +817,14 @@ static void cfs_lock_checkpoint(struct cfs_sb *s)
 	down_write(&s->snapshot_lock);
 	while (s->private_checkpoint || (s->pending && !s->commit.frozen)) {
 		bool sync = s->private_checkpoint;
+		u32 generation = s->writeback_generation;
 
 		up_write(&s->snapshot_lock);
 		if (sync)
 			wait_event(s->checkpoint_wait, !READ_ONCE(s->private_checkpoint));
 		else
-			cfs_drain_writeback(s);
+			wait_event(s->checkpoint_wait,
+				   READ_ONCE(s->writeback_generation) != generation);
 		down_write(&s->snapshot_lock);
 	}
 }

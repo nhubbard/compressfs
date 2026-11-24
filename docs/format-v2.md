@@ -323,8 +323,8 @@ wholly beyond the new EOF.
 Pass `writeback` when mounting v2 read-write to enable asynchronous
 commits. Rust prepares the complete replacement payload, metadata, and
 checkpoint, and reserves their space before reporting a successful write.
-The mount accepts one pending batch at a time. A subsequent write drains
-the occupied slot before reserving another. The worker is queued as
+The mount accepts one pending batch at a time. A subsequent write waits
+for publication to finish before reserving the slot. The worker is queued as
 soon as the batch is accepted. `fsync`, `fdatasync`, `syncfs`, freeze, and
 unmount drain it immediately. `O_SYNC`, `O_DSYNC`, and truncate use
 synchronous commits.

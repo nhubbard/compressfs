@@ -3324,8 +3324,8 @@ static void concurrent_nvme_probe(int writable)
 			unsigned long long final_flush_ns = io_metric(root, "final_flush_ns");
 
 			check(starts == (deferred ? 64U : 0U) && (queue_ns > 0) == deferred &&
-			      (drains > 0) == (drain_ns > 0) && (deferred || !drains),
-			      "mixed workload attributes work to the deferred worker only");
+			      !drains && !drain_ns,
+			      "mixed writers wait for checkpoint outcomes without draining worker cleanup");
 			check((fsync_wait > 0) == deferred, "regular file fsync waits for its own deferred checkpoint");
 			check((fsync_skips > 0) == deferred,
 			      "clean file fsync skips unrelated deferred publication");
