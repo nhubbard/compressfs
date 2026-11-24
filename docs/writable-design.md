@@ -349,6 +349,11 @@ checkpoint. It can overwrite bytes beyond the checkpoint slots.
 the backing image or unmounted device's size. It verifies both roots,
 flushes before and after publishing the alternate slot, and verifies
 the resulting pair. The older generation retains its original capacity.
+`mkcompressfs --indexed trim-image IMAGE` and
+`mkcompressfs --indexed trim-device DEVICE --force` punch or discard
+verified free ranges within the committed capacity. Both retain every
+namespace, extent, and payload allocation reachable from either
+checkpoint. Device trim holds an exclusive block-device claim.
 
 Header selection accepts an older readable slot when its alternate
 has invalid metadata. An I/O error is returned to the caller because

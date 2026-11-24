@@ -202,6 +202,7 @@ elif [[ "$mode" == --indexed-format ]]; then
   python3 -c 'import sys; sys.stdout.buffer.write(b"I" * 131072 + b"tail")' > "$work/root/tree/sample"
   printf 'nested' > "$work/root/tree/inside/sample"
   truncate -s 1048576 "$work/powercut.cfs"
+  printf 'stale' | dd of="$work/powercut.cfs" bs=4096 seek=255 conv=notrunc status=none
 elif [[ "$mode" == --paged-unlink-power-cut ]]; then
   printf 'seed' > "$work/sample"
   "$mkfs" --paged format "$work/powercut.cfs" 524288 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/sample"
@@ -322,7 +323,7 @@ if [[ -n "${VM_READ_WORKSPACES:-}" ]]; then
 fi
 attach_nvme() {
   local backing=$1 discard=ignore
-  if [[ "$mode" == --trim || "$mode" == --fitrim || "$mode" == --paged-fitrim ]]; then discard=unmap; fi
+  if [[ "$mode" == --trim || "$mode" == --fitrim || "$mode" == --paged-fitrim || "$mode" == --indexed-format ]]; then discard=unmap; fi
   qemu_args+=(
     -drive "if=none,id=cfs,format=raw,cache=$nvme_cache,werror=report,rerror=report,discard=$discard,file=$backing"
     -device nvme,drive=cfs,serial=compressfs-test
@@ -341,6 +342,7 @@ if [[ "$mode" == --indexed-format ]]; then
   rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"
   if rg -n "$faults" "$log"; then exit 1; fi
   "$fsck" -n "$drive" | tee -a "$log"
+  cmp <(head -c 5 /dev/zero) <(dd if="$drive" bs=4096 skip=255 count=1 status=none | head -c 5)
   exit
 fi
 if [[ "$mode" == --paged-unlink-power-cut ]]; then

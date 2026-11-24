@@ -156,7 +156,10 @@ pub(crate) fn load(file: &File, capacity: u64) -> io::Result<IndexedCheckpoints>
     })
 }
 
-pub(crate) fn verify(file: &File, retained: &IndexedCheckpoints) -> io::Result<(usize, u64)> {
+pub(crate) fn verify(
+    file: &File,
+    retained: &IndexedCheckpoints,
+) -> io::Result<(usize, extent_tree::AllocationUsage)> {
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
     let checkpoints: Vec<_> = retained
         .previous
@@ -184,7 +187,7 @@ pub(crate) fn verify(file: &File, retained: &IndexedCheckpoints) -> io::Result<(
     }
     let mut packed = vec![0; MAX_STORED];
     let mut decoded = vec![0; CHUNK];
-    let usage = extent_tree::verify_root_allocations(
+    let mut usage = extent_tree::verify_root_allocations(
         &roots,
         DATA_START,
         read,
@@ -205,19 +208,8 @@ pub(crate) fn verify(file: &File, retained: &IndexedCheckpoints) -> io::Result<(
         },
         |extent| read_paged_payload(file, extent, &mut packed, &mut decoded),
     )?;
-    let mut free = usage
-        .free_ranges(DATA_START, retained.current.capacity)
-        .peekable();
     for address in metadata.into_keys() {
-        while free.peek().is_some_and(|range| range.end <= address) {
-            free.next();
-        }
-        if !free
-            .peek()
-            .is_some_and(|range| range.start <= address && address + PAGE_SIZE as u64 <= range.end)
-        {
-            return Err(malformed("namespace page overlaps an extent allocation"));
-        }
+        usage.claim_namespace_page(address)?;
     }
     if namespaces
         .iter()
@@ -228,12 +220,12 @@ pub(crate) fn verify(file: &File, retained: &IndexedCheckpoints) -> io::Result<(
             "indexed inode allocation total does not match its extents",
         ));
     }
-    Ok((namespaces.last().map_or(0, BTreeMap::len), usage.payloads))
+    Ok((namespaces.last().map_or(0, BTreeMap::len), usage))
 }
 
 pub(crate) fn check(file: &File, capacity: u64) -> io::Result<u8> {
     let retained = load(file, capacity)?;
-    let (inodes, payloads) = verify(file, &retained)?;
+    let (inodes, usage) = verify(file, &retained)?;
     let sequence = retained.current.sequence;
     if retained.degraded {
         eprintln!(
@@ -242,7 +234,8 @@ pub(crate) fn check(file: &File, capacity: u64) -> io::Result<u8> {
         Ok(4)
     } else {
         println!(
-            "Verified indexed sequence {sequence}, {inodes} inode(s), {payloads} unique payload(s)"
+            "Verified indexed sequence {sequence}, {inodes} inode(s), {} unique payload(s)",
+            usage.payloads
         );
         Ok(0)
     }

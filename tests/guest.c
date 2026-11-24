@@ -3473,7 +3473,9 @@ static void indexed_format_device(void)
 	      "read indexed nested source from NVMe");
 	close(fd);
 	expect_format_device_at(device, "--indexed", "/tree", 1);
+	expect_device_maintenance_format(device, "trim-device", "--indexed", "--force", 1);
 	check(umount(ROOT) == 0, "unmount indexed NVMe namespace");
+	expect_device_maintenance_format(device, "trim-device", "--indexed", "--force", 0);
 }
 
 static void paged_unlink_powercut(bool recovered)

@@ -1627,3 +1627,65 @@ fn indexed_formatter_builds_branches_beyond_both_leaf_limits() {
     assert!(!failed.status.success());
     assert!(!scratch.0.join("too-small").exists());
 }
+
+#[test]
+fn indexed_trim_preserves_namespace_pages_from_the_previous_checkpoint() {
+    use compressfs::{
+        indexed_checkpoint::IndexedCheckpoint,
+        inode_page::{InodeLeaf, InodeRecord},
+    };
+
+    let scratch = Scratch::create();
+    fs::create_dir(scratch.0.join("empty")).unwrap();
+    let run = |args: &[&str]| scratch.run_version("--indexed", args);
+    let formatted = run(&[
+        "format",
+        "index",
+        "65536",
+        "1bfb0449885b9ae2ce530fa87a304326",
+        "empty",
+    ]);
+    assert!(formatted.status.success());
+    let path = scratch.0.join("index");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let mut page = [0; 4096];
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(&mut page, 0).unwrap();
+    let old = IndexedCheckpoint::decode(&page, 0, 65536).unwrap();
+    let next = IndexedCheckpoint {
+        sequence: 1,
+        inode_root: 12288,
+        ..old
+    };
+    let root = InodeRecord {
+        number: 1,
+        size: 0,
+        allocated: 0,
+        uid: 0,
+        gid: 0,
+        links: 2,
+        mode: 0o040755,
+    };
+    InodeLeaf::encode(&mut page, next.inode_root, 8192, 65536, &[root]).unwrap();
+    file.write_all_at(&page, next.inode_root).unwrap();
+    next.encode(&mut page).unwrap();
+    file.write_all_at(&page, 4096).unwrap();
+    file.write_all_at(&[0x5a; 4096], 16384).unwrap();
+    let before = fs::read(&path).unwrap();
+
+    assert!(!run(&["trim-device", "index", "--force"]).status.success());
+    let trimmed = run(&["trim-image", "index"]);
+    assert!(
+        trimmed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&trimmed.stderr)
+    );
+    let after = fs::read(&path).unwrap();
+    assert_eq!(&after[..16384], &before[..16384]);
+    assert_eq!(&after[16384..20480], &[0; 4096]);
+    assert_eq!(scratch.fsck(&["-n", "index"]).status.code(), Some(0));
+}

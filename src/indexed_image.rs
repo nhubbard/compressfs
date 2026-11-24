@@ -28,7 +28,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed grow SOURCE";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
 
 struct Input {
     inode: InodeRecord,
@@ -247,6 +247,32 @@ fn grow(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn trim(path: &Path, device: bool) -> io::Result<()> {
+    let (file, capacity) = if device {
+        crate::check::open_block_device(path, true)?
+    } else {
+        crate::writable::open_image(path, true)?
+    };
+    let retained = indexed_check::load(&file, capacity)?;
+    if retained.degraded {
+        return Err(invalid("repair indexed checkpoints before trimming"));
+    }
+    let (_, usage) = indexed_check::verify(&file, &retained)?;
+    let mut trimmed = 0;
+    for range in usage.free_ranges(DATA_START, retained.current.capacity) {
+        let length = range.end - range.start;
+        if device {
+            crate::writable::discard_device_range(&file, range.start, length)?;
+        } else {
+            crate::writable::punch_image_range(&file, range.start, length)?;
+        }
+        trimmed += length;
+    }
+    file.sync_all()?;
+    println!("Trimmed {trimmed} free indexed bytes");
+    Ok(())
+}
+
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
     if args.as_slice() == ["--help"] {
@@ -256,6 +282,14 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     if let [command, target] = args.as_slice() {
         if command == "grow" {
             return grow(Path::new(target));
+        }
+        if command == "trim-image" {
+            return trim(Path::new(target), false);
+        }
+    }
+    if let [command, target, force] = args.as_slice() {
+        if command == "trim-device" && force == "--force" {
+            return trim(Path::new(target), true);
         }
     }
     let [command, target, capacity_or_force, id, source] = args.as_slice() else {

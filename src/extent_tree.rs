@@ -148,6 +148,27 @@ pub(crate) struct AllocationUsage {
 }
 
 impl AllocationUsage {
+    pub(crate) fn claim_namespace_page(&mut self, offset: u64) -> io::Result<()> {
+        let end = offset + PAGE_SIZE as u64;
+        if self
+            .occupied
+            .range(..end)
+            .next_back()
+            .is_some_and(|(_, claim)| claim.end > offset)
+        {
+            return Err(invalid("namespace page overlaps an extent allocation"));
+        }
+        self.occupied.insert(
+            offset,
+            Allocation {
+                end,
+                root_index: 0,
+                payload: None,
+            },
+        );
+        Ok(())
+    }
+
     pub(crate) fn free_ranges(
         &self,
         start: u64,
