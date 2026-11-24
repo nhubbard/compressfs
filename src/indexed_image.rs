@@ -29,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed inspect SOURCE\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed inspect SOURCE\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
 
 struct Input {
     inode: InodeRecord,
@@ -463,15 +463,7 @@ fn read_chunk(source: &Path, inode: u64, chunk: u32, previous: bool) -> io::Resu
         .write_all(&bytes[..extent.visible as usize])
 }
 
-fn read_file(
-    source: &Path,
-    inode: u64,
-    mut offset: u64,
-    length: u64,
-    previous: bool,
-) -> io::Result<()> {
-    let (file, capacity) = crate::check::open_source(source, false)?;
-    let checkpoint = select_read_checkpoint(&file, capacity, previous)?;
+fn find_inode(file: &File, checkpoint: IndexedCheckpoint, inode: u64) -> io::Result<InodeRecord> {
     let read = |at, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, at);
     let mut record = None;
     namespace_tree::walk(
@@ -493,8 +485,57 @@ fn read_file(
             Ok::<_, io::Error>(())
         },
     )?;
-    let record =
-        record.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "indexed inode not found"))?;
+    record.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "indexed inode not found"))
+}
+
+fn list(source: &Path, parent: u64) -> io::Result<()> {
+    let (file, capacity) = crate::check::open_source(source, false)?;
+    let checkpoint = select_read_checkpoint(&file, capacity, false)?;
+    if find_inode(&file, checkpoint, parent)?.mode & 0o170000 != 0o040000 {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    let mut output = io::stdout().lock();
+    namespace_tree::walk(
+        checkpoint.directory_root,
+        Index::Directory,
+        Geometry::new(DATA_START, checkpoint.capacity, checkpoint.sequence)?,
+        &mut vec![[0; PAGE_SIZE]; usize::from(MAX_LEVEL) + 1],
+        |at, page| file.read_exact_at(page, at),
+        |address, page| {
+            let Some(page) = page else {
+                return Ok(());
+            };
+            let leaf = DirectoryLeaf::decode(page, address, DATA_START, checkpoint.capacity)
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid indexed directory leaf")
+                })?;
+            for entry in leaf.records().filter(|entry| entry.parent == parent) {
+                write!(output, "{}\t", entry.inode)?;
+                let escaped: Vec<_> = entry
+                    .name
+                    .iter()
+                    .copied()
+                    .flat_map(std::ascii::escape_default)
+                    .collect();
+                output.write_all(&escaped)?;
+                output.write_all(b"\n")?;
+            }
+            Ok::<_, io::Error>(())
+        },
+    )
+}
+
+fn read_file(
+    source: &Path,
+    inode: u64,
+    mut offset: u64,
+    length: u64,
+    previous: bool,
+) -> io::Result<()> {
+    let (file, capacity) = crate::check::open_source(source, false)?;
+    let checkpoint = select_read_checkpoint(&file, capacity, previous)?;
+    let record = find_inode(&file, checkpoint, inode)?;
+    let read = |at, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, at);
     if record.mode & 0o170000 != 0o100000 {
         return Err(io::ErrorKind::IsADirectory.into());
     }
@@ -733,6 +774,9 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         return Ok(());
     }
     if let [command, target] = args.as_slice() {
+        if command == "ls" {
+            return list(Path::new(target), 1);
+        }
         if command == "inspect" {
             return inspect(Path::new(target));
         }
@@ -747,6 +791,9 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         }
     }
     if let [command, target, force] = args.as_slice() {
+        if command == "ls" {
+            return list(Path::new(target), number(force)?);
+        }
         if command == "trim-device" && force == "--force" {
             return trim(Path::new(target), true);
         }

@@ -2006,3 +2006,32 @@ fn indexed_offline_range_read_crosses_sparse_chunks_and_stops_at_eof() {
     let directory = run(&["read", "sparse", "1", "0", "4"]);
     assert!(!directory.status.success() && directory.stdout.is_empty());
 }
+
+#[test]
+fn indexed_offline_listing_preserves_aliases_and_filename_bytes() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let scratch = Scratch::create();
+    let tree = scratch.0.join("tree");
+    fs::create_dir_all(tree.join("dir")).unwrap();
+    let file = tree.join("dir").join(OsStr::from_bytes(b"weird\t\xff"));
+    fs::write(&file, b"data").unwrap();
+    fs::hard_link(file, tree.join("zz-alias")).unwrap();
+    let run = |args: &[&str]| scratch.run_version("--indexed", args);
+    let formatted = run(&[
+        "format",
+        "index",
+        "65536",
+        "1bfb0449885b9ae2ce530fa87a304326",
+        "tree",
+    ]);
+    assert!(formatted.status.success(), "{:?}", formatted.stderr);
+    let root = run(&["ls", "index"]);
+    assert!(root.status.success(), "{:?}", root.stderr);
+    assert_eq!(root.stdout, b"2\tdir\n3\tzz-alias\n");
+    let nested = run(&["ls", "index", "2"]);
+    assert!(nested.status.success(), "{:?}", nested.stderr);
+    assert_eq!(nested.stdout, b"3\tweird\\t\\xff\n");
+    let regular = run(&["ls", "index", "3"]);
+    assert!(!regular.status.success() && regular.stdout.is_empty());
+}
