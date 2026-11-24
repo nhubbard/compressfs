@@ -68,6 +68,9 @@ enum cfs_metric {
 	CFS_READ_LOCK_CONTENTIONS,
 	CFS_READ_LOCK_WAIT_NS,
 	CFS_RECOMPRESS_RECLAIMS,
+	CFS_RECOMPRESS_BUSY,
+	CFS_RECOMPRESS_NO_SPACE,
+	CFS_RECOMPRESS_ERRORS,
 	CFS_METRICS,
 };
 
@@ -148,16 +151,25 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	int picked;
 
 	/* Foreground operations win both snapshot lock acquisitions. */
-	if (!(READ_ONCE(sb->s_flags) & SB_ACTIVE) || !sb_start_write_trylock(sb))
+	if (!(READ_ONCE(sb->s_flags) & SB_ACTIVE))
 		return false;
+	if (!sb_start_write_trylock(sb)) {
+		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
+		return false;
+	}
 	nofs = memalloc_nofs_save();
 	if (!down_write_trylock(&s->snapshot_lock))
 		goto release;
 	picked = 0;
-	if (!s->commit.frozen && s->info.free_blocks > 1)
+	if (s->pending || atomic_read(&s->foreground)) {
+		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
+	} else if (!s->commit.frozen && s->info.free_blocks <= 1) {
+		atomic64_inc(&s->metrics[CFS_RECOMPRESS_NO_SPACE]);
+	} else if (!s->commit.frozen) {
 		picked = cfs_recompress_pick(&s->read, &s->commit, s->info.image_len,
 					     s->metadata, s->length, s->attempts,
 					     &s->scan_cursor, s->compress_input, &candidate);
+	}
 	if (!picked && s->recompress_sequence &&
 	    s->recompress_sequence == s->commit.sequence && !s->pending &&
 	    !atomic_read(&s->foreground)) {
@@ -166,11 +178,15 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 
 		if (reclaimed > 0)
 			atomic64_inc(&s->metrics[CFS_RECOMPRESS_RECLAIMS]);
+		else if (reclaimed < 0)
+			atomic64_inc(&s->metrics[CFS_RECOMPRESS_ERRORS]);
 		s->recompress_sequence = 0;
 	}
 	up_write(&s->snapshot_lock);
 	memalloc_nofs_restore(nofs);
 	sb_end_write(sb);
+	if (picked < 0)
+		atomic64_inc(&s->metrics[CFS_RECOMPRESS_ERRORS]);
 	if (picked <= 0)
 		return false;
 
@@ -186,12 +202,14 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	atomic64_add(candidate.visible, &s->metrics[CFS_ENCODE_INPUT_BYTES]);
 	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_ENCODE_NS]);
 	if (stored < 0) {
+		atomic64_inc(&s->metrics[CFS_RECOMPRESS_ERRORS]);
 		cfs_recompress_retry(s->info.max_extents, s->attempts, &candidate);
 		return false;
 	}
 	if (!stored)
 		return true;
 	if (!sb_start_write_trylock(sb)) {
+		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
 		cfs_recompress_retry(s->info.max_extents, s->attempts, &candidate);
 		return false;
 	}
@@ -203,7 +221,9 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		u64 reserve = s->info.free_blocks > chunk_blocks ? chunk_blocks : 1;
 
 		/* Below one raw chunk, allow reclamation while leaving a data block. */
-		if (s->info.free_blocks >= reserve + blocks)
+		if (s->info.free_blocks < reserve + blocks)
+			picked = -ENOSPC;
+		else
 			picked = cfs_recompress_commit(&s->read, &s->commit, s->info.image_len,
 						       &s->metadata, &s->length, &candidate,
 						       s->compress_output, stored, &s->info.free_blocks, s->attempts);
@@ -214,12 +234,19 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		}
 		up_write(&s->snapshot_lock);
 	}
+	if (picked == -EAGAIN)
+		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
+	else if (picked == -ENOSPC)
+		atomic64_inc(&s->metrics[CFS_RECOMPRESS_NO_SPACE]);
+	else if (picked < 0)
+		atomic64_inc(&s->metrics[CFS_RECOMPRESS_ERRORS]);
 	if (picked == -EAGAIN || picked == -ENOSPC)
 		cfs_recompress_retry(s->info.max_extents, s->attempts, &candidate);
 	memalloc_nofs_restore(nofs);
 	sb_end_write(sb);
 	return picked >= 0;
 release:
+	atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
 	memalloc_nofs_restore(nofs);
 	sb_end_write(sb);
 	return false;
@@ -1527,6 +1554,9 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_LEVEL10_COMMITS] = "level10_commits",
 		[CFS_LEVEL19_COMMITS] = "level19_commits",
 		[CFS_RECOMPRESS_RECLAIMS] = "recompress_reclaims",
+		[CFS_RECOMPRESS_BUSY] = "recompress_busy",
+		[CFS_RECOMPRESS_NO_SPACE] = "recompress_no_space",
+		[CFS_RECOMPRESS_ERRORS] = "recompress_errors",
 		[CFS_CHUNK_CACHE_HITS] = "chunk_cache_hits",
 		[CFS_CHUNK_CACHE_MISSES] = "chunk_cache_misses",
 		[CFS_DECODE_ATTEMPTS] = "decode_attempts",
@@ -1537,21 +1567,28 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_READ_LOCK_WAIT_NS] = "read_lock_wait_ns",
 	};
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
-	char value[1024];
-	unsigned int i;
-	size_t len;
+	static const char header[] = "version=1\n";
+	size_t len = sizeof(header) - 1;
 
 	if (inode->i_ino != CFS_ROOT_INO)
 		return -ENODATA;
-	len = scnprintf(value, sizeof(value), "version=1\n");
-	for (i = 0; i < ARRAY_SIZE(keys); i++)
-		len += scnprintf(value + len, sizeof(value) - len, "%s=%llu\n",
-				 keys[i], (u64)atomic64_read(&s->metrics[i]));
-	if (!buffer)
-		return len;
-	if (size < len)
-		return -ERANGE;
-	memcpy(buffer, value, len);
+	if (buffer) {
+		if (size < len)
+			return -ERANGE;
+		memcpy(buffer, header, len);
+	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(keys); i++) {
+		char line[64];
+		size_t written = scnprintf(line, sizeof(line), "%s=%llu\n",
+					   keys[i], (u64)atomic64_read(&s->metrics[i]));
+
+		if (buffer) {
+			if (written > size - len)
+				return -ERANGE;
+			memcpy((char *)buffer + len, line, written);
+		}
+		len += written;
+	}
 	return len;
 }
 

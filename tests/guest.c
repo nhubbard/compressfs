@@ -319,7 +319,7 @@ static struct space_stats space_stats(int fd)
 
 static unsigned long long report_metric(int fd, const char *attribute, const char *key)
 {
-	char report[1024];
+	char report[2048];
 	char *line, *next;
 	size_t name_len = strlen(key);
 	ssize_t len = fgetxattr(fd, attribute, report, sizeof(report) - 1);
@@ -2106,6 +2106,7 @@ static void powercut(int inject_error, int reclaim_error)
 			      "reclaim failure preserves published compressed checkpoint");
 			check(!io_metric(root, "recompress_reclaims") &&
 			      io_metric(root, "write_errors") > 0 &&
+			      io_metric(root, "recompress_errors") == 1 &&
 			      report_metric(root, STATS_XATTR, "retained_only_bytes") == CHUNK,
 			      "failed reclamation leaves the raw allocation pinned");
 			check(fsync(fd) < 0 && errno == EIO, "reclaim fault requires offline recovery");

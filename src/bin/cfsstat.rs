@@ -99,20 +99,26 @@ fn open_target(path: &std::ffi::OsStr) -> io::Result<File> {
 
 fn report(file: &File, name: &CStr) -> io::Result<Vec<u8>> {
     let mut value = vec![0; 1024];
-    // SAFETY: The descriptor and NUL-terminated attribute name are live.
-    // The output buffer is writable for the supplied length.
-    let len = unsafe {
-        libc::fgetxattr(
-            file.as_raw_fd(),
-            name.as_ptr(),
-            value.as_mut_ptr().cast(),
-            value.len(),
-        )
-    };
-    if len < 0 {
-        return Err(io::Error::last_os_error());
+    loop {
+        // SAFETY: The descriptor and name are live, and the buffer is writable.
+        let len = unsafe {
+            libc::fgetxattr(
+                file.as_raw_fd(),
+                name.as_ptr(),
+                value.as_mut_ptr().cast(),
+                value.len(),
+            )
+        };
+        if len >= 0 {
+            value.truncate(len as usize);
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ERANGE) || value.len() >= 65536 {
+            return Err(error);
+        }
+        value.resize(value.len() * 2, 0);
     }
-    value.truncate(len as usize);
     if !value.starts_with(b"version=1\n") {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

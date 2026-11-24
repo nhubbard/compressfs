@@ -225,6 +225,12 @@ operations can contain values from slightly different instants.
   replacement. `level10_commits` and `level19_commits` count published
   replacements by level. `recompress_reclaims` counts metadata-only
   checkpoint publications that release allocations after recompression.
+- `recompress_busy` counts worker attempts deferred by a blocked write
+  gate, snapshot contention, staged writes, foreground mutation, or renewed
+  file activity before publication. `recompress_no_space` counts attempts
+  blocked by the free-space reserve or a failed extent allocation.
+  `recompress_errors` counts operational failures while selecting, encoding,
+  or publishing candidates, including metadata-only reclamation.
 
 Counters start at each mount and include the mount's own metadata reads.
 They reset on unmount. `cfsstat --record DATABASE MOUNT` reads both reports
