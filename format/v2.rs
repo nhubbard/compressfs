@@ -497,10 +497,15 @@ impl<'a> View<'a> {
 
 // Kernel task stacks are small. Keep the sort iterative and allocation-free.
 fn sort_physical_ranges(ranges: &mut [Range]) {
-    if ranges
+    let Some(inversion) = ranges
         .windows(2)
-        .all(|pair| pair[0].extent.offset <= pair[1].extent.offset)
-    {
+        .position(|pair| pair[0].extent.offset > pair[1].extent.offset)
+    else {
+        return;
+    };
+    // A single copy-on-write replacement can put one row out of physical
+    // order. Repair it with a bulk move when all the other rows are sorted.
+    if reinsert_range(ranges, inversion) || reinsert_range(ranges, inversion + 1) {
         return;
     }
 
@@ -524,6 +529,65 @@ fn sort_physical_ranges(ranges: &mut [Range]) {
     for end in (1..ranges.len()).rev() {
         ranges.swap(0, end);
         sift_down(&mut ranges[..end], 0);
+    }
+}
+
+#[inline]
+fn reinsert_range(ranges: &mut [Range], index: usize) -> bool {
+    let Some((before, tail)) = ranges.split_at_checked(index) else {
+        return false;
+    };
+    let Some((row, after)) = tail.split_first() else {
+        return false;
+    };
+    if before
+        .last()
+        .zip(after.first())
+        .is_some_and(|(left, right)| left.extent.offset > right.extent.offset)
+        || before
+            .windows(2)
+            .chain(after.windows(2))
+            .any(|pair| pair[0].extent.offset > pair[1].extent.offset)
+    {
+        return false;
+    }
+    let left = before.partition_point(|other| other.extent.offset <= row.extent.offset);
+    let (span, move_left) = if left < index {
+        (ranges.get_mut(left..=index), true)
+    } else {
+        let right = index + after.partition_point(|other| other.extent.offset < row.extent.offset);
+        (ranges.get_mut(index..=right), false)
+    };
+    let Some(span @ [_, ..]) = span else {
+        return false;
+    };
+    if move_left {
+        span.rotate_right(1);
+    } else {
+        span.rotate_left(1);
+    }
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn physical_sort_preserves_rows_through_both_reinsertion_directions() {
+    for offsets in [[1, 4, 2, 3], [1, 3, 4, 2], [4, 3, 2, 1], [2, 2, 1, 3]] {
+        let mut rows = offsets.map(|offset| Range {
+            key: (0, offset as u32),
+            extent: Extent {
+                offset,
+                ..Extent::default()
+            },
+        });
+        let mut expected = offsets;
+        expected.sort_unstable();
+        sort_physical_ranges(&mut rows);
+        assert_eq!(rows.map(|row| row.extent.offset), expected);
+        assert_eq!(
+            rows.map(|row| row.key.1),
+            expected.map(|offset| offset as u32)
+        );
     }
 }
 

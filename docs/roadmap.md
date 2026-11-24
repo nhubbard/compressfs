@@ -163,6 +163,13 @@ All four runs used the same kernel instrumentation and verified both
 checkpoints offline. The placement improvement is specific to the
 fixture's occupied prefix. Total preparation still took 87–130 ms.
 
+Reusing an extent slot can insert a new allocation out of physical
+order. When only one row is displaced, validation now rotates that row
+into its sorted position. It uses iterative heapsort for general
+disorder. In the v4 limit probe, two slot-reuse preparation samples took
+159 and 526 ms with heapsort and 69 and 75 ms with the fast path. All
+four guest runs verified the reopened data and both checkpoints.
+
 - The current VFS readahead groups locked folios by logical chunk and
   decodes each requested span once with a synchronous demand fallback.
   Measure cold-cache misses and contention before adding asynchronous

@@ -3662,9 +3662,12 @@ static void verify_v4_extent_limit(void)
 	      lseek(fd, 0, SEEK_DATA) == CHUNK &&
 	      report_metric(root, STATS_XATTR, "free_extent_slots") == 1,
 	      "whole-chunk punch frees one extent slot");
+	prepare_ns = io_metric(root, "file_prepare_ns");
 	check(pwrite(fd, "X", 1, extent_count * CHUNK) == 1 && fsync(fd) == 0 &&
 	      !report_metric(root, STATS_XATTR, "free_extent_slots"),
 	      "write reuses the freed extent slot");
+	printf("VM: v4 131072-extent slot reuse preparation %llu ns\n",
+	       io_metric(root, "file_prepare_ns") - prepare_ns);
 	close(root);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount v4 extent limit");
