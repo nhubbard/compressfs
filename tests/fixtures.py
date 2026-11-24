@@ -598,6 +598,11 @@ indexed = bytearray((out / "indexed").read_bytes())
 directory_root = struct.unpack_from("<Q", indexed, 48)[0]
 indexed[directory_root] ^= 1
 save("indexed-bad-directory", indexed)
+indexed = bytearray((out / "indexed").read_bytes())
+inode_root = struct.unpack_from("<Q", indexed, 40)[0]
+struct.pack_into("<Q", indexed, inode_root + 32 + 2 * 48 + 16, 0)
+set32(indexed, inode_root + 4092, zlib.crc32(indexed[inode_root:inode_root + 4092]))
+save("indexed-bad-allocation", indexed)
 
 with TemporaryDirectory(dir=out) as directory:
     tree = pathlib.Path(directory)
@@ -606,3 +611,9 @@ with TemporaryDirectory(dir=out) as directory:
         (tree / name).write_bytes(b"W" * 131072 + b"last" if index == 249 else b"")
     subprocess.run([mkfs, "--indexed", "format", out / "indexed-branched", "1048576",
                     "829e2b2fcbcd49d7a1dfbd492dfb4320", tree], check=True)
+indexed = bytearray((out / "indexed-branched").read_bytes())
+newer = bytearray(indexed[:4096])
+struct.pack_into("<Q", newer, 32, 1)
+set32(newer, 4092, zlib.crc32(newer[:4092]))
+indexed[4096:8192] = newer
+save("indexed-branched", indexed)

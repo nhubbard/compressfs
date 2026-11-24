@@ -439,11 +439,12 @@ struct PagedClaim {
     offset: u64,
     end: u64,
     payload: Option<(extent_wire::Key, extent_wire::Extent)>,
+    kind: u8,
 }
 
 impl PagedClaim {
     fn node(offset: u64) -> Self {
-        Self { offset, end: offset + extent_wire::PAGE_SIZE as u64, payload: None }
+        Self { offset, end: offset + extent_wire::PAGE_SIZE as u64, payload: None, kind: 0 }
     }
 
     fn payload(key: extent_wire::Key, extent: extent_wire::Extent) -> Self {
@@ -451,6 +452,7 @@ impl PagedClaim {
             offset: extent.offset,
             end: extent.offset + disk_v2::blocks(u64::from(extent.stored)),
             payload: Some((key, extent)),
+            kind: 0,
         }
     }
 

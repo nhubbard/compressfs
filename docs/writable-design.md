@@ -328,6 +328,10 @@ entries, and bytes in names.
 File reads traverse the existing paged extent tree and use the shared
 folio and Zstd path. `SEEK_DATA` and `SEEK_HOLE` traverse that tree
 within the requested inode's logical size. A writable mount is refused.
+The optional `verify_allocations` mount checks ownership across both
+retained checkpoints and reconciles per-inode allocation totals.
+Verified mounts report the resulting free space through `statfs`.
+File data is checked when read or during a full offline check.
 
 `mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY`
 builds an offline-testable indexed image from a directory tree.

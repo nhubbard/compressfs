@@ -2234,8 +2234,11 @@ static void verify_indexed(void)
 
 	check(mount(LOOP, ROOT, "compressfs", 0, NULL) < 0 && errno == EROFS,
 	      "indexed writable mount is refused");
-	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "mount formatter-generated indexed image");
+	struct statfs space;
+	check(statfs(ROOT, &space) == 0 && space.f_bfree == 7 && !space.f_bavail,
+	      "verified indexed mount reports free space without making it writable");
 	list(ROOT, 27);
 	list(ROOT "/empty-dir", 19);
 	fd = open_file(ROOT "/sample");
@@ -2263,6 +2266,12 @@ static void verify_indexed(void)
 	if (getenv("compressfs_fsck"))
 		expect_fsck_status("-n", 0);
 	detach(loop);
+	loop = attach("indexed-bad-allocation", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") < 0 &&
+	      errno == EUCLEAN, "reject incorrect indexed inode allocation totals");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 4);
+	detach(loop);
 	loop = attach("indexed-bad-directory", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) < 0 && errno == EUCLEAN,
 	      "reject a damaged indexed directory page");
@@ -2270,7 +2279,7 @@ static void verify_indexed(void)
 	puts("VM: indexed nested directory and compressed reads verified");
 
 	loop = attach("indexed-branched", 0);
-	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "mount branched indexed image");
 	DIR *dir = opendir(ROOT);
 	struct dirent *entry;

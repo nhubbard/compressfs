@@ -2239,6 +2239,8 @@ static int cfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	buf->f_namelen = s->info.name_max;
 	down_read(&s->snapshot_lock);
 	buf->f_files = s->info.entries + 1;
+	if (s->commit.version == CFS_INDEXED_VERSION)
+		buf->f_bfree = s->info.free_blocks;
 	if (s->commit.version == CFS_PAGED_VERSION) {
 		buf->f_files = 2;
 		buf->f_ffree = 1 - s->info.entries;
@@ -2674,7 +2676,8 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 				s->commit.version = CFS_PAGED_VERSION;
 		}
 		if (ret == -EUCLEAN && size >= 3 * CFS_BLOCK) {
-			ret = cfs_load_indexed(sb, size, !sb_rdonly(sb), &s->metadata, &s->length,
+			ret = cfs_load_indexed(sb, size, !sb_rdonly(sb), opts->verify_allocations,
+					       &s->metadata, &s->length,
 					       &s->info, s->commit.uuid, &s->commit.sequence,
 					       &s->commit.degraded);
 			if (!ret)
@@ -2686,7 +2689,8 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (ret)
 		return ret;
 
-	if (opts->verify_allocations && s->commit.version != CFS_PAGED_VERSION)
+	if (opts->verify_allocations && s->commit.version != CFS_PAGED_VERSION &&
+	    s->commit.version != CFS_INDEXED_VERSION)
 		return -EOPNOTSUPP;
 	s->verify_allocations = opts->verify_allocations;
 	if (!s->v2 && !sb_rdonly(sb)) {

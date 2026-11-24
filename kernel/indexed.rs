@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 use super::{
-    cfs_read_bytes, extent_wire, fill_paged_chunk, format, Buffer, Entry, MountInfo, ReadState,
+    cfs_read_bytes, extent_wire, fill_paged_chunk, format, merge_paged_claims, sort_paged_claims,
+    Buffer, Entry, MountInfo, PagedClaim, PagedClaims, ReadState,
 };
 use core::{ffi::c_void, mem::size_of, ptr, slice};
 use kernel::{
@@ -43,6 +44,7 @@ struct MountedInode {
     parent: Option<usize>,
     links: u32,
     rooted: bool,
+    allocated: u64,
 }
 
 struct Name {
@@ -176,11 +178,145 @@ unsafe extern "C" fn cfs_seek_indexed(
     result.map_or_else(|error| error.to_errno() as i64, |offset| offset as i64)
 }
 
+fn load_namespace(
+    sb: *mut c_void,
+    checkpoint: IndexedCheckpoint,
+    verify: bool,
+) -> Result<(IndexedMount, PagedClaims)> {
+    let mut claims = PagedClaims::default();
+    let mut mount = IndexedMount {
+        checkpoint,
+        inodes: KVVec::new(),
+        entries: KVVec::new(),
+        names: KVVec::new(),
+    };
+    let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
+    let mut scratch = Buffer::new(PAGE * (usize::from(namespace_tree::MAX_LEVEL) + 1))?;
+    let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
+    let read = |offset, page: &mut extent_wire::Page| {
+        // SAFETY: The block device and exclusive scratch remain live through I/O.
+        kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
+    };
+    namespace_tree::walk(
+        checkpoint.inode_root,
+        Index::Inode,
+        geometry,
+        pages,
+        read,
+        |address, page| {
+            if verify {
+                claims.sorted.push(
+                    PagedClaim {
+                        kind: Index::Inode as u8,
+                        ..PagedClaim::node(address)
+                    },
+                    GFP_KERNEL,
+                )?;
+            }
+            if let Some(page) = page {
+                let leaf = InodeLeaf::decode(page, address, START, checkpoint.capacity)
+                    .map_err(|_| EUCLEAN)?;
+                for record in leaf.records() {
+                    if record.number >= checkpoint.next_inode
+                        || usize::try_from(record.number).is_err()
+                    {
+                        return Err(EUCLEAN);
+                    }
+                    mount.inodes.push(
+                        MountedInode {
+                            record,
+                            parent: None,
+                            links: if directory(record) { 2 } else { 0 },
+                            rooted: record.number == 1,
+                            allocated: 0,
+                        },
+                        GFP_KERNEL,
+                    )?;
+                }
+            }
+            Ok::<_, kernel::error::Error>(())
+        },
+    )?;
+    mount.inode(1)?;
+    namespace_tree::walk(
+        checkpoint.directory_root,
+        Index::Directory,
+        geometry,
+        pages,
+        read,
+        |address, page| {
+            if verify {
+                claims.sorted.push(
+                    PagedClaim {
+                        kind: Index::Directory as u8,
+                        ..PagedClaim::node(address)
+                    },
+                    GFP_KERNEL,
+                )?;
+            }
+            if let Some(page) = page {
+                let leaf = DirectoryLeaf::decode(page, address, START, checkpoint.capacity)
+                    .map_err(|_| EUCLEAN)?;
+                for entry in leaf.records() {
+                    mount.add_entry(entry)?;
+                }
+            }
+            Ok::<_, kernel::error::Error>(())
+        },
+    )?;
+    mount.verify_namespace()?;
+    if verify {
+        extent_wire::walk_items(
+            checkpoint.extent_root,
+            geometry,
+            pages,
+            read,
+            |item| -> Result {
+                let claim = match item {
+                    extent_wire::Item::Node(address) => PagedClaim::node(address),
+                    extent_wire::Item::Payload(key, extent) => {
+                        let index = mount.inode_index(key.0)?;
+                        let inode = &mut mount.inodes[index];
+                        let end =
+                            u64::from(key.1) * format::CHUNK as u64 + u64::from(extent.visible);
+                        if directory(inode.record) || end > inode.record.size {
+                            return Err(EUCLEAN);
+                        }
+                        let totals = extent_wire::PayloadTotals::from_extent(extent);
+                        inode.allocated = inode
+                            .allocated
+                            .checked_add(totals.allocated)
+                            .ok_or(EUCLEAN)?;
+                        claims.payload.add(totals)?;
+                        PagedClaim::payload(key, extent)
+                    }
+                };
+                claims.sorted.push(claim, GFP_KERNEL)?;
+                Ok(())
+            },
+        )?;
+        sort_paged_claims(&mut claims.sorted);
+        if claims
+            .sorted
+            .windows(2)
+            .any(|claims| claims[0].end > claims[1].offset)
+            || mount
+                .inodes
+                .iter()
+                .any(|inode| inode.allocated != inode.record.allocated)
+        {
+            return Err(EUCLEAN);
+        }
+    }
+    Ok((mount, claims))
+}
+
 #[no_mangle]
 unsafe extern "C" fn cfs_load_indexed(
     sb: *mut c_void,
     capacity: u64,
     writable: bool,
+    verify: bool,
     metadata: *mut *mut u8,
     length: *mut usize,
     info: *mut MountInfo,
@@ -204,75 +340,39 @@ unsafe extern "C" fn cfs_load_indexed(
             return Err(EROFS);
         }
         let checkpoint = retained.current;
-        let mut mount = IndexedMount {
-            checkpoint,
-            inodes: KVVec::new(),
-            entries: KVVec::new(),
-            names: KVVec::new(),
-        };
-        let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
-        let mut scratch = Buffer::new(PAGE * (usize::from(namespace_tree::MAX_LEVEL) + 1))?;
-        let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
-        let read = |offset, page: &mut extent_wire::Page| {
-            // SAFETY: The block device and exclusive scratch remain live through I/O.
-            kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
-        };
-        namespace_tree::walk(
-            checkpoint.inode_root,
-            Index::Inode,
-            geometry,
-            pages,
-            read,
-            |address, page| {
-                if let Some(page) = page {
-                    let leaf = InodeLeaf::decode(page, address, START, checkpoint.capacity)
-                        .map_err(|_| EUCLEAN)?;
-                    for record in leaf.records() {
-                        if record.number >= checkpoint.next_inode
-                            || usize::try_from(record.number).is_err()
-                        {
-                            return Err(EUCLEAN);
-                        }
-                        mount.inodes.push(
-                            MountedInode {
-                                record,
-                                parent: None,
-                                links: if directory(record) { 2 } else { 0 },
-                                rooted: record.number == 1,
-                            },
-                            GFP_KERNEL,
-                        )?;
-                    }
-                }
-                Ok::<_, kernel::error::Error>(())
-            },
-        )?;
+        if verify && retained.degraded {
+            return Err(EUCLEAN);
+        }
+        let (mount, claims) = load_namespace(sb, checkpoint, verify)?;
         let root = mount.inode(1)?;
         let count = u32::try_from(mount.inodes.len()).map_err(|_| EUCLEAN)?;
-        namespace_tree::walk(
-            checkpoint.directory_root,
-            Index::Directory,
-            geometry,
-            pages,
-            read,
-            |address, page| {
-                if let Some(page) = page {
-                    let leaf = DirectoryLeaf::decode(page, address, START, checkpoint.capacity)
-                        .map_err(|_| EUCLEAN)?;
-                    for entry in leaf.records() {
-                        mount.add_entry(entry)?;
-                    }
+        let mut free_blocks = 0;
+        if verify {
+            let previous = retained
+                .previous
+                .map(|previous| load_namespace(sb, previous, true))
+                .transpose()?;
+            if let Some((prior, _)) = previous.as_ref() {
+                if mount.inodes.iter().any(|inode| {
+                    inode.record.number < prior.checkpoint.next_inode
+                        && prior.inode_index(inode.record.number).is_err()
+                }) {
+                    return Err(EUCLEAN);
                 }
-                Ok::<_, kernel::error::Error>(())
-            },
-        )?;
-        mount.verify_namespace()?;
+            }
+            let older = previous
+                .as_ref()
+                .map_or(&[][..], |(_, claims)| &claims.sorted);
+            free_blocks = merge_paged_claims(&claims, older, checkpoint.capacity, |_| Ok(()))?
+                .free_bytes
+                / PAGE as u64;
+        }
         let boxed = KBox::new(mount, GFP_KERNEL)?;
         // SAFETY: The outputs are distinct writable slots owned by the mount caller.
         unsafe {
             info.write(MountInfo {
                 image_len: checkpoint.capacity,
-                free_blocks: 0,
+                free_blocks,
                 max_file_size: crate::disk_v2::MAX_SIZE,
                 max_extents: 0,
                 entries: count - 1,
