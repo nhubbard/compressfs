@@ -137,13 +137,7 @@ impl<'a> InodeLeaf<'a> {
         page[8..16].copy_from_slice(&address.to_le_bytes());
         page[16..20].copy_from_slice(&(records.len() as u32).to_le_bytes());
         for (row, inode) in page[HEADER..CRC].chunks_exact_mut(ROW).zip(records) {
-            row[..8].copy_from_slice(&inode.number.to_le_bytes());
-            row[8..16].copy_from_slice(&inode.size.to_le_bytes());
-            row[16..24].copy_from_slice(&inode.allocated.to_le_bytes());
-            row[24..28].copy_from_slice(&inode.uid.to_le_bytes());
-            row[28..32].copy_from_slice(&inode.gid.to_le_bytes());
-            row[32..36].copy_from_slice(&inode.links.to_le_bytes());
-            row[36..38].copy_from_slice(&inode.mode.to_le_bytes());
+            encode_record(row, *inode);
         }
         let checksum = crc32(&page[..CRC]);
         page[CRC..].copy_from_slice(&checksum.to_le_bytes());
@@ -152,17 +146,24 @@ impl<'a> InodeLeaf<'a> {
     }
 }
 
-pub(crate) fn update_mode(
+fn encode_record(row: &mut [u8], inode: InodeRecord) {
+    row[..8].copy_from_slice(&inode.number.to_le_bytes());
+    row[8..16].copy_from_slice(&inode.size.to_le_bytes());
+    row[16..24].copy_from_slice(&inode.allocated.to_le_bytes());
+    row[24..28].copy_from_slice(&inode.uid.to_le_bytes());
+    row[28..32].copy_from_slice(&inode.gid.to_le_bytes());
+    row[32..36].copy_from_slice(&inode.links.to_le_bytes());
+    row[36..38].copy_from_slice(&inode.mode.to_le_bytes());
+}
+
+pub(crate) fn update_record(
     page: &mut [u8; PAGE_SIZE],
     address: u64,
     start: u64,
     capacity: u64,
     number: u64,
-    permissions: u16,
+    edit: &mut impl FnMut(&mut InodeRecord),
 ) -> Result<bool, InvalidInodePage> {
-    if permissions & !0o777 != 0 {
-        return Err(InvalidInodePage);
-    }
     let leaf = InodeLeaf::decode(page, address, start, capacity)?;
     let Ok(index) = leaf
         .rows
@@ -170,9 +171,13 @@ pub(crate) fn update_mode(
     else {
         return Ok(false);
     };
-    let offset = HEADER + index * ROW + 36;
-    let mode = u16::from_le_bytes([page[offset], page[offset + 1]]);
-    page[offset..offset + 2].copy_from_slice(&((mode & !0o777) | permissions).to_le_bytes());
+    let mut inode = record(&leaf.rows[index]);
+    edit(&mut inode);
+    if inode.number != number || !inode.valid() || inode.allocated > capacity - start {
+        return Err(InvalidInodePage);
+    }
+    let offset = HEADER + index * ROW;
+    encode_record(&mut page[offset..offset + ROW], inode);
     Ok(true)
 }
 

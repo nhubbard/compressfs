@@ -2343,8 +2343,9 @@ static void verify_indexed(void)
 	close(fd);
 	check(umount(ROOT) == 0, "unmount branched indexed image");
 	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
-	      "mount a verified indexed namespace for live chmod");
-	fd = open_file(path);
+	      "mount a verified indexed namespace for writes");
+	fd = open(path, O_RDWR);
+	check(fd >= 0, "open indexed file for writes");
 	root = open_file(ROOT);
 	uint64_t sequence = report_metric(root, STATS_XATTR, "sequence");
 	check(chmod(path, 0644) == 0 && fsync(fd) == 0 &&
@@ -2355,6 +2356,22 @@ static void verify_indexed(void)
 	      "unchanged indexed mode needs no new checkpoint");
 	check(pread(fd, bytes, sizeof(bytes), CHUNK - 4) == sizeof(bytes) &&
 	      !memcmp(bytes, "WWWWlast", sizeof(bytes)), "indexed chmod preserves open file data");
+	check(pwrite(fd, "XXXX", 4, CHUNK - 2) == 2 &&
+	      pread(fd, bytes, sizeof(bytes), CHUNK - 4) == sizeof(bytes) &&
+	      !memcmp(bytes, "WWXXlast", sizeof(bytes)),
+	      "indexed partial overwrite preserves neighboring bytes across the chunk boundary");
+	check(pwrite(fd, "far", 3, 3 * CHUNK) == 3 && fsync(fd) == 0 &&
+	      lseek(fd, 2 * CHUNK, SEEK_DATA) == 3 * CHUNK &&
+	      fstat(fd, &left) == 0 && left.st_size == 3 * CHUNK + 3 &&
+	      left.st_blocks == 24 && report_metric(fd, STATS_XATTR, "zstd_extents") == 1,
+	      "indexed write inserts a sparse compressed-file extent and updates stat");
+	char other_path[sizeof(path)];
+	memcpy(other_path, path, sizeof(path));
+	memcpy(other_path + sizeof(ROOT "/") - 1, "0000", 4);
+	int other_fd = open(other_path, O_RDWR);
+	check(other_fd >= 0 && write(other_fd, "other", 5) == 5 && fsync(other_fd) == 0,
+	      "indexed writes can target two different inode keys");
+	close(other_fd);
 	close(root);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount after indexed chmod");
@@ -2363,6 +2380,15 @@ static void verify_indexed(void)
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0 &&
 	      stat(path, &left) == 0 && (left.st_mode & 0777) == 0644,
 	      "indexed chmod persists across remount");
+	fd = open_file(path);
+	other_fd = open_file(other_path);
+	check(pread(fd, bytes, sizeof(bytes), CHUNK - 4) == sizeof(bytes) &&
+	      !memcmp(bytes, "WWXXlast", sizeof(bytes)) &&
+	      pread(fd, bytes, sizeof(bytes), 3 * CHUNK) == 3 && !memcmp(bytes, "far", 3) &&
+	      pread(other_fd, bytes, sizeof(bytes), 0) == 5 && !memcmp(bytes, "other", 5),
+	      "both indexed files keep independently written bytes after remount");
+	close(other_fd);
+	close(fd);
 	check(umount(ROOT) == 0, "unmount after verifying indexed chmod persistence");
 	detach(loop);
 	puts("VM: branched indexed directory and compressed reads verified");

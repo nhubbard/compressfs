@@ -315,6 +315,31 @@ pub(crate) fn update_inode_mode<E: From<Invalid>>(
     number: u64,
     mode: u16,
     scratch: &mut [Page],
+    read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+    reserve: impl FnMut() -> Result<u64, E>,
+    write: impl FnMut(u64, &Page) -> Result<(), E>,
+) -> Result<Option<u64>, E> {
+    if mode & !0o777 != 0 {
+        return Err(Invalid("invalid inode permissions").into());
+    }
+    update_inode(
+        root,
+        geometry,
+        number,
+        |inode| inode.mode = (inode.mode & !0o777) | mode,
+        scratch,
+        read,
+        reserve,
+        write,
+    )
+}
+
+pub(crate) fn update_inode<E: From<Invalid>>(
+    root: u64,
+    geometry: Geometry,
+    number: u64,
+    mut edit: impl FnMut(&mut super::inode_page::InodeRecord),
+    scratch: &mut [Page],
     mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
     mut reserve: impl FnMut() -> Result<u64, E>,
     mut write: impl FnMut(u64, &Page) -> Result<(), E>,
@@ -322,12 +347,12 @@ pub(crate) fn update_inode_mode<E: From<Invalid>>(
     struct Update {
         geometry: Geometry,
         number: u64,
-        mode: u16,
     }
 
     fn descend<E: From<Invalid>>(
         reference: Reference<'_>,
         update: &Update,
+        edit: &mut impl FnMut(&mut super::inode_page::InodeRecord),
         scratch: &mut [Page],
         read: &mut impl FnMut(u64, &mut Page) -> Result<(), E>,
         reserve: &mut impl FnMut() -> Result<u64, E>,
@@ -366,6 +391,7 @@ pub(crate) fn update_inode_mode<E: From<Invalid>>(
                         .or(reference.upper),
                 },
                 update,
+                edit,
                 remaining,
                 read,
                 reserve,
@@ -388,15 +414,15 @@ pub(crate) fn update_inode_mode<E: From<Invalid>>(
                 number: inode.number,
                 name: &[],
             }))?;
-            if !super::inode_page::update_mode(
+            if !super::inode_page::update_record(
                 page,
                 reference.address,
                 geometry.start,
                 geometry.capacity,
                 update.number,
-                update.mode,
+                edit,
             )
-            .map_err(|_| Invalid("invalid inode mode update"))?
+            .map_err(|_| Invalid("invalid inode record update"))?
             {
                 return Ok(None);
             }
@@ -422,11 +448,8 @@ pub(crate) fn update_inode_mode<E: From<Invalid>>(
             lower: None,
             upper: None,
         },
-        &Update {
-            geometry,
-            number,
-            mode,
-        },
+        &Update { geometry, number },
+        &mut edit,
         scratch,
         &mut read,
         &mut reserve,

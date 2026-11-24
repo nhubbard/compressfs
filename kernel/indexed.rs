@@ -8,7 +8,7 @@ use core::{ffi::c_void, mem::size_of, ptr, slice};
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox, KVVec},
     error::{
-        code::{ENOSPC, ENXIO, EOVERFLOW, EROFS, EUCLEAN},
+        code::{EFBIG, EINVAL, ENOSPC, ENXIO, EOVERFLOW, EROFS, EUCLEAN},
         Result,
     },
 };
@@ -63,9 +63,22 @@ struct IndexedMount {
     totals: Option<(u64, u64)>,
     roots: u32,
     allocator: Option<(PagedClaims, PagedGaps)>,
+    encoder: super::zstd::Encoder,
 }
 
 impl IndexedMount {
+    fn update_totals(&mut self) {
+        self.totals = self
+            .inodes
+            .iter()
+            .try_fold((0u64, 0u64), |(logical, allocated), inode| {
+                Some((
+                    logical.checked_add(inode.record.size)?,
+                    allocated.checked_add(inode.record.allocated)?,
+                ))
+            });
+    }
+
     fn inode_index(&self, number: u64) -> Result<usize> {
         self.inodes
             .binary_search_by_key(&number, |inode| inode.record.number)
@@ -197,6 +210,7 @@ fn load_namespace(
         totals: None,
         roots: 1,
         allocator: None,
+        encoder: super::zstd::Encoder::default(),
     };
     let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
     let mut scratch = Buffer::new(PAGE * (usize::from(namespace_tree::MAX_LEVEL) + 1))?;
@@ -350,15 +364,7 @@ unsafe extern "C" fn cfs_load_indexed(
         }
         let (mut mount, claims) = load_namespace(sb, checkpoint, verify)?;
         mount.roots += u32::from(retained.previous.is_some());
-        mount.totals = mount
-            .inodes
-            .iter()
-            .try_fold((0u64, 0u64), |(logical, allocated), inode| {
-                Some((
-                    logical.checked_add(inode.record.size)?,
-                    allocated.checked_add(inode.record.allocated)?,
-                ))
-            });
+        mount.update_totals();
         let root = mount.inode(1)?;
         let count = u32::try_from(mount.inodes.len()).map_err(|_| EUCLEAN)?;
         if verify {
@@ -425,15 +431,13 @@ unsafe extern "C" fn cfs_chmod_indexed(
     free_blocks: *mut u64,
     failure_stage: *mut u32,
 ) -> i32 {
-    use crate::paged_wire::PublishFailure;
-
     let result = (|| -> Result<i32> {
         // SAFETY: The caller pins the mount and holds the snapshot lock for write.
         let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
         if mount.inode(number)?.mode & 0o777 == mode {
             return Ok(0);
         }
-        let (current_claims, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
+        let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
         let current = mount.checkpoint;
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
         let mut scratch = Buffer::new(PAGE * (usize::from(namespace_tree::MAX_LEVEL) + 1))?;
@@ -462,56 +466,250 @@ unsafe extern "C" fn cfs_chmod_indexed(
             inode_root,
             ..current
         };
-        let (mut updated, claims) = load_namespace(sb, next, true)?;
-        let mut gaps = PagedGaps::new();
-        updated.space =
-            merge_paged_claims(&claims, &current_claims.sorted, next.capacity, |gap| {
-                gaps.push(gap, GFP_KERNEL)?;
-                Ok(())
-            })?;
-        updated.allocator = Some((claims, gaps));
-        updated.totals = mount.totals;
-        updated.roots = 2;
-        let page = scratch
-            .bytes_mut()
-            .as_chunks_mut::<PAGE>()
-            .0
-            .first_mut()
-            .ok_or(EUCLEAN)?;
-        let mut final_flush = false;
-        let mut reached_final_flush = false;
-        if let Err(failure) = next.publish_successor(
-            current,
-            page,
-            |offset, page| {
-                // SAFETY: The device is pinned and the checkpoint slot is aligned.
-                unsafe { super::write_blocks(sb, offset, page) }
-            },
-            || {
-                reached_final_flush = final_flush;
-                // SAFETY: The transaction pins the block device.
-                let result = kernel::error::to_result(unsafe { super::cfs_flush(sb, final_flush) });
-                final_flush = true;
-                result
-            },
-        ) {
-            if matches!(failure, PublishFailure::SlotUncertain(_)) {
-                let stage = if reached_final_flush {
-                    super::CheckpointStage::FinalFlush
-                } else {
-                    super::CheckpointStage::Slot
-                };
-                // SAFETY: C lends an exclusive failure stage output.
-                unsafe { failure_stage.write(stage as u32) };
-            }
-            return Err(failure.into_error());
-        }
-        // SAFETY: C lends the free block accounting output exclusively.
-        unsafe { free_blocks.write(updated.space.free_bytes / PAGE as u64) };
-        *mount = updated;
+        // SAFETY: The caller pins the device and serializes the transaction.
+        unsafe { finish_indexed(sb, mount, next, &mut scratch, failure_stage)? };
+        // SAFETY: C lends this output slot exclusively.
+        unsafe { free_blocks.write(mount.space.free_bytes / PAGE as u64) };
         Ok(1)
     })();
     result.unwrap_or_else(|error| error.to_errno())
+}
+
+// SAFETY: C pins the device, owns the failure output, and serializes publication.
+unsafe fn finish_indexed(
+    sb: *mut c_void,
+    mount: &mut IndexedMount,
+    next: IndexedCheckpoint,
+    scratch: &mut Buffer,
+    failure_stage: *mut u32,
+) -> Result {
+    use crate::paged_wire::PublishFailure;
+    let current = mount.checkpoint;
+    let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
+    let (mut updated, claims) = load_namespace(sb, next, true)?;
+    let mut gaps = PagedGaps::new();
+    updated.space = merge_paged_claims(&claims, &current_claims.sorted, next.capacity, |gap| {
+        gaps.push(gap, GFP_KERNEL)?;
+        Ok(())
+    })?;
+    updated.allocator = Some((claims, gaps));
+    updated.update_totals();
+    updated.roots = 2;
+    let page = scratch
+        .bytes_mut()
+        .as_chunks_mut::<PAGE>()
+        .0
+        .first_mut()
+        .ok_or(EUCLEAN)?;
+    let mut final_flush = false;
+    let mut reached_final_flush = false;
+    if let Err(failure) = next.publish_successor(
+        current,
+        page,
+        |offset, page| {
+            // SAFETY: The device is pinned and the checkpoint slot is aligned.
+            unsafe { super::write_blocks(sb, offset, page) }
+        },
+        || {
+            reached_final_flush = final_flush;
+            // SAFETY: The transaction pins the block device.
+            let result = kernel::error::to_result(unsafe { super::cfs_flush(sb, final_flush) });
+            final_flush = true;
+            result
+        },
+    ) {
+        if matches!(failure, PublishFailure::SlotUncertain(_)) {
+            let stage = if reached_final_flush {
+                super::CheckpointStage::FinalFlush
+            } else {
+                super::CheckpointStage::Slot
+            };
+            // SAFETY: C lends an exclusive failure stage output.
+            unsafe { failure_stage.write(stage as u32) };
+        }
+        return Err(failure.into_error());
+    }
+    updated.encoder = core::mem::take(&mut mount.encoder);
+    *mount = updated;
+    Ok(())
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_write_indexed(
+    read_state: *mut ReadState,
+    metadata: *mut u8,
+    number: u64,
+    offset: u64,
+    input: *const u8,
+    length: usize,
+    free_blocks: *mut u64,
+    logical: *mut u64,
+    allocated: *mut u64,
+    failure_stage: *mut u32,
+) -> i32 {
+    use super::{disk_v2, kernel_crc32};
+    const CHUNK: usize = format::CHUNK;
+
+    let result = (|| -> Result {
+        let within = (offset % CHUNK as u64) as usize;
+        if length == 0 || length > CHUNK - within {
+            return Err(EINVAL);
+        }
+        // SAFETY: C lends exclusive mount state, decoder workspace and live input.
+        let (mount, state, input) = unsafe {
+            (
+                &mut *metadata.cast::<IndexedMount>(),
+                &mut *read_state,
+                slice::from_raw_parts(input, length),
+            )
+        };
+        let sb = state.sb;
+        let current = mount.checkpoint;
+        let inode = mount.inode(number)?;
+        if directory(inode) {
+            return Err(EINVAL);
+        }
+        let end = offset
+            .checked_add(length as u64)
+            .filter(|&end| end <= disk_v2::MAX_SIZE)
+            .ok_or(EFBIG)?;
+        let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
+        let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+        let read = |offset, page: &mut extent_wire::Page| {
+            // SAFETY: The transaction pins sb and exclusively lends the scratch page.
+            kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
+        };
+        let key = (number, (offset / CHUNK as u64) as u32);
+        let mut scratch = Buffer::new(PAGE * (2 + usize::from(extent_wire::MAX_LEVEL)))?;
+        let [page, sibling, ancestors @ ..] = scratch.bytes_mut().as_chunks_mut::<PAGE>().0 else {
+            return Err(EUCLEAN);
+        };
+        let path = extent_wire::update_path::<kernel::error::Error>(
+            current.extent_root,
+            geometry,
+            key,
+            true,
+            page,
+            ancestors,
+            read,
+        )?;
+        let old = path.old();
+        let old_visible = old.map_or(0, |extent| extent.visible as usize);
+        let visible = old_visible.max(within + length);
+        let mut merged = Buffer::new(visible)?;
+        if let Some(extent) = old {
+            if u64::from(key.1) * CHUNK as u64 + u64::from(extent.visible) > inode.size {
+                return Err(EUCLEAN);
+            }
+            if within != 0 || length < old_visible {
+                // SAFETY: The verified extent fits the exclusive read workspace.
+                unsafe {
+                    fill_paged_chunk(state, extent)?;
+                }
+                // SAFETY: The successful read initialized the old visible prefix.
+                let decoded = unsafe { slice::from_raw_parts(state.decoded, old_visible) };
+                merged.bytes_mut()[..old_visible].copy_from_slice(decoded);
+            }
+        }
+        merged.bytes_mut()[within..within + length].copy_from_slice(input);
+        let mut payload = Buffer::new(disk_v2::blocks(format::MAX_STORED as u64) as usize)?;
+        let raw_bytes = disk_v2::blocks(visible as u64);
+        let packed = if raw_bytes > PAGE as u64 {
+            // SAFETY: The pinned device covers I/O accounting for this encode.
+            let start = unsafe { super::cfs_measure_start() };
+            let workspace = mount.encoder.workspace_bytes();
+            let result = mount
+                .encoder
+                .encode_chunk(merged.bytes(), payload.bytes_mut());
+            // SAFETY: sb stays pinned for the accounting call.
+            unsafe {
+                super::cfs_account_encode(
+                    sb,
+                    visible,
+                    workspace,
+                    mount.encoder.workspace_bytes(),
+                    start,
+                )
+            };
+            result?
+        } else {
+            0
+        };
+        let (stored, blocks, codec) = if packed > 0 && disk_v2::blocks(packed as u64) < raw_bytes {
+            (packed, disk_v2::blocks(packed as u64), disk_v2::ZSTD)
+        } else {
+            payload.bytes_mut()[..visible].copy_from_slice(merged.bytes());
+            (visible, raw_bytes, disk_v2::RAW)
+        };
+        payload.bytes_mut()[stored..blocks as usize].fill(0);
+        let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
+        let plan = extent_wire::Reservation::plan(gaps.iter().cloned(), blocks, path.required())
+            .ok_or(ENOSPC)?;
+        let extent = extent_wire::Extent {
+            offset: plan.payload,
+            generation: sequence,
+            stored: stored as u32,
+            logical: visible as u32,
+            visible: visible as u32,
+            codec,
+            crc: kernel_crc32(&payload.bytes()[..stored]),
+        };
+        let size = inode.size.max(end);
+        let total = inode
+            .allocated
+            .checked_sub(old.map_or(0, |extent| disk_v2::blocks(u64::from(extent.stored))))
+            .and_then(|bytes| bytes.checked_add(blocks))
+            .ok_or(EUCLEAN)?;
+        let put = |offset, data: &extent_wire::Page| {
+            // SAFETY: These aligned pages are reserved outside both retained roots.
+            unsafe { super::write_blocks(sb, offset, data) }
+        };
+        let extent_root = path.replace(extent, plan.metadata(), sibling, read, put, |_| {})?;
+        let mut free = gaps
+            .iter()
+            .cloned()
+            .flat_map(|range| range.step_by(PAGE))
+            .filter(|address| {
+                !plan.metadata().contains(address)
+                    && !(plan.payload..plan.payload + blocks).contains(address)
+            });
+        let inode_root = namespace_tree::update_inode(
+            current.inode_root,
+            geometry,
+            number,
+            |inode| {
+                inode.size = size;
+                inode.allocated = total;
+            },
+            scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
+            read,
+            || free.next().ok_or(ENOSPC),
+            put,
+        )?
+        .ok_or(ENXIO)?;
+        // SAFETY: The reservation protects the aligned payload until publication.
+        unsafe {
+            super::write_blocks(sb, plan.payload, &payload.bytes()[..blocks as usize])?;
+        }
+        let next = IndexedCheckpoint {
+            sequence,
+            inode_root,
+            extent_root,
+            ..current
+        };
+        // SAFETY: C pins the device and serializes the live transaction.
+        unsafe {
+            finish_indexed(sb, mount, next, &mut scratch, failure_stage)?;
+        }
+        // SAFETY: C lends distinct writable accounting outputs.
+        unsafe {
+            logical.write(size);
+            allocated.write(total);
+            free_blocks.write(mount.space.free_bytes / PAGE as u64);
+        }
+        Ok(())
+    })();
+    result.map_or_else(|error| error.to_errno(), |()| 0)
 }
 
 #[no_mangle]

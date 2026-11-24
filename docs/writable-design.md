@@ -329,8 +329,12 @@ File reads traverse the existing paged extent tree and use the shared
 folio and Zstd path. `SEEK_DATA` and `SEEK_HOLE` traverse that tree
 within the requested inode's logical size. Indexed mounts opened
 writable require `verify_allocations` and currently support permission
-changes. Other metadata changes, data writes, and namespace mutations
-remain unavailable.
+changes and synchronous buffered writes to existing regular files.
+Each write commits up to one logical chunk, with partial overwrites
+and sparse extension. The new payload and both replacement tree paths
+become visible together after checkpoint publication. Truncate,
+namespace mutations, and adaptive recompression remain unavailable
+on indexed volumes.
 The optional `verify_allocations` mount checks ownership across both
 retained checkpoints and reconciles per-inode allocation totals.
 Verified mounts report the resulting free space through `statfs`.

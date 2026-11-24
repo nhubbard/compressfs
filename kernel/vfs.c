@@ -1516,6 +1516,8 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 {
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	loff_t old_size = i_size_read(inode);
+	bool indexed = s->commit.version == CFS_INDEXED_VERSION;
+	u64 logical, allocated;
 	u32 failure_stage = 0;
 	unsigned int nofs;
 	int ret;
@@ -1536,6 +1538,10 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 		ret = -EROFS;
 	else if (s->commit.frozen)
 		ret = -EIO;
+	else if (indexed)
+		ret = input ? cfs_write_indexed(&s->read, s->metadata, inode->i_ino, offset,
+						input, len, &s->info.free_blocks,
+						&logical, &allocated, &failure_stage) : -EOPNOTSUPP;
 	else if (input) {
 		u64 reserve = s->info.chunk_size / CFS_BLOCK + 1;
 		u64 raw_budget = s->cold_seconds && s->info.free_blocks > reserve ?
@@ -1546,11 +1552,17 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 	} else
 		ret = cfs_truncate_paged(inode->i_sb, s->metadata, offset,
 					 &s->paged_space, &failure_stage);
-	cfs_paged_commit_result(inode, ret, failure_stage);
+	if (!indexed) {
+		cfs_paged_commit_result(inode, ret, failure_stage);
+		if (!ret)
+			cfs_paged_totals(s->metadata, &logical, &allocated);
+	} else if (!ret) {
+		s->commit.sequence++;
+	} else if (failure_stage) {
+		cfs_checkpoint_failed(s, ret, failure_stage);
+		mapping_set_error(inode->i_mapping, ret);
+	}
 	if (!ret) {
-		u64 logical, allocated;
-
-		cfs_paged_totals(s->metadata, &logical, &allocated);
 		i_size_write(inode, logical);
 		inode->i_blocks = allocated == U64_MAX ? 0 : allocated / 512;
 	}
@@ -1593,7 +1605,7 @@ static ssize_t cfs_rw_write(struct kiocb *iocb, struct iov_iter *from)
 
 	ret = file_remove_privs(iocb->ki_filp);
 	if (!ret) {
-		if (s->commit.version == CFS_PAGED_VERSION)
+		if (s->commit.version == CFS_PAGED_VERSION || s->commit.version == CFS_INDEXED_VERSION)
 			ret = cfs_paged_update(inode, iocb->ki_pos, input, copied);
 		else
 			ret = cfs_update_inode(inode, iocb->ki_pos, input, copied, 0,
@@ -2298,8 +2310,10 @@ static int cfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	buf->f_namelen = s->info.name_max;
 	down_read(&s->snapshot_lock);
 	buf->f_files = s->info.entries + 1;
-	if (s->commit.version == CFS_INDEXED_VERSION)
+	if (s->commit.version == CFS_INDEXED_VERSION) {
 		buf->f_bfree = s->info.free_blocks;
+		buf->f_bavail = cfs_can_allocate(dentry->d_sb, s) ? buf->f_bfree : 0;
+	}
 	if (s->commit.version == CFS_PAGED_VERSION) {
 		buf->f_files = 2;
 		buf->f_ffree = 1 - s->info.entries;
@@ -3131,6 +3145,8 @@ int cfs_register(void)
 	cfs_ro_fops.read_iter = cfs_file_read_iter;
 	cfs_indexed_fops = cfs_ro_fops;
 	cfs_indexed_fops.fsync = cfs_rw_fsync;
+	cfs_indexed_fops.write_iter = cfs_rw_write;
+	cfs_indexed_fops.splice_write = iter_file_splice_write;
 	return register_filesystem(&cfs_type);
 }
 
