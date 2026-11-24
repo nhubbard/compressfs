@@ -142,6 +142,37 @@ impl Scratch {
 }
 
 #[test]
+fn fsck_literal_sources_preserve_exit_statuses() {
+    let scratch = Scratch::create();
+    scratch.expect(&[
+        "format",
+        "image",
+        "2097152",
+        "1bfb0449885b9ae2ce530fa87a304326",
+        "sample",
+    ]);
+    fs::rename(scratch.0.join("image"), scratch.0.join("--help")).unwrap();
+    fs::write(scratch.0.join("-truncated"), b"short").unwrap();
+    for (args, status) in [
+        (&["--", "--help"][..], 0),
+        (&["-n", "--", "--help"], 0),
+        (&["--", "-truncated"], 4),
+        (&["--", "-missing"], 8),
+        (&["-missing"], 16),
+        (&["--repair-copy", "--", "--", "--help"], 1),
+        (&["--", "--"], 0),
+    ] {
+        let output = scratch.fsck(args);
+        assert_eq!(
+            output.status.code(),
+            Some(status),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn fsck_repairs_a_copy_without_touching_the_source() {
     let scratch = Scratch::create();
     scratch.expect(&[

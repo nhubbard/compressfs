@@ -11,7 +11,7 @@ use std::{
     path::Path,
 };
 
-const USAGE: &str = "Usage: fsck.compressfs [-n | --repair-copy OUTPUT | --salvage-copy OUTPUT | --repair-in-place] SOURCE";
+const USAGE: &str = "Usage: fsck.compressfs [-n | --repair-copy OUTPUT | --salvage-copy OUTPUT | --repair-in-place] [--] SOURCE";
 
 pub(super) enum Repair<'a> {
     Check,
@@ -27,13 +27,28 @@ impl Repair<'_> {
 }
 
 pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
-    let args: Vec<_> = args.collect();
+    let mut args: Vec<_> = args.collect();
+    // A separator immediately before the source lets image names start with '-'.
+    // Keep option arguments in place so a copy destination may also be named '--'.
+    let source_is_literal = match args.as_slice() {
+        [separator, _] => separator == "--",
+        [flag, separator, _] => (flag == "-n" || flag == "--repair-in-place") && separator == "--",
+        [flag, _, separator, _] => {
+            (flag == "--repair-copy" || flag == "--salvage-copy") && separator == "--"
+        }
+        _ => false,
+    };
+    if source_is_literal {
+        args.remove(args.len() - 2);
+    }
     let (path, repair) = match args.as_slice() {
-        [help] if help == "--help" => {
+        [help] if !source_is_literal && help == "--help" => {
             println!("{USAGE}");
             return Ok(0);
         }
-        [path] if !path.as_encoded_bytes().starts_with(b"-") => (path, Repair::Check),
+        [path] if source_is_literal || !path.as_encoded_bytes().starts_with(b"-") => {
+            (path, Repair::Check)
+        }
         [flag, path] if flag == "-n" => (path, Repair::Check),
         [flag, path] if flag == "--repair-in-place" => (path, Repair::InPlace),
         [flag, output, path] if flag == "--repair-copy" => (path, Repair::Copy(Path::new(output))),

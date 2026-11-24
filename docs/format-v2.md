@@ -140,7 +140,9 @@ check. It fails if the device is already mounted.
 
 The exit status is 0 for a clean image, 4 for corruption or
 degraded checkpoint redundancy, 8 for operational errors, or 16 for
-invalid usage. A fresh v2 image with a sequence-zero checkpoint and an
+invalid usage. Put `--` immediately before a source name beginning
+with a dash, as in `fsck.compressfs -n -- -snapshot.cfs`.
+A fresh v2 image with a sequence-zero checkpoint and an
 unused, zeroed second slot is clean. On payload damage, the read-only
 check reports every affected file and visible range on v1. On checkpointed
 images it reports each affected retained checkpoint, inode slot, and visible
