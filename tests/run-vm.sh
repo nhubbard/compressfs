@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 : "${KERNEL_IMAGE:?set KERNEL_IMAGE to a bzImage or vmlinuz matching the module}"
 mode=${1:-}
 case "$mode" in
-  ''|--power-cut|--writeback-fault|--io-trace|--read-fault) ;;
+  ''|--power-cut|--writeback-fault|--payload-write-fault|--io-trace|--write-io-trace|--read-fault) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
 if [[ -z "$mode" ]]; then
@@ -51,24 +51,30 @@ qemu_args=(
 )
 cmdline="console=ttyS0 rdinit=/init panic=-1 ${VM_CMDLINE:-}"
 faults='COMPRESSFS_VM_FAIL|BUG:|Oops:|WARNING:|Kernel panic|general protection fault|KASAN:|UBSAN:'
-if [[ "$mode" == --power-cut || "$mode" == --writeback-fault ]]; then
+if [[ "$mode" == --power-cut || "$mode" == --writeback-fault || "$mode" == --payload-write-fault ]]; then
   drive=$work/powercut.cfs
   marker=COMPRESSFS_CUT_AFTER_FSYNC
   guest_mode=1
   python3 -c 'import sys; sys.stdout.buffer.write(b"Z" * 131072 + b"native checkpoint before abrupt VM stop")' > "$work/expected"
   pass=COMPRESSFS_POWER_CUT_PASS
-  if [[ "$mode" == --writeback-fault ]]; then
-    cat > "$work/blkdebug.conf" <<'RULE'
+  if [[ "$mode" != --power-cut ]]; then
+    sector=8
+    pass=COMPRESSFS_WRITEBACK_FAULT_PASS
+    if [[ "$mode" == --payload-write-fault ]]; then
+      # Fail a block inside the first 128 KiB allocation at sector 1552.
+      sector=1656
+      pass=COMPRESSFS_PAYLOAD_WRITE_FAULT_PASS
+    fi
+    cat > "$work/blkdebug.conf" <<RULE
 [inject-error]
 event = "write_aio"
-sector = "8"
+sector = "$sector"
 errno = "5"
 RULE
     drive=blkdebug:$work/blkdebug.conf:$drive
     marker=COMPRESSFS_CUT_AFTER_WRITEBACK_ERROR
     guest_mode=error
     : > "$work/expected"
-    pass=COMPRESSFS_WRITEBACK_FAULT_PASS
   fi
   python3 tests/powercut.py "${VM_TIMEOUT:-180}" "$marker" "${qemu_args[@]}" \
     -drive "if=virtio,format=raw,cache=writeback,werror=report,file=$drive" \
@@ -100,6 +106,10 @@ RULE
   fi
   qemu_args+=(-drive "if=virtio,format=raw,readonly=on,rerror=report,file=$drive")
   cmdline+=" compressfs_io_probe=$probe"
+elif [[ "$mode" == --write-io-trace ]]; then
+  qemu_args+=(-drive "if=virtio,format=raw,cache=writeback,werror=report,file=$work/powercut.cfs")
+  cmdline+=" compressfs_io_probe=write"
+  probe_marker=COMPRESSFS_WRITE_TRACE_PASS
 fi
 
 # The ordinary VM receives only the disposable initramfs and no drives.
@@ -119,4 +129,11 @@ fi
 if [[ -n "$probe_marker" ]] && ! rg -q "^$probe_marker[[:space:]]*$" "$log"; then
   printf 'CompressFS I/O probe did not report a pass. See %s\n' "$log" >&2
   exit 1
+fi
+
+if [[ "$mode" == --write-io-trace ]]; then
+  python3 -c 'import sys; sys.stdout.buffer.write(b"Z" * 131072)' > "$work/expected"
+  "$mkfs" --v2 read "$work/powercut.cfs" sample > "$work/recovered"
+  cmp "$work/expected" "$work/recovered"
+  "$mkfs" --v2 verify "$work/powercut.cfs" | tee -a "$log"
 fi

@@ -802,7 +802,7 @@ static void powercut(int inject_error)
 	check(fd >= 0, "power-cut file open");
 	check(write(fd, payload, size) == (ssize_t)size, "multi-chunk power-cut write");
 	if (inject_error) {
-		check(fsync(fd) < 0 && errno == EIO, "async error from checkpoint write");
+		check(fsync(fd) < 0 && errno == EIO, "async device write error");
 		check(fsync(fd) < 0 && errno == EIO, "frozen checkpoint stays failed");
 		check(pwrite(fd, "x", 1, 0) < 0 && errno == EIO, "frozen mount rejects writes");
 		check_window(fd, (const unsigned char *)payload, size, 0, 4096);
@@ -836,11 +836,13 @@ static void trace_setting(const char *path, const char *value)
 	close(fd);
 }
 
-static void verify_block_requests(dev_t device)
+static void verify_block_requests(dev_t device, int writing)
 {
 	const unsigned long long first_sector = 794624 / 512;
 	const unsigned int chunk_sectors = CHUNK / 512;
 	unsigned int requests = 0, sectors = 0, largest = 0;
+	unsigned int flushes = 0;
+	int checkpoint = 0;
 	FILE *trace = fopen("/trace/trace", "r");
 	size_t capacity = 0;
 	char *line = NULL;
@@ -855,7 +857,17 @@ static void verify_block_requests(dev_t device)
 		if (!event || sscanf(event, "block_rq_issue: %u,%u %15s %u () %llu + %u",
 				     &maj, &min, rw, &bytes, &start, &count) != 6)
 			continue;
-		if (makedev(maj, min) != device || rw[0] != 'R' ||
+		if (makedev(maj, min) != device)
+			continue;
+		if (writing && strchr(rw, 'F')) {
+			flushes++;
+			continue;
+		}
+		if (writing && rw[0] == 'W' && start == 8) {
+			check(sectors == chunk_sectors && flushes == 1, "payload and preflush precede checkpoint");
+			checkpoint = 1;
+		}
+		if (rw[0] != (writing ? 'W' : 'R') ||
 		    start < first_sector || start >= first_sector + chunk_sectors)
 			continue;
 		requests++;
@@ -866,13 +878,17 @@ static void verify_block_requests(dev_t device)
 	check(!ferror(trace), "read block trace");
 	free(line);
 	fclose(trace);
-	printf("VM: 128 KiB cold raw extent used %u requests (%u sectors total, largest %u)\n",
-	       requests, sectors, largest);
+	printf("VM: 128 KiB %s raw extent used %u requests (%u sectors total, largest %u)\n",
+	       writing ? "written" : "cold", requests, sectors, largest);
 	check(sectors == chunk_sectors && requests && largest > 8, "adjacent requests merged");
+	if (writing)
+		check(checkpoint && flushes == 2, "checkpoint followed by completion flush");
 }
 
-static void io_probe(int inject_error)
+static void io_probe(const char *mode)
 {
+	int writing = !strcmp(mode, "write");
+	int inject_error = !strcmp(mode, "error");
 	struct stat st;
 	char byte;
 	int fd;
@@ -880,8 +896,10 @@ static void io_probe(int inject_error)
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "I/O probe devtmpfs");
 	load("/compressfs.ko", "");
 	check(stat("/dev/vda", &st) == 0, "stat I/O probe device");
-	check(mount("/dev/vda", ROOT, "compressfs", MS_RDONLY, NULL) == 0, "I/O probe mount");
-	fd = open_file(ROOT "/sample");
+	check(mount("/dev/vda", ROOT, "compressfs", writing ? 0 : MS_RDONLY, NULL) == 0,
+	      "I/O probe mount");
+	fd = open(ROOT "/sample", (writing ? O_WRONLY : O_RDONLY) | O_CLOEXEC);
+	check(fd >= 0, "open I/O probe file");
 
 	if (inject_error) {
 		check(pread(fd, &byte, 1, 0) < 0 && errno == EIO, "physical read failure");
@@ -894,12 +912,21 @@ static void io_probe(int inject_error)
 		trace_setting("/trace/trace", "\n");
 		trace_setting("/trace/events/block/block_rq_issue/enable", "1");
 		trace_setting("/trace/tracing_on", "1");
-		check(pread(fd, &byte, 1, 0) == 1 && byte == 'Z', "read cold raw extent");
+		if (writing) {
+			char *data = malloc(CHUNK);
+
+			check(data != NULL, "allocate write trace input");
+			memset(data, 'Z', CHUNK);
+			check(write(fd, data, CHUNK) == CHUNK && fsync(fd) == 0, "write and sync raw extent");
+			free(data);
+		} else {
+			check(pread(fd, &byte, 1, 0) == 1 && byte == 'Z', "read cold raw extent");
+		}
 		trace_setting("/trace/tracing_on", "0");
-		verify_block_requests(st.st_rdev);
+		verify_block_requests(st.st_rdev, writing);
 		trace_setting("/trace/events/block/block_rq_issue/enable", "0");
 		check(umount("/trace") == 0, "tracefs unmount");
-		puts("COMPRESSFS_IO_TRACE_PASS");
+		puts(writing ? "COMPRESSFS_WRITE_TRACE_PASS" : "COMPRESSFS_IO_TRACE_PASS");
 	}
 	close(fd);
 	check(umount(ROOT) == 0, "I/O probe unmount");
@@ -920,7 +947,7 @@ int main(void)
 		if (mode)
 			powercut(strcmp(mode, "error") == 0);
 		if (probe)
-			io_probe(strcmp(probe, "error") == 0);
+			io_probe(probe);
 		else
 			run();
 		_exit(0);

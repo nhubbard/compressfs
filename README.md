@@ -81,4 +81,9 @@ cold 128 KiB extent. `make vm-read-fault` injects a block read error inside
 that extent and checks that the next extent remains readable. Both use
 disposable guest image files.
 
+The optional `make vm-write-io-trace` target counts requests for a raw
+128 KiB write and checks the flushes around checkpoint publication.
+`make vm-payload-write-fault` injects a write error inside the batched
+payload and verifies offline recovery of the preceding checkpoint.
+
 [On-disk format](docs/format-v1.md) · [Architecture and verified environment](docs/architecture.md) · [Writable design](docs/writable-design.md) · [I/O roadmap](docs/roadmap.md) · [GPL-2.0-only](LICENSE)

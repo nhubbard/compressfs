@@ -101,7 +101,7 @@ pending write overlay when applicable. A failed prefetch leaves its folio
 non-uptodate for demand retry. Block I/O and decoding are synchronous in
 this callback. This is a correctness baseline for later I/O batching. [VFS folio contracts](https://docs.kernel.org/filesystems/vfs.html)
 
-## Backing block read submission
+## Backing block I/O submission
 
 The C adapter pins up to 32 buffer heads for a byte range, submits missing
 blocks with `bh_read_batch()` under a block plug, and waits for each
@@ -119,6 +119,19 @@ describe requests in the QEMU guest. The companion `vm-read-fault` target
 injects a real block read error into the batched request
 and verifies that a different extent remains readable.
 [Linux blk-mq](https://docs.kernel.org/block/blk-mq.html)
+
+Aligned writes stage up to 32 adjacent buffer heads in the same cache,
+submit them under a block plug, and check all completions before returning
+to the Rust transaction code. Payload and metadata writes complete before
+the first device flush. The checkpoint write follows that flush, and a
+second device flush makes checkpoint publication durable.
+
+In the same QEMU virtio setup, `vm-write-io-trace` observed one 128 KiB
+payload write request. Commit `2c57c8d` issued 32 requests of 4 KiB each
+with the same probe. The trace checks the flush on each side of the
+checkpoint write. `vm-payload-write-fault` injects an error within the
+merged request, checks that the guest reports the writeback error, then
+cuts VM power and verifies the previous checkpoint offline.
 
 ## Zstd linkage and codec boundary
 

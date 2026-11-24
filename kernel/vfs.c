@@ -20,7 +20,7 @@
 #include "bridge.h"
 
 #define CFS_BLOCK 4096
-#define CFS_READ_BATCH 32
+#define CFS_IO_BATCH 32
 #define CFS_MAGIC 0x5a534643
 #define CFS_ROOT_INO 1
 #define CFS_FIRST_INO 2
@@ -167,55 +167,82 @@ void cfs_free(u8 *ptr)
 	kvfree(ptr);
 }
 
-/* Keep one buffer-cache owner for reads and copy-on-write updates. */
-static int cfs_read_window(struct super_block *sb, u64 offset, u8 *dst, size_t len)
+/* Both directions use the same block-device buffer cache. */
+static void cfs_put_buffers(struct buffer_head **buffers, unsigned int count)
 {
-	struct buffer_head *buffers[CFS_READ_BATCH];
-	size_t within = offset % CFS_BLOCK;
-	sector_t block = offset / CFS_BLOCK;
-	unsigned int count = DIV_ROUND_UP(within + len, CFS_BLOCK);
-	unsigned int pinned = 0, i;
-	struct blk_plug plug;
-	int ret = 0;
+	while (count)
+		brelse(buffers[--count]);
+}
 
-	while (pinned < count) {
-		struct buffer_head *bh = sb_getblk_gfp(sb, block + pinned,
-						      GFP_NOFS | __GFP_MOVABLE);
+static int cfs_pin_buffers(struct super_block *sb, sector_t block,
+			   struct buffer_head **buffers, unsigned int count, gfp_t gfp)
+{
+	unsigned int i = 0;
+	int ret;
+
+	while (i < count) {
+		struct buffer_head *bh = sb_getblk_gfp(sb, block + i, gfp);
 
 		if (!bh) {
 			ret = -ENOMEM;
-			goto release;
+			goto failed;
 		}
-		buffers[pinned++] = bh;
+		buffers[i++] = bh;
 		if (!buffer_mapped(bh)) {
 			ret = -EIO;
-			goto release;
+			goto failed;
 		}
 	}
+	return 0;
+
+failed:
+	cfs_put_buffers(buffers, i);
+	return ret;
+}
+
+static int cfs_wait_buffers(struct buffer_head **buffers, unsigned int count, bool writing)
+{
+	unsigned int i;
+	int ret = 0;
+
+	for (i = 0; i < count; i++) {
+		wait_on_buffer(buffers[i]);
+		if (!buffer_uptodate(buffers[i]) ||
+		    (writing && buffer_write_io_error(buffers[i])))
+			ret = -EIO;
+	}
+	return ret;
+}
+
+static int cfs_read_window(struct super_block *sb, u64 offset, u8 *dst, size_t len)
+{
+	struct buffer_head *buffers[CFS_IO_BATCH];
+	size_t within = offset % CFS_BLOCK;
+	unsigned int count = DIV_ROUND_UP(within + len, CFS_BLOCK);
+	unsigned int i;
+	struct blk_plug plug;
+	int ret;
+
+	ret = cfs_pin_buffers(sb, offset / CFS_BLOCK, buffers, count, GFP_NOFS | __GFP_MOVABLE);
+	if (ret)
+		return ret;
 
 	/* bh_read_batch submits without waiting; the plug allows request merges. */
 	blk_start_plug(&plug);
 	bh_read_batch(count, buffers);
 	blk_finish_plug(&plug);
-	for (i = 0; i < count; i++) {
-		wait_on_buffer(buffers[i]);
-		if (!buffer_uptodate(buffers[i]))
-			ret = -EIO;
-	}
-	if (ret)
-		goto release;
+	ret = cfs_wait_buffers(buffers, count, false);
+	if (!ret) {
+		for (i = 0; i < count; i++) {
+			size_t copied = min(len, CFS_BLOCK - within);
 
-	for (i = 0; i < count; i++) {
-		size_t copied = min(len, CFS_BLOCK - within);
-
-		memcpy(dst, buffers[i]->b_data + within, copied);
-		len -= copied;
-		dst += copied;
-		within = 0;
+			memcpy(dst, buffers[i]->b_data + within, copied);
+			len -= copied;
+			dst += copied;
+			within = 0;
+		}
 	}
-release:
-	while (pinned)
-		brelse(buffers[--pinned]);
+	cfs_put_buffers(buffers, count);
 	return ret;
 }
 
@@ -226,7 +253,7 @@ int cfs_read_bytes(struct super_block *sb, u64 offset, u8 *dst, size_t len)
 	if (offset > capacity || len > capacity - offset)
 		return -EIO;
 	while (len) {
-		size_t limit = CFS_READ_BATCH * CFS_BLOCK - (offset % CFS_BLOCK);
+		size_t limit = CFS_IO_BATCH * CFS_BLOCK - (offset % CFS_BLOCK);
 		size_t count = min(len, limit);
 		int ret = cfs_read_window(sb, offset, dst, count);
 
@@ -239,6 +266,40 @@ int cfs_read_bytes(struct super_block *sb, u64 offset, u8 *dst, size_t len)
 	return 0;
 }
 
+static int cfs_write_window(struct super_block *sb, sector_t block, const u8 *src,
+			    unsigned int count)
+{
+	struct buffer_head *buffers[CFS_IO_BATCH];
+	struct blk_plug plug;
+	unsigned int i;
+	int ret;
+
+	ret = cfs_pin_buffers(sb, block, buffers, count, GFP_NOFS);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < count; i++) {
+		struct buffer_head *bh = buffers[i];
+
+		lock_buffer(bh);
+		clear_buffer_write_io_error(bh);
+		memcpy(bh->b_data, src + i * CFS_BLOCK, CFS_BLOCK);
+		set_buffer_uptodate(bh);
+		mark_buffer_dirty(bh);
+		unlock_buffer(bh);
+	}
+
+	blk_start_plug(&plug);
+	for (i = 0; i < count; i++)
+		write_dirty_buffer(buffers[i], REQ_SYNC);
+	blk_finish_plug(&plug);
+
+	/* A checkpoint must never follow a failed payload or metadata write. */
+	ret = cfs_wait_buffers(buffers, count, true);
+	cfs_put_buffers(buffers, count);
+	return ret;
+}
+
 int cfs_write_blocks(struct super_block *sb, u64 offset, const u8 *src, size_t len)
 {
 	u64 capacity = bdev_nr_bytes(sb->s_bdev);
@@ -247,26 +308,15 @@ int cfs_write_blocks(struct super_block *sb, u64 offset, const u8 *src, size_t l
 	    offset > capacity || len > capacity - offset)
 		return -EINVAL;
 	while (len) {
-		struct buffer_head *bh = sb_getblk_gfp(sb, offset / CFS_BLOCK, GFP_NOFS);
-		int ret;
+		unsigned int blocks = min_t(size_t, len / CFS_BLOCK, CFS_IO_BATCH);
+		size_t count = blocks * CFS_BLOCK;
+		int ret = cfs_write_window(sb, offset / CFS_BLOCK, src, blocks);
 
-		if (!bh)
-			return -ENOMEM;
-		lock_buffer(bh);
-		clear_buffer_write_io_error(bh);
-		memcpy(bh->b_data, src, CFS_BLOCK);
-		set_buffer_uptodate(bh);
-		mark_buffer_dirty(bh);
-		unlock_buffer(bh);
-		ret = sync_dirty_buffer(bh);
-		if (!ret && (!buffer_uptodate(bh) || buffer_write_io_error(bh)))
-			ret = -EIO;
-		brelse(bh);
 		if (ret)
 			return ret;
-		offset += CFS_BLOCK;
-		src += CFS_BLOCK;
-		len -= CFS_BLOCK;
+		offset += count;
+		src += count;
+		len -= count;
 	}
 	return 0;
 }

@@ -7,9 +7,9 @@ for introducing each writable feature.
 
 ## NVMe and multiqueue I/O
 
-The filesystem is a client of the Linux block layer. The current reader
-submits up to 32 adjacent 4 KiB buffer heads before waiting. The VM trace
-target observes the requests issued by the block layer. Evaluate changes
+The filesystem is a client of the Linux block layer. Backing reads and
+aligned writes submit up to 32 adjacent 4 KiB buffer heads before waiting.
+The VM trace targets observe the requests issued by the block layer. Evaluate changes
 using a disposable image and controlled storage rather than production paths.
 [Linux blk-mq documentation](https://docs.kernel.org/block/blk-mq.html)
 
