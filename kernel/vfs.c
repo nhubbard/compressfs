@@ -17,6 +17,7 @@
 #include <linux/random.h>
 #include <linux/rwsem.h>
 #include <linux/slab.h>
+#include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/seq_file.h>
 #include <linux/statfs.h>
@@ -75,6 +76,7 @@ enum cfs_metric {
 	CFS_SNAPSHOT_READ_WAIT_NS,
 	CFS_RECOMPRESS_RECLAIMS,
 	CFS_RECOMPRESS_BUSY,
+	CFS_RECOMPRESS_CPU_YIELDS,
 	CFS_RECOMPRESS_NO_SPACE,
 	CFS_RECOMPRESS_ERRORS,
 	CFS_METRICS,
@@ -103,7 +105,6 @@ struct cfs_sb {
 	bool mounted_writable;
 	bool remounting_ro;
 	bool writeback;
-	bool recompress_stopped;
 	bool orphan_initialized;
 	bool orphan_stopped;
 	spinlock_t orphan_lock;
@@ -114,6 +115,7 @@ struct cfs_sb {
 	struct inode *pending_inode;
 	u32 cold_seconds;
 	atomic_t foreground;
+	struct workqueue_struct *recompress_wq;
 	struct delayed_work recompress;
 	atomic64_t *last_touch;
 	struct cfs_recompress_attempt *attempts;
@@ -334,11 +336,15 @@ static void cfs_recompress_work(struct work_struct *work)
 			break;
 		}
 		delay = msecs_to_jiffies(CFS_RECOMPRESS_ACTIVE_MS);
+		if (need_resched()) {
+			atomic64_inc(&s->metrics[CFS_RECOMPRESS_CPU_YIELDS]);
+			break;
+		}
 		if (ktime_get_ns() - start >= CFS_RECOMPRESS_BUDGET_NS)
 			break;
 		cond_resched();
 	}
-	queue_delayed_work(system_freezable_wq, &s->recompress, delay);
+	queue_delayed_work(s->recompress_wq, &s->recompress, delay);
 }
 
 static int cfs_start_recompress(struct cfs_sb *s, u32 delay)
@@ -359,9 +365,12 @@ static int cfs_start_recompress(struct cfs_sb *s, u32 delay)
 		return -ENOMEM;
 	for (i = 0; i < s->info.entries; i++)
 		atomic64_set(&s->last_touch[i], get_jiffies_64());
+	s->recompress_wq = alloc_workqueue("cfs-recompress", WQ_UNBOUND | WQ_FREEZABLE, 1);
+	if (!s->recompress_wq)
+		return -ENOMEM;
 	INIT_DELAYED_WORK(&s->recompress, cfs_recompress_work);
 	s->cold_seconds = delay;
-	queue_delayed_work(system_freezable_wq, &s->recompress, HZ);
+	queue_delayed_work(s->recompress_wq, &s->recompress, HZ);
 	return 0;
 }
 #else
@@ -1696,6 +1705,7 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_LEVEL19_COMMITS] = "level19_commits",
 		[CFS_RECOMPRESS_RECLAIMS] = "recompress_reclaims",
 		[CFS_RECOMPRESS_BUSY] = "recompress_busy",
+		[CFS_RECOMPRESS_CPU_YIELDS] = "recompress_cpu_yields",
 		[CFS_RECOMPRESS_NO_SPACE] = "recompress_no_space",
 		[CFS_RECOMPRESS_ERRORS] = "recompress_errors",
 		[CFS_CHUNK_CACHE_HITS] = "chunk_cache_hits",
@@ -1895,10 +1905,11 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 /* Serialized by s_umount during reconfigure and teardown. */
 static void cfs_stop_recompress(struct cfs_sb *s)
 {
-	if (!s->cold_seconds || s->recompress_stopped)
+	if (!s->recompress_wq)
 		return;
 	disable_delayed_work_sync(&s->recompress);
-	s->recompress_stopped = true;
+	destroy_workqueue(s->recompress_wq);
+	s->recompress_wq = NULL;
 }
 
 static void cfs_stop_orphans(struct cfs_sb *s)

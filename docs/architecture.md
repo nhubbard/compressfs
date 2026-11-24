@@ -426,7 +426,8 @@ and truncate use the same prepared transaction and commit in the caller.
 
 ## Online recompression
 
-The optional v2 worker runs once a second on the freezable workqueue. It
+The optional recompression worker uses a dedicated unbound, freezable
+workqueue for each enabled mount. It polls once a second while idle. It
 scans at most 256 extent records per invocation and stages at most one
 candidate. In-memory file activity covers page-cache hits. The worker
 loads and verifies a candidate using its own decode workspace under the
@@ -437,8 +438,11 @@ It re-enters the filesystem write section before publication and uses a
 try-lock plus the foreground-writer count to give foreground work priority.
 Rust rechecks the candidate's extent ID and visible length, file size, and
 cold status before using the same checkpoint protocol as a foreground
-write. It discards candidates that save no allocated block. Work shutdown
-runs before block-device teardown. [Linux workqueues](https://docs.kernel.org/core-api/workqueue.html)
+write. It discards candidates that save no allocated block. Between
+candidates, the worker ends its batch early if the scheduler requests
+rescheduling. The `recompress_cpu_yields` counter records these early
+exits. The queue is drained and destroyed on read-only remount or before
+block-device teardown. [Linux workqueues](https://docs.kernel.org/core-api/workqueue.html)
 
 ## Upstream Rust API candidates
 
