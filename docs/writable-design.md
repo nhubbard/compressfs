@@ -281,3 +281,10 @@ the slot, and zero denotes an empty extent tree. Allocations start
 at byte 8192. This experimental record currently carries only the
 extent root. Inode, directory, and allocation roots remain to be
 added before publishing mountable images.
+
+Header selection accepts an older readable slot when its alternate
+has invalid metadata. An I/O error is returned to the caller because
+an unreadable slot could hold a newer generation. Two valid headers
+must agree on the UUID, carry consecutive sequences, and have
+nondecreasing capacity. The extent allocation checker uses each
+root's own recorded capacity.

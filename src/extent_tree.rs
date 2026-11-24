@@ -323,7 +323,7 @@ pub fn verify_allocations(
     sequence: u64,
     read: impl FnMut(u64, &mut Page) -> io::Result<()>,
 ) -> io::Result<(u64, u64)> {
-    verify_root_allocations(&[(root, sequence)], start, capacity, read)
+    verify_root_allocations(&[(root, sequence, capacity)], start, read)
 }
 
 /// Verify both retained roots on a stable backing image. Each tuple contains
@@ -338,7 +338,11 @@ pub fn verify_retained_allocations(
     if older.1.checked_add(1) != Some(newer.1) {
         return Err(invalid("nonconsecutive extent checkpoints"));
     }
-    verify_root_allocations(&[older, newer], start, capacity, read)
+    verify_root_allocations(
+        &[(older.0, older.1, capacity), (newer.0, newer.1, capacity)],
+        start,
+        read,
+    )
 }
 
 struct Allocation {
@@ -347,15 +351,14 @@ struct Allocation {
     payload: Option<(Key, Extent)>,
 }
 
-fn verify_root_allocations(
-    roots: &[(u64, u64)],
+pub(crate) fn verify_root_allocations(
+    roots: &[(u64, u64, u64)],
     start: u64,
-    capacity: u64,
     mut read: impl FnMut(u64, &mut Page) -> io::Result<()>,
 ) -> io::Result<(u64, u64)> {
     let mut occupied: BTreeMap<u64, Allocation> = BTreeMap::new();
     let (mut nodes, mut payloads) = (0, 0);
-    for (root_index, &(root, sequence)) in roots.iter().enumerate() {
+    for (root_index, &(root, sequence, capacity)) in roots.iter().enumerate() {
         walk_items(
             root,
             Geometry::new(start, capacity, sequence)?,

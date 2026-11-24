@@ -95,9 +95,196 @@ impl Checkpoint {
     }
 }
 
+#[derive(Debug)]
+pub struct CheckpointSet {
+    current: Checkpoint,
+    previous: Option<Checkpoint>,
+    degraded: bool,
+}
+
+impl CheckpointSet {
+    /// Select the newest valid checkpoint header. A read error is returned to
+    /// the caller because an unreadable slot may hide a newer generation.
+    pub fn open(
+        device_capacity: u64,
+        mut read: impl FnMut(u64, &mut [u8; PAGE_SIZE]) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        if device_capacity < DATA_START + PAGE_SIZE as u64 {
+            return Err(invalid("device too small for paged checkpoints"));
+        }
+        let mut read_slot = |slot| {
+            let mut page = [0; PAGE_SIZE];
+            read(slot * PAGE_SIZE as u64, &mut page)?;
+            Ok::<_, io::Error>((
+                Checkpoint::decode(&page, slot, device_capacity).ok(),
+                page.iter().all(|&byte| byte == 0),
+            ))
+        };
+        let (left, _) = read_slot(0)?;
+        let (right, right_blank) = read_slot(1)?;
+        let result = match (left, right) {
+            (Some(left), Some(right)) => {
+                let (previous, current) = if left.sequence < right.sequence {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                if previous.uuid != current.uuid
+                    || previous.sequence.checked_add(1) != Some(current.sequence)
+                    || previous.capacity > current.capacity
+                {
+                    return Err(invalid("conflicting paged checkpoints"));
+                }
+                Self {
+                    current,
+                    previous: Some(previous),
+                    degraded: false,
+                }
+            }
+            (Some(current), None) | (None, Some(current)) => Self {
+                current,
+                previous: None,
+                degraded: current.sequence != 0 || !right_blank,
+            },
+            (None, None) => return Err(invalid("no valid paged checkpoint")),
+        };
+        Ok(result)
+    }
+
+    pub fn current(&self) -> &Checkpoint {
+        &self.current
+    }
+
+    pub fn previous(&self) -> Option<&Checkpoint> {
+        self.previous.as_ref()
+    }
+
+    pub fn degraded(&self) -> bool {
+        self.degraded
+    }
+
+    pub fn verify_extent_allocations(
+        &self,
+        read: impl FnMut(u64, &mut [u8; PAGE_SIZE]) -> io::Result<()>,
+    ) -> io::Result<(u64, u64)> {
+        let root = |checkpoint: Checkpoint| {
+            (
+                checkpoint.extent_root,
+                checkpoint.sequence,
+                checkpoint.capacity,
+            )
+        };
+        let current = root(self.current);
+        if let Some(previous) = self.previous {
+            extent_tree::verify_root_allocations(&[root(previous), current], DATA_START, read)
+        } else {
+            extent_tree::verify_root_allocations(&[current], DATA_START, read)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selects_retained_headers_and_falls_back_only_on_invalid_metadata() {
+        let old = Checkpoint {
+            uuid: [1; 16],
+            capacity: 16384,
+            sequence: 0,
+            extent_root: 0,
+        };
+        let new = Checkpoint {
+            sequence: 1,
+            capacity: 20480,
+            ..old
+        };
+        let mut pages = [old.encode().unwrap(), new.encode().unwrap()];
+        let open = |pages: &[[u8; PAGE_SIZE]; 2]| {
+            CheckpointSet::open(20480, |offset, dest| {
+                *dest = pages[offset as usize / PAGE_SIZE];
+                Ok(())
+            })
+        };
+        let set = open(&pages).unwrap();
+        assert_eq!(set.current(), &new);
+        assert_eq!(set.previous(), Some(&old));
+        assert!(!set.degraded());
+        pages[1][24] ^= 1;
+        let set = open(&pages).unwrap();
+        assert_eq!(set.current(), &old);
+        assert!(set.degraded());
+        pages[1].fill(0);
+        assert!(!open(&pages).unwrap().degraded());
+        let unrelated = Checkpoint {
+            uuid: [2; 16],
+            ..new
+        };
+        pages[1] = unrelated.encode().unwrap();
+        assert!(open(&pages).is_err());
+        let error = CheckpointSet::open(20480, |offset, dest| {
+            if offset == 0 {
+                *dest = pages[0];
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+    }
+
+    #[test]
+    fn verifies_each_extent_root_at_its_own_capacity() {
+        let old = Checkpoint {
+            uuid: [1; 16],
+            capacity: 16384,
+            sequence: 0,
+            extent_root: DATA_START,
+        };
+        let new = Checkpoint {
+            capacity: 20480,
+            sequence: 1,
+            ..old
+        };
+        let mut leaf = [0; PAGE_SIZE];
+        extent_tree::build(
+            DATA_START,
+            12288,
+            DATA_START,
+            new.capacity,
+            0,
+            [Ok((
+                (1, 0),
+                Extent {
+                    offset: old.capacity,
+                    generation: 0,
+                    stored: 1,
+                    logical: 1,
+                    visible: 1,
+                    codec: 0,
+                    crc: 0,
+                },
+            ))],
+            |_, page| {
+                leaf = *page;
+                Ok(())
+            },
+        )
+        .unwrap();
+        let pages = [old.encode().unwrap(), new.encode().unwrap(), leaf];
+        let read = |offset: u64, dest: &mut [u8; PAGE_SIZE]| {
+            *dest = pages[offset as usize / PAGE_SIZE];
+            Ok(())
+        };
+        let set = CheckpointSet::open(new.capacity, read).unwrap();
+        assert!(set.current().lookup((1, 0), read).unwrap().is_some());
+        assert_eq!(
+            set.verify_extent_allocations(read).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn checks_crc_slot_and_geometry() {
