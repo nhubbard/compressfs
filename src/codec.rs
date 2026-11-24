@@ -139,6 +139,59 @@ mod tests {
     }
 
     #[test]
+    fn simple_decode_matches_libzstd_for_mixed_block_sequences() {
+        use std::mem::MaybeUninit;
+
+        let sizes = [0usize, 1, 31, 127, 1024, 0];
+        let length: usize = sizes.iter().sum();
+        for rle_mask in 0..1u32 << sizes.len() {
+            for single_segment in [false, true] {
+                let mut frame = vec![
+                    0x28,
+                    0xb5,
+                    0x2f,
+                    0xfd,
+                    if single_segment { 0x60 } else { 0x40 },
+                ];
+                if !single_segment {
+                    frame.push(0); // 1 KiB window.
+                }
+                frame.extend_from_slice(&((length - 256) as u16).to_le_bytes());
+                for (index, &size) in sizes.iter().enumerate() {
+                    let rle = (rle_mask >> index) & 1;
+                    let last = u32::from(index + 1 == sizes.len());
+                    let header = ((size as u32) << 3) | (rle << 1) | last;
+                    frame.extend_from_slice(&header.to_le_bytes()[..3]);
+                    if rle == 1 {
+                        frame.push(index as u8);
+                    } else {
+                        frame.extend((0..size).map(|offset| (offset + index) as u8));
+                    }
+                }
+                let mut reference = vec![0; length];
+                decode(&frame, &mut reference).unwrap();
+                let mut native = vec![MaybeUninit::uninit(); length];
+                assert!(matches!(
+                    zstd_frame::decode_simple(&frame, &mut native),
+                    Some(zstd_frame::SimpleDecode::Decoded { checksum: None })
+                ));
+                // SAFETY: The successful decoder result guarantees every byte was initialized.
+                let native: Vec<_> = native
+                    .into_iter()
+                    .map(|byte| unsafe { byte.assume_init() })
+                    .collect();
+                assert_eq!(native, reference);
+                for end in 0..frame.len() {
+                    assert!(
+                        !zstd_frame::valid(&frame[..end], length),
+                        "truncated at {end}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rejects_malformed_envelopes() {
         let frame = encode(b"abc", 10).unwrap();
         let mut concatenated = frame.clone();
