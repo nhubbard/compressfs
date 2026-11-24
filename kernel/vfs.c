@@ -1824,10 +1824,9 @@ static int cfs_fiemap(struct inode *inode, struct fiemap_extent_info *info,
 	u32 limit = min_t(u32, info->fi_extents_max, 1024);
 	u32 count = 0;
 	bool indexed = s->commit.version == CFS_INDEXED_VERSION;
+	bool sync = info->fi_flags & FIEMAP_FLAG_SYNC;
 	int ret;
 
-	if (s->v2)
-		return -EOPNOTSUPP;
 	ret = fiemap_prep(inode, info, start, &length, 0);
 	if (ret)
 		return ret;
@@ -1836,8 +1835,17 @@ static int cfs_fiemap(struct inode *inode, struct fiemap_extent_info *info,
 		if (!records)
 			return -ENOMEM;
 	}
+	if (sync && s->writeback)
+		cfs_drain_writeback(s);
 	down_read(&s->snapshot_lock);
-	if (!s->commit.version) {
+	if (s->v2) {
+		if (sync && s->commit.frozen)
+			ret = -EIO;
+		else
+			ret = cfs_fiemap_fixed(s->commit.version, s->metadata, s->length,
+					       inode->i_ino - CFS_FIRST_INO, start, start + length,
+					       records, limit, &count);
+	} else if (!s->commit.version) {
 		ret = cfs_fiemap_v1(s->metadata, s->length, s->info.image_len,
 				   inode->i_ino - CFS_FIRST_INO, start, start + length,
 				   records, limit, &count);

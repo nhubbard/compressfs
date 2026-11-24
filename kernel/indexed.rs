@@ -2,7 +2,7 @@
 
 use super::{
     cfs_read_bytes, extent_wire, fill_paged_chunk, format, merge_paged_claims, sort_paged_claims,
-    Buffer, Entry, MountInfo, PagedClaim, PagedClaims, PagedGaps, PagedSpace, ReadState,
+    Buffer, Entry, FiemapExtent, MountInfo, PagedClaim, PagedClaims, PagedGaps, PagedSpace, ReadState,
 };
 use core::{ffi::c_void, mem::size_of, ptr, slice};
 use kernel::{
@@ -322,15 +322,6 @@ unsafe extern "C" fn cfs_seek_indexed(
         }
     })();
     result.map_or_else(|error| error.to_errno() as i64, |offset| offset as i64)
-}
-
-#[repr(C)]
-struct FiemapExtent {
-    logical: u64,
-    physical: u64,
-    length: u64,
-    encoded: bool,
-    last: bool,
 }
 
 #[no_mangle]

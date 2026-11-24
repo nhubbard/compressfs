@@ -451,7 +451,9 @@ readahead is enabled by default.
 On verified paged and indexed mounts, `FS_IOC_FSGETXATTR` reports the
 number of mapped file extents in `fsx_nextents`. Both raw and compressed
 extents count, and holes do not. `FIEMAP` reports logical mappings on
-v1, paged, and indexed files and marks compressed extents as encoded.
+all format families and marks compressed extents as encoded. Fixed-table
+mounts report the committed checkpoint. `FIEMAP_FLAG_SYNC` drains
+deferred writes before reading that checkpoint.
 Full-file count-only requests on verified mounts use the cached totals
 without reading extent-tree pages.
 

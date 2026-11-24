@@ -324,6 +324,75 @@ unsafe extern "C" fn cfs_seek_extent(
         .map_or_else(|error| error.to_errno() as i64, |offset| offset as i64)
 }
 
+#[repr(C)]
+struct FiemapExtent {
+    logical: u64,
+    physical: u64,
+    length: u64,
+    encoded: bool,
+    last: bool,
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_fiemap_fixed(
+    version: u32,
+    metadata: *const u8,
+    length: usize,
+    index: usize,
+    start: u64,
+    end: u64,
+    records: *mut FiemapExtent,
+    limit: u32,
+    count: *mut u32,
+) -> i32 {
+    let result = (|| -> Result<u32> {
+        // SAFETY: C pins the committed metadata under the snapshot lock.
+        let bytes = unsafe { slice::from_raw_parts(metadata, length) };
+        let view = View::tables(bytes, u64::MAX, u64::MAX, version).map_err(|_| EUCLEAN)?;
+        let (_, size, _) = view.file(index).map_err(|_| EUCLEAN)?;
+        let end = end.min(size);
+        if start >= end {
+            return Ok(0);
+        }
+        let key = (index as u32, (start / CHUNK as u64) as u32);
+        let get_key = |slot| Ok(view.extent(slot)?.key);
+        let first = find_index(view.extents, key, get_key).map_err(|_| EUCLEAN)?;
+        let last = find_index(view.extents, (key.0 + 1, 0), get_key).map_err(|_| EUCLEAN)?;
+        let mut emitted = 0;
+        for slot in first..last {
+            let mapping = view.extent(slot).map_err(|_| EUCLEAN)?;
+            let logical = u64::from(mapping.key.1) * CHUNK as u64;
+            let length = u64::from(mapping.extent.visible);
+            if logical >= end || (limit != 0 && emitted == limit) {
+                break;
+            }
+            if logical + length <= start {
+                continue;
+            }
+            if limit != 0 {
+                // SAFETY: C lends limit records and emitted is less than limit.
+                unsafe { records.add(emitted as usize).write(FiemapExtent {
+                    logical,
+                    physical: mapping.extent.offset,
+                    length,
+                    encoded: mapping.extent.codec == disk_v2::ZSTD,
+                    last: slot + 1 == last,
+                }) };
+            }
+            emitted += 1;
+        }
+        Ok(emitted)
+    })();
+    match result {
+        Ok(value) => {
+            // SAFETY: C lends the count slot exclusively.
+            unsafe { count.write(value) };
+            0
+        }
+        Err(error) => error.to_errno(),
+    }
+}
+
 fn v2_entry(
     version: u32,
     bytes: &[u8],

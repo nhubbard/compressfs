@@ -510,6 +510,19 @@ static void verify_v2(const char *name, const char *fixture, size_t tail_mapped,
 	fd = open_file(ROOT "/sample");
 	check(fstat(fd, &st) == 0 && st.st_size == source_st.st_size &&
 	      st.st_mtime > 0 && st.st_blocks == 16, "v2 file metadata");
+	struct fiemap *map = calloc(1, sizeof(*map) + 2 * sizeof(struct fiemap_extent));
+	check(map != NULL, "allocate fixed-table FIEMAP request");
+	map->fm_length = UINT64_MAX;
+	map->fm_extent_count = 2;
+	check(ioctl(fd, FS_IOC_FIEMAP, map) == 0 && map->fm_mapped_extents == 2 &&
+	      map->fm_extents[0].fe_logical == 0 && map->fm_extents[0].fe_length == CHUNK &&
+	      (map->fm_extents[0].fe_flags & FIEMAP_EXTENT_ENCODED) &&
+	      map->fm_extents[1].fe_logical == 2 * CHUNK &&
+	      map->fm_extents[1].fe_length == tail_mapped &&
+	      (map->fm_extents[1].fe_flags & FIEMAP_EXTENT_LAST) &&
+	      !(map->fm_extents[1].fe_flags & FIEMAP_EXTENT_ENCODED),
+	      "fixed-table FIEMAP skips the hole and reports the visible tail");
+	free(map);
 	stats = space_stats(fd);
 	root = open_file(ROOT);
 	verify_v2_uuid(root);
@@ -717,6 +730,10 @@ static void verify_v2_writes(const char *image, const char *options)
 
 	check(pwrite(other, "Y", 1, 0) == 1, "replace a short allocation");
 	if (options) {
+		struct fiemap map = { .fm_length = UINT64_MAX, .fm_flags = FIEMAP_FLAG_SYNC };
+		check(ioctl(other, FS_IOC_FIEMAP, &map) == 0 && map.fm_mapped_extents == 1 &&
+		      space_stats(root).sequence > sequence,
+		      "FIEMAP sync publishes a queued fixed-table write before reporting it");
 		struct space_stats stats = space_stats(root);
 
 		for (int attempt = 0; stats.sequence == sequence && attempt < 200; attempt++) {
