@@ -1279,7 +1279,7 @@ static void inspect_device(char *report, size_t capacity)
 static void verify_block_format(void)
 {
 	static const char * const fields[] = {
-		"sequence", "checkpoint_roots", "filesystem_bytes", "backing_device_bytes",
+		"sequence", "checkpoint_roots", "checkpoint_degraded", "filesystem_bytes", "backing_device_bytes",
 		"logical_bytes", "mapped_bytes", "stored_bytes", "allocated_bytes",
 		"retained_only_bytes", "free_data_bytes",
 	};

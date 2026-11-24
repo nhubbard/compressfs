@@ -42,7 +42,9 @@ reporting success.
 Use `mkcompressfs --v4 inspect DEVICE_OR_IMAGE` on a detached volume to
 read its UUID, checkpoint sequence, committed and backing sizes, and
 compression accounting. Free and retained-only bytes are reported when
-the checkpoint set is complete.
+the checkpoint set is complete. The `checkpoint_degraded` field
+is 1 for a degraded set and 0 for a valid pair or a fresh volume with
+an empty alternate slot.
 The command checks metadata. Use `fsck.compressfs -n` to verify payloads.
 
 After enlarging the backing storage, use `mkcompressfs --v4 grow DEVICE`
