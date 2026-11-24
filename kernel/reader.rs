@@ -687,7 +687,7 @@ fn load_root(sb: *mut c_void, device: u64, slot: u64, header: &mut Buffer) -> Re
         return Ok(None);
     };
     let mut sorted = Buffer::new(view.extents * size_of::<Range>())?;
-    if view.validate(checkpoint.version, sorted.ranges()).is_err() {
+    if view.validate(checkpoint.version, sorted.ranges(), |_| {}).is_err() {
         return Ok(None);
     }
     Ok(Some(Root {
@@ -1139,8 +1139,13 @@ fn prepare_snapshot(
     let candidate = View::tables(&snapshot.bytes()[..len], capacity, sequence, commit.version)
         .map_err(|_| EUCLEAN)?;
     let mut ranges = Buffer::new(candidate.extents * size_of::<Range>())?;
+    let mut blocks = 0;
     candidate
-        .validate(commit.version, ranges.ranges())
+        .validate(commit.version, ranges.ranges(), |entry| {
+            if entry.key.0 as usize == index {
+                blocks += disk_v2::blocks(u64::from(entry.extent.stored)) / 512;
+            }
+        })
         .map_err(|_| EUCLEAN)?;
     let (allocation_start, free_blocks) = allocation_space(
         ranges.ranges(),
@@ -1148,13 +1153,6 @@ fn prepare_snapshot(
         capacity,
         commit.version,
     );
-    let blocks = ranges
-        .ranges()
-        .iter()
-        .filter(|entry| entry.key.0 == index as u32)
-        .map(|entry| disk_v2::blocks(entry.extent.stored as u64) / 512)
-        .sum();
-
     let reserved_blocks = payloads
         .iter()
         .map(|payload| payload.data.len as u64 / disk_v2::BLOCK)

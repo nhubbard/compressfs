@@ -3634,7 +3634,8 @@ static void verify_v4_extent_limit(void)
 	struct space_stats stats = space_stats(fd);
 	check(stats.format == 4 && stats.sequence == 1 && stats.raw == extent_count &&
 	      stats.mapped == extent_count && fstat(fd, &st) == 0 &&
-	      st.st_size == (extent_count - 1) * CHUNK + 1, "mount the full v4 checkpoint");
+	      st.st_size == (extent_count - 1) * CHUNK + 1 &&
+	      st.st_blocks == extent_count * 8, "mount the full v4 checkpoint");
 	for (off_t index = extent_count / 2; index < extent_count; index += extent_count / 2 - 1)
 		check(pread(fd, &byte, 1, index * CHUNK) == 1 && byte == index % 251,
 		      "read a marker from the full v4 checkpoint");
@@ -3660,10 +3661,12 @@ static void verify_v4_extent_limit(void)
 	       io_metric(root, "write_allocation_ns") - allocation_ns);
 	check(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, CHUNK) == 0 &&
 	      lseek(fd, 0, SEEK_DATA) == CHUNK &&
+	      fstat(fd, &st) == 0 && st.st_blocks == (extent_count - 1) * 8 &&
 	      report_metric(root, STATS_XATTR, "free_extent_slots") == 1,
 	      "whole-chunk punch frees one extent slot");
 	prepare_ns = io_metric(root, "file_prepare_ns");
 	check(pwrite(fd, "X", 1, extent_count * CHUNK) == 1 && fsync(fd) == 0 &&
+	      fstat(fd, &st) == 0 && st.st_blocks == extent_count * 8 &&
 	      !report_metric(root, STATS_XATTR, "free_extent_slots"),
 	      "write reuses the freed extent slot");
 	printf("VM: v4 131072-extent slot reuse preparation %llu ns\n",

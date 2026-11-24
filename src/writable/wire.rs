@@ -77,7 +77,7 @@ impl Snapshot {
     pub fn decode(bytes: &[u8], checkpoint: &Checkpoint) -> io::Result<Self> {
         let view = View::open(bytes, checkpoint).map_err(|e| corrupt(e.0))?;
         let mut ranges = vec![Range::default(); view.extents];
-        view.validate(checkpoint.version, &mut ranges)
+        view.validate(checkpoint.version, &mut ranges, |_| {})
             .map_err(|e| corrupt(e.0))?;
         let mut snapshot = Self {
             file_width: view.file_width,

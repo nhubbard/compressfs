@@ -423,7 +423,12 @@ impl<'a> View<'a> {
         Ok(Range { key, extent })
     }
 
-    pub(crate) fn validate(&self, version: u32, ranges: &mut [Range]) -> Result<()> {
+    pub(crate) fn validate(
+        &self,
+        version: u32,
+        ranges: &mut [Range],
+        mut visit: impl FnMut(&Range),
+    ) -> Result<()> {
         if self.extents != ranges.len() {
             return Err(Invalid("invalid validation workspace"));
         }
@@ -482,6 +487,7 @@ impl<'a> View<'a> {
                 return Err(Invalid("extent keys out of order"));
             }
             previous = Some(range.key);
+            visit(&range);
             *out = range;
         }
         sort_physical_ranges(ranges);
