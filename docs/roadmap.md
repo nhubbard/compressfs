@@ -15,14 +15,12 @@ terminator in memory for VFS path resolution. Validate the target as
 nonempty and reject embedded NULs. Treat its bytes as opaque to preserve
 relative paths, dangling targets, and non-UTF-8 names.
 
-Link creation needs one checkpoint for the payload, extent tree, inode
-tree, and directory entry. Publishing the name separately could leave a
-visible link with no target after power loss. Rename, unlink, hard-link,
-and orphan cleanup must account for the target extent. The builder must
-read targets with readlink, and fsck must validate both their extent
-shape and their decoded bytes. Test this with cp and tar on the direct
-NVMe partition, including checkpoint recovery and a full-volume
-creation failure.
+Link creation publishes one checkpoint for the payload, extent tree,
+inode tree, and directory entry. Rename, unlink, hard-link, and
+orphan cleanup account for the target extent. The builder reads targets
+with readlink, and fsck validates their extent shape and bytes.
+Full-volume creation failure and power-loss tests specific to link
+creation remain pending.
 
 Before enabling links, define the compatibility transition for both
 checkpoint slots. Current readers reject a checksum-valid indexed
@@ -33,8 +31,8 @@ after interrupted conversion.
 
 The formatter's `--extended-format` option selects `CFSPG003` for newly
 created volumes. The module and offline tools preserve that magic in
-every populated slot. Imported symbolic links can be resolved on a
-mounted volume. Live symlink creation is pending. For existing volumes, use
+every populated slot. Links can be created and resolved on mounted
+extended volumes. For existing volumes, use
 offline copy conversion to a separate destination, verify the result
 with the new checker, then publish the completed conversion. An in-place
 transition that leaves one slot readable by older repair tools requires

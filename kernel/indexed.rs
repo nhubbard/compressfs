@@ -9,7 +9,7 @@ use kernel::{
     alloc::{flags::GFP_KERNEL, KBox, KVVec},
     error::{
         code::{
-            EEXIST, EFBIG, EINVAL, EIO, ENOENT, ENOSPC, ENOTEMPTY, ENXIO, EOVERFLOW, EROFS, EUCLEAN,
+            EEXIST, EFBIG, EINVAL, EIO, ENOENT, ENOSPC, ENOTEMPTY, ENXIO, EOPNOTSUPP, EOVERFLOW, EROFS, EUCLEAN,
         },
         Result,
     },
@@ -2032,16 +2032,24 @@ unsafe extern "C" fn cfs_add_indexed_name(
     parent: u64,
     entry: *const Entry,
     link: bool,
+    target: *const u8,
+    target_len: usize,
     free_blocks: *mut u64,
     failure_stage: *mut u32,
 ) -> i32 {
     // SAFETY: The caller holds the exclusive snapshot lock and pins the mount.
     let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
-    let pages = WALK_PAGES.max(1 + INDEXED_METADATA_BATCH_PAGES);
+    let pages = WALK_PAGES
+        .max(1 + INDEXED_METADATA_BATCH_PAGES)
+        .max(2 + usize::from(extent_wire::MAX_LEVEL));
     let result = mount.with_write_scratch(pages, |mount, scratch| -> Result {
         // SAFETY: C pins the VFS entry through the call.
         let entry = unsafe { &*entry };
-        let (kind, permission_mask) = if entry.directory {
+        let current = mount.checkpoint;
+        let symlink = !target.is_null();
+        let (kind, permission_mask) = if symlink {
+            (0o120000, 0o777)
+        } else if entry.directory {
             (0o040000, 0o3777)
         } else {
             (0o100000, 0o777)
@@ -2053,7 +2061,24 @@ unsafe extern "C" fn cfs_add_indexed_name(
         }
         // SAFETY: A live VFS qstr owns the entry name for the whole transaction.
         let name = unsafe { slice::from_raw_parts(entry.name, entry.len) };
-        let current = mount.checkpoint;
+        let target = if symlink {
+            if current.format != indexed_checkpoint::IndexedFormat::Extended {
+                return Err(EOPNOTSUPP);
+            }
+            if link || entry.directory || entry.mode != 0o120777
+                || !(1..=inode_page::MAX_LINK_TARGET).contains(&target_len)
+            {
+                return Err(EINVAL);
+            }
+            // SAFETY: VFS lends the initialized target bytes for this synchronous call.
+            let bytes = unsafe { slice::from_raw_parts(target, target_len) };
+            if bytes.contains(&0) {
+                return Err(EINVAL);
+            }
+            bytes
+        } else {
+            &[]
+        };
         let number = (entry.index as u64).checked_add(2).ok_or(EUCLEAN)?;
         let next_inode = if link {
             let inode = mount.inode(number)?;
@@ -2095,8 +2120,8 @@ unsafe extern "C" fn cfs_add_indexed_name(
                     uid: entry.uid,
                     gid: entry.gid,
                     links: if entry.directory { 2 } else { 1 },
-                    size: 0,
-                    allocated: 0,
+                    size: target.len() as u64,
+                    allocated: if symlink { PAGE as u64 } else { 0 },
                     atime_ns: entry.atime_ns as i64,
                     mtime_ns: entry.mtime_ns as i64,
                     ctime_ns: entry.ctime_ns as i64,
@@ -2122,15 +2147,61 @@ unsafe extern "C" fn cfs_add_indexed_name(
         {
             entries.push(row, GFP_KERNEL)?;
         }
-        // SAFETY: The snapshot lock serializes reservations and sb is pinned.
+        let mut extent_root = current.extent_root;
+        let mut extent_reservation = None;
+        if symlink {
+            let mut payload = Buffer::new(PAGE)?;
+            payload.bytes_mut()[..target.len()].copy_from_slice(target);
+            let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+            let [page, sibling, ancestors @ ..] = scratch.bytes_mut().as_chunks_mut::<PAGE>().0 else {
+                return Err(EUCLEAN);
+            };
+            let path = extent_wire::update_path::<kernel::error::Error>(
+                extent_root, geometry, (number, 0), true, page, ancestors,
+                |offset, page| {
+                    // SAFETY: The caller pins the device and lends exclusive scratch.
+                    kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
+                },
+            )?;
+            if path.old().is_some() {
+                return Err(EUCLEAN);
+            }
+            let extent = extent_wire::Extent {
+                offset: 0,
+                generation: sequence,
+                stored: target_len as u32,
+                logical: target_len as u32,
+                visible: target_len as u32,
+                codec: super::disk_v2::RAW,
+                crc: super::kernel_crc32(target),
+            };
+            let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
+            // SAFETY: The device and gaps remain pinned under the checkpoint lock.
+            let (root, plan, batch) = unsafe {
+                stage_indexed_extent(sb, gaps, path, sibling, extent, payload.bytes(), 0)?
+            };
+            // SAFETY: The aligned payload and staged metadata are reserved through completion.
+            unsafe { batch.submit(sb)? };
+            extent_root = root;
+            extent_reservation = Some(plan);
+        }
+        let mut free = mount.free_offsets()?.filter(|offset| {
+            extent_reservation.as_ref().is_none_or(|plan| {
+                *offset != plan.payload && !plan.metadata().contains(offset)
+            })
+        });
+        // SAFETY: The snapshot lock serializes reservations and the iterator
+        // excludes the target and extent pages staged above.
         let (inode_root, directory_root) = unsafe {
-            stage_namespace(sb, mount, &inodes, &entries, scratch, &mut mount.free_offsets()?)?
+            stage_namespace(sb, mount, &inodes, &entries, scratch, &mut free)?
         };
+        drop(free);
         let next = IndexedCheckpoint {
             sequence,
             next_inode,
             inode_root,
             directory_root,
+            extent_root,
             ..current
         };
         drop(entries);

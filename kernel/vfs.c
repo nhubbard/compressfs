@@ -2325,14 +2325,18 @@ static void cfs_indexed_update_dir_times(struct inode *dir, struct timespec64 no
 }
 
 static int cfs_indexed_create_node(struct mnt_idmap *idmap, struct inode *dir,
-				   struct dentry *dentry, umode_t mode, bool directory)
+				   struct dentry *dentry, umode_t mode,
+				   const char *target, size_t target_len)
 {
 	struct super_block *sb = dir->i_sb;
 	struct cfs_sb *s = sb->s_fs_info;
+	bool directory = S_ISDIR(mode);
 	struct cfs_entry entry = {
 		.name = dentry->d_name.name,
 		.len = dentry->d_name.len,
-		.mode = (directory ? S_IFDIR : S_IFREG) | (mode & S_IALLUGO),
+		.mode = mode,
+		.size = target_len,
+		.blocks = target_len ? CFS_BLOCK / 512 : 0,
 		.directory = directory,
 		.links = 1,
 	};
@@ -2371,7 +2375,7 @@ static int cfs_indexed_create_node(struct mnt_idmap *idmap, struct inode *dir,
 	entry.uid = i_uid_read(inode);
 	entry.gid = i_gid_read(inode);
 	ret = cfs_add_indexed_name(sb, s->metadata, dir->i_ino, &entry, false,
-				 &s->info.free_blocks, &failure_stage);
+				 target, target_len, &s->info.free_blocks, &failure_stage);
 	if (!ret) {
 		s->commit.sequence++;
 		s->info.entries++;
@@ -2394,6 +2398,18 @@ out:
 	return ret;
 }
 
+static int cfs_indexed_symlink(struct mnt_idmap *idmap, struct inode *dir,
+			       struct dentry *dentry, const char *target)
+{
+	size_t length = strnlen(target, CFS_BLOCK);
+
+	if (!length)
+		return -ENOENT;
+	if (length == CFS_BLOCK)
+		return -ENAMETOOLONG;
+	return cfs_indexed_create_node(idmap, dir, dentry, S_IFLNK | 0777, target, length);
+}
+
 static int cfs_create(struct mnt_idmap *idmap, struct inode *dir,
 		      struct dentry *dentry, umode_t mode)
 {
@@ -2402,7 +2418,8 @@ static int cfs_create(struct mnt_idmap *idmap, struct inode *dir,
 	if (s->commit.version == CFS_PAGED_VERSION)
 		return cfs_paged_create(dir, dentry, mode);
 	if (s->commit.version == CFS_INDEXED_VERSION)
-		return cfs_indexed_create_node(idmap, dir, dentry, mode, false);
+		return cfs_indexed_create_node(idmap, dir, dentry, S_IFREG | (mode & S_IALLUGO),
+					       NULL, 0);
 	return cfs_create_node(idmap, dir, dentry, mode, false);
 }
 
@@ -2413,7 +2430,8 @@ static struct dentry *cfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
 	int ret;
 
 	if (s->commit.version == CFS_INDEXED_VERSION)
-		ret = cfs_indexed_create_node(idmap, dir, dentry, mode, true);
+		ret = cfs_indexed_create_node(idmap, dir, dentry, S_IFDIR | (mode & S_IALLUGO),
+					      NULL, 0);
 	else
 		ret = cfs_create_node(idmap, dir, dentry, mode, true);
 
@@ -2683,7 +2701,7 @@ static int cfs_indexed_link(struct dentry *source, struct inode *dir, struct den
 		ret = -EIO;
 	else
 		ret = cfs_add_indexed_name(sb, s->metadata, dir->i_ino, &entry, true,
-					   &s->info.free_blocks, &failure_stage);
+					   NULL, 0, &s->info.free_blocks, &failure_stage);
 	if (!ret) {
 		s->commit.sequence++;
 		cfs_indexed_update_dir_times(dir, now);
@@ -2712,6 +2730,7 @@ static const struct inode_operations cfs_indexed_dir_iops = {
 	.unlink = cfs_remove_name,
 	.rmdir = cfs_remove_name,
 	.link = cfs_indexed_link,
+	.symlink = cfs_indexed_symlink,
 };
 
 static int cfs_discard_range(struct cfs_sb *s, u64 offset, u64 length)

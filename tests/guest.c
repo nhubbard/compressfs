@@ -4559,6 +4559,42 @@ static void verify_indexed_symlink(void)
 	close(fd);
 }
 
+static void verify_live_indexed_symlink(void)
+{
+	char target[16];
+	struct stat info, sample;
+
+	check(lstat(ROOT "/work/live-symlink", &info) == 0 &&
+	      S_ISLNK(info.st_mode) && info.st_size == 9 &&
+	      readlink(ROOT "/work/live-symlink", target, sizeof(target)) == 9 &&
+	      !memcmp(target, "../sample", 9) &&
+	      stat(ROOT "/work/live-symlink", &info) == 0 &&
+	      stat(ROOT "/sample", &sample) == 0 && info.st_ino == sample.st_ino,
+	      "resolve the live relative symbolic link");
+}
+
+static void create_live_indexed_symlink(void)
+{
+	char *copy[] = {"/bin/cp", "-a", ROOT "/work/original-symlink",
+			ROOT "/work/copied-symlink", NULL};
+	char target[16];
+
+	check(symlink("../sample", ROOT "/work/original-symlink") == 0,
+	      "create live symbolic link");
+	run_partition_command(copy);
+	check(link(ROOT "/work/copied-symlink", ROOT "/work/alias-symlink") == 0 &&
+	      rename(ROOT "/work/alias-symlink", ROOT "/work/live-symlink") == 0 &&
+	      unlink(ROOT "/work/copied-symlink") == 0 &&
+	      unlink(ROOT "/work/original-symlink") == 0,
+	      "copy, hard-link, rename, and unlink live symbolic links");
+	check(symlink("missing", ROOT "/work/dangling-symlink") == 0 &&
+	      readlink(ROOT "/work/dangling-symlink", target, sizeof(target)) == 7 &&
+	      !memcmp(target, "missing", 7) &&
+	      access(ROOT "/work/dangling-symlink", F_OK) < 0 && errno == ENOENT &&
+	      unlink(ROOT "/work/dangling-symlink") == 0, "handle a dangling symbolic link");
+	verify_live_indexed_symlink();
+}
+
 static void indexed_format_device(bool recovered, bool repair_in_place)
 {
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed format devtmpfs");
@@ -4574,6 +4610,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 		expect_offline_check(device, "--repair-in-place", NULL, 8);
 		verify_indexed_partition_file(0600);
 		verify_indexed_symlink();
+		verify_live_indexed_symlink();
 		struct stat root, tree;
 		check(stat(ROOT, &root) == 0 && root.st_mtim.tv_sec > 0 &&
 		      stat("/tree", &tree) == 0 &&
@@ -4788,6 +4825,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 		after_attrs.st_ctim.tv_nsec > before_attrs.st_ctim.tv_nsec)),
 	      "chown advances indexed ctime");
 	verify_indexed_cold_write(device);
+	create_live_indexed_symlink();
 	root_fd = open_file(ROOT);
 	struct fstrim_range all = { .len = UINT64_MAX };
 
@@ -4809,6 +4847,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	      reopened.st_ctim.tv_nsec == after_attrs.st_ctim.tv_nsec,
 	      "remount preserved committed attribute ctime");
 	verify_indexed_partition_file(0600);
+	verify_live_indexed_symlink();
 	verify_partition_archive_file();
 	verify_partition_sparse_file();
 	verify_partition_boundary_times();
