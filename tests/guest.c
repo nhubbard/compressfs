@@ -4970,6 +4970,10 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	check(close(before_grow) == 0 && umount(ROOT) == 0, "unmount before growing");
 	expect_device_maintenance_format(device, "grow", "--indexed", NULL, 0);
 	expect_offline_check(device, "-n", NULL, 0);
+	set_nvme_fixture_partition_size(768 * 1024);
+	expect_offline_check(device, "--repair-in-place", NULL, 4);
+	set_nvme_fixture_partition_size(1024 * 1024);
+	expect_offline_check(device, "-n", NULL, 0);
 	expect_format_device_at(device, "--indexed", "/tree", NULL, NULL, 1);
 	check(mkdir("/trace", 0700) == 0 && mount("tracefs", "/trace", "tracefs", 0, NULL) == 0,
 	      "mount indexed NVMe tracefs");
@@ -6693,6 +6697,7 @@ static void indexed_checkpoint_read_fault(bool newest_unreadable)
 	      strstr(inspection, newest_unreadable ? "sequence=0\n" : "sequence=1\n") &&
 	      !strstr(inspection, "free_data_bytes="),
 	      "offline indexed inspection reports a surviving slot without free-space estimates");
+	expect_offline_check(device, "--repair-in-place", NULL, 8);
 	expect_offline_check(device, "--repair-copy", "/fixtures/indexed-recovered.cfs", 1);
 	expect_offline_check("/fixtures/indexed-recovered.cfs", "-n", NULL, 0);
 	load("/loop.ko", "max_loop=1");

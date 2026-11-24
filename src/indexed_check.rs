@@ -507,7 +507,21 @@ pub(crate) fn repair(
     capacity: u64,
     output: Option<&std::path::Path>,
 ) -> io::Result<u8> {
-    let retained = load_readable(file, capacity)?;
+    let retained = if output.is_some() {
+        load_readable(file, capacity)?
+    } else {
+        IndexedCheckpoints::load(capacity, &mut [0; PAGE_SIZE], |offset, page| {
+            file.read_exact_at(page, offset)?;
+            if let Ok(checkpoint) = IndexedCheckpoint::decode(page, offset, u64::MAX) {
+                if checkpoint.capacity > capacity {
+                    return Err(malformed(
+                        "indexed checkpoint extends beyond the backing device; restore its size before in-place repair",
+                    ));
+                }
+            }
+            Ok(())
+        })?
+    };
     if !retained.degraded {
         match verify(file, &retained) {
             Ok(_) => {

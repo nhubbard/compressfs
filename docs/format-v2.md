@@ -201,6 +201,10 @@ survive interrupted publication. Recovery from the older checkpoint
 discards changes unique to the damaged checkpoint. Use `--repair-copy`
 to preserve the source. In-place repair returns 1 after a verified
 repair and 0 if the image is already clean.
+An indexed in-place repair requires both checkpoint slots to be
+readable. It also refuses to overwrite an intact checkpoint header
+whose committed capacity exceeds the visible backing size. Restore
+the original device geometry before attempting an in-place repair.
 
 ### Recover after a failed checkpoint flush
 
