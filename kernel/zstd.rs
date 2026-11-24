@@ -20,7 +20,10 @@ unsafe extern "C" {
         dst: *mut u8,
         dst_len: usize,
     ) -> i32;
+    fn cfs_zstd_encoder_capacity(src_len: usize, level: u32) -> usize;
     fn cfs_zstd_encode(
+        workspace: *mut u8,
+        workspace_len: usize,
         src: *const u8,
         src_len: usize,
         dst: *mut u8,
@@ -69,30 +72,51 @@ impl Decoder {
     }
 }
 
-fn encode(src: &[u8], dst: &mut [MaybeUninit<u8>], level: u32) -> usize {
-    if src.is_empty() || src.len() > crate::format::CHUNK || !matches!(level, 10 | 19) {
-        return 0;
-    }
-    // SAFETY: Both slices are live and disjoint. C initializes the prefix it
-    // reports, or returns zero on failure.
-    let stored = unsafe {
-        cfs_zstd_encode(
-            src.as_ptr(),
-            src.len(),
-            dst.as_mut_ptr().cast(),
-            dst.len(),
-            level,
-        )
-    };
-    if stored == 0 || stored > dst.len() {
-        return 0;
-    }
-    // SAFETY: The codec initialized and bounds-checked the prefix above.
-    let frame = unsafe { slice::from_raw_parts(dst.as_ptr().cast(), stored) };
-    if zstd_frame::valid(frame, src.len()) {
-        stored
-    } else {
-        0
+struct Encoder {
+    workspace: Option<Buffer>,
+}
+
+impl Encoder {
+    fn encode(&mut self, src: &[u8], dst: &mut [MaybeUninit<u8>], level: u32) -> Result<usize> {
+        if src.is_empty() || src.len() > crate::format::CHUNK || !matches!(level, 10 | 19) {
+            return Ok(0);
+        }
+        // SAFETY: The capacity query takes validated scalar parameters.
+        let required = unsafe { cfs_zstd_encoder_capacity(src.len(), level) };
+        if required == 0 {
+            return Ok(0);
+        }
+        if self
+            .workspace
+            .as_ref()
+            .is_none_or(|buffer| buffer.len < required)
+        {
+            self.workspace = Some(Buffer::new(required)?);
+        }
+        let workspace = self.workspace.as_mut().ok_or(EIO)?;
+        // SAFETY: All buffers are live and disjoint. The exclusive workspace
+        // meets the codec's size requirement for this input and level.
+        let stored = unsafe {
+            cfs_zstd_encode(
+                workspace.base.as_ptr(),
+                workspace.len,
+                src.as_ptr(),
+                src.len(),
+                dst.as_mut_ptr().cast(),
+                dst.len(),
+                level,
+            )
+        };
+        if stored == 0 || stored > dst.len() {
+            return Ok(0);
+        }
+        // SAFETY: The codec initialized and bounds-checked the prefix above.
+        let frame = unsafe { slice::from_raw_parts(dst.as_ptr().cast(), stored) };
+        Ok(if zstd_frame::valid(frame, src.len()) {
+            stored
+        } else {
+            0
+        })
     }
 }
 
@@ -110,20 +134,37 @@ unsafe extern "C" fn cfs_decoder_destroy(decoder: *mut Decoder) {
 }
 
 #[no_mangle]
+extern "C" fn cfs_encoder_create() -> *mut Encoder {
+    KBox::new(Encoder { workspace: None }, GFP_KERNEL).map_or(ptr::null_mut(), KBox::into_raw)
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_encoder_destroy(encoder: *mut Encoder) {
+    if !encoder.is_null() {
+        // SAFETY: C transfers ownership after stopping the recompression worker.
+        unsafe { drop(KBox::from_raw(encoder)) };
+    }
+}
+
+#[no_mangle]
 unsafe extern "C" fn cfs_encode_frame(
+    encoder: *mut Encoder,
     src: *const u8,
     src_len: usize,
     dst: *mut u8,
     dst_len: usize,
     level: u32,
-) -> usize {
+) -> isize {
     // SAFETY: The single worker lends initialized input and exclusive output
     // scratch buffers for the duration of the call.
-    let (src, dst) = unsafe {
+    let (encoder, src, dst) = unsafe {
         (
+            &mut *encoder,
             slice::from_raw_parts(src, src_len),
             slice::from_raw_parts_mut(dst.cast::<MaybeUninit<u8>>(), dst_len),
         )
     };
-    encode(src, dst, level)
+    encoder
+        .encode(src, dst, level)
+        .map_or_else(|e| e.to_errno() as isize, |n| n as isize)
 }

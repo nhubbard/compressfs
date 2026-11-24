@@ -105,6 +105,7 @@ struct cfs_sb {
 	u64 recompress_sequence;
 	u8 *compress_input;
 	u8 *compress_output;
+	struct cfs_encoder *encoder;
 };
 
 struct cfs_mount_options {
@@ -139,7 +140,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	struct super_block *sb = s->read.sb;
 	struct cfs_recompress_candidate candidate;
 	unsigned int nofs;
-	size_t stored;
+	ssize_t stored;
 	u64 start;
 	int picked;
 
@@ -172,11 +173,15 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 
 	/* No device extent or filesystem lock is pinned during CPU work. */
 	start = ktime_get_ns();
-	stored = cfs_encode_frame(s->compress_input, candidate.visible, s->compress_output,
+	stored = cfs_encode_frame(s->encoder, s->compress_input, candidate.visible, s->compress_output,
 				  s->info.max_stored, candidate.level);
 	atomic64_inc(&s->metrics[CFS_ENCODE_ATTEMPTS]);
 	atomic64_add(candidate.visible, &s->metrics[CFS_ENCODE_INPUT_BYTES]);
 	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_ENCODE_NS]);
+	if (stored < 0) {
+		cfs_recompress_retry(s->info.max_extents, s->attempts, &candidate);
+		return false;
+	}
 	if (!stored)
 		return true;
 	if (!sb_start_write_trylock(sb)) {
@@ -242,7 +247,8 @@ static int cfs_start_recompress(struct cfs_sb *s, u32 delay)
 	s->attempts = kvcalloc(s->info.max_extents, sizeof(*s->attempts), GFP_KERNEL);
 	s->compress_input = vmalloc(s->info.chunk_size);
 	s->compress_output = vmalloc(s->info.max_stored);
-	if (!s->last_touch || !s->attempts || !s->compress_input || !s->compress_output)
+	s->encoder = cfs_encoder_create();
+	if (!s->last_touch || !s->attempts || !s->compress_input || !s->compress_output || !s->encoder)
 		return -ENOMEM;
 	for (i = 0; i < s->info.entries; i++)
 		atomic64_set(&s->last_touch[i], get_jiffies_64());
@@ -1714,6 +1720,7 @@ static void cfs_kill_super(struct super_block *sb)
 	}
 	kill_block_super(sb);
 	if (s) {
+		cfs_encoder_destroy(s->encoder);
 		vfree(s->compress_output);
 		vfree(s->compress_input);
 		kvfree(s->attempts);

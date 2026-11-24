@@ -138,11 +138,17 @@ int cfs_write_segments(struct super_block *sb, const struct cfs_write_segment *s
 int cfs_flush(struct super_block *sb);
 struct cfs_decoder *cfs_decoder_create(void);
 void cfs_decoder_destroy(struct cfs_decoder *decoder);
-size_t cfs_encode_frame(const u8 *src, size_t src_len, u8 *dst, size_t dst_len, u32 level);
+struct cfs_encoder;
+struct cfs_encoder *cfs_encoder_create(void);
+void cfs_encoder_destroy(struct cfs_encoder *encoder);
+ssize_t cfs_encode_frame(struct cfs_encoder *encoder, const u8 *src, size_t src_len,
+			 u8 *dst, size_t dst_len, u32 level);
 size_t cfs_zstd_decoder_capacity(void);
 int cfs_zstd_decode(void *workspace, size_t workspace_len, const u8 *src,
 		    size_t src_len, u8 *dst, size_t dst_len);
-size_t cfs_zstd_encode(const u8 *src, size_t src_len, u8 *dst, size_t dst_len, u32 level);
+size_t cfs_zstd_encoder_capacity(size_t src_len, u32 level);
+size_t cfs_zstd_encode(void *workspace, size_t workspace_len, const u8 *src,
+		       size_t src_len, u8 *dst, size_t dst_len, u32 level);
 int cfs_header(const u8 *bytes, size_t length, u64 device, size_t *metadata_len);
 int cfs_validate(const u8 *bytes, size_t length, u64 device,
 		 struct cfs_mount_info *info);

@@ -267,7 +267,11 @@ length. The parser uses safe Rust. The actual codec verifies compressed
 block internals and optional Zstd content checksums. The kernel's
 `kernel/zstd.rs` wrapper owns a reusable decoder workspace and exposes
 bounded Rust slice operations. `kernel/zstd_glue.c` calls Linux's
-Zstd API and holds the encoder's bounded workspace during compression.
+Zstd API with a workspace borrowed from Rust. The background worker owns
+one encoder workspace. Rust allocates it on the first eligible encode,
+grows it when the level or input requires more space, and reuses it until
+unmount. The kernel codec's requirement is capped at 32 MiB. Allocation
+failure defers the candidate for retry.
 The online encoder stays conditional on kernel Zstd compression support.
 [Zstandard frame specification](https://www.rfc-editor.org/rfc/rfc8878.html)
 
