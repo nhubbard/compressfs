@@ -2510,17 +2510,44 @@ static void punch_fault(void)
 		pause();
 }
 
+static const char powercut_suffix[] = "native checkpoint before abrupt VM stop";
+
+static void verify_powercut_mount(const char *mode)
+{
+	bool published = !strcmp(mode, "recovered-published");
+	size_t size = published ? CHUNK + sizeof(powercut_suffix) - 1 : 0;
+	unsigned char *expected = malloc(CHUNK + sizeof(powercut_suffix));
+	struct stat st;
+
+	check(expected != NULL, "allocate expected restart payload");
+	memset(expected, 'Z', CHUNK);
+	memcpy(expected + CHUNK, powercut_suffix, sizeof(powercut_suffix) - 1);
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "restart devtmpfs");
+	load("/compressfs.ko", "");
+	check(mount(probe_device(), ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+	      "mount recovered NVMe checkpoint");
+	int fd = open_file(ROOT "/sample");
+
+	check(fstat(fd, &st) == 0 && st.st_size == (off_t)size &&
+	      space_stats(fd).sequence == (unsigned int)published, "restart selects the verified checkpoint");
+	for (size_t offset = 0; offset <= size; offset += 4096)
+		check_window(fd, expected, size, offset, 4096);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount recovered NVMe checkpoint");
+	free(expected);
+	puts("COMPRESSFS_NVME_RECOVERY_MOUNT_PASS");
+}
+
 static void powercut(int inject_error, int reclaim_error, int failed_flush, bool synchronous)
 {
 	int fd;
 	const char *device;
-	const char suffix[] = "native checkpoint before abrupt VM stop";
-	const size_t size = CHUNK + sizeof(suffix) - 1;
+	const size_t size = CHUNK + sizeof(powercut_suffix) - 1;
 	char *payload = malloc(size);
 
 	check(payload != NULL, "durability payload allocation");
 	memset(payload, 0x5a, CHUNK);
-	memcpy(payload + CHUNK, suffix, sizeof(suffix) - 1);
+	memcpy(payload + CHUNK, powercut_suffix, sizeof(powercut_suffix) - 1);
 
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "power-cut devtmpfs");
 	load("/compressfs.ko", "");
@@ -3602,6 +3629,8 @@ int main(void)
 			nvme_trim_probe(!strcmp(probe, "fitrim"));
 		else if (probe && !strcmp(probe, "checkpoint-error"))
 			checkpoint_read_fault();
+		else if (probe && (!strcmp(probe, "recovered-published") || !strcmp(probe, "recovered-old")))
+			verify_powercut_mount(probe);
 		else if (probe)
 			io_probe(probe);
 		else

@@ -354,6 +354,8 @@ RULE
     fi
   fi
   if (( nvme )); then
+    restart_args=("${qemu_args[@]}")
+    restart_cmdline=$cmdline
     attach_nvme "$drive"
   else
     qemu_args+=(-drive "if=virtio,format=raw,cache=writeback,werror=report,file=$drive")
@@ -390,6 +392,18 @@ RULE
     else
       rg -q '^Verified sequence 0, 1 valid checkpoint' "$log"
     fi
+  fi
+  if (( nvme )) && [[ "$mode" == --flush-fault || "$mode" == *-final-flush-fault ]]; then
+    restart_mode=recovered-old
+    if [[ -s "$work/recovered" ]]; then restart_mode=recovered-published; fi
+    qemu_args=("${restart_args[@]}")
+    cmdline=$restart_cmdline
+    attach_nvme "$work/powercut.cfs"
+    timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
+      -append "$cmdline compressfs_io_probe=$restart_mode" 2>&1 | tee -a "$log"
+    rg -q '^COMPRESSFS_NVME_RECOVERY_MOUNT_PASS[[:space:]]*$' "$log"
+    rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"
+    if rg -n "$faults" "$log"; then exit 1; fi
   fi
   printf '%s\n' "$pass" | tee -a "$log"
   exit
