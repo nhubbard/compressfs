@@ -7,14 +7,19 @@ cd "$(dirname "$0")/.."
 mode=${1:-}
 nvme=0
 case "$mode" in
+  --nvme-concurrent) nvme=1; mode=--concurrent ;;
   --nvme-read) nvme=1; mode=--io-trace ;;
   --nvme-write) nvme=1; mode=--write-io-trace ;;
   --nvme-power-cut) nvme=1; mode=--power-cut ;;
 esac
 case "$mode" in
-  ''|--power-cut|--writeback-fault|--payload-write-fault|--punch-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault) ;;
+  ''|--concurrent|--power-cut|--writeback-fault|--payload-write-fault|--punch-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
+if [[ "$mode" == --concurrent && "$nvme" == 0 ]]; then
+  printf 'Use --nvme-concurrent for the concurrent probe\n' >&2
+  exit 2
+fi
 if [[ -z "$mode" ]]; then
   : "${LOOP_MODULE:?set LOOP_MODULE to the matching loop.ko (or loop.ko.zst/xz/gz)}"
 fi
@@ -71,7 +76,17 @@ if (( nvme )) && [[ -n "${NVME_MODULES:-}" ]]; then
   done
 fi
 
-if [[ -n "$mode" ]]; then
+if [[ "$mode" == --concurrent ]]; then
+  args=()
+  for i in {0..3}; do
+    python3 -c 'import sys
+i = int(sys.argv[1])
+for chunk in range(128):
+    sys.stdout.buffer.write(bytes([i * 32 + chunk]) * 131072)' "$i" > "$work/file$i"
+    args+=(--file "file$i" "$work/file$i")
+  done
+  "$mkfs" "$work/powercut.cfs" "${args[@]}"
+elif [[ -n "$mode" ]]; then
   format=--v2
   if [[ "$mode" == --create-fault || "$mode" == --rename-fault ]]; then format=--v3; fi
   "$mkfs" "$format" format "$work/powercut.cfs" 2097152 829e2b2fcbcd49d7a1dfbd492dfb4320 sample
@@ -211,6 +226,9 @@ RULE
     qemu_args+=(-drive "if=virtio,format=raw,readonly=on,rerror=report,file=$drive")
   fi
   cmdline+=" compressfs_io_probe=$probe"
+elif [[ "$mode" == --concurrent ]]; then
+  cmdline+=" compressfs_io_probe=concurrent"
+  probe_marker=COMPRESSFS_CONCURRENT_NVME_PASS
 elif [[ "$mode" == --write-io-trace ]]; then
   if (( !nvme )); then
     qemu_args+=(-drive "if=virtio,format=raw,cache=writeback,werror=report,file=$work/powercut.cfs")

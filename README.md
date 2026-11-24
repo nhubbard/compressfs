@@ -99,6 +99,9 @@ matching modules in dependency order. For the tested CachyOS guest
 the order is `nvme-auth`, `nvme-keyring`, `nvme-core`, then `nvme`.
 The runner accepts compressed module files. A guest with built-in
 NVMe needs no `NVME_MODULES` setting.
+`make vm-nvme-concurrent` uses the same setup to compare one reader with four
+readers sampling separate Zstd chunks. It verifies the contents and prints
+elapsed time, Zstd decode time, and mount mutex wait totals.
 
 ## Compression accounting
 

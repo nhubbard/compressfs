@@ -57,6 +57,8 @@ enum cfs_metric {
 	CFS_DECODE_INPUT_BYTES,
 	CFS_DECODE_NS,
 	CFS_DECODE_ERRORS,
+	CFS_READ_LOCK_CONTENTIONS,
+	CFS_READ_LOCK_WAIT_NS,
 	CFS_METRICS,
 };
 
@@ -584,6 +586,19 @@ static void cfs_fill_folio(struct folio *folio, const u8 *data, size_t len)
 	folio_mark_uptodate(folio);
 }
 
+static void cfs_lock_read_span(struct cfs_sb *s)
+{
+	u64 start;
+
+	if (mutex_trylock(&s->lock))
+		return;
+
+	start = ktime_get_ns();
+	mutex_lock(&s->lock);
+	atomic64_inc(&s->metrics[CFS_READ_LOCK_CONTENTIONS]);
+	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_READ_LOCK_WAIT_NS]);
+}
+
 static int cfs_read_folio(struct file *file, struct folio *folio)
 {
 	struct inode *inode = folio->mapping->host;
@@ -591,7 +606,7 @@ static int cfs_read_folio(struct file *file, struct folio *folio)
 	const u8 *data = NULL;
 	ssize_t len;
 
-	mutex_lock(&s->lock);
+	cfs_lock_read_span(s);
 	len = cfs_read_span_locked(s, inode, folio_pos(folio), folio_size(folio), &data);
 	if (len >= 0)
 		cfs_fill_folio(folio, data, len);
@@ -614,7 +629,7 @@ static void cfs_readahead(struct readahead_control *ractl)
 		const u8 *data = NULL;
 		ssize_t len;
 
-		mutex_lock(&s->lock);
+		cfs_lock_read_span(s);
 		len = cfs_read_span_locked(s, inode, start, span, &data);
 		if (len < 0) {
 			mutex_unlock(&s->lock);
@@ -1392,6 +1407,8 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_DECODE_INPUT_BYTES] = "decode_input_bytes",
 		[CFS_DECODE_NS] = "decode_ns",
 		[CFS_DECODE_ERRORS] = "decode_errors",
+		[CFS_READ_LOCK_CONTENTIONS] = "read_lock_contentions",
+		[CFS_READ_LOCK_WAIT_NS] = "read_lock_wait_ns",
 	};
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	char value[1024];

@@ -191,6 +191,9 @@ operations can contain values from slightly different instants.
 - `read_ns`, `write_ns`, and `flush_ns` sum elapsed operation time.
   `flush_calls` counts filesystem block flush attempts. The three
   `*_errors` counters count failed windows or flushes.
+- `read_lock_contentions` counts demand and readahead callbacks that find
+  the mount mutex held. `read_lock_wait_ns` sums the time those callbacks
+  spend acquiring it. Warm page-cache reads bypass these callbacks.
 - `chunk_cache_hits` and `chunk_cache_misses` count lookups in the
   mount's single decoded-chunk buffer. They include reads, writes that
   preserve old bytes, and recompression. Page-cache hits and sparse

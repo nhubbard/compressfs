@@ -21,6 +21,7 @@
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CHUNK (128 * 1024)
@@ -1869,6 +1870,95 @@ static void verify_block_requests(dev_t device, int writing)
 	}
 }
 
+static uint64_t monotonic_ns(void)
+{
+	struct timespec now;
+
+	check(clock_gettime(CLOCK_MONOTONIC, &now) == 0, "read monotonic clock");
+	return (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+}
+
+static void sample_nvme_file(int file, int first_chunk)
+{
+	char path[64];
+	unsigned char bytes[4096];
+	int fd;
+
+	snprintf(path, sizeof(path), ROOT "/file%d", file);
+	fd = open_file(path);
+	check(posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM) == 0, "disable speculative NVMe reads");
+	for (int i = 0; i < 64; i++) {
+		int chunk = first_chunk + (i * 17) % 64;
+
+		check(pread(fd, bytes, sizeof(bytes), (off_t)chunk * CHUNK) == sizeof(bytes),
+		      "read one cold page per NVMe chunk");
+		for (size_t j = 0; j < sizeof(bytes); j++)
+			check(bytes[j] == file * 32 + chunk, "verify NVMe page");
+	}
+	close(fd);
+}
+
+static void concurrent_nvme_probe(void)
+{
+	const char *device;
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "NVMe probe devtmpfs");
+	load("/compressfs.ko", "");
+	device = probe_device();
+
+	for (int concurrent = 0; concurrent <= 1; concurrent++) {
+		pid_t readers[4];
+		int gate[2], root;
+		uint64_t start, elapsed;
+		unsigned long long contentions, wait, decode;
+
+		check(mount(device, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "mount NVMe image");
+		root = open_file(ROOT);
+		start = monotonic_ns();
+		if (concurrent) {
+			check(pipe(gate) == 0, "create NVMe start gate");
+			for (int i = 0; i < 4; i++) {
+				readers[i] = fork();
+				check(readers[i] >= 0, "fork NVMe reader");
+				if (!readers[i]) {
+					char token;
+
+					close(gate[1]);
+					check(read(gate[0], &token, 1) == 0, "wait for NVMe start");
+					close(gate[0]);
+					sample_nvme_file(i, 64);
+					_exit(0);
+				}
+			}
+			close(gate[0]);
+			start = monotonic_ns();
+			close(gate[1]);
+			for (int i = 0; i < 4; i++) {
+				int status;
+
+				check(waitpid(readers[i], &status, 0) == readers[i] &&
+				      WIFEXITED(status) && !WEXITSTATUS(status), "join NVMe reader");
+			}
+		} else {
+			for (int i = 0; i < 4; i++)
+				sample_nvme_file(i, 0);
+		}
+		elapsed = monotonic_ns() - start;
+		contentions = io_metric(root, "read_lock_contentions");
+		wait = io_metric(root, "read_lock_wait_ns");
+		decode = io_metric(root, "decode_ns");
+		check(io_metric(root, "decode_attempts") == 256 &&
+		      !io_metric(root, "decode_errors"), "one decode per sampled chunk");
+		check(concurrent || (!contentions && !wait), "serial reads have uncontended mount lock");
+		printf("VM: %d NVMe reader(s), 256 cold pages, %llu ns elapsed, "
+		       "%llu lock contentions, %llu ns waiting, %llu ns decoding\n",
+		       concurrent ? 4 : 1, (unsigned long long)elapsed, contentions, wait, decode);
+		close(root);
+		check(umount(ROOT) == 0, "unmount NVMe image");
+	}
+	puts("COMPRESSFS_CONCURRENT_NVME_PASS");
+}
+
 static void io_probe(const char *mode)
 {
 	int writing = !strcmp(mode, "write");
@@ -1955,7 +2045,9 @@ int main(void)
 			punch_fault();
 		if (mode)
 			powercut(strcmp(mode, "error") == 0);
-		if (probe)
+		if (probe && !strcmp(probe, "concurrent"))
+			concurrent_nvme_probe();
+		else if (probe)
 			io_probe(probe);
 		else
 			run();

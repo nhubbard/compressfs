@@ -25,6 +25,16 @@ recompressed data and both checkpoints offline. These measurements
 cover request formation on an emulated controller. Physical NVMe
 throughput, latency, and concurrent queue utilization remain to be measured.
 
+The `vm-nvme-concurrent` probe measures 256 cold file-cache pages on two
+QEMU vCPUs. Each page comes from a different 128 KiB Zstd chunk, with
+readahead disabled. In one run, a single reader took 32.3 ms with no
+mount-lock contention. Four readers took 43.7 ms with 91 contended
+acquisitions and 38.2 ms of cumulative lock wait. The two passes use
+disjoint file offsets. The fixture compresses repeated bytes, so packed
+payloads can share backing blocks and hit the block-device cache.
+The timings establish a baseline for mount-lock contention under
+emulation.
+
 - The current VFS readahead groups locked folios by logical chunk and
   decodes each requested span once with a synchronous demand fallback.
   Measure cold-cache misses and contention before adding asynchronous
