@@ -2406,6 +2406,11 @@ static void verify_indexed(void)
 	      fstat(fd, &left) == 0 && (left.st_mode & 0777) == 0644 &&
 	      report_metric(root, STATS_XATTR, "sequence") == sequence + 1,
 	      "live chmod publishes and updates an existing indexed inode");
+	uint64_t retained_metadata = report_metric(root, STATS_XATTR, "retained_metadata_bytes");
+	check(retained_metadata == 2 * 4096 &&
+	      !report_metric(root, STATS_XATTR, "retained_payload_bytes") &&
+	      report_metric(root, STATS_XATTR, "retained_only_bytes") == retained_metadata,
+	      "indexed chmod retains the older inode leaf and branch in mounted accounting");
 	check(chmod(path, 0644) == 0 && report_metric(root, STATS_XATTR, "sequence") == sequence + 1,
 	      "unchanged indexed mode needs no new checkpoint");
 	check(pread(fd, bytes, sizeof(bytes), CHUNK - 4) == sizeof(bytes) &&

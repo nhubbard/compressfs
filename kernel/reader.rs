@@ -501,6 +501,7 @@ struct PagedSpace {
     free_ranges: u64,
     largest_free_range: u64,
     retained_payload_bytes: u64,
+    retained_metadata_bytes: u64,
 }
 
 impl PagedSpace {
@@ -657,6 +658,8 @@ fn merge_paged_claims(
             (_, Some(prior)) => {
                 if prior.payload.is_some() {
                     space.retained_payload_bytes += prior.end - prior.offset;
+                } else {
+                    space.retained_metadata_bytes += prior.end - prior.offset;
                 }
                 right.next()
             }

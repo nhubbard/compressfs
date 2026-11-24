@@ -1797,6 +1797,16 @@ fn indexed_trim_preserves_namespace_pages_from_the_previous_checkpoint() {
     assert_eq!(&after[..16384], &before[..16384]);
     assert_eq!(&after[16384..20480], &[0; 4096]);
     assert_eq!(scratch.fsck(&["-n", "index"]).status.code(), Some(0));
+    let inspection = run(&["inspect", "index"]);
+    assert!(inspection.status.success());
+    let report = String::from_utf8_lossy(&inspection.stdout);
+    for metric in [
+        "retained_only_bytes=4096",
+        "retained_metadata_bytes=4096",
+        "retained_payload_bytes=0",
+    ] {
+        assert!(report.lines().any(|line| line == metric), "{report}");
+    }
     let reclaim = run(&["reclaim", "index"]);
     assert!(reclaim.status.success(), "{:?}", reclaim.stderr);
     assert!(String::from_utf8_lossy(&reclaim.stdout).contains("Reclaimed 4096 bytes"));

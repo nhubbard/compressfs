@@ -212,6 +212,7 @@ struct cfs_paged_space {
 	u64 free_ranges;
 	u64 largest_free_range;
 	u64 retained_payload_bytes;
+	u64 retained_metadata_bytes;
 };
 int cfs_load_paged(struct super_block *sb, u64 device, u8 **metadata,
 		   size_t *length, struct cfs_mount_info *info, u8 *uuid, u64 *sequence,

@@ -2857,14 +2857,22 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 		} else {
 			seq_buf_printf(&report, "inode_number=%llu\n", (u64)inode->i_ino);
 		}
-		if (root && s->verify_allocations)
+		if (root && s->verify_allocations) {
 			seq_buf_printf(&report,
 				       "free_data_bytes=%llu\nallocatable_data_bytes=%llu\nfree_data_ranges=%llu\n"
 				       "largest_free_data_range_bytes=%llu\nretained_only_bytes=%llu\n",
 				       space->free_bytes,
 				       cfs_can_allocate(inode->i_sb, s) ? space->free_bytes : 0,
 				       space->free_ranges,
-				       space->largest_free_range, space->retained_payload_bytes);
+				       space->largest_free_range, space->retained_payload_bytes +
+				       (s->commit.version == CFS_INDEXED_VERSION ?
+					space->retained_metadata_bytes : 0));
+			if (s->commit.version == CFS_INDEXED_VERSION)
+				seq_buf_printf(&report,
+					       "retained_metadata_bytes=%llu\nretained_payload_bytes=%llu\n",
+					       space->retained_metadata_bytes,
+					       space->retained_payload_bytes);
+		}
 		up_read(&s->snapshot_lock);
 		goto copy_report;
 	}

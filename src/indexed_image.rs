@@ -610,7 +610,11 @@ fn inspect(source: &Path) -> io::Result<()> {
         payload.mapped, payload.stored, payload.allocated, payload.raw, payload.zstd,
     );
     if !retained.degraded {
-        println!("retained_only_bytes={}", totals.retained_only_bytes);
+        let retained_payload = usage.payload_bytes - payload.allocated;
+        println!(
+            "retained_only_bytes={}\nretained_metadata_bytes={}\nretained_payload_bytes={retained_payload}",
+            totals.retained_only_bytes, totals.retained_only_bytes - retained_payload,
+        );
         let (free, ranges, largest) = usage.free_ranges(DATA_START, current.capacity).fold(
             (0, 0, 0),
             |(free, count, largest), gap| {
