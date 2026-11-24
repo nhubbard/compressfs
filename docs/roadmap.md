@@ -80,9 +80,10 @@ orphans. Publication still checks that the candidate's generation and
 size match the live checkpoint.
 
 Indexed writes and recompression submit the replacement extent pages
-and payload together. The NVMe partition test checks that overwriting a
-short chunk takes at most three write windows for the batched extent
-and payload, inode leaf, and checkpoint slot.
+and payload together with the inode path when it can be copied without
+repacking the inode tree. The NVMe partition test checks that overwriting a short
+chunk takes at most two write windows, one for the staged pages and
+payload and one for the checkpoint slot.
 
 The `vm-nvme-concurrent` probe measures 256 cold file-cache pages on two
 QEMU vCPUs. Each page comes from a different 128 KiB Zstd chunk, with

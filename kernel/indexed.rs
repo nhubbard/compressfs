@@ -1151,12 +1151,8 @@ unsafe extern "C" fn cfs_write_indexed(
             .checked_sub(old.map_or(0, |extent| disk_v2::blocks(u64::from(extent.stored))))
             .and_then(|bytes| bytes.checked_add(blocks))
             .ok_or(EUCLEAN)?;
-        let put = |offset, data: &extent_wire::Page| {
-            // SAFETY: These aligned pages are reserved outside both retained roots.
-            unsafe { super::write_blocks(sb, offset, data) }
-        };
         // SAFETY: C pins the device and the exclusive snapshot lock protects the gaps.
-        let (extent_root, plan) = unsafe {
+        let (extent_root, plan, mut batch) = unsafe {
             stage_indexed_extent(
                 sb,
                 gaps,
@@ -1164,6 +1160,7 @@ unsafe extern "C" fn cfs_write_indexed(
                 sibling,
                 extent,
                 &payload.bytes()[..blocks as usize],
+                if fits_timestamps { inode_pages as usize } else { 0 },
             )?
         };
         let mut free = gaps
@@ -1188,8 +1185,17 @@ unsafe extern "C" fn cfs_write_indexed(
             scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
             read,
             || free.next().ok_or(ENOSPC),
-            put,
+            |offset, page| {
+                if fits_timestamps {
+                    batch.push(offset, page)
+                } else {
+                    // SAFETY: The legacy repack can write arbitrarily many reserved pages.
+                    unsafe { super::write_blocks(sb, offset, page) }
+                }
+            },
         )?;
+        // SAFETY: The payload stays live and all writes use reserved free pages.
+        unsafe { batch.submit(sb)? };
         let next = IndexedCheckpoint {
             sequence,
             inode_root,
@@ -1215,29 +1221,75 @@ unsafe extern "C" fn cfs_write_indexed(
     result.map_or_else(|error| error.to_errno(), |()| 0)
 }
 
+const INDEXED_BATCH_PAGES: usize =
+    extent_wire::MAX_UPDATE_PAGES + namespace_tree::MAX_LEVEL as usize + 1;
+
+struct IndexedWriteBatch<'a> {
+    payload: &'a [u8],
+    payload_offset: u64,
+    staged: Buffer,
+    offsets: [u64; INDEXED_BATCH_PAGES],
+    count: usize,
+}
+
+impl<'a> IndexedWriteBatch<'a> {
+    fn new(pages: usize, offset: u64, payload: &'a [u8]) -> Result<Self> {
+        if pages > INDEXED_BATCH_PAGES {
+            return Err(EUCLEAN);
+        }
+        Ok(Self {
+            payload,
+            payload_offset: offset,
+            staged: Buffer::new(pages * PAGE)?,
+            offsets: [0; INDEXED_BATCH_PAGES],
+            count: 0,
+        })
+    }
+
+    fn push(&mut self, offset: u64, page: &extent_wire::Page) -> Result {
+        let buffer = self.staged.bytes_mut().as_chunks_mut::<PAGE>().0
+            .get_mut(self.count).ok_or(EUCLEAN)?;
+        buffer.copy_from_slice(page);
+        self.offsets[self.count] = offset;
+        self.count += 1;
+        Ok(())
+    }
+
+    // SAFETY: The caller pins the device. All segments use aligned buffers
+    // reserved outside both retained roots. I/O completes before returning.
+    unsafe fn submit(&self, sb: *mut c_void) -> Result {
+        let mut segments =
+            [super::WriteSegment::new(self.payload_offset, self.payload); INDEXED_BATCH_PAGES + 1];
+        let pages = self.staged.bytes().as_chunks::<PAGE>().0;
+        for (index, (&offset, page)) in self.offsets[..self.count].iter().zip(pages).enumerate() {
+            segments[index + 1] = super::WriteSegment::new(offset, page);
+        }
+        kernel::error::to_result(unsafe {
+            super::cfs_write_segments(sb, segments.as_ptr(), self.count + 1)
+        })
+    }
+}
+
 /// Stage a replacement against the free ranges of both retained checkpoints.
 ///
 /// The returned reservation must remain excluded while allocating the inode
 /// path. As with inode pages, staged writes become visible only at publication.
 ///
 /// SAFETY: The caller pins the device and serializes allocation until publication.
-unsafe fn stage_indexed_extent(
+unsafe fn stage_indexed_extent<'a>(
     sb: *mut c_void,
     gaps: &PagedGaps,
     path: extent_wire::UpdatePath<'_>,
     sibling: &mut extent_wire::Page,
     mut extent: extent_wire::Extent,
-    payload: &[u8],
-) -> Result<(u64, extent_wire::Reservation)> {
+    payload: &'a [u8],
+    inode_pages: usize,
+) -> Result<(u64, extent_wire::Reservation, IndexedWriteBatch<'a>)> {
     let plan =
         extent_wire::Reservation::plan(gaps.iter().cloned(), payload.len() as u64, path.required())
             .ok_or(ENOSPC)?;
     extent.offset = plan.payload;
-    let mut staged = Buffer::new(plan.metadata().len() * PAGE)?;
-    let mut pages = staged.bytes_mut().as_chunks_mut::<PAGE>().0.iter_mut();
-    let mut segments =
-        [super::WriteSegment::new(plan.payload, payload); extent_wire::MAX_UPDATE_PAGES + 1];
-    let mut count = 1;
+    let mut batch = IndexedWriteBatch::new(plan.metadata().len() + inode_pages, plan.payload, payload)?;
     let root = path.replace(
         extent,
         plan.metadata(),
@@ -1246,22 +1298,13 @@ unsafe fn stage_indexed_extent(
             // SAFETY: The device is pinned and the walker lends writable scratch.
             kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
         },
-        |offset, page| {
-            let buffer = pages.next().ok_or(EUCLEAN)?;
-            buffer.copy_from_slice(page);
-            segments[count] = super::WriteSegment::new(offset, buffer);
-            count += 1;
-            Ok::<_, kernel::error::Error>(())
-        },
+        |offset, page| batch.push(offset, page),
         |_| {},
     )?;
-    if count != plan.metadata().len() + 1 {
+    if batch.count != plan.metadata().len() {
         return Err(EUCLEAN);
     }
-    // SAFETY: The pinned device and buffers remain live through synchronous I/O.
-    // Every segment is aligned and reserved outside both retained checkpoints.
-    kernel::error::to_result(unsafe { super::cfs_write_segments(sb, segments.as_ptr(), count) })?;
-    Ok((root, plan))
+    Ok((root, plan, batch))
 }
 
 #[no_mangle]
@@ -2717,8 +2760,11 @@ unsafe extern "C" fn cfs_recompress_publish_indexed(
         };
         let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
         // SAFETY: The snapshot lock protects the gaps and pins the transaction.
-        let (extent_root, plan) =
-            unsafe { stage_indexed_extent(sb, gaps, path, sibling, replacement, payload.bytes())? };
+        let (extent_root, plan, mut batch) = unsafe {
+            stage_indexed_extent(
+                sb, gaps, path, sibling, replacement, payload.bytes(), usize::from(mount.inode_height),
+            )?
+        };
         let mut free = gaps
             .iter()
             .cloned()
@@ -2736,11 +2782,10 @@ unsafe extern "C" fn cfs_recompress_publish_indexed(
             scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
             read,
             || free.next().ok_or(ENOSPC),
-            |offset, page| {
-                // SAFETY: These pages are free under both roots and outside the extent reservation.
-                unsafe { super::write_blocks(sb, offset, page) }
-            },
+            |offset, page| batch.push(offset, page),
         )?;
+        // SAFETY: The worker pins all reserved buffers until synchronous I/O completes.
+        unsafe { batch.submit(sb)? };
         let next = IndexedCheckpoint {
             sequence,
             inode_root,
