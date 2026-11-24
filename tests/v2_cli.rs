@@ -1967,6 +1967,12 @@ fn fsck_repairs_indexed_from_either_surviving_checkpoint() {
             .any(|line| line == format!("sequence={}", 1 - damaged_sequence)));
         assert!(report.lines().any(|line| line == "checkpoint_degraded=1"));
         assert!(!report.contains("free_data_bytes="));
+        let strict = run(&["inspect", "damaged", "--require-healthy"]);
+        assert!(!strict.status.success() && strict.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&strict.stderr).contains(&format!(
+            "checkpoint set is degraded; readable sequence {}",
+            1 - damaged_sequence
+        )));
         let chunk = run(&["read-chunk", "damaged", "2", "0"]);
         assert!(chunk.status.success(), "{:?}", chunk.stderr);
         assert_eq!(chunk.stdout, [b'Z'; 131072]);
@@ -2025,6 +2031,9 @@ fn fsck_repairs_indexed_from_either_surviving_checkpoint() {
     file.read_exact_at(&mut byte, extent.offset).unwrap();
     file.write_all_at(&[byte[0] ^ 1], extent.offset).unwrap();
     let before = fs::read(&shared_damage).unwrap();
+    let strict = run(&["inspect", "shared-damage", "--require-healthy"]);
+    assert!(strict.status.success(), "{:?}", strict.stderr);
+    assert!(String::from_utf8_lossy(&strict.stdout).contains("checkpoint_degraded=0"));
     let checked = scratch.fsck(&["-n", "shared-damage"]);
     assert_eq!(checked.status.code(), Some(4));
     let diagnostic = String::from_utf8_lossy(&checked.stderr);

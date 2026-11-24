@@ -29,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime]\n       mkcompressfs --indexed inspect SOURCE\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
 
 struct Input {
     inode: InodeRecord,
@@ -754,9 +754,18 @@ fn trim(path: &Path, device: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn inspect(source: &Path) -> io::Result<()> {
+fn inspect(source: &Path, require_healthy: bool) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(source, false)?;
     let (retained, totals, usage) = indexed_check::readable_layout(&file, capacity)?;
+    if require_healthy && retained.degraded {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "indexed checkpoint set is degraded; readable sequence {}",
+                retained.current.sequence
+            ),
+        ));
+    }
     let current = retained.current;
     let previous = usize::from(retained.previous.is_some());
     let payload = usage.payload_per_root[previous];
@@ -816,7 +825,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             return list(Path::new(target), 1);
         }
         if command == "inspect" {
-            return inspect(Path::new(target));
+            return inspect(Path::new(target), false);
         }
         if command == "reclaim" {
             return reclaim(Path::new(target));
@@ -829,6 +838,9 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         }
     }
     if let [command, target, force] = args.as_slice() {
+        if command == "inspect" && force == "--require-healthy" {
+            return inspect(Path::new(target), true);
+        }
         if command == "ls" {
             return list(Path::new(target), number(force)?);
         }
