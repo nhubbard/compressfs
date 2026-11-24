@@ -625,8 +625,11 @@ unsafe extern "C" fn cfs_load_v2(
             previous_len: 0,
             frozen: false,
             version: root.checkpoint.version,
+            current_ranges: RangeIndex::from_buffer(root.sorted),
+            previous_ranges: RangeIndex::empty(),
         };
         if let Some(previous) = previous {
+            retained.previous_ranges = RangeIndex::from_buffer(previous.sorted);
             let previous = core::mem::ManuallyDrop::new(previous.data);
             retained.previous = previous.base.as_ptr();
             retained.previous_len = previous.len;
@@ -645,6 +648,38 @@ unsafe extern "C" fn cfs_load_v2(
 }
 
 #[repr(C)]
+struct RangeIndex {
+    base: *mut u8,
+    count: usize,
+}
+
+impl RangeIndex {
+    fn empty() -> Self {
+        Self {
+            base: core::ptr::null_mut(),
+            count: 0,
+        }
+    }
+
+    fn from_buffer(buffer: Buffer) -> Self {
+        let buffer = core::mem::ManuallyDrop::new(buffer);
+        Self {
+            base: buffer.base.as_ptr(),
+            count: buffer.len / size_of::<Range>(),
+        }
+    }
+
+    fn ranges(&self) -> &[Range] {
+        if self.count == 0 {
+            return &[];
+        }
+        // SAFETY: Nonempty indexes are transferred from validated Buffer
+        // allocations. CommitState owns them for the borrow's duration.
+        unsafe { slice::from_raw_parts(self.base.cast(), self.count) }
+    }
+}
+
+#[repr(C)]
 struct CommitState {
     uuid: [u8; 16],
     sequence: u64,
@@ -652,6 +687,8 @@ struct CommitState {
     previous_len: usize,
     frozen: bool,
     version: u32,
+    current_ranges: RangeIndex,
+    previous_ranges: RangeIndex,
 }
 
 #[repr(C)]
@@ -806,7 +843,7 @@ unsafe extern "C" fn cfs_update_file(
                 )?
             }
         };
-        let mut prepared = prepare_snapshot(commit, capacity, &view, index, change)?;
+        let mut prepared = prepare_snapshot(commit, capacity, index, change)?;
         let written = prepared.written;
         if pending.is_null() {
             // SAFETY: C holds the mount lock throughout publication.
@@ -830,6 +867,7 @@ struct Prepared {
     checkpoint: Checkpoint,
     block: Buffer,
     snapshot: Option<Buffer>,
+    ranges: Option<Buffer>,
     payloads: Payloads,
     written: WriteResult,
 }
@@ -837,7 +875,6 @@ struct Prepared {
 fn prepare_snapshot(
     commit: &CommitState,
     capacity: u64,
-    view: &View<'_>,
     index: usize,
     change: Change,
 ) -> Result<Prepared> {
@@ -864,10 +901,8 @@ fn prepare_snapshot(
     candidate
         .validate(commit.version, ranges.ranges())
         .map_err(|_| EUCLEAN)?;
-    let mut retained = Buffer::new(view.extents * size_of::<Range>())?;
-    view.validate(commit.version, retained.ranges())
-        .map_err(|_| EUCLEAN)?;
-    let free_blocks = disk_v2::free_blocks(ranges.ranges(), retained.ranges(), capacity);
+    let free_blocks =
+        disk_v2::free_blocks(ranges.ranges(), commit.current_ranges.ranges(), capacity);
     let blocks = ranges
         .ranges()
         .iter()
@@ -883,6 +918,7 @@ fn prepare_snapshot(
         checkpoint,
         block,
         snapshot: Some(snapshot),
+        ranges: Some(ranges),
         payloads,
         written: WriteResult {
             size,
@@ -931,15 +967,18 @@ unsafe fn publish_prepared(
         kernel::error::to_result(cfs_flush(state.sb))?;
     }
     let snapshot = core::mem::ManuallyDrop::new(prepared.snapshot.take().ok_or(EIO)?);
+    let current_ranges = RangeIndex::from_buffer(prepared.ranges.take().ok_or(EIO)?);
     // SAFETY: No slice is used after changing the metadata. The previous
     // buffer is retired under the lock, and ownership of snapshot transfers to C.
     unsafe {
         cfs_free(commit.previous);
+        cfs_free(commit.previous_ranges.base);
         commit.previous = *metadata;
         commit.previous_len = *length;
         *metadata = snapshot.base.as_ptr();
         *length = len;
     }
+    commit.previous_ranges = core::mem::replace(&mut commit.current_ranges, current_ranges);
     commit.sequence = checkpoint.sequence;
     commit.frozen = false;
     state.cached = 0;
@@ -1181,7 +1220,7 @@ unsafe extern "C" fn cfs_commit_name(
                 exchange,
             )?
         };
-        let mut prepared = prepare_snapshot(commit, capacity, &view, entry.index, change)?;
+        let mut prepared = prepare_snapshot(commit, capacity, entry.index, change)?;
         // SAFETY: The mount mutex protects all slots and the result counter.
         unsafe {
             publish_prepared(state, commit, metadata, length, &mut prepared)?;
@@ -1258,7 +1297,7 @@ unsafe extern "C" fn cfs_reap_orphans(
             accepted: 0,
             payloads: Payloads::new(),
         };
-        let mut prepared = prepare_snapshot(commit, capacity, &view, usize::MAX, change)?;
+        let mut prepared = prepare_snapshot(commit, capacity, usize::MAX, change)?;
         // SAFETY: The caller serializes publication against all metadata updates.
         unsafe {
             publish_prepared(state, commit, metadata, length, &mut prepared)?;
@@ -1331,7 +1370,7 @@ unsafe fn release_retired_orphan_blocks(
         accepted: 0,
         payloads: Payloads::new(),
     };
-    let mut prepared = prepare_snapshot(commit, capacity, &current, usize::MAX, change)?;
+    let mut prepared = prepare_snapshot(commit, capacity, usize::MAX, change)?;
     // SAFETY: The mount lock protects the slots and free-space result.
     unsafe {
         publish_prepared(state, commit, metadata, length, &mut prepared)?;
@@ -1407,7 +1446,7 @@ unsafe extern "C" fn cfs_commit_attrs(
             accepted: 0,
             payloads: Payloads::new(),
         };
-        let mut prepared = prepare_snapshot(commit, capacity, &view, entry.index, change)?;
+        let mut prepared = prepare_snapshot(commit, capacity, entry.index, change)?;
         // SAFETY: The mount mutex protects the output and both checkpoint slots.
         unsafe {
             publish_prepared(state, commit, metadata, length, &mut prepared)?;
@@ -1505,16 +1544,15 @@ unsafe fn build_write(
     if end == offset {
         return Err(EIO);
     }
-    // SAFETY: The mount lock protects both retained snapshots.
     let chunks = (input.len() + (offset % CHUNK as u64) as usize)
         .div_ceil(CHUNK)
         .min(MAX_BATCH_CHUNKS);
-    let (mut current, mut previous) = unsafe { allocation_roots(view, commit, capacity, chunks)? };
-    let occupied = current.ranges();
-    let old_extents = previous.ranges();
+    let current = commit.current_ranges.ranges();
+    let previous = commit.previous_ranges.ranges();
+    let mut reserved = [Range::default(); MAX_BATCH_CHUNKS];
     let mut payloads = Payloads::with_capacity(chunks, GFP_KERNEL)?;
     let mut accepted = 0;
-    let mut occupied_len = view.extents;
+    let mut reserved_len = 0;
     let mut new_extents = 0;
     for _ in 0..chunks {
         if accepted == input.len() {
@@ -1538,8 +1576,7 @@ unsafe fn build_write(
         }
         let logical = (old_size.max(at + count as u64) - base).min(CHUNK as u64) as usize;
         let Some(physical) = disk_v2::allocate(
-            &occupied[..occupied_len],
-            old_extents,
+            [current, previous, &reserved[..reserved_len]],
             capacity,
             logical as u64,
         ) else {
@@ -1578,10 +1615,10 @@ unsafe fn build_write(
                 crc: format::crc32(&payload.bytes()[..logical]),
             },
         };
-        let pos = occupied[..occupied_len].partition_point(|entry| entry.extent.offset < physical);
-        occupied.copy_within(pos..occupied_len, pos + 1);
-        occupied[pos] = record;
-        occupied_len += 1;
+        let pos = reserved[..reserved_len].partition_point(|entry| entry.extent.offset < physical);
+        reserved.copy_within(pos..reserved_len, pos + 1);
+        reserved[pos] = record;
+        reserved_len += 1;
         new_extents += usize::from(old.is_none());
         payloads
             .push_within_capacity(Payload {
@@ -1612,31 +1649,6 @@ unsafe fn build_write(
         accepted,
         payloads,
     })
-}
-
-// SAFETY: The retained buffer is live for the locked mount operation.
-unsafe fn allocation_roots(
-    view: &View<'_>,
-    commit: &CommitState,
-    capacity: u64,
-    extra: usize,
-) -> Result<(Buffer, Buffer)> {
-    let mut current = Buffer::new((view.extents + extra) * size_of::<Range>())?;
-    view.validate(commit.version, &mut current.ranges()[..view.extents])
-        .map_err(|_| EUCLEAN)?;
-    let previous = if commit.previous.is_null() {
-        Buffer::new(0)?
-    } else {
-        // SAFETY: The mount mutex pins the previous immutable snapshot.
-        let data = unsafe { slice::from_raw_parts(commit.previous, commit.previous_len) };
-        let root =
-            View::tables(data, capacity, commit.sequence.saturating_sub(1)).map_err(|_| EUCLEAN)?;
-        let mut ranges = Buffer::new(root.extents * size_of::<Range>())?;
-        root.validate(commit.version, ranges.ranges())
-            .map_err(|_| EUCLEAN)?;
-        ranges
-    };
-    Ok((current, previous))
 }
 
 fn build_resize(
@@ -1859,10 +1871,15 @@ unsafe extern "C" fn cfs_recompress_commit(
         }
         let sequence = commit.sequence.checked_add(1).ok_or(EFBIG)?;
         // SAFETY: The mount lock pins both retained roots.
-        let (mut current, mut previous) = unsafe { allocation_roots(&view, commit, capacity, 0)? };
-        let physical =
-            disk_v2::allocate(current.ranges(), previous.ranges(), capacity, stored as u64)
-                .ok_or(ENOSPC)?;
+        let physical = disk_v2::allocate(
+            [
+                commit.current_ranges.ranges(),
+                commit.previous_ranges.ranges(),
+            ],
+            capacity,
+            stored as u64,
+        )
+        .ok_or(ENOSPC)?;
         let mut payload = Buffer::new(disk_v2::blocks(stored as u64) as usize)?;
         payload.bytes_mut()[..stored].copy_from_slice(encoded);
         let record = Range {
@@ -1893,7 +1910,7 @@ unsafe extern "C" fn cfs_recompress_commit(
             accepted: 0,
             payloads,
         };
-        let mut prepared = prepare_snapshot(commit, capacity, &view, index, change)?;
+        let mut prepared = prepare_snapshot(commit, capacity, index, change)?;
         // SAFETY: The same checkpoint protocol publishes this encoding-only
         // replacement. Resident page-cache bytes remain valid.
         unsafe { publish_prepared(state, commit, metadata, length, &mut prepared)? };

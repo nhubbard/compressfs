@@ -39,6 +39,11 @@ struct cfs_mount_info {
 	size_t name_max;
 };
 
+struct cfs_range_index {
+	u8 *base;
+	size_t count;
+};
+
 struct cfs_commit_state {
 	u8 uuid[16];
 	u64 sequence;
@@ -46,6 +51,8 @@ struct cfs_commit_state {
 	size_t previous_len;
 	bool frozen;
 	u32 version;
+	struct cfs_range_index current_ranges;
+	struct cfs_range_index previous_ranges;
 };
 
 struct cfs_space_stats {

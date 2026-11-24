@@ -159,6 +159,19 @@ exclusively from the older checkpoint. Use `statfs` on a writable mount
 for remaining allocation capacity. Accounting survives remount because
 it comes from checkpoint metadata.
 
+## Checkpoint allocation indexes
+
+The writable mount keeps a validated, physically sorted extent index for
+each retained checkpoint. A new snapshot builds its index during
+validation. Successful publication rotates the indexes with the metadata
+after the final device flush. Failed publication leaves the in-memory
+indexes in place and freezes mutation.
+
+The writer merges the two indexes with up to eight staged reservations.
+This removes repeat validation and sorting of retained checkpoints from
+the write path and avoids copying their extent tables into batch scratch.
+The current format still writes a full metadata snapshot per commit.
+
 ## Mount-lifetime performance counters
 
 `cfsstat --io MOUNT` reads the root's `system.compressfs.io_stats`

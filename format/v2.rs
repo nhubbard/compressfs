@@ -512,17 +512,12 @@ pub(crate) fn validate_retained(
 }
 
 // Each input is sorted by physical offset and was validated independently.
-fn merged<'a>(
-    mut current: &'a [Range],
-    mut previous: &'a [Range],
-) -> impl Iterator<Item = &'a Range> {
+fn merged<const N: usize>(mut roots: [&[Range]; N]) -> impl Iterator<Item = &Range> {
     core::iter::from_fn(move || {
-        let first = match (current.first(), previous.first()) {
-            (Some(a), Some(b)) => a.extent.offset <= b.extent.offset,
-            (None, _) => false,
-            (_, None) => true,
-        };
-        let source = if first { &mut current } else { &mut previous };
+        let source = roots
+            .iter_mut()
+            .filter(|root| !root.is_empty())
+            .min_by_key(|root| root[0].extent.offset)?;
         let (head, rest) = source.split_first()?;
         *source = rest;
         Some(head)
@@ -530,15 +525,14 @@ fn merged<'a>(
 }
 
 #[allow(dead_code, reason = "native allocation")]
-pub(crate) fn allocate(
-    current: &[Range],
-    previous: &[Range],
+pub(crate) fn allocate<const N: usize>(
+    roots: [&[Range]; N],
     capacity: u64,
     length: u64,
 ) -> Option<u64> {
     let length = blocks(length);
     let mut cursor = DATA;
-    for range in merged(current, previous) {
+    for range in merged(roots) {
         if range.extent.offset.saturating_sub(cursor) >= length {
             break;
         }
@@ -551,7 +545,7 @@ pub(crate) fn allocate(
 pub(crate) fn free_blocks(current: &[Range], previous: &[Range], capacity: u64) -> u64 {
     let mut cursor = DATA;
     let mut free = 0;
-    for range in merged(current, previous) {
+    for range in merged([current, previous]) {
         free += range.extent.offset.saturating_sub(cursor);
         cursor = cursor.max(range.extent.end());
     }

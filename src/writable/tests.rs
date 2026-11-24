@@ -523,3 +523,28 @@ fn v3_moves_directory_subtrees_and_rejects_nonempty_removal() {
     );
     assert_eq!(recovered.inode(b"new").unwrap(), 1);
 }
+
+#[test]
+fn batched_allocation_merges_both_roots_with_new_reservations() {
+    let range = |block, count| Range {
+        extent: Extent {
+            offset: DATA + block * BLOCK,
+            stored: count * BLOCK as u32,
+            ..Extent::default()
+        },
+        ..Range::default()
+    };
+    let current = [range(0, 2), range(4, 1)];
+    let previous = [range(0, 2), range(6, 1)];
+    let reserved = [range(2, 2), range(7, 1)];
+    let capacity = DATA + 8 * BLOCK;
+    assert_eq!(
+        allocate([&current, &previous, &reserved], capacity, BLOCK),
+        Some(DATA + 5 * BLOCK)
+    );
+    assert_eq!(
+        allocate([&current, &previous, &reserved], capacity, 2 * BLOCK),
+        None
+    );
+    assert_eq!(free_blocks(&current, &previous, capacity), 4);
+}
