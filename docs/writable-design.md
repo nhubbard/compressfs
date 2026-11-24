@@ -275,12 +275,13 @@ The prototype locates an extent root through either of two 4 KiB
 checkpoint slots at offsets 0 and 4096. The checkpoint uses magic
 `CFSPG001`, a 16-byte UUID at byte 8, and 64-bit little-endian
 capacity, sequence, and extent root fields at bytes 24, 32, and 40.
-Bytes 48 through 4091 are zero. The last four bytes hold the IEEE
+The optional inline inode records its 64-bit size at byte 48, name
+length at byte 56, and raw name at byte 57. Unused bytes through 4091
+are zero. The last four bytes hold the IEEE
 CRC-32 of the preceding bytes. The sequence modulo two selects
 the slot, and zero denotes an empty extent tree. Allocations start
-at byte 8192. This experimental record currently carries only the
-extent root. Inode, directory, and allocation roots remain to be
-added before publishing mountable images.
+at byte 8192. The experimental inline inode represents key 1. Multiple inodes
+require separate inode and directory indexes.
 
 Header selection accepts an older readable slot when its alternate
 has invalid metadata. An I/O error is returned to the caller because
@@ -297,9 +298,11 @@ on this format. This check covers the extent index and its payloads.
 
 `mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]` creates a new
 experimental image. With a source, it streams chunks into the extent
-tree under provisional inode key 1 and keeps Zstd when it saves a
+tree under inode key 1 and keeps Zstd when it saves a
 4 KiB allocation. It verifies the resulting checkpoint, tree, and
-payloads before publishing the image. There is no stored filename yet.
+payloads before publishing the image. The inode stores the source
+basename and logical size. The checker verifies that its extent rows
+reference inode key 1 and fit in that size.
 `mkcompressfs --paged read-chunk IMAGE INODE CHUNK` writes the visible
 prefix of a mapped chunk to stdout after checking its payload checksum.
 An unmapped chunk returns an error. Regular reads with file-size and hole

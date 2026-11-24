@@ -323,7 +323,13 @@ pub fn verify_allocations(
     sequence: u64,
     read: impl FnMut(u64, &mut Page) -> io::Result<()>,
 ) -> io::Result<(u64, u64)> {
-    verify_root_allocations(&[(root, sequence, capacity)], start, read, |_| Ok(()))
+    verify_root_allocations(
+        &[(root, sequence, capacity)],
+        start,
+        read,
+        |_, _, _| Ok(()),
+        |_| Ok(()),
+    )
 }
 
 /// Verify both retained roots on a stable backing image. Each tuple contains
@@ -342,6 +348,7 @@ pub fn verify_retained_allocations(
         &[(older.0, older.1, capacity), (newer.0, newer.1, capacity)],
         start,
         read,
+        |_, _, _| Ok(()),
         |_| Ok(()),
     )
 }
@@ -356,6 +363,7 @@ pub(crate) fn verify_root_allocations(
     roots: &[(u64, u64, u64)],
     start: u64,
     mut read: impl FnMut(u64, &mut Page) -> io::Result<()>,
+    mut verify_record: impl FnMut(usize, Key, Extent) -> io::Result<()>,
     mut verify_payload: impl FnMut(Extent) -> io::Result<()>,
 ) -> io::Result<(u64, u64)> {
     let mut occupied: BTreeMap<u64, Allocation> = BTreeMap::new();
@@ -368,17 +376,20 @@ pub(crate) fn verify_root_allocations(
             |item| {
                 let (offset, length, payload) = match item {
                     Item::Node(offset) => (offset, PAGE_SIZE as u64, None),
-                    Item::Payload(key, extent) => (
-                        extent.offset,
-                        u64::from(extent.stored).next_multiple_of(PAGE_SIZE as u64),
-                        Some((
-                            key,
-                            Extent {
-                                visible: extent.logical,
-                                ..extent
-                            },
-                        )),
-                    ),
+                    Item::Payload(key, extent) => {
+                        verify_record(root_index, key, extent)?;
+                        (
+                            extent.offset,
+                            u64::from(extent.stored).next_multiple_of(PAGE_SIZE as u64),
+                            Some((
+                                key,
+                                Extent {
+                                    visible: extent.logical,
+                                    ..extent
+                                },
+                            )),
+                        )
+                    }
                 };
                 // The parser checked volume bounds before emitting this allocation.
                 let end = offset + length;

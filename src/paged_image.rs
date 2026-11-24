@@ -5,7 +5,7 @@ use crate::{
     extent_tree::{self, Extent, PAGE_SIZE},
     format::{crc32, CHUNK, MAX_STORED},
     invalid,
-    paged_checkpoint::{Checkpoint, CheckpointSet, DATA_START},
+    paged_checkpoint::{Checkpoint, CheckpointSet, Inode, DATA_START},
     publish, same_source,
     writable::{number, uuid},
     LEVEL,
@@ -14,7 +14,10 @@ use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{FileExt, OpenOptionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{FileExt, OpenOptionsExt},
+    },
     path::Path,
 };
 
@@ -48,13 +51,16 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         capacity: number(capacity)?,
         sequence: 0,
         extent_root: 0,
+        inode: None,
     };
     checkpoint.encode()?;
     publish(Path::new(image), |file| {
         let mut checkpoint = checkpoint;
         file.set_len(checkpoint.capacity)?;
         if let Some(source) = source.first() {
-            checkpoint.extent_root = write_source(file, Path::new(source), checkpoint.capacity)?;
+            let (root, inode) = write_source(file, Path::new(source), checkpoint.capacity)?;
+            checkpoint.extent_root = root;
+            checkpoint.inode = Some(inode);
         }
         file.sync_all()?;
         file.write_all_at(&checkpoint.encode()?, 0)?;
@@ -87,8 +93,12 @@ fn read_chunk(image: &Path, key: extent_tree::Key) -> io::Result<()> {
         .write_all(&output[..extent.visible as usize])
 }
 
-fn write_source(image: &File, path: &Path, capacity: u64) -> io::Result<u64> {
+fn write_source(image: &File, path: &Path, capacity: u64) -> io::Result<(u64, Inode)> {
     let expected = path.metadata()?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| invalid("source has no filename"))?;
+    let inode = Inode::new(name.as_bytes(), expected.len())?;
     let mut source = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
@@ -148,5 +158,5 @@ fn write_source(image: &File, path: &Path, capacity: u64) -> io::Result<u64> {
     if source.read(&mut raw[..1])? != 0 || !same_source(&expected, &source.metadata()?) {
         return Err(invalid("input changed while reading"));
     }
-    Ok(root)
+    Ok((root, inode))
 }

@@ -785,6 +785,7 @@ fn fsck_checks_paged_checkpoints_and_payloads() {
         sequence: 0,
         capacity,
         extent_root: root,
+        inode: None,
     };
     for slot in 0..2 {
         checkpoint.sequence = slot;
@@ -830,6 +831,28 @@ fn paged_formatter_produces_deterministic_images_checked_by_fsck() {
     assert_eq!(
         fs::read(scratch.0.join("first")).unwrap(),
         fs::read(scratch.0.join("second")).unwrap()
+    );
+    let image = fs::read(scratch.0.join("first")).unwrap();
+    let checkpoint = compressfs::paged_checkpoint::Checkpoint::decode(
+        image[..4096].try_into().unwrap(),
+        0,
+        image.len() as u64,
+    )
+    .unwrap();
+    let inode = checkpoint.inode.unwrap();
+    assert_eq!(inode.name(), b"input");
+    assert_eq!(inode.size, 84 * 131072 + 7);
+    let mut short = image;
+    let invalid_checkpoint = compressfs::paged_checkpoint::Checkpoint {
+        inode: Some(compressfs::paged_checkpoint::Inode::new(b"input", 1).unwrap()),
+        ..checkpoint
+    };
+    short[..4096].copy_from_slice(&invalid_checkpoint.encode().unwrap());
+    fs::write(scratch.0.join("short-inode"), short).unwrap();
+    let rejected = scratch.fsck(&["-n", "short-inode"]);
+    assert_eq!(rejected.status.code(), Some(4));
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("paged extent lies outside its inode")
     );
     let checked = scratch.fsck(&["-n", "first"]);
     assert_eq!(checked.status.code(), Some(0));

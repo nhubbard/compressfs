@@ -11,6 +11,34 @@ use std::io;
 pub(crate) const MAGIC: &[u8; 8] = b"CFSPG001";
 const CRC_OFFSET: usize = PAGE_SIZE - 4;
 pub const DATA_START: u64 = 2 * PAGE_SIZE as u64;
+const NAME_MAX: usize = crate::format::NAME_MAX;
+const INODE_END: usize = 57 + NAME_MAX;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Inode {
+    pub size: u64,
+    name: [u8; NAME_MAX],
+    name_len: u8,
+}
+
+impl Inode {
+    pub fn new(name: &[u8], size: u64) -> io::Result<Self> {
+        if !crate::format::valid_name(name) || size > crate::disk_v2::MAX_SIZE {
+            return Err(invalid("invalid paged inode name or size"));
+        }
+        let mut stored = [0; NAME_MAX];
+        stored[..name.len()].copy_from_slice(name);
+        Ok(Self {
+            name: stored,
+            name_len: name.len() as u8,
+            size,
+        })
+    }
+
+    pub fn name(&self) -> &[u8] {
+        &self.name[..self.name_len as usize]
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Checkpoint {
@@ -18,6 +46,7 @@ pub struct Checkpoint {
     pub capacity: u64,
     pub sequence: u64,
     pub extent_root: u64,
+    pub inode: Option<Inode>,
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -34,6 +63,9 @@ impl Checkpoint {
             || self.capacity < DATA_START + PAGE_SIZE as u64
             || self.capacity > device_capacity
             || !self.capacity.is_multiple_of(PAGE_SIZE as u64)
+            || self
+                .inode
+                .is_some_and(|inode| inode.size > crate::disk_v2::MAX_SIZE)
             || (self.extent_root != 0
                 && (self.extent_root < DATA_START
                     || !self.extent_root.is_multiple_of(PAGE_SIZE as u64)
@@ -52,6 +84,11 @@ impl Checkpoint {
         page[24..32].copy_from_slice(&self.capacity.to_le_bytes());
         page[32..40].copy_from_slice(&self.sequence.to_le_bytes());
         page[40..48].copy_from_slice(&self.extent_root.to_le_bytes());
+        if let Some(inode) = self.inode {
+            page[48..56].copy_from_slice(&inode.size.to_le_bytes());
+            page[56] = inode.name_len;
+            page[57..57 + inode.name().len()].copy_from_slice(inode.name());
+        }
         let checksum = crc32(&page[..CRC_OFFSET]);
         page[CRC_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
         Ok(page)
@@ -59,17 +96,29 @@ impl Checkpoint {
 
     pub fn decode(page: &[u8; PAGE_SIZE], slot: u64, device_capacity: u64) -> io::Result<Self> {
         if &page[..8] != MAGIC
-            || page[48..CRC_OFFSET].iter().any(|&byte| byte != 0)
+            || page[INODE_END..CRC_OFFSET].iter().any(|&byte| byte != 0)
             || crc32(&page[..CRC_OFFSET])
                 != u32::from_le_bytes(page[CRC_OFFSET..].try_into().unwrap())
         {
             return Err(invalid("invalid paged checkpoint header"));
         }
+        let length = usize::from(page[56]);
+        let size = u64::from_le_bytes(page[48..56].try_into().unwrap());
+        if length > NAME_MAX
+            || page[57 + length..INODE_END].iter().any(|&byte| byte != 0)
+            || (length == 0 && size != 0)
+        {
+            return Err(invalid("invalid paged inode record"));
+        }
+        let inode = (length != 0)
+            .then(|| Inode::new(&page[57..57 + length], size))
+            .transpose()?;
         let checkpoint = Self {
             uuid: page[8..24].try_into().unwrap(),
             capacity: u64::from_le_bytes(page[24..32].try_into().unwrap()),
             sequence: u64::from_le_bytes(page[32..40].try_into().unwrap()),
             extent_root: u64::from_le_bytes(page[40..48].try_into().unwrap()),
+            inode,
         };
         if checkpoint.slot() != slot {
             return Err(invalid("paged checkpoint in wrong slot"));
@@ -182,16 +231,38 @@ impl CheckpointSet {
                 checkpoint.capacity,
             )
         };
+        let validate_inode = |index, key: Key, extent: Extent| {
+            let checkpoint = if index == 0 {
+                self.previous.unwrap_or(self.current)
+            } else {
+                self.current
+            };
+            if let Some(inode) = checkpoint.inode {
+                let logical_end =
+                    u64::from(key.1) * crate::format::CHUNK as u64 + u64::from(extent.visible);
+                if key.0 != 1 || logical_end > inode.size {
+                    return Err(invalid("paged extent lies outside its inode"));
+                }
+            }
+            Ok(())
+        };
         let current = root(self.current);
         if let Some(previous) = self.previous {
             extent_tree::verify_root_allocations(
                 &[root(previous), current],
                 DATA_START,
                 read,
+                validate_inode,
                 verify_payload,
             )
         } else {
-            extent_tree::verify_root_allocations(&[current], DATA_START, read, verify_payload)
+            extent_tree::verify_root_allocations(
+                &[current],
+                DATA_START,
+                read,
+                validate_inode,
+                verify_payload,
+            )
         }
     }
 }
@@ -207,6 +278,7 @@ mod tests {
             capacity: 16384,
             sequence: 0,
             extent_root: 0,
+            inode: None,
         };
         let new = Checkpoint {
             sequence: 1,
@@ -255,6 +327,7 @@ mod tests {
             capacity: 16384,
             sequence: 0,
             extent_root: DATA_START,
+            inode: None,
         };
         let new = Checkpoint {
             capacity: 20480,
@@ -306,6 +379,7 @@ mod tests {
             capacity: 16384,
             sequence: 5,
             extent_root: DATA_START,
+            inode: None,
         };
         let mut page = checkpoint.encode().unwrap();
         assert_eq!(Checkpoint::decode(&page, 1, 16384).unwrap(), checkpoint);
@@ -354,6 +428,7 @@ mod tests {
             capacity,
             sequence: 1,
             extent_root,
+            inode: None,
         };
         image[PAGE_SIZE..2 * PAGE_SIZE].copy_from_slice(&checkpoint.encode().unwrap());
         let reopened = Checkpoint::decode(
