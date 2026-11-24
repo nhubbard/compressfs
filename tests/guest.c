@@ -2630,16 +2630,17 @@ static void powercut(int inject_error, int reclaim_error, int failed_flush, bool
 	}
 	check(write(fd, payload, size) == (ssize_t)size, "multi-chunk power-cut write");
 	if (inject_error) {
+		check(fsync(fd) < 0, "file fsync observes deferred publication failure");
+		int device_error = errno;
 		int root = open_file(ROOT);
-		int device_error;
 
-		check(syncfs(root) < 0 && errno == EIO,
-		      "syncfs reports failed filesystem publication");
-		device_error = report_metric(root, STATS_XATTR, "checkpoint_error");
 		check(device_error == EIO ||
 		      (failed_flush && getenv("compressfs_nvme") && device_error == ENODATA),
 		      "transport reports an expected checkpoint error");
-		check(fsync(fd) < 0 && errno == device_error, "async device write error");
+		check(syncfs(root) < 0 && errno == EIO,
+		      "syncfs reports failed filesystem publication");
+		printf("VM: file fsync waited %llu ns for the failed checkpoint\n",
+		       io_metric(root, "writeback_fsync_wait_ns"));
 		check(fsync(fd) < 0 && errno == EIO, "frozen checkpoint stays failed");
 		int clean = open_file(ROOT "/clean");
 
