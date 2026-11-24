@@ -15,10 +15,11 @@ mod zstd_frame;
 use format::{aligned, crc32, valid_name, Image, CHUNK, DIR, ENTRY, EXTENT, FILE};
 use std::{
     ffi::{CStr, CString, OsString},
-    fs::File,
+    fs::{File, Metadata, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
+        fs::{MetadataExt, OpenOptionsExt},
         io::{AsRawFd, FromRawFd},
     },
     path::{Path, PathBuf},
@@ -37,8 +38,19 @@ struct Input {
 
 struct Source {
     name: Vec<u8>,
-    path: Option<PathBuf>,
+    input: Option<(PathBuf, Metadata)>,
     size: u64,
+}
+
+fn same_source(expected: &Metadata, actual: &Metadata) -> bool {
+    actual.is_file()
+        && actual.dev() == expected.dev()
+        && actual.ino() == expected.ino()
+        && actual.len() == expected.len()
+        && actual.mtime() == expected.mtime()
+        && actual.mtime_nsec() == expected.mtime_nsec()
+        && actual.ctime() == expected.ctime()
+        && actual.ctime_nsec() == expected.ctime_nsec()
 }
 
 fn put32(b: &mut [u8], at: usize, value: u32) {
@@ -200,23 +212,24 @@ fn create(output: PathBuf, mut inputs: Vec<Input>) -> io::Result<()> {
     let mut sources = Vec::with_capacity(inputs.len());
     let mut count = 0u64;
     for Input { name, path } in inputs {
-        let size = match &path {
+        let input = match path {
             Some(path) => {
                 let metadata = path.metadata()?;
                 if !metadata.is_file() {
                     return Err(invalid("input must be a regular file"));
                 }
-                metadata.len()
+                Some((path, metadata))
             }
-            None => 0,
+            None => None,
         };
+        let size = input.as_ref().map_or(0, |(_, metadata)| metadata.len());
         count = count
             .checked_add(size.div_ceil(CHUNK as u64))
             .ok_or_else(|| invalid("too many chunks"))?;
         if count > format::MAX_EXTENTS as u64 {
             return Err(invalid("too many chunks"));
         }
-        sources.push(Source { name, path, size });
+        sources.push(Source { name, input, size });
     }
 
     publish(&output, |image| write_image(image, &sources, count))
@@ -234,18 +247,20 @@ fn write_image(image: &mut File, sources: &[Source], count: u64) -> io::Result<(
     for (i, source) in sources.iter().enumerate() {
         let at = format::HEADER + i * ENTRY;
         let entry = &mut metadata[at..at + ENTRY];
-        entry[0] = if source.path.is_some() { FILE } else { DIR };
+        entry[0] = if source.input.is_some() { FILE } else { DIR };
         entry[1] = source.name.len() as u8;
         put64(entry, 8, source.size);
         put32(entry, 16, extent_index as u32);
         put32(entry, 20, source.size.div_ceil(CHUNK as u64) as u32);
         entry[24..24 + source.name.len()].copy_from_slice(&source.name);
 
-        if let Some(path) = &source.path {
-            let mut file = File::open(path)?;
-            let file_metadata = file.metadata()?;
-            if !file_metadata.is_file() || file_metadata.len() != source.size {
-                return Err(invalid("input type or size changed before reading"));
+        if let Some((path, expected)) = &source.input {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)?;
+            if !same_source(expected, &file.metadata()?) {
+                return Err(invalid("input changed before reading"));
             }
             let mut remaining = source.size;
             while remaining != 0 {
@@ -263,8 +278,8 @@ fn write_image(image: &mut File, sources: &[Source], count: u64) -> io::Result<(
                 offset += stored as u64;
                 extent_index += 1;
             }
-            if file.read(&mut raw[..1])? != 0 {
-                return Err(invalid("input size changed while reading"));
+            if file.read(&mut raw[..1])? != 0 || !same_source(expected, &file.metadata()?) {
+                return Err(invalid("input changed while reading"));
             }
         }
     }

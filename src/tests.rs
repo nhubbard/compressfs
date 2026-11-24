@@ -35,6 +35,25 @@ impl Drop for Scratch {
 }
 
 #[test]
+fn image_builder_rejects_a_replaced_source_of_the_same_size() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("source");
+    fs::write(&path, b"old").unwrap();
+    let original = fs::metadata(&path).unwrap();
+    fs::rename(&path, scratch.0.join("old-source")).unwrap();
+    fs::write(&path, b"new").unwrap();
+    let source = Source {
+        name: b"sample".to_vec(),
+        input: Some((path, original)),
+        size: 3,
+    };
+    let output = scratch.0.join("image.cfs");
+    let error = publish(&output, |image| write_image(image, &[source], 1)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(!output.exists());
+}
+
+#[test]
 fn publish_follows_the_open_directory_across_a_rename() {
     let scratch = Scratch::new();
     let parent = scratch.0.join("output");

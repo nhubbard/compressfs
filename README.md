@@ -13,6 +13,8 @@ empty directories. Its 8 GiB logical image limit is for the prototype.
 
 Install a userspace Rust toolchain, Cargo, and the libzstd and SQLite development files.
 Inputs must be regular files and should stay stable while the image is built.
+The builder checks each input's identity, size, and modification and
+change timestamps before and after reading it.
 
 ```sh
 make tools
