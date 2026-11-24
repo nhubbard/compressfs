@@ -2669,6 +2669,57 @@ static void sample_resident_nvme_pages(int root, uint64_t *latencies)
 	      io_metric(root, "payload_crc_calls") == crc, "resident samples issue no backing reads");
 }
 
+static void verify_contended_nvme_readahead(int root)
+{
+	unsigned long long skips = io_metric(root, "readahead_lock_skips");
+	pid_t readers[NVME_FILES];
+	int gate[2];
+
+	check(pipe(gate) == 0, "create readahead start gate");
+	for (int file = 0; file < NVME_FILES; file++) {
+		readers[file] = fork();
+		check(readers[file] >= 0, "fork readahead contender");
+		if (!readers[file]) {
+			char path[64], token;
+			int fd;
+
+			close(gate[1]);
+			snprintf(path, sizeof(path), ROOT "/file%d", file);
+			fd = open_file(path);
+			check(posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM) == 0,
+			      "isolate explicit readahead contenders");
+			check(read(gate[0], &token, 1) == 0, "start readahead contender");
+			close(gate[0]);
+			for (int i = 0; i < NVME_SAMPLES_PER_FILE; i++) {
+				/* File inode plus chunk is congruent across all readers. */
+				int chunk = (NVME_FILES - file) % NVME_FILES + NVME_FILES * (i % 16);
+				off_t offset = (off_t)chunk * CHUNK;
+				unsigned char data[4096];
+
+				check(posix_fadvise(fd, offset, sizeof(data), POSIX_FADV_DONTNEED) == 0 &&
+				      posix_fadvise(fd, offset, sizeof(data), POSIX_FADV_WILLNEED) == 0,
+				      "request readahead into a shared decode workspace");
+				check(pread(fd, data, sizeof(data), offset) == sizeof(data),
+				      "demand read completes after speculative readahead");
+				for (size_t byte = 0; byte < sizeof(data); byte++)
+					check(data[byte] == file * 32 + chunk, "verify contended read payload");
+			}
+			close(fd);
+			_exit(0);
+		}
+	}
+	close(gate[0]);
+	close(gate[1]);
+	for (int file = 0; file < NVME_FILES; file++) {
+		int status;
+
+		check(waitpid(readers[file], &status, 0) == readers[file] &&
+		      WIFEXITED(status) && !WEXITSTATUS(status), "join readahead contender");
+	}
+	skips = io_metric(root, "readahead_lock_skips") - skips;
+	printf("VM: contended NVMe readahead skipped %llu decode workspace acquisitions\n", skips);
+}
+
 static void concurrent_nvme_probe(int writable)
 {
 	const char *device;
@@ -2790,8 +2841,10 @@ static void concurrent_nvme_probe(int writable)
 		       (unsigned long long)latencies[(samples + 1) / 2 - 1],
 		       (unsigned long long)latencies[(99 * samples + 99) / 100 - 1],
 		       sectors * 512, contentions, wait, decode, crc, snapshot_contentions, snapshot_wait);
-		if (!concurrent)
+		if (!concurrent) {
 			sample_resident_nvme_pages(root, latencies);
+			verify_contended_nvme_readahead(root);
+		}
 		if (mixed) {
 			int status;
 			unsigned char expected[4096];
