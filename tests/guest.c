@@ -3717,11 +3717,12 @@ static const char *probe_device(void)
 	check(mount("sysfs", "/sys", "sysfs", 0, NULL) == 0, "mount sysfs");
 	const char *powercut = getenv("compressfs_powercut");
 
-	if (powercut && !strncmp(powercut, "paged-", 6) && strstr(powercut, "-fault")) {
+	if (powercut && (!strncmp(powercut, "paged-", 6) ||
+			 !strncmp(powercut, "indexed-punch-", 14)) && strstr(powercut, "-fault")) {
 		int retries = open("/sys/module/nvme_core/parameters/max_retries", O_WRONLY);
 
 		check(retries >= 0 && write(retries, "0", 1) == 1 && close(retries) == 0,
-		      "disable NVMe retries for the one-shot paged flush fault");
+		      "disable NVMe retries for the one-shot flush fault");
 	}
 	mq = opendir("/sys/block/nvme0n1/mq");
 	check(mq != NULL, "open NVMe blk-mq directory");
@@ -4364,7 +4365,7 @@ static void unlink_powercut(bool recovered, bool indexed)
 	check(umount(ROOT) == 0, "unmount paged replacement after recovery");
 }
 
-static void indexed_punch_powercut(void)
+static void indexed_punch_powercut(bool fault, bool final)
 {
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed punch devtmpfs");
 	load("/compressfs.ko", "");
@@ -4374,14 +4375,39 @@ static void indexed_punch_powercut(void)
 	int fd = open(ROOT "/sample", O_RDWR);
 	char edges[8];
 
-	check(fd >= 0 && fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-				  CHUNK - 4, CHUNK + 8) == 0 && fsync(fd) == 0,
-	      "sync indexed punch across both partial edges before abrupt stop");
-	check(pread(fd, edges, sizeof(edges), CHUNK - 8) == sizeof(edges) &&
-	      !memcmp(edges, "AAAA\0\0\0\0", sizeof(edges)) &&
-	      pread(fd, edges, sizeof(edges), 2 * CHUNK) == sizeof(edges) &&
-	      !memcmp(edges, "\0\0\0\0CCCC", sizeof(edges)),
-	      "indexed punch preserves bytes on both sides");
+	check(fd >= 0, "open indexed punch power-cut file");
+	int punch = fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+			      CHUNK - 4, CHUNK + 8);
+	int error = errno;
+
+	if (fault) {
+		int root = open_file(ROOT);
+
+		check(punch < 0 && (error == EIO || error == ENODATA),
+		      "indexed punch returns the injected I/O error");
+		check(report_metric(root, STATS_XATTR, "sequence") == 0 &&
+		      report_metric(root, STATS_XATTR, "frozen") == final &&
+		      report_metric(root, STATS_XATTR, "checkpoint_error_stage") == (final ? 6 : 0) &&
+		      io_metric(root, "preflush_errors") == !final &&
+		      io_metric(root, "final_flush_errors") == final,
+		      "indexed punch preserves live generation and reports the requested flush failure");
+		check(pread(fd, edges, sizeof(edges), CHUNK - 8) == sizeof(edges) &&
+		      !memcmp(edges, "AAAAAAAA", sizeof(edges)) &&
+		      pread(fd, edges, sizeof(edges), CHUNK) == sizeof(edges) &&
+		      !memcmp(edges, "BBBBBBBB", sizeof(edges)) &&
+		      pread(fd, edges, sizeof(edges), 2 * CHUNK) == sizeof(edges) &&
+		      !memcmp(edges, "CCCCCCCC", sizeof(edges)),
+		      "failed indexed punch leaves original data visible in all affected chunks");
+		close(root);
+	} else {
+		check(punch == 0 && fsync(fd) == 0,
+		      "sync indexed punch across both partial edges before abrupt stop");
+		check(pread(fd, edges, sizeof(edges), CHUNK - 8) == sizeof(edges) &&
+		      !memcmp(edges, "AAAA\0\0\0\0", sizeof(edges)) &&
+		      pread(fd, edges, sizeof(edges), 2 * CHUNK) == sizeof(edges) &&
+		      !memcmp(edges, "\0\0\0\0CCCC", sizeof(edges)),
+		      "indexed punch preserves bytes on both sides");
+	}
 	puts("COMPRESSFS_INDEXED_PUNCH_CUT");
 	for (;;)
 		pause();
@@ -6005,7 +6031,11 @@ int main(void)
 		if (mode && !strcmp(mode, "paged-raw"))
 			raw_powercut(false, false);
 		else if (mode && !strcmp(mode, "indexed-punch"))
-			indexed_punch_powercut();
+			indexed_punch_powercut(false, false);
+		else if (mode && !strcmp(mode, "indexed-punch-preflush-fault"))
+			indexed_punch_powercut(true, false);
+		else if (mode && !strcmp(mode, "indexed-punch-final-fault"))
+			indexed_punch_powercut(true, true);
 		else if (mode && !strcmp(mode, "indexed-raw"))
 			raw_powercut(false, true);
 		if (mode && !strcmp(mode, "paged-unlink"))

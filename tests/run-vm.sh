@@ -500,12 +500,45 @@ if [[ "$mode" == --paged-unlink-power-cut ]]; then
 fi
 if [[ "$mode" == --indexed-punch-power-cut ]]; then
   drive=$work/powercut.cfs
-  attach_nvme "$drive"
+  stage=${VM_INDEXED_PUNCH_FAULT:-}
+  probe=indexed-punch
+  case "$stage" in
+    '') attach_nvme "$drive" ;;
+    preflush|final)
+      cat > "$work/punch-blkdebug.conf" <<'RULE'
+[inject-error]
+event = "flush_to_disk"
+errno = "5"
+once = "on"
+RULE
+      if [[ "$stage" == final ]]; then
+        cat >> "$work/punch-blkdebug.conf" <<'RULE'
+state = "2"
+
+[set-state]
+event = "flush_to_disk"
+state = "1"
+new_state = "2"
+RULE
+      fi
+      attach_nvme "blkdebug:$work/punch-blkdebug.conf:$drive"
+      probe=indexed-punch-$stage-fault
+      ;;
+    *) exit 2 ;;
+  esac
   python3 tests/powercut.py "${VM_TIMEOUT:-180}" COMPRESSFS_INDEXED_PUNCH_CUT "${qemu_args[@]}" \
-    -append "$cmdline compressfs_powercut=indexed-punch" 2>&1 | tee "$log"
+    -append "$cmdline compressfs_powercut=$probe" 2>&1 | tee "$log"
   if rg -n "$faults" "$log"; then exit 1; fi
   "$fsck" -n "$drive" | tee -a "$log"
   "$mkfs" --indexed read "$drive" 2 0 393216 > "$work/current"
+  "$mkfs" --indexed inspect "$drive" > "$work/inspect"
+  if rg -qx 'sequence=0' "$work/inspect"; then
+    [[ -n "$stage" ]]
+    cmp "$work/current" "$work/tree/sample"
+    exit
+  fi
+  [[ "$stage" != preflush ]]
+  rg -qx 'sequence=1' "$work/inspect"
   "$mkfs" --indexed read "$drive" 2 0 393216 --previous > "$work/previous"
   cmp "$work/previous" "$work/tree/sample"
   python3 - "$work/current" <<'PYTHON'

@@ -303,6 +303,9 @@ The runner compares the full chunk again and checks both checkpoints.
 `make vm-nvme-indexed-punch-powercut` stops the guest after syncing an
 unaligned hole punch. It verifies both checkpoints offline and compares
 each generation with its expected bytes.
+`make vm-nvme-indexed-punch-flush-fault` injects errors before and
+after the checkpoint slot write, checks the old live view, then
+verifies the durable generation offline.
 `make vm-indexed-checkpoint-read-fault` injects an I/O failure into each
 checkpoint header in turn. It verifies the degraded read-only mount,
 then mounts an offline repair copy and checks the restored checkpoint
