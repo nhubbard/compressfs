@@ -724,6 +724,11 @@ with TemporaryDirectory(dir=out) as directory:
     (tree / "sample").chmod(0o640)
     subprocess.run([mkfs, "--indexed", "format", out / "indexed", "65536",
                     "829e2b2fcbcd49d7a1dfbd492dfb4320", tree], check=True)
+    with (tree / "sample").open("wb") as sample:
+        sample.seek(131072)
+        sample.write(b"A" * 131072 + b"B" * 131072)
+    subprocess.run([mkfs, "--indexed", "format", out / "indexed-pair-after-hole", "65536",
+                    "829e2b2fcbcd49d7a1dfbd492dfb4320", tree], check=True)
 indexed = bytearray((out / "indexed").read_bytes())
 indexed[4096] = 1
 indexed.extend(bytes(4096))

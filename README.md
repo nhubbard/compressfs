@@ -457,7 +457,8 @@ The option requires a fresh mount and is reported by `cfsstat --io`.
 Use `pair_readahead` on a fresh paged or indexed mount to group
 physically adjacent backing extents on writable and read-only volumes. Formats v1
 through v4 support the option on read-only mounts. Standard VFS
-readahead is enabled by default.
+readahead is enabled by default. Each readahead window can submit one
+pair, including after an earlier hole or nonadjacent extent.
 
 ## Compression accounting
 

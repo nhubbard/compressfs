@@ -1404,8 +1404,12 @@ static void cfs_readahead(struct readahead_control *ractl)
 				atomic64_add(bytes, &s->metrics[CFS_READAHEAD_PAIR_BYTES]);
 				atomic64_add(ktime_get_ns() - submit_start,
 					     &s->metrics[CFS_READAHEAD_PAIR_NS]);
+				/*
+				 * Keep one successful pair per VFS window. A hole or
+				 * fragmented extent can leave a later pair eligible.
+				 */
+				prefetch_pair = false;
 			}
-			prefetch_pair = false;
 		}
 		len = cfs_read_span_locked(s, &workspace->state, inode, start, span, &data);
 		if (len < 0) {

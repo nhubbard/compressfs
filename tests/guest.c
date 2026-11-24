@@ -2599,6 +2599,22 @@ static void verify_indexed(void)
 	detach(loop);
 	puts("VM: indexed nested directory and compressed reads verified");
 
+	loop = attach("indexed-pair-after-hole", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "pair_readahead") == 0,
+	      "mount indexed readahead fixture with a leading hole");
+	fd = open_file(ROOT "/sample");
+	root = open_file(ROOT);
+	check(posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL) == 0 &&
+	      posix_fadvise(fd, CHUNK - 4096, CHUNK + 8192, POSIX_FADV_WILLNEED) == 0 &&
+	      io_metric(root, "readahead_pairs") == 1,
+	      "pair adjacent indexed extents after a leading hole in the same readahead window");
+	check(pread(fd, bytes, sizeof(bytes), 2 * CHUNK - 4) == sizeof(bytes) &&
+	      !memcmp(bytes, "AAAABBBB", sizeof(bytes)), "read the indexed pair after the hole");
+	close(root);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount indexed readahead fixture with a leading hole");
+	detach(loop);
+
 	loop = attach("indexed-branched", 1);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "mount branched indexed image");
