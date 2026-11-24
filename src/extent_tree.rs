@@ -323,39 +323,90 @@ pub fn verify_allocations(
     sequence: u64,
     read: impl FnMut(u64, &mut Page) -> io::Result<()>,
 ) -> io::Result<(u64, u64)> {
-    let mut occupied = BTreeMap::new();
+    verify_root_allocations(&[(root, sequence)], start, capacity, read)
+}
+
+/// Verify both retained roots on a stable backing image. Each tuple contains
+/// the root address and sequence. Counts represent unique allocations.
+pub fn verify_retained_allocations(
+    older: (u64, u64),
+    newer: (u64, u64),
+    start: u64,
+    capacity: u64,
+    read: impl FnMut(u64, &mut Page) -> io::Result<()>,
+) -> io::Result<(u64, u64)> {
+    if older.1.checked_add(1) != Some(newer.1) {
+        return Err(invalid("nonconsecutive extent checkpoints"));
+    }
+    verify_root_allocations(&[older, newer], start, capacity, read)
+}
+
+struct Allocation {
+    end: u64,
+    root_index: usize,
+    payload: Option<(Key, Extent)>,
+}
+
+fn verify_root_allocations(
+    roots: &[(u64, u64)],
+    start: u64,
+    capacity: u64,
+    mut read: impl FnMut(u64, &mut Page) -> io::Result<()>,
+) -> io::Result<(u64, u64)> {
+    let mut occupied: BTreeMap<u64, Allocation> = BTreeMap::new();
     let (mut nodes, mut payloads) = (0, 0);
-    walk_items(
-        root,
-        Geometry::new(start, capacity, sequence)?,
-        read,
-        |item| {
-            let (offset, length) = match item {
-                Item::Node(offset) => {
-                    nodes += 1;
-                    (offset, PAGE_SIZE as u64)
-                }
-                Item::Payload(_, extent) => {
-                    payloads += 1;
-                    (
+    for (root_index, &(root, sequence)) in roots.iter().enumerate() {
+        walk_items(
+            root,
+            Geometry::new(start, capacity, sequence)?,
+            &mut read,
+            |item| {
+                let (offset, length, payload) = match item {
+                    Item::Node(offset) => (offset, PAGE_SIZE as u64, None),
+                    Item::Payload(key, extent) => (
                         extent.offset,
                         u64::from(extent.stored).next_multiple_of(PAGE_SIZE as u64),
-                    )
+                        Some((
+                            key,
+                            Extent {
+                                visible: extent.logical,
+                                ..extent
+                            },
+                        )),
+                    ),
+                };
+                // The parser checked volume bounds before emitting this allocation.
+                let end = offset + length;
+                if let Some((&previous_start, previous)) = occupied.range_mut(..end).next_back() {
+                    if previous.end > offset {
+                        if previous_start == offset
+                            && previous.end == end
+                            && previous.root_index != root_index
+                            && previous.payload == payload
+                        {
+                            previous.root_index = root_index;
+                            return Ok(());
+                        }
+                        return Err(invalid("overlapping extent tree allocations"));
+                    }
                 }
-            };
-            // The parser checked volume bounds before emitting this allocation.
-            let end = offset + length;
-            if occupied
-                .range(..end)
-                .next_back()
-                .is_some_and(|(_, previous_end)| *previous_end > offset)
-            {
-                return Err(invalid("overlapping extent tree allocations"));
-            }
-            occupied.insert(offset, end);
-            Ok(())
-        },
-    )?;
+                if payload.is_some() {
+                    payloads += 1;
+                } else {
+                    nodes += 1;
+                }
+                occupied.insert(
+                    offset,
+                    Allocation {
+                        end,
+                        root_index,
+                        payload,
+                    },
+                );
+                Ok(())
+            },
+        )?;
+    }
     Ok((nodes, payloads))
 }
 
@@ -681,6 +732,37 @@ mod tests {
         for (left, right) in [(16384, 16384), (4096, 20480), (12288, 20480)] {
             assert_eq!(
                 verify(left, right).unwrap_err().to_string(),
+                "overlapping extent tree allocations"
+            );
+        }
+    }
+
+    #[test]
+    fn retained_roots_share_only_matching_allocations() {
+        let older = page(4096, 0, &[((5, 0), 12288)]);
+        let read = |newer| {
+            move |offset, dest: &mut Page| -> io::Result<()> {
+                *dest = if offset == 4096 { older } else { newer };
+                Ok(())
+            }
+        };
+        assert_eq!(
+            verify_retained_allocations((4096, 1), (4096, 2), 4096, 20480, read(older)).unwrap(),
+            (1, 1)
+        );
+        let matching = page(8192, 0, &[((5, 0), 12288)]);
+        assert_eq!(
+            verify_retained_allocations((4096, 1), (8192, 2), 4096, 20480, read(matching)).unwrap(),
+            (2, 1)
+        );
+        for newer in [
+            page(8192, 0, &[((5, 1), 12288)]),
+            page(8192, 0, &[((5, 0), 4096)]),
+        ] {
+            assert_eq!(
+                verify_retained_allocations((4096, 1), (8192, 2), 4096, 20480, read(newer))
+                    .unwrap_err()
+                    .to_string(),
                 "overlapping extent tree allocations"
             );
         }

@@ -260,8 +260,9 @@ checks every row on the selected path and uses one page of scratch.
 The offline walker checks every subtree, rejects repeated metadata
 addresses, and streams extents in key order. Its allocation check
 rejects overlaps between tree nodes and block-rounded payloads within
-one extent root. A complete checker must also reconcile the inode and
-physical allocation indexes and account for both retained checkpoints.
+one extent root. Across retained roots it allows shared metadata pages
+and matching immutable payloads, including clipped visible prefixes.
+A complete checker must also reconcile the inode and physical allocation indexes.
 
 The userspace builder consumes extent records in key order and writes
 leaves followed by parent levels to a reserved metadata range. It
