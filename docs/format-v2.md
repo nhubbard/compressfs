@@ -1,10 +1,10 @@
 # CompressFS v2 offline format
 
 The v2 image tool implements the transactional data model from the
-[writable design](writable-design.md). The native module currently mounts v1
-images. Use v2 only with the offline image tool and disposable regular
-files. The advisory file lock coordinates instances of the tool. Other
-software must keep the image unchanged while the tool is using it.
+[writable design](writable-design.md). The native module mounts v2 images read-only and selects the same validated
+checkpoint as the offline tool. Edit disposable regular images while
+unmounted. The advisory file lock coordinates instances of the tool. A
+mounted loop device does not participate in that lock.
 
 ```sh
 make tools
@@ -113,5 +113,7 @@ retention of both recovery roots, and Zstd recompression. The in-memory
 device models volatile and stable bytes and injects failures before,
 after, and during a torn operation at each commit boundary. A successful
 commit must survive recovery. A failed transaction must recover a
-complete old or new version of the data. The QEMU suite still covers the
-native v1 module.
+complete old or new version of the data. The QEMU suite covers both
+format versions. For v2 it checks raw and Zstd reads, sparse and
+truncate-generated zeros, checkpoint fallback, checksum and UUID errors,
+and conflicting physical allocations across checkpoints.

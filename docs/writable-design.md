@@ -2,8 +2,9 @@
 
 The [offline v2 image engine and wire format](format-v2.md) implement
 checkpoint recovery, extent allocation, and synchronous transactional image
-operations. The page-cache, writeback, and background worker sections
-below still describe the native implementation work.
+operations. The native reader now mounts v2 read-only and serves its
+extents through the page cache. Buffered writes, writeback, and background
+workers below still describe planned native implementation work.
 
 The first writable milestone is buffered append and overwrite of existing
 regular files on disposable v2 images, with sparse extension, shrink, and

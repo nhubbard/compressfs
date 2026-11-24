@@ -262,6 +262,60 @@ static void verify_multiple_files(const unsigned char *sample, size_t size)
 	check(munmap((void *)other, size) == 0, "unmap second fixture");
 }
 
+static void verify_v2(const char *name, const char *fixture)
+{
+	int loop = attach(name, 0);
+	int source = open_file(fixture);
+	struct stat st, source_st;
+	const unsigned char *expected;
+	size_t size;
+	int fd;
+
+	check(fstat(source, &source_st) == 0 && source_st.st_size > CHUNK * 2,
+	      "v2 fixture size");
+	size = source_st.st_size;
+	expected = mmap(NULL, size, PROT_READ, MAP_PRIVATE, source, 0);
+	check(expected != MAP_FAILED, "v2 fixture mmap");
+	close(source);
+
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, name);
+	list(ROOT, 23);
+	fd = open_file(ROOT "/sample");
+	check(fstat(fd, &st) == 0 && st.st_size == source_st.st_size &&
+	      st.st_mtime > 0 && st.st_blocks == 16, "v2 file metadata");
+	for (size_t offset = 0; offset < size; offset += 4093)
+		check_window(fd, expected, size, offset, 4099);
+	check_window(fd, expected, size, CHUNK - 11, 41);
+	check_window(fd, expected, size, 2 * CHUNK - 11, 150);
+	close(fd);
+
+	fd = open_file(ROOT "/empty");
+	check(fstat(fd, &st) == 0 && st.st_size == 0, "v2 empty inode");
+	close(fd);
+	check(umount(ROOT) == 0, "v2 unmount");
+	detach(loop);
+	check(munmap((void *)expected, size) == 0, "v2 fixture munmap");
+}
+
+static void verify_v2_faults(void)
+{
+	int loop = attach("v2-bad-payload", 0);
+	int fd;
+	char byte;
+
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "v2 corrupt payload mount");
+	fd = open_file(ROOT "/sample");
+	check(pread(fd, &byte, 1, 0) < 0 && errno == EIO, "v2 corrupt payload read");
+	check(pread(fd, &byte, 1, 2 * CHUNK + 17) == 1 && byte == 't', "v2 intact extent");
+	close(fd);
+	check(umount(ROOT) == 0, "v2 corrupt payload unmount");
+	detach(loop);
+	reject_mount("v2", 0, EROFS);
+	reject_mount("v2-no-valid-root", MS_RDONLY, EUCLEAN);
+	reject_mount("v2-conflicting-uuid", MS_RDONLY, EUCLEAN);
+	reject_mount("v2-overlapping-roots", MS_RDONLY, EUCLEAN);
+}
+
 static void run(void)
 {
 	struct stat st;
@@ -319,6 +373,11 @@ static void run(void)
 	}
 	detach(loop);
 	verify_multiple_files(expected, size);
+	verify_v2("v2", "/fixtures/v2-expected");
+	verify_v2("v2-bad-latest-snapshot", "/fixtures/v2-fallback-expected");
+	verify_v2("v2-bad-slot-zero", "/fixtures/v2-slot-one-expected");
+	verify_v2_faults();
+	puts("VM: v2 raw, Zstd, sparse and clipped reads, checkpoint fallback and errors verified");
 	munmap((void *)expected, size);
 	check(syscall(SYS_delete_module, "compressfs", O_NONBLOCK) == 0, "module unload");
 	check(syscall(SYS_delete_module, "loop", O_NONBLOCK) == 0, "loop unload");

@@ -44,7 +44,7 @@ fn live_ranges(
             // A truncate can narrow visibility without changing the immutable payload.
             let payload = Extent {
                 visible: extent.logical,
-                ..extent.clone()
+                ..*extent
             };
             let value = LiveExtent {
                 end: extent.end(),
@@ -73,7 +73,7 @@ fn live_ranges(
 fn roots(device: &impl Device, slot: u64, capacity: u64) -> io::Result<(Checkpoint, Snapshot)> {
     let mut header = [0; BLOCK as usize];
     device.read(slot * BLOCK, &mut header)?;
-    let checkpoint = Checkpoint::decode(header, slot, capacity)?;
+    let checkpoint = Checkpoint::decode(&header, slot, capacity).map_err(|e| corrupt(e.0))?;
     let mut metadata = vec![0; checkpoint.length];
     device.read(checkpoint.bank(), &mut metadata)?;
     let root = Snapshot::decode(&metadata, &checkpoint)?;

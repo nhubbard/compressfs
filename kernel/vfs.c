@@ -24,7 +24,18 @@ struct cfs_sb {
 	u8 *metadata;
 	size_t length;
 	struct cfs_mount_info info;
+	bool v2;
 };
+
+u8 *cfs_alloc_zeroed(size_t len)
+{
+	return kvzalloc(len, GFP_KERNEL);
+}
+
+void cfs_free(u8 *ptr)
+{
+	kvfree(ptr);
+}
 
 int cfs_read_bytes(struct super_block *sb, u64 offset, u8 *dst, size_t len)
 {
@@ -70,7 +81,7 @@ static int cfs_read_folio(struct file *file, struct folio *folio)
 	ssize_t len;
 
 	mutex_lock(&s->lock);
-	len = cfs_read_page(&s->read, s->metadata, s->length,
+	len = cfs_read_page(s->v2, &s->read, s->metadata, s->length,
 			    inode->i_ino - CFS_FIRST_INO, folio_pos(folio),
 			    folio_size(folio), &data);
 	if (len >= 0) {
@@ -113,6 +124,10 @@ static struct inode *cfs_iget(struct super_block *sb, unsigned long ino,
 	} else {
 		inode->i_mode = S_IFREG | 0444;
 		i_size_write(inode, entry->size);
+		inode_set_mtime_to_ts(inode, (struct timespec64) {
+			.tv_sec = entry->mtime_ns / NSEC_PER_SEC,
+			.tv_nsec = entry->mtime_ns % NSEC_PER_SEC,
+		});
 		inode->i_blocks = entry->blocks;
 		inode->i_fop = &generic_ro_fops;
 		inode->i_mapping->a_ops = &cfs_aops;
@@ -129,7 +144,7 @@ static struct dentry *cfs_lookup(struct inode *dir, struct dentry *dentry,
 	struct cfs_entry entry;
 	int ret;
 
-	ret = cfs_entry(s->metadata, s->length, dentry->d_name.len,
+	ret = cfs_entry(s->v2, s->metadata, s->length, dentry->d_name.len,
 			dentry->d_name.name, &entry);
 	if (ret < 0)
 		return ERR_PTR(ret);
@@ -151,7 +166,7 @@ static int cfs_iterate(struct file *file, struct dir_context *ctx)
 	if (!dir_emit_dots(file, ctx))
 		return 0;
 	while (true) {
-		ret = cfs_entry(s->metadata, s->length, ctx->pos - 2, NULL, &entry);
+		ret = cfs_entry(s->v2, s->metadata, s->length, ctx->pos - 2, NULL, &entry);
 		if (ret <= 0)
 			return ret;
 		if (!dir_emit(ctx, entry.name, entry.len, entry.index + CFS_FIRST_INO,
@@ -187,35 +202,48 @@ static const struct super_operations cfs_super_ops = {
 	.statfs = cfs_statfs,
 };
 
-static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
+static int cfs_load_v1(struct super_block *sb, struct cfs_sb *s, u64 size)
 {
-	struct cfs_sb *s;
-	struct inode *root;
-	u64 size = bdev_nr_bytes(sb->s_bdev);
 	u8 header[64];
 	int ret;
 
-	if (!sb_set_blocksize(sb, CFS_BLOCK) || size < CFS_BLOCK)
-		return -EINVAL;
 	ret = cfs_read_bytes(sb, 0, header, sizeof(header));
 	if (ret)
 		return ret;
-
-	s = kzalloc(sizeof(*s), GFP_KERNEL);
-	if (!s)
-		return -ENOMEM;
-	sb->s_fs_info = s;
 	ret = cfs_header(header, sizeof(header), size, &s->length);
 	if (ret)
 		return ret;
-
 	s->metadata = kvmalloc(s->length, GFP_KERNEL);
 	if (!s->metadata)
 		return -ENOMEM;
 	ret = cfs_read_bytes(sb, 0, s->metadata, s->length);
 	if (ret)
 		return ret;
-	ret = cfs_validate(s->metadata, s->length, size, &s->info);
+	return cfs_validate(s->metadata, s->length, size, &s->info);
+}
+
+static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
+{
+	struct cfs_sb *s;
+	struct inode *root;
+	u64 size = bdev_nr_bytes(sb->s_bdev);
+	int ret;
+
+	if (!sb_set_blocksize(sb, CFS_BLOCK) || size < CFS_BLOCK)
+		return -EINVAL;
+	s = kzalloc(sizeof(*s), GFP_KERNEL);
+	if (!s)
+		return -ENOMEM;
+	sb->s_fs_info = s;
+
+	ret = cfs_load_v1(sb, s, size);
+	if (ret == -EUCLEAN) {
+		kvfree(s->metadata);
+		s->metadata = NULL;
+		/* A damaged slot zero must not hide a valid slot one. */
+		ret = cfs_load_v2(sb, size, &s->metadata, &s->length, &s->info);
+		s->v2 = true;
+	}
 	if (ret)
 		return ret;
 

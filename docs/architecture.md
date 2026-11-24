@@ -120,6 +120,22 @@ Explicit readahead and async submission are future work. [VFS folio contracts](h
   can retain previously checked bytes. CRC32 is for integrity against
   accidental corruption.
 
+## Native v2 reader
+
+The offline tool and kernel compile the same no-std parser from
+`format/v2.rs`. The native mount validates both checkpoint candidates,
+sorts bounded extent summaries by physical offset for collision checks,
+and chooses the newest consistent root. An invalid root can fall back to
+its valid peer. Conflicting UUIDs, namespaces, generations, or overlapping
+retained allocations fail mount. The Rust driver keeps the selected
+immutable metadata and releases temporary validation allocations before
+publishing the root.
+
+The VFS page-cache path looks up sparse v2 extent keys, verifies raw or
+compressed payload CRCs, and only exposes the extent's visible prefix.
+Missing extents and clipped tails are zero-filled. V1 and v2 both require
+read-only mounts.
+
 ## Upstream Rust API candidates
 
 1. Filesystem type registration and typed mount-context, superblock and

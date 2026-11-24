@@ -217,7 +217,7 @@ fn recompression_is_durable_and_preserves_bytes_and_times() {
     let mut vol = volume(120);
     let initial = vec![0xc3; CHUNK];
     vol.write(0, 0, &initial, 101).unwrap();
-    let old = vol.snapshot.extents[&(0, 0)].clone();
+    let old = vol.snapshot.extents[&(0, 0)];
     assert!(vol.recompress(0, 0, 10).unwrap());
     let new = &vol.snapshot.extents[&(0, 0)];
     assert_eq!(new.codec, ZSTD);

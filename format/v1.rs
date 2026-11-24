@@ -50,8 +50,12 @@ const fn crc_table() -> [u32; 256] {
 }
 
 pub(crate) fn crc32(data: &[u8]) -> u32 {
+    crc32_parts(data, &[])
+}
+
+pub(crate) fn crc32_parts(data: &[u8], suffix: &[u8]) -> u32 {
     static TABLE: [u32; 256] = crc_table();
-    !data.iter().fold(!0, |crc, &byte| {
+    !data.iter().chain(suffix).fold(!0, |crc, &byte| {
         (crc >> 8) ^ TABLE[((crc as u8) ^ byte) as usize]
     })
 }

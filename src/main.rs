@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#[path = "../format/v2.rs"]
+mod disk_v2;
 #[cfg_attr(not(test), allow(dead_code, reason = "kernel-only read helpers"))]
 #[path = "../format/v1.rs"]
 mod format;

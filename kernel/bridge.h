@@ -11,6 +11,7 @@ struct cfs_entry {
 	size_t len;
 	u64 size;
 	u64 blocks;
+	u64 mtime_ns;
 	size_t index;
 	bool directory;
 };
@@ -34,15 +35,19 @@ struct cfs_read_state {
 
 int cfs_register(void);
 void cfs_unregister(void);
+u8 *cfs_alloc_zeroed(size_t len);
+void cfs_free(u8 *ptr);
 int cfs_read_bytes(struct super_block *sb, u64 offset, u8 *dst, size_t len);
 int cfs_decode(void *workspace, const u8 *src, size_t src_len, u8 *dst,
 	       size_t dst_len, size_t max_window);
 int cfs_header(const u8 *bytes, size_t length, u64 device, size_t *metadata_len);
 int cfs_validate(const u8 *bytes, size_t length, u64 device,
 		 struct cfs_mount_info *info);
-int cfs_entry(const u8 *bytes, size_t length, size_t selector,
+int cfs_load_v2(struct super_block *sb, u64 device, u8 **metadata,
+		size_t *length, struct cfs_mount_info *info);
+int cfs_entry(bool v2, const u8 *bytes, size_t length, size_t selector,
 	      const u8 *name, struct cfs_entry *out);
-ssize_t cfs_read_page(struct cfs_read_state *state, const u8 *bytes,
+ssize_t cfs_read_page(bool v2, struct cfs_read_state *state, const u8 *bytes,
 		      size_t length, size_t index, u64 offset, size_t page_len,
 		      const u8 **out);
 

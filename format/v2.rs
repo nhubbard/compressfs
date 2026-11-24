@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+use crate::format::{crc32, crc32_parts, valid_name, CHUNK, NAME_MAX};
+
+#[derive(Debug)]
+pub(crate) struct Invalid(#[allow(dead_code, reason = "offline diagnostic text")] pub &'static str);
+
+type Result<T> = core::result::Result<T, Invalid>;
+
+pub(crate) const BLOCK: u64 = 4096;
+pub(crate) const BANK: u64 = 256 * 1024;
+pub(crate) const DATA: u64 = 2 * BLOCK + 3 * BANK;
+pub(crate) const MAX_FILES: usize = 256;
+pub(crate) const MAX_EXTENTS: usize = 4096;
+pub(crate) const MAX_SIZE: u64 = CHUNK as u64 * (u32::MAX as u64 + 1);
+pub(crate) const MAX_STORED: u32 = (CHUNK + 1024) as u32;
+pub(crate) const RAW: u32 = 0;
+pub(crate) const ZSTD: u32 = 1;
+pub(crate) const MAGIC: &[u8; 8] = b"CFS2COW\0";
+pub(crate) const FILE: usize = 88;
+pub(crate) const EXTENT: usize = 48;
+
+pub(crate) fn blocks(n: u64) -> u64 {
+    n.div_ceil(BLOCK) * BLOCK
+}
+
+fn n32(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+}
+
+fn n64(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+}
+
+fn zero(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| b == 0)
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Extent {
+    pub(crate) offset: u64,
+    pub(crate) id: u64,
+    pub(crate) stored: u32,
+    pub(crate) logical: u32,
+    pub(crate) visible: u32,
+    pub(crate) codec: u32,
+    pub(crate) crc: u32,
+}
+
+impl Extent {
+    pub(crate) fn end(&self) -> u64 {
+        self.offset + blocks(self.stored as u64)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Checkpoint {
+    pub(crate) uuid: [u8; 16],
+    pub(crate) capacity: u64,
+    pub(crate) sequence: u64,
+    pub(crate) length: usize,
+    pub(crate) snapshot_crc: u32,
+}
+
+impl Checkpoint {
+    pub(crate) fn slot(&self) -> u64 {
+        self.sequence % 2
+    }
+
+    pub(crate) fn bank(&self) -> u64 {
+        2 * BLOCK + self.sequence % 3 * BANK
+    }
+
+    pub(crate) fn decode(block: &[u8; BLOCK as usize], slot: u64, device: u64) -> Result<Self> {
+        let crc = n32(block, BLOCK as usize - 4);
+        if &block[..8] != MAGIC
+            || n32(block, 8) != 2
+            || u64::from(n32(block, 12)) != slot
+            || !zero(&block[64..BLOCK as usize - 4])
+            || crc32_parts(&block[..BLOCK as usize - 4], &[0; 4]) != crc
+        {
+            return Err(Invalid("invalid checkpoint"));
+        }
+        let checkpoint = Self {
+            uuid: block[16..32].try_into().unwrap(),
+            capacity: n64(block, 32),
+            sequence: n64(block, 40),
+            length: n32(block, 56) as usize,
+            snapshot_crc: n32(block, 60),
+        };
+        if checkpoint.slot() != slot
+            || checkpoint.bank() != n64(block, 48)
+            || checkpoint.capacity < DATA + BLOCK
+            || !checkpoint.capacity.is_multiple_of(BLOCK)
+            || checkpoint.capacity != device
+            || !(8..=BANK as usize).contains(&checkpoint.length)
+            || zero(&checkpoint.uuid)
+        {
+            return Err(Invalid("invalid checkpoint geometry"));
+        }
+        Ok(checkpoint)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Range {
+    pub(crate) key: (u32, u32),
+    pub(crate) extent: Extent,
+}
+
+pub(crate) struct View<'a> {
+    bytes: &'a [u8],
+    pub(crate) files: usize,
+    pub(crate) extents: usize,
+    capacity: u64,
+    sequence: u64,
+}
+
+impl<'a> View<'a> {
+    pub(crate) fn open(bytes: &'a [u8], checkpoint: &Checkpoint) -> Result<Self> {
+        if bytes.len() != checkpoint.length || crc32(bytes) != checkpoint.snapshot_crc {
+            return Err(Invalid("invalid metadata checksum or length"));
+        }
+        Self::tables(bytes, checkpoint.capacity, checkpoint.sequence)
+    }
+
+    // The mounted, immutable snapshot has already passed open() and validate().
+    pub(crate) fn tables(bytes: &'a [u8], capacity: u64, sequence: u64) -> Result<Self> {
+        if bytes.len() < 8 {
+            return Err(Invalid("missing metadata header"));
+        }
+        let files = n32(bytes, 0) as usize;
+        let extents = n32(bytes, 4) as usize;
+        if files > MAX_FILES
+            || extents > MAX_EXTENTS
+            || bytes.len() != 8 + files * FILE + extents * EXTENT
+        {
+            return Err(Invalid("invalid metadata table size"));
+        }
+        Ok(Self {
+            bytes,
+            files,
+            extents,
+            capacity,
+            sequence,
+        })
+    }
+
+    pub(crate) fn file(&self, index: usize) -> Result<(&'a [u8], u64, u64)> {
+        if index >= self.files {
+            return Err(Invalid("invalid inode number"));
+        }
+        let at = 8 + index * FILE;
+        let row = &self.bytes[at..at + FILE];
+        let length = row[16] as usize;
+        if length > NAME_MAX {
+            return Err(Invalid("invalid name length"));
+        }
+        let name = &row[24..24 + length];
+        let size = n64(row, 0);
+        if !valid_name(name) || !zero(&row[17..24]) || !zero(&row[24 + length..]) || size > MAX_SIZE
+        {
+            return Err(Invalid("invalid inode record"));
+        }
+        Ok((name, size, n64(row, 8)))
+    }
+
+    pub(crate) fn extent(&self, index: usize) -> Result<Range> {
+        if index >= self.extents {
+            return Err(Invalid("invalid extent index"));
+        }
+        let at = 8 + self.files * FILE + index * EXTENT;
+        let row = &self.bytes[at..at + EXTENT];
+        let key = (n32(row, 0), n32(row, 4));
+        let (_, size, _) = self.file(key.0 as usize)?;
+        let logical_start = u64::from(key.1) * CHUNK as u64;
+        let extent = Extent {
+            offset: n64(row, 8),
+            id: n64(row, 16),
+            stored: n32(row, 24),
+            logical: n32(row, 28),
+            visible: n32(row, 40),
+            codec: n32(row, 32),
+            crc: n32(row, 36),
+        };
+        let end = extent
+            .offset
+            .checked_add(blocks(extent.stored as u64))
+            .ok_or(Invalid("extent overflows"))?;
+        if logical_start >= size
+            || extent.visible == 0
+            || extent.visible > extent.logical
+            || u64::from(extent.logical) > CHUNK as u64
+            || u64::from(extent.visible) > size - logical_start
+            || !zero(&row[44..])
+            || extent.offset < DATA
+            || !extent.offset.is_multiple_of(BLOCK)
+            || end > self.capacity
+            || extent.id == 0
+            || extent.id > self.sequence
+            || match extent.codec {
+                RAW => extent.stored != extent.logical,
+                ZSTD => !(1..=MAX_STORED).contains(&extent.stored),
+                _ => true,
+            }
+        {
+            return Err(Invalid("invalid extent"));
+        }
+        Ok(Range { key, extent })
+    }
+
+    pub(crate) fn validate(&self, ranges: &mut [Range]) -> Result<()> {
+        if self.extents != ranges.len() {
+            return Err(Invalid("invalid validation workspace"));
+        }
+        let mut name_previous: &[u8] = &[];
+        for i in 0..self.files {
+            let (name, _, _) = self.file(i)?;
+            if name <= name_previous {
+                return Err(Invalid("file names out of order"));
+            }
+            name_previous = name;
+        }
+        let mut previous = None;
+        for (i, out) in ranges.iter_mut().enumerate() {
+            let range = self.extent(i)?;
+            if previous.is_some_and(|old| old >= range.key) {
+                return Err(Invalid("extent keys out of order"));
+            }
+            previous = Some(range.key);
+            *out = range;
+        }
+        ranges.sort_unstable_by_key(|range| range.extent.offset);
+        if ranges
+            .windows(2)
+            .any(|pair| pair[0].extent.end() > pair[1].extent.offset)
+        {
+            return Err(Invalid("overlapping extents"));
+        }
+        Ok(())
+    }
+}
+
+// Both slices are sorted by physical offset by View::validate().
+#[allow(dead_code, reason = "kernel mount validation")]
+pub(crate) fn validate_retained(
+    a: &View<'_>,
+    left: &[Range],
+    b: &View<'_>,
+    right: &[Range],
+) -> Result<()> {
+    if a.files != b.files {
+        return Err(Invalid("conflicting namespaces"));
+    }
+    for i in 0..a.files {
+        if a.file(i)?.0 != b.file(i)?.0 {
+            return Err(Invalid("conflicting namespaces"));
+        }
+    }
+    let mut i = 0;
+    let mut j = 0;
+    while let (Some(a), Some(b)) = (left.get(i), right.get(j)) {
+        if a.extent.end() <= b.extent.offset {
+            i += 1;
+        } else if b.extent.end() <= a.extent.offset {
+            j += 1;
+        } else {
+            let mut clipped = a.extent;
+            clipped.visible = b.extent.visible;
+            if a.key != b.key || clipped != b.extent {
+                return Err(Invalid("overlap between retained roots"));
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    Ok(())
+}

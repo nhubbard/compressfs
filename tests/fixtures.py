@@ -115,3 +115,67 @@ set32(buf, last + 16, zlib.crc32(buf[last_start:wanted]))
 struct.pack_into("<Q", buf, 28, image_len)
 metadata_crc(buf)
 save("short-frame", buf)
+
+# Native v2 images come from the offline engine, with corruption applied here.
+def v2(*args):
+    subprocess.run([mkfs, "--v2", *map(str, args)], check=True)
+
+image = out / "v2"
+source = out / "v2-source"
+v2("format", image, 2 * 1024 * 1024, "9bed3714e9094210ba329a1c2859876f",
+   "sample", "empty")
+source.write_bytes(sample[:chunk])
+v2("write", image, "sample", 0, source)
+v2("recompress", image, "sample", 0, 10)
+source.write_bytes(b"tail data should be clipped")
+v2("write", image, "sample", 2 * chunk + 17, source)
+seq3 = image.read_bytes()
+v2("truncate", image, "sample", 2 * chunk + 26)
+seq4 = image.read_bytes()
+v2("truncate", image, "sample", 2 * chunk + 100)
+seq5 = image.read_bytes()
+source.unlink()
+
+expected = sample[:chunk] + bytes(chunk + 17) + b"tail data" + bytes(74)
+save("v2-expected", expected)
+save("v2-fallback-expected", expected[: 2 * chunk + 26])
+
+buf = bytearray(seq5)
+latest_bank = struct.unpack_from("<Q", buf, 4096 + 48)[0]
+older_bank = struct.unpack_from("<Q", buf, 48)[0]
+buf[latest_bank] ^= 1
+save("v2-bad-latest-snapshot", buf)
+buf[older_bank] ^= 1
+save("v2-no-valid-root", buf)
+
+# Damaged slot zero must allow a valid slot one even when it resembles v1.
+buf = bytearray(seq4)
+buf[:8] = b"CFSZSTD\0"
+save("v2-bad-slot-zero", buf)
+save("v2-slot-one-expected", expected[: 2 * chunk + 17] + b"tail data should be clipped")
+
+buf = bytearray(seq5)
+buf[4096 + 16] ^= 1
+set32(buf, 8192 - 4, 0)
+set32(buf, 8192 - 4, zlib.crc32(buf[4096:8192]))
+save("v2-conflicting-uuid", buf)
+
+buf = bytearray(seq5)
+extent = latest_bank + 8 + 2 * 88
+payload, = struct.unpack_from("<Q", buf, extent + 8)
+buf[payload] ^= 1
+save("v2-bad-payload", buf)
+
+# Each root alone is structurally valid. Their different extent records
+# must not describe the same physical allocation across generations.
+buf = bytearray(seq3)
+bank2 = struct.unpack_from("<Q", buf, 48)[0]
+bank3 = struct.unpack_from("<Q", buf, 4096 + 48)[0]
+table = 8 + 2 * 88
+raw_offset, = struct.unpack_from("<Q", buf, bank3 + table + 48 + 8)
+struct.pack_into("<Q", buf, bank2 + table + 8, raw_offset)
+length, = struct.unpack_from("<I", buf, 56)
+set32(buf, 60, zlib.crc32(buf[bank2:bank2 + length]))
+set32(buf, 4092, 0)
+set32(buf, 4092, zlib.crc32(buf[:4096]))
+save("v2-overlapping-roots", buf)

@@ -32,7 +32,7 @@ abrupt process kill can leave the private staging directory.
 The experimental [offline v2 image tool](docs/format-v2.md) supports
 transactional raw writes, truncate, recovery, and manual Zstd recompression.
 It requires userspace Rust 1.89 or newer for file locking. The native
-module mounts v1 images.
+module mounts v1 and v2 images read-only. Edit v2 images while unmounted.
 
 ## Build the module and run the VM tests
 
