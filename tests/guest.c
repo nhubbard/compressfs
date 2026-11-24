@@ -3767,6 +3767,48 @@ static void verify_partition_archive_file(void)
 static void expect_offline_check(const char *device, const char *option,
 				 const char *output, int expected);
 
+static void verify_indexed_cold_write(const char *device)
+{
+	unsigned char *data = malloc(CHUNK);
+	struct stat before, after;
+	int root = open_file(ROOT);
+	int fd = open(ROOT "/work/cold", O_CREAT | O_EXCL | O_RDWR, 0644);
+
+	check(data && fd >= 0, "prepare indexed cold-write fixture");
+	check(mount(device, ROOT, "compressfs", MS_REMOUNT, "recompress=1") == 0,
+	      "enable indexed cold recompression");
+	memset(data, 'C', CHUNK);
+	check(write(fd, data, CHUNK) == CHUNK && fsync(fd) == 0,
+	      "write and sync hot indexed data");
+	check(fstat(fd, &before) == 0 && before.st_blocks == CHUNK / 512 &&
+	      report_metric(fd, STATS_XATTR, "raw_extents") == 1,
+	      "indexed hot write starts with a raw extent");
+	for (unsigned int attempt = 0; attempt < 15; attempt++) {
+		check_window(fd, data, CHUNK, 0, 4096);
+		usleep(100000);
+	}
+	check(!io_metric(root, "level10_commits") &&
+	      report_metric(fd, STATS_XATTR, "raw_extents") == 1,
+	      "demand reads postpone indexed recompression");
+	for (unsigned int attempt = 0; attempt < 100 && !io_metric(root, "level10_commits"); attempt++)
+		usleep(100000);
+	check(io_metric(root, "level10_commits") == 1 &&
+	      report_metric(fd, STATS_XATTR, "zstd_extents") == 1 &&
+	      fstat(fd, &after) == 0 && after.st_blocks == 8 &&
+	      after.st_mtim.tv_sec == before.st_mtim.tv_sec &&
+	      after.st_mtim.tv_nsec == before.st_mtim.tv_nsec &&
+	      after.st_ctim.tv_sec == before.st_ctim.tv_sec &&
+	      after.st_ctim.tv_nsec == before.st_ctim.tv_nsec,
+	      "indexed cold recompression saves blocks and preserves inode timestamps");
+	for (size_t offset = 0; offset < CHUNK; offset += 8192)
+		check_window(fd, data, CHUNK, offset, 8192);
+	check(mount(device, ROOT, "compressfs", MS_REMOUNT, "recompress=0") == 0,
+	      "pause indexed cold recompression");
+	close(fd);
+	close(root);
+	free(data);
+}
+
 static void indexed_format_device(bool recovered, bool repair_in_place)
 {
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed format devtmpfs");
@@ -3787,6 +3829,17 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 		      (root.st_mode & 0777) == (tree.st_mode & 0777),
 		      "recovery restores the earlier root permissions");
 		verify_partition_archive_file();
+		int cold = open_file(ROOT "/work/cold");
+		unsigned char expected[8192];
+		memset(expected, 'C', sizeof(expected));
+		check(report_metric(cold, STATS_XATTR, "zstd_extents") == 1,
+		      "recovery preserves the compressed indexed extent");
+		for (size_t offset = 0; offset < CHUNK; offset += sizeof(expected)) {
+			unsigned char actual[8192];
+			check(pread(cold, actual, sizeof(actual), offset) == sizeof(actual) &&
+			      !memcmp(actual, expected, sizeof(actual)), "verify recovered cold data");
+		}
+		close(cold);
 		check(access(ROOT "/temporary", F_OK) < 0 && errno == ENOENT,
 		      "recovery preserves the earlier unlink");
 		check(umount(ROOT) == 0, "unmount recovered indexed partition");
@@ -3898,6 +3951,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	       (after_attrs.st_ctim.tv_sec == before_attrs.st_ctim.tv_sec &&
 		after_attrs.st_ctim.tv_nsec > before_attrs.st_ctim.tv_nsec)),
 	      "chown advances indexed ctime");
+	verify_indexed_cold_write(device);
 	root_fd = open_file(ROOT);
 	struct fstrim_range all = { .len = UINT64_MAX };
 

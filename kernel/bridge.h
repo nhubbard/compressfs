@@ -115,7 +115,7 @@ struct cfs_write_result {
 
 struct cfs_recompress_attempt {
 	u64 id;
-	u32 index;
+	u64 index;
 	u32 chunk;
 	u8 levels;
 };
@@ -123,7 +123,7 @@ struct cfs_recompress_attempt {
 struct cfs_recompress_candidate {
 	u64 id;
 	u64 size;
-	u32 index;
+	u64 index;
 	u32 chunk;
 	u32 visible;
 	u32 stored;
@@ -144,7 +144,7 @@ struct cfs_read_state {
 int cfs_prepare_reclaim(const struct cfs_commit_state *commit, u64 capacity,
 			const u8 *metadata, size_t length, u64 available,
 			struct cfs_prepared **output);
-bool cfs_recompress_cold(struct super_block *sb, u32 index, u32 level);
+bool cfs_recompress_cold(struct super_block *sb, u64 index, u32 level);
 int cfs_recompress_pick(struct cfs_read_state *state, const struct cfs_commit_state *commit,
 			u64 capacity, const u8 *metadata, size_t length,
 			struct cfs_recompress_attempt *attempts, size_t *cursor,
@@ -216,6 +216,13 @@ int cfs_load_paged(struct super_block *sb, u64 device, u8 **metadata,
 		   size_t *length, struct cfs_mount_info *info, u8 *uuid, u64 *sequence,
 		   bool *degraded, struct cfs_paged_space *verified_space, bool writable);
 void cfs_drop_paged(u8 *state);
+int cfs_recompress_pick_indexed(struct cfs_read_state *read, const u8 *state,
+			       struct cfs_recompress_attempt *attempts, size_t count,
+			       size_t *cursor, struct cfs_recompress_candidate *candidate);
+int cfs_recompress_publish_indexed(struct super_block *sb, u8 *state,
+				  const struct cfs_recompress_candidate *candidate,
+				  const u8 *encoded, size_t stored, u64 budget,
+				  u64 *free_blocks, u32 *failure_stage);
 int cfs_recompress_pick_paged(struct cfs_read_state *state, const u8 *metadata,
 			      struct cfs_recompress_attempt *attempts, size_t attempt_count,
 			      size_t *cursor, struct cfs_recompress_candidate *candidate);
@@ -231,7 +238,7 @@ int cfs_overwrite_paged(struct cfs_read_state *read, u8 *state, u64 offset,
 			const u8 *input, size_t length, u64 raw_budget,
 			struct cfs_paged_space *verified_space, u32 *failure_stage);
 int cfs_write_indexed(struct cfs_read_state *read, u8 *state, u64 number,
-		       u64 offset, const u8 *input, size_t length, s64 now_ns,
+		       u64 offset, const u8 *input, size_t length, s64 now_ns, u64 raw_budget,
 		       u64 *free_blocks, u64 *logical, u64 *allocated, u32 *failure_stage);
 int cfs_truncate_indexed(struct super_block *sb, u8 *state, u64 number, u64 size,
 			  s64 now_ns, u64 *free_blocks, u64 *allocated, u32 *failure_stage);

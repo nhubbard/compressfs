@@ -603,6 +603,7 @@ unsafe extern "C" fn cfs_write_indexed(
     input: *const u8,
     length: usize,
     now_ns: i64,
+    raw_budget: u64,
     free_blocks: *mut u64,
     logical: *mut u64,
     allocated: *mut u64,
@@ -675,7 +676,12 @@ unsafe extern "C" fn cfs_write_indexed(
         merged.bytes_mut()[within..within + length].copy_from_slice(input);
         let mut payload = Buffer::new(disk_v2::blocks(format::MAX_STORED as u64) as usize)?;
         let raw_bytes = disk_v2::blocks(visible as u64);
-        let packed = if raw_bytes > PAGE as u64 {
+        let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
+        let inode_path_budget = u64::from(namespace_tree::MAX_LEVEL) + 1;
+        let defer = mount.inodes[mount.inode_index(number)?].fits_timestamps
+            && raw_bytes / PAGE as u64 + path.required() as u64 + inode_path_budget <= raw_budget
+            && gaps.iter().any(|gap| gap.end - gap.start >= raw_bytes);
+        let packed = if !defer && raw_bytes > PAGE as u64 {
             // SAFETY: The pinned device covers I/O accounting for this encode.
             let start = unsafe { super::cfs_measure_start() };
             let workspace = mount.encoder.workspace_bytes();
@@ -703,7 +709,6 @@ unsafe extern "C" fn cfs_write_indexed(
             (visible, raw_bytes, disk_v2::RAW)
         };
         payload.bytes_mut()[stored..blocks as usize].fill(0);
-        let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
         let extent = extent_wire::Extent {
             offset: 0,
             generation: sequence,
@@ -1707,4 +1712,216 @@ pub(super) unsafe fn read_span(
         fill_paged_chunk(state, extent)?;
         Ok((state.decoded.add(within), len))
     }
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_recompress_pick_indexed(
+    state: *mut ReadState,
+    metadata: *const u8,
+    attempts: *mut super::RecompressAttempt,
+    count: usize,
+    cursor: *mut usize,
+    candidate: *mut super::RecompressCandidate,
+) -> i32 {
+    let result = (|| -> Result<bool> {
+        // SAFETY: The read lock pins metadata and the worker owns its scratch and scan state.
+        let (state, mount, attempts, cursor) = unsafe {
+            (
+                &mut *state,
+                &*metadata.cast::<IndexedMount>(),
+                slice::from_raw_parts_mut(attempts, count),
+                &mut *cursor,
+            )
+        };
+        let (claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
+        let claims = &claims.sorted;
+        if attempts.is_empty() {
+            return Err(EUCLEAN);
+        }
+        for _ in 0..claims.len().min(256) {
+            let position = *cursor % claims.len();
+            *cursor = position + 1;
+            let Some(((number, chunk), extent)) = claims[position].payload else {
+                continue;
+            };
+            if super::disk_v2::blocks(u64::from(extent.stored)) <= PAGE as u64 {
+                continue;
+            }
+            let inode = mount.inode(number)?;
+            if inode.links == 0 {
+                continue;
+            }
+            let index = number.checked_sub(2).ok_or(EUCLEAN)?;
+            let slot =
+                index.wrapping_mul(65537).wrapping_add(u64::from(chunk)) as usize % attempts.len();
+            let attempt = &mut attempts[slot];
+            if (attempt.id, attempt.index, attempt.chunk) != (extent.generation, index, chunk) {
+                *attempt = super::RecompressAttempt {
+                    id: extent.generation,
+                    index,
+                    chunk,
+                    levels: 0,
+                };
+            }
+            let (level, bit) = if extent.codec == super::disk_v2::RAW && attempt.levels & 1 == 0 {
+                (10, 1)
+            } else {
+                (19, 2)
+            };
+            // SAFETY: The worker pins the superblock and uses a verified inode number.
+            if attempt.levels & bit != 0
+                || !unsafe { super::cfs_recompress_cold(state.sb, index, level) }
+            {
+                continue;
+            }
+            // SAFETY: The worker exclusively owns the scratch and the extent is verified.
+            unsafe { fill_paged_chunk(state, extent)? };
+            attempt.levels |= bit;
+            // SAFETY: The caller owns the output slot.
+            unsafe {
+                candidate.write(super::RecompressCandidate {
+                    id: extent.generation,
+                    size: inode.size,
+                    index,
+                    chunk,
+                    visible: extent.visible,
+                    stored: extent.stored,
+                    level,
+                    attempt_slot: slot as u32,
+                })
+            };
+            return Ok(true);
+        }
+        Ok(false)
+    })();
+    result.map_or_else(|error| error.to_errno(), i32::from)
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_recompress_publish_indexed(
+    sb: *mut c_void,
+    state: *mut u8,
+    candidate: *const super::RecompressCandidate,
+    encoded: *const u8,
+    stored: usize,
+    budget: u64,
+    free_blocks: *mut u64,
+    failure_stage: *mut u32,
+) -> i32 {
+    use super::disk_v2;
+    use kernel::error::code::EAGAIN;
+
+    let result = (|| -> Result<bool> {
+        if stored == 0 || stored > format::MAX_STORED {
+            return Err(EINVAL);
+        }
+        // SAFETY: The snapshot lock pins the mount. The worker lends its candidate and encoded bytes.
+        let (mount, candidate, encoded) = unsafe {
+            (
+                &mut *state.cast::<IndexedMount>(),
+                &*candidate,
+                slice::from_raw_parts(encoded, stored),
+            )
+        };
+        let number = candidate.index.checked_add(2).ok_or(EUCLEAN)?;
+        let inode = mount.inode(number).map_err(|_| EAGAIN)?;
+        // SAFETY: The caller pins the device throughout publication.
+        if inode.links == 0
+            || inode.size != candidate.size
+            || !unsafe { super::cfs_recompress_cold(sb, candidate.index, candidate.level) }
+        {
+            return Err(EAGAIN);
+        }
+        let current = mount.checkpoint;
+        let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+        let read = |offset, page: &mut extent_wire::Page| {
+            // SAFETY: The caller pins the device and the walker lends writable scratch.
+            kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
+        };
+        let mut scratch = Buffer::new(PAGE * (2 + usize::from(extent_wire::MAX_LEVEL)))?;
+        let [page, sibling, ancestors @ ..] = scratch.bytes_mut().as_chunks_mut::<PAGE>().0 else {
+            return Err(EUCLEAN);
+        };
+        let path = extent_wire::update_path(
+            current.extent_root,
+            geometry,
+            (number, candidate.chunk),
+            false,
+            page,
+            ancestors,
+            read,
+        )
+        .map_err(|error| if error == ENXIO { EAGAIN } else { error })?;
+        let old = path.old().ok_or(EAGAIN)?;
+        if (old.generation, old.visible, old.stored)
+            != (candidate.id, candidate.visible, candidate.stored)
+        {
+            return Err(EAGAIN);
+        }
+        let bytes = disk_v2::blocks(stored as u64);
+        let old_bytes = disk_v2::blocks(u64::from(old.stored));
+        if bytes >= old_bytes {
+            return Ok(false);
+        }
+        let inode_budget = budget
+            .checked_sub(bytes / PAGE as u64 + path.required() as u64)
+            .filter(|&count| count != 0)
+            .ok_or(ENOSPC)?;
+        let total = inode
+            .allocated
+            .checked_sub(old_bytes - bytes)
+            .ok_or(EUCLEAN)?;
+        let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
+        let mut payload = Buffer::new(bytes as usize)?;
+        payload.bytes_mut()[..stored].copy_from_slice(encoded);
+        let replacement = extent_wire::Extent {
+            offset: 0,
+            generation: sequence,
+            stored: stored as u32,
+            logical: old.visible,
+            visible: old.visible,
+            codec: disk_v2::ZSTD,
+            crc: super::kernel_crc32(encoded),
+        };
+        let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
+        // SAFETY: The snapshot lock protects the gaps and pins the transaction.
+        let (extent_root, plan) =
+            unsafe { stage_indexed_extent(sb, gaps, path, sibling, replacement, payload.bytes())? };
+        let mut free = gaps
+            .iter()
+            .cloned()
+            .flat_map(|range| range.step_by(PAGE))
+            .filter(|address| {
+                !plan.metadata().contains(address)
+                    && !(plan.payload..plan.payload + bytes).contains(address)
+            })
+            .take(usize::try_from(inode_budget).unwrap_or(usize::MAX));
+        let inode_root = edit_inode_tree(
+            mount,
+            geometry,
+            number,
+            false,
+            |inode| inode.allocated = total,
+            scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
+            read,
+            || free.next().ok_or(ENOSPC),
+            |offset, page| {
+                // SAFETY: These pages are free under both roots and outside the extent reservation.
+                unsafe { super::write_blocks(sb, offset, page) }
+            },
+        )?;
+        let next = IndexedCheckpoint {
+            sequence,
+            inode_root,
+            extent_root,
+            ..current
+        };
+        // SAFETY: C pins the device, serializes publication, and owns distinct outputs.
+        unsafe {
+            finish_indexed(sb, mount, next, &mut scratch, failure_stage)?;
+            free_blocks.write(mount.space.free_bytes / PAGE as u64);
+        }
+        Ok(true)
+    })();
+    result.map_or_else(|error| error.to_errno(), i32::from)
 }

@@ -23,7 +23,8 @@ devices, and partitions. The indexed format supports a multi-file
 writable namespace with nested directories. It supports file creation,
 buffered writes, truncate, rename with replacement, hard links, unlink,
 mkdir, rmdir, and chmod. The indexed format still repacks the namespace
-indexes on create, and background recompression is pending.
+indexes on create. Writable indexed mounts can opt into cold compression
+with `recompress=60`.
 
 ## Mount a partition
 

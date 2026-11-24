@@ -43,6 +43,7 @@
 #define CFS_MAGIC 0x5a534643
 #define CFS_PAGED_VERSION 5
 #define CFS_INDEXED_VERSION 6
+#define CFS_INDEXED_TOUCH_SLOTS 4096
 #define CFS_ROOT_INO 1
 #define CFS_FIRST_INO 2
 #define CFS_RECOMPRESS_MAX_DELAY 86400
@@ -205,18 +206,26 @@ static void cfs_note_access(struct inode *inode)
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	atomic64_t *touch = smp_load_acquire(&s->last_touch);
 
-	if (touch)
-		atomic64_set(&touch[inode->i_ino - CFS_FIRST_INO], get_jiffies_64());
+	u64 index = inode->i_ino - CFS_FIRST_INO;
+
+	if (touch) {
+		if (s->commit.version == CFS_INDEXED_VERSION)
+			index %= CFS_INDEXED_TOUCH_SLOTS;
+		atomic64_set(&touch[index], get_jiffies_64());
+	}
 }
 
-bool cfs_recompress_cold(struct super_block *sb, u32 index, u32 level)
+bool cfs_recompress_cold(struct super_block *sb, u64 index, u32 level)
 {
 	struct cfs_sb *s = sb->s_fs_info;
 	u32 seconds = READ_ONCE(s->cold_seconds);
 	u64 touched;
 
-	if (!seconds || index >= s->info.entries || !s->last_touch || s->pending ||
-	    atomic_read(&s->foreground))
+	if (!seconds || !s->last_touch || s->pending || atomic_read(&s->foreground))
+		return false;
+	if (s->commit.version == CFS_INDEXED_VERSION)
+		index %= CFS_INDEXED_TOUCH_SLOTS;
+	else if (index >= s->info.entries)
 		return false;
 	if (level == 10)
 		seconds = min(seconds, 5U);
@@ -278,7 +287,8 @@ static void cfs_free_read_state(struct cfs_read_state *state);
 
 static bool cfs_recompress_can_reclaim(struct cfs_sb *s)
 {
-	return s->cold_seconds && s->recompress_sequence &&
+	return s->commit.version != CFS_INDEXED_VERSION &&
+	       s->cold_seconds && s->recompress_sequence &&
 	       s->recompress_sequence == s->commit.sequence &&
 	       !s->remounting_ro && !s->commit.frozen && !s->private_checkpoint && !s->pending &&
 	       !atomic_read(&s->foreground) &&
@@ -338,6 +348,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	u64 start;
 	bool reclaim;
 	bool paged = s->commit.version == CFS_PAGED_VERSION;
+	bool indexed = s->commit.version == CFS_INDEXED_VERSION;
 	int picked;
 
 	/* Foreground operations win both snapshot lock acquisitions. */
@@ -357,7 +368,10 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_NO_SPACE]);
 	} else if (!s->commit.frozen) {
 		start = ktime_get_ns();
-		if (paged)
+		if (indexed)
+			picked = cfs_recompress_pick_indexed(&s->recompress_read, s->metadata,
+				s->attempts, s->recompress_attempt_count, &s->scan_cursor, &candidate);
+		else if (paged)
 			picked = cfs_recompress_pick_paged(&s->recompress_read, s->metadata,
 				s->attempts, s->recompress_attempt_count, &s->scan_cursor, &candidate);
 		else
@@ -407,6 +421,19 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 			picked = -EAGAIN;
 		else if (s->info.free_blocks < reserve + blocks)
 			picked = -ENOSPC;
+		else if (indexed) {
+			u32 failure_stage = 0;
+
+			start = ktime_get_ns();
+			picked = cfs_recompress_publish_indexed(sb, s->metadata, &candidate,
+				s->compress_output, stored, s->info.free_blocks - reserve,
+				&s->info.free_blocks, &failure_stage);
+			atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_RECOMPRESS_PUBLISH_NS]);
+			if (picked > 0)
+				s->commit.sequence++;
+			else if (failure_stage)
+				cfs_checkpoint_failed(s, picked, failure_stage);
+		}
 		else if (paged) {
 			u32 failure_stage = 0;
 
@@ -426,7 +453,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 			picked = cfs_prepare_recompress(sb, &s->commit, s->info.image_len,
 							s->metadata, s->length, &candidate,
 							s->compress_output, stored, &prepared, s->attempts);
-		if (!paged && picked > 0) {
+		if (!paged && !indexed && picked > 0) {
 			start = ktime_get_ns();
 			picked = cfs_publish_checkpoint(s, prepared) ?: picked;
 			atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_RECOMPRESS_PUBLISH_NS]);
@@ -499,13 +526,15 @@ static int cfs_start_recompress(struct cfs_sb *s, u32 delay)
 	unsigned int nofs;
 	u8 *output;
 	u64 now;
-	size_t count = s->commit.version == CFS_PAGED_VERSION ? 4096 : s->info.max_extents;
+	bool indexed = s->commit.version == CFS_INDEXED_VERSION;
+	size_t count = indexed || s->commit.version == CFS_PAGED_VERSION ? 4096 : s->info.max_extents;
+	unsigned int touch_count = indexed ? CFS_INDEXED_TOUCH_SLOTS : s->info.file_slots;
 	int ret = -ENOMEM;
 
 	if (!delay)
 		return 0;
 	nofs = memalloc_nofs_save();
-	touch = kvcalloc(max_t(u32, 1, s->info.file_slots), sizeof(*touch), GFP_KERNEL);
+	touch = kvcalloc(max_t(u32, 1, touch_count), sizeof(*touch), GFP_KERNEL);
 	attempts = kvcalloc(count, sizeof(*attempts), GFP_KERNEL);
 	output = vmalloc(s->info.max_stored);
 	encoder = cfs_encoder_create();
@@ -523,7 +552,7 @@ static int cfs_start_recompress(struct cfs_sb *s, u32 delay)
 		goto free_resources;
 	}
 	now = get_jiffies_64();
-	for (unsigned int i = 0; i < s->info.file_slots; i++)
+	for (unsigned int i = 0; i < touch_count; i++)
 		atomic64_set(&touch[i], now);
 	s->attempts = attempts;
 	s->recompress_attempt_count = count;
@@ -1636,8 +1665,12 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 		now = current_time(inode);
 		now_ns = timespec64_to_ns(&now);
 		if (input) {
+			u64 reserve = s->info.chunk_size / CFS_BLOCK + 1;
+			u64 raw_budget = s->cold_seconds && s->info.free_blocks > reserve ?
+					 s->info.free_blocks - reserve : 0;
+
 			ret = cfs_write_indexed(&s->read, s->metadata, inode->i_ino, offset,
-						input, len, now_ns, &s->info.free_blocks,
+						input, len, now_ns, raw_budget, &s->info.free_blocks,
 						&logical, &allocated, &failure_stage);
 		} else {
 			logical = offset;
@@ -3128,8 +3161,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	    s->commit.version == CFS_INDEXED_VERSION)
 		super_set_uuid(sb, s->commit.uuid, sizeof(s->commit.uuid));
 	if (opts && ((opts->writeback && (!s->v2 || sb_rdonly(sb))) ||
-		     (opts->cold_seconds && (sb_rdonly(sb) ||
-					     s->commit.version == CFS_INDEXED_VERSION))))
+		     (opts->cold_seconds && sb_rdonly(sb))))
 		return -EROFS;
 
 	if (s->info.chunk_size < PAGE_SIZE || s->info.chunk_size % PAGE_SIZE)
@@ -3435,7 +3467,7 @@ static int cfs_reconfigure(struct fs_context *fc)
 		     (opts->pair_readahead_set && opts->pair_readahead != s->pair_readahead)))
 		return -EOPNOTSUPP;
 	if (opts && opts->recompress_set && opts->cold_seconds != s->cold_seconds) {
-		if (change_ro || sb_rdonly(sb) || s->commit.version == CFS_INDEXED_VERSION)
+		if (change_ro || sb_rdonly(sb))
 			return -EOPNOTSUPP;
 		if (!s->recompress_wq)
 			return cfs_start_recompress(s, opts->cold_seconds);

@@ -366,8 +366,19 @@ generation. It verifies both generations' metadata and reads back the
 modified chunk before publication. Full payload checks remain available
 through `fsck.compressfs -n`. Use `mkcompressfs --indexed read-chunk
 SOURCE INODE CHUNK` to write the verified visible bytes of one mapped
-chunk to stdout. Unmapped chunks return an error. Indexed background
-recompression remains pending.
+chunk to stdout. Unmapped chunks return an error.
+
+A writable indexed mount can opt into the cold-data worker with
+`recompress=SECONDS`. With free space for a contiguous raw payload and
+both metadata paths, hot writes can defer encoding. Otherwise they use
+inline compression. The worker copies the decoded candidate under the
+snapshot lock and encodes it outside the lock. Before replacing it, the
+worker checks the inode, extent generation, and access age again.
+It publishes only when compression saves at least one allocation block,
+preserving timestamps and logical contents. Indexed access tracking uses
+a bounded hash table. Collisions postpone compression of the affected
+inodes. Indexed recompression retains the previous generation and
+leaves checkpoint reclaim to later writes or offline maintenance.
 The optional `verify_allocations` mount checks ownership across both
 retained checkpoints and reconciles per-inode allocation totals.
 Verified mounts report the resulting free space through `statfs`.

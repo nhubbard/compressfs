@@ -77,7 +77,7 @@ unsafe extern "C" {
     fn cfs_free(ptr: *mut u8);
     fn cfs_write_segments(sb: *mut c_void, segments: *const WriteSegment, count: usize) -> i32;
     fn cfs_flush(sb: *mut c_void, final_flush: bool) -> i32;
-    fn cfs_recompress_cold(sb: *mut c_void, index: u32, level: u32) -> bool;
+    fn cfs_recompress_cold(sb: *mut c_void, index: u64, level: u32) -> bool;
     fn cfs_read_bytes(sb: *mut c_void, offset: u64, dst: *mut u8, len: usize) -> i32;
     fn cfs_account_chunk_cache(sb: *mut c_void, hit: bool);
     fn cfs_measure_start() -> u64;
@@ -3192,7 +3192,7 @@ fn build_punch(
 #[repr(C)]
 struct RecompressAttempt {
     id: u64,
-    index: u32,
+    index: u64,
     chunk: u32,
     levels: u8,
 }
@@ -3201,7 +3201,7 @@ struct RecompressAttempt {
 struct RecompressCandidate {
     id: u64,
     size: u64,
-    index: u32,
+    index: u64,
     chunk: u32,
     visible: u32,
     stored: u32,
@@ -3248,6 +3248,7 @@ unsafe extern "C" fn cfs_recompress_pick(
                 continue;
             }
             let attempt = &mut attempts[slot];
+            let index = u64::from(index);
             if (attempt.id, attempt.index, attempt.chunk) != (extent.id, index, chunk) {
                 *attempt = RecompressAttempt {
                     id: extent.id,
@@ -3479,7 +3480,7 @@ unsafe extern "C" fn cfs_prepare_recompress(
             View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| EUCLEAN)?;
         let index = candidate.index as usize;
         let (_, size, stamp) = view.file(index).map_err(|_| EUCLEAN)?;
-        let key = (candidate.index, candidate.chunk);
+        let key = (u32::try_from(candidate.index).map_err(|_| EUCLEAN)?, candidate.chunk);
         let slot =
             find_index(view.extents, key, |i| Ok(view.extent(i)?.key)).map_err(|_| EUCLEAN)?;
         if slot == view.extents || size != candidate.size {
