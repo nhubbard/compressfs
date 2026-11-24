@@ -6625,11 +6625,14 @@ static void verify_indexed_wide(void)
 	      report_metric(root, STATS_XATTR, "zstd_extents") == (compressed ? (uint64_t)count : 0) &&
 	      report_metric(root, STATS_XATTR, "mapped_bytes") == mapped + (compressed ? 1 : 2),
 	      "grow an existing extent and replace its cached accounting");
+	if (compressed)
+		check(symlink("sample", ROOT "/converted-link") == 0 && fsync(root) == 0,
+		      "create a symbolic link on the converted volume");
 	close(root);
 	close(fd);
 	check(umount(ROOT) == 0 && mount(device, ROOT, "compressfs", MS_RDONLY,
 					"verify_allocations") == 0, "remount the wide indexed fixture");
-	fd = open_file(ROOT "/sample");
+	fd = open_file(compressed ? ROOT "/converted-link" : ROOT "/sample");
 	check(fstat(fd, &info) == 0 && info.st_size == end + 1 &&
 	      info.st_blocks == (count + 1) * 8 &&
 	      pread(fd, &marker, 1, end) == 1 && marker == 'N' &&

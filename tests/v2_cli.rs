@@ -1927,6 +1927,59 @@ fn indexed_formatter_preserves_imported_hard_links() {
 }
 
 #[test]
+fn indexed_conversion_preserves_both_checkpoints_and_source() {
+    let scratch = Scratch::create();
+    let source = scratch.0.join("tree");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("sample"), b"payload").unwrap();
+    let run = |args: &[&str]| scratch.run_version("--indexed", args);
+    assert!(run(&[
+        "format",
+        "classic",
+        "65536",
+        "1bfb0449885b9ae2ce530fa87a304326",
+        "tree",
+    ])
+    .status
+    .success());
+    assert!(run(&["chmod", "classic", "2", "600"]).status.success());
+    let classic = scratch.0.join("classic");
+    let before = fs::read(&classic).unwrap();
+    let converted = run(&["convert-copy", "classic", "extended"]);
+    assert!(converted.status.success(), "{:?}", converted.stderr);
+    let extended = fs::read(scratch.0.join("extended")).unwrap();
+    for offset in [0, 4096] {
+        assert_eq!(&extended[offset..offset + 8], b"CFSPG003");
+        assert_eq!(
+            &extended[offset + 8..offset + 4092],
+            &before[offset + 8..offset + 4092]
+        );
+    }
+    assert_eq!(scratch.fsck(&["-n", "extended"]).status.code(), Some(0));
+    let current = run(&["read", "extended", "2", "0", "7"]);
+    let previous = run(&["read", "extended", "2", "0", "7", "--previous"]);
+    assert!(current.status.success() && previous.status.success());
+    assert_eq!(current.stdout, b"payload");
+    assert_eq!(current.stdout, previous.stdout);
+    assert_eq!(fs::read(&classic).unwrap(), before);
+    assert!(!run(&["convert-copy", "classic", "extended"])
+        .status
+        .success());
+    assert!(!run(&["convert-copy", "extended", "duplicate"])
+        .status
+        .success());
+    assert!(!scratch.0.join("duplicate").exists());
+    assert_eq!(fs::read(scratch.0.join("extended")).unwrap(), extended);
+    let mut damaged = before;
+    damaged[4096] ^= 1;
+    fs::write(scratch.0.join("damaged"), damaged).unwrap();
+    assert!(!run(&["convert-copy", "damaged", "unverified"])
+        .status
+        .success());
+    assert!(!scratch.0.join("unverified").exists());
+}
+
+#[test]
 fn indexed_formatter_imports_links_only_in_the_extended_format() {
     use std::os::unix::{ffi::OsStrExt, fs::symlink};
     let target = b"../dangling\xff";

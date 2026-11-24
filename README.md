@@ -51,6 +51,10 @@ mounts support creating them with `ln -s`.
 On an unmounted volume, `mkcompressfs --indexed readlink SOURCE INODE`
 prints the exact target bytes without a trailing newline. Pass
 `--previous` to read from the previous checkpoint.
+To convert a healthy original indexed volume, unmount it and run
+`mkcompressfs --indexed convert-copy SOURCE OUTPUT`. The checker
+verifies the new image before publication. The volume UUID and
+checkpoint history are preserved in the copy.
 
 The QEMU `make vm-nvme-indexed-format` test formats an actual NVMe
 partition with `--preserve-mtime` and verifies imported file and

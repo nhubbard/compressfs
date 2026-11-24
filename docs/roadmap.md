@@ -39,9 +39,11 @@ after interrupted conversion.
 The formatter's `--extended-format` option selects `CFSPG003` for newly
 created volumes. The module and offline tools preserve that magic in
 every populated slot. Links can be created and resolved on mounted
-extended volumes. For existing volumes, use
-offline copy conversion to a separate destination, verify the result
-with the new checker, then publish the completed conversion. An in-place
+extended volumes. For existing classic indexed volumes,
+`mkcompressfs --indexed convert-copy SOURCE OUTPUT` checks both
+retained checkpoints and copies their allocations to a separate
+image. It writes the extended magic in each populated slot and
+verifies the result before publishing it. An in-place
 transition that leaves one slot readable by older repair tools requires
 a separate recovery design.
 
@@ -98,9 +100,11 @@ checkpoint I/O, with six backing read windows.
 
 Run `VM_INDEXED_WIDE_PAYLOAD=compressed make vm-nvme-indexed-wide` to
 map all 16 GiB with independently checksummed Zstd frames. It uses
-about 520 MiB of disposable workspace storage. The guest checks a
+about 1 GiB of disposable workspace storage to hold both the classic
+fixture and its converted copy. The guest checks a
 cross-chunk read at 8 GiB, appends and syncs data past 16 GiB, then
-overwrites part of the last compressed chunk. Remount checks the
+overwrites part of the last compressed chunk. It creates a symlink
+on the converted volume, then opens it after remount to check the
 written bytes and allocation totals. Offline fsck verifies the frames
 before and after the guest run. The fixture uses repeated bytes to
 exercise the format at scale with a predictable oracle.

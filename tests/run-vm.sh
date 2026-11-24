@@ -362,6 +362,10 @@ elif [[ "$mode" == --indexed-wide ]]; then
   esac
   python3 tests/fixtures.py "$work" "$mkfs" "$fixture"
   "$fsck" -n "$work/powercut.cfs"
+  if [[ "$fixture" == --indexed-wide-compressed ]]; then
+    mv "$work/powercut.cfs" "$work/classic.cfs"
+    "$mkfs" --indexed convert-copy "$work/classic.cfs" "$work/powercut.cfs"
+  fi
 elif [[ "$mode" == --v4-limit ]]; then
   python3 tests/fixtures.py "$work" "$mkfs" --v4-limit
 elif [[ -n "$mode" ]]; then

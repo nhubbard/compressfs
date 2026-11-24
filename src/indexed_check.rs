@@ -6,7 +6,9 @@ use crate::{
     extent_tree::{self, PAGE_SIZE},
     extent_wire::Geometry,
     format::{CHUNK, MAX_STORED},
-    indexed_checkpoint::{IndexedCheckpoint, IndexedCheckpoints, InvalidIndexedCheckpoint},
+    indexed_checkpoint::{
+        IndexedCheckpoint, IndexedCheckpoints, IndexedFormat, InvalidIndexedCheckpoint,
+    },
     inode_page::{InodeLeaf, InodeRecord},
     namespace_tree::{self, Index},
     paged_wire::DATA_START,
@@ -528,16 +530,7 @@ pub(crate) fn repair(
     if let Some(output) = output {
         crate::publish(output, |destination| {
             destination.set_len(checkpoint.capacity)?;
-            let mut buffer = vec![0; CHUNK];
-            for range in usage.copy_ranges() {
-                let mut offset = range.start;
-                while offset < range.end {
-                    let len = (range.end - offset).min(buffer.len() as u64) as usize;
-                    file.read_exact_at(&mut buffer[..len], offset)?;
-                    destination.write_all_at(&buffer[..len], offset)?;
-                    offset += len as u64;
-                }
-            }
+            copy_allocations(file, destination, &usage)?;
             let mut page = [0; PAGE_SIZE];
             checkpoint.encode(&mut page)?;
             crate::paged_wire::publish_slot(
@@ -563,6 +556,76 @@ pub(crate) fn repair(
         );
     }
     Ok(1)
+}
+
+fn copy_allocations(
+    source: &File,
+    destination: &File,
+    usage: &extent_tree::AllocationUsage,
+) -> io::Result<()> {
+    let mut buffer = vec![0; CHUNK];
+    for range in usage.copy_ranges() {
+        let mut offset = range.start;
+        while offset < range.end {
+            let len = (range.end - offset).min(buffer.len() as u64) as usize;
+            source.read_exact_at(&mut buffer[..len], offset)?;
+            destination.write_all_at(&buffer[..len], offset)?;
+            offset += len as u64;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn convert_to_extended(
+    file: &File,
+    capacity: u64,
+    output: &std::path::Path,
+) -> io::Result<()> {
+    let retained = load(file, capacity)?;
+    if retained.degraded {
+        return Err(crate::invalid(
+            "repair indexed checkpoints before converting",
+        ));
+    }
+    if retained.current.format == IndexedFormat::Extended {
+        return Err(crate::invalid(
+            "indexed volume already uses the extended format",
+        ));
+    }
+    let (_, usage) = verify(file, &retained)?;
+    let convert = |checkpoint| IndexedCheckpoint {
+        format: IndexedFormat::Extended,
+        ..checkpoint
+    };
+    let expected = IndexedCheckpoints {
+        current: convert(retained.current),
+        previous: retained.previous.map(convert),
+        degraded: false,
+    };
+    let capacity = expected.current.capacity;
+    crate::publish(output, |destination| {
+        destination.set_len(capacity)?;
+        copy_allocations(file, destination, &usage)?;
+        let mut page = [0; PAGE_SIZE];
+        let write = |offset, page: &[u8; PAGE_SIZE]| destination.write_all_at(page, offset);
+        let flush = || destination.sync_all();
+        let first = expected.previous.unwrap_or(expected.current);
+        first.encode(&mut page)?;
+        crate::paged_wire::publish_slot(first.slot_offset(), &page, write, flush)
+            .map_err(crate::paged_wire::PublishFailure::into_error)?;
+        if expected.previous.is_some() {
+            expected
+                .current
+                .publish_successor(first, &mut page, write, flush)
+                .map_err(crate::paged_wire::PublishFailure::into_error)?;
+        }
+        let published = load(destination, capacity)?;
+        if published != expected {
+            return Err(malformed("indexed conversion checkpoint readback mismatch"));
+        }
+        verify(destination, &published)?;
+        Ok(())
+    })
 }
 
 /// Recover readable payloads from the newest structurally readable generation.
