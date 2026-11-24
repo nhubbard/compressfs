@@ -796,32 +796,39 @@ fn merge_paged_claims(
     capacity: u64,
     mut gap: impl FnMut(core::ops::Range<u64>) -> Result,
 ) -> Result<PagedSpace> {
-    let mut left = current.sorted.iter().peekable();
-    let mut right = previous.iter().peekable();
+    let mut left = &current.sorted[..];
+    let mut right = previous;
     let mut space = PagedSpace { payload: current.payload, ..PagedSpace::default() };
     let mut cursor = paged_wire::DATA_START;
     loop {
-        let claim = match (left.peek(), right.peek()) {
-            (Some(a), Some(b)) if a.offset == b.offset => {
+        let claim = match (left, right) {
+            ([a, later @ ..], [b, prior @ ..]) if a.offset == b.offset => {
                 if !a.same_allocation(b) {
                     return Err(EUCLEAN);
                 }
-                right.next();
-                left.next()
+                left = later;
+                right = prior;
+                a
             }
-            (Some(a), Some(b)) if a.offset < b.offset => left.next(),
-            (_, Some(prior)) => {
+            ([a, rest @ ..], []) => {
+                left = rest;
+                a
+            }
+            ([a, rest @ ..], [b, ..]) if a.offset < b.offset => {
+                left = rest;
+                a
+            }
+            (_, [prior, rest @ ..]) => {
+                right = rest;
                 if prior.is_payload() {
                     space.retained_payload_bytes += prior.allocated();
                 } else {
                     space.retained_metadata_bytes += prior.allocated();
                 }
-                right.next()
+                prior
             }
-
-            (Some(_), None) => left.next(),
-            (None, None) => break,
-        }.ok_or(EUCLEAN)?;
+            ([], []) => break,
+        };
         if claim.offset < cursor {
             return Err(EUCLEAN);
         }

@@ -91,6 +91,11 @@ took 12.86 s and insertion with fsync took 3.02 s. Validation took
 2.91 s, including 620 ms for claim reservation, 814 ms for staging,
 and 1.47 s for the retained merge. Checkpoint I/O took 78 ms.
 Remount and offline verification passed after the final mutations.
+With the retained merge traversing slices directly, another run with
+the same fixture took 983 ms for insertion with fsync, including
+113 ms for the retained merge. Claim staging also varied from 814 ms
+to 59 ms between the two runs, so this comparison does not isolate the
+effect of the merge change.
 The append used seven backing read windows.
 In a separate run at the same scale, validation took 3.41 s, including
 411 ms to merge the retained allocation claims and rebuild free-space
