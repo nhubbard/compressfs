@@ -2144,6 +2144,33 @@ static void verify_paged(void)
 	check(umount(ROOT) == 0, "unmount empty paged image");
 	detach(loop);
 
+	const char *const sparse_images[] = { "paged-sparse", "paged-slot-one" };
+	for (size_t i = 0; i < sizeof(sparse_images) / sizeof(sparse_images[0]); i++) {
+		loop = attach(sparse_images[i], 0);
+		check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+		      "mount sparse paged checkpoint from slot one");
+		fd = open_file(ROOT "/sample");
+		check(fstat(fd, &st) == 0 && st.st_size == 86 * CHUNK &&
+		      st.st_blocks == 85 * (4096 / 512) &&
+		      report_metric(fd, STATS_XATTR, "sequence") == 1,
+		      "newest paged checkpoint supplies sparse file size and allocation");
+		check(fstatfs(fd, &space) == 0 && !space.f_bfree && !space.f_bavail,
+		      "paged slot-one mount leaves free-space totals unavailable");
+		check(pread(fd, cross, sizeof(cross), 84 * CHUNK) == sizeof(cross) &&
+		      !memcmp(cross, "raw-end", 7) &&
+		      !memcmp(cross + 7, (unsigned char[9]){0}, 9),
+		      "paged pread zero-fills the invisible suffix");
+		void *mapping = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 85 * CHUNK);
+
+		check(mapping != MAP_FAILED && !memcmp(mapping, (unsigned char[4096]){0}, 4096),
+		      "paged mmap zero-fills an unmapped chunk");
+		check(munmap(mapping, 4096) == 0, "unmap paged sparse chunk");
+		close(fd);
+		check(umount(ROOT) == 0, "unmount sparse paged checkpoint");
+		detach(loop);
+	}
+	puts("VM: paged checkpoint selection, damaged slot fallback, and sparse VFS reads verified");
+
 	loop = attach("paged-bad-payload", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "mount paged image with damaged payload");
 	fd = open_file(ROOT "/sample");

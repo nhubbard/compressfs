@@ -431,3 +431,15 @@ subprocess.run([mkfs, "--paged", "format", out / "paged-empty", "12288",
 paged = bytearray((out / "paged").read_bytes())
 paged[5 * 4096] ^= 1  # Two leaves and one branch follow the checkpoint slots.
 save("paged-bad-payload", paged)
+
+# A newer checkpoint shares the unchanged tree and extends the inode sparsely.
+paged = bytearray((out / "paged").read_bytes())
+newer = bytearray(paged[:4096])
+struct.pack_into("<Q", newer, 32, 1)
+struct.pack_into("<Q", newer, 48, 86 * 131072)
+struct.pack_into("<Q", newer, 136, 0)
+set32(newer, 4092, zlib.crc32(newer[:4092]))
+paged[4096:8192] = newer
+save("paged-sparse", paged)
+paged[0] ^= 1
+save("paged-slot-one", paged)
