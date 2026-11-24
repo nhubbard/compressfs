@@ -20,6 +20,7 @@ struct Disk {
     pending: Vec<(usize, Vec<u8>)>,
     operation: usize,
     fail: Option<(usize, Failure)>,
+    unreadable: Option<u64>,
 }
 
 impl Disk {
@@ -30,6 +31,7 @@ impl Disk {
             pending: Vec::new(),
             operation: 0,
             fail: None,
+            unreadable: None,
         }
     }
 
@@ -47,6 +49,7 @@ impl Disk {
             pending: Vec::new(),
             operation: 0,
             fail: None,
+            unreadable: None,
         }
     }
 }
@@ -57,6 +60,9 @@ fn injected() -> io::Error {
 
 impl Device for Disk {
     fn read(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+        if self.unreadable == Some(offset) {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
         let offset = offset as usize;
         bytes.copy_from_slice(&self.visible[offset..offset + bytes.len()]);
         Ok(())
@@ -748,4 +754,28 @@ fn interrupted_offline_reclaim_keeps_current_data() {
     assert_eq!(volume.reclaim().unwrap(), 0);
     assert_eq!(volume.current.sequence, seq);
     volume.write(0, 0, b"another overwrite", 3).unwrap();
+}
+
+#[test]
+fn copy_recovery_uses_a_readable_root_without_writing_the_source() {
+    let mut seed = volume(8);
+    seed.write(0, 0, b"older", 1).unwrap();
+    seed.write(0, 0, b"newer", 2).unwrap();
+    let capacity = seed.current.capacity;
+    let mut disk = seed.device.crash();
+    disk.unreadable = Some(seed.current.bank());
+    assert!(matches!(
+        Volume::open(disk.clone(), capacity),
+        Err(e) if e.raw_os_error() == Some(libc::EIO)
+    ));
+    let (mut volume, unreadable) = Volume::open_for_copy(&mut disk, capacity).unwrap();
+    assert_eq!(unreadable, Some(0));
+    assert_eq!(volume.repair_sequence().unwrap(), 1);
+    assert!(volume.write(0, 0, b"change", 3).is_err());
+    let mut destination = Disk::new(capacity);
+    volume.repair_copy(&mut destination, 1).unwrap();
+    assert_eq!(disk.operation, 0);
+    let recovered = Volume::open(destination, capacity).unwrap();
+    assert_eq!(recovered.verify().unwrap().1, 2);
+    assert_eq!(bytes(&recovered, 0), b"older");
 }

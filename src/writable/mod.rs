@@ -256,7 +256,18 @@ fn display_path(path: Option<Vec<u8>>) -> String {
 }
 
 pub(super) fn check_image(file: &File, capacity: u64, repair: Repair<'_>) -> io::Result<u8> {
-    let mut volume = Volume::open(ImageFile(file), capacity)?;
+    let mut volume = if repair.writes_copy() {
+        let (volume, unreadable) = Volume::open_for_copy(ImageFile(file), capacity)?;
+        if let Some(slot) = unreadable {
+            eprintln!(
+                "fsck.compressfs: checkpoint slot {slot} could not be read, using sequence {} for copy recovery",
+                volume.current.sequence
+            );
+        }
+        volume
+    } else {
+        Volume::open(ImageFile(file), capacity)?
+    };
     if let Repair::Copy(output) = repair {
         let sequence = volume.repair_sequence()?;
         publish(output, |destination| {

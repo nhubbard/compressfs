@@ -96,7 +96,8 @@ that extent and checks that the next extent remains readable. Both use
 disposable guest image files.
 `make vm-checkpoint-read-fault` fails the newest metadata-bank read and
 verifies that a read-only mount can still recover data from the older
-checkpoint.
+checkpoint. Set `GUEST_FSCK=1` to also verify copy-only recovery from
+the faulted device with the guest checker.
 
 The optional `make vm-write-io-trace` target counts requests for a raw
 256 KiB write across two chunks and checks the flushes around checkpoint

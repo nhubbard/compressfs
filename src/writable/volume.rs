@@ -158,11 +158,23 @@ impl<D: Device> Volume<D> {
     }
 
     pub fn open(device: D, capacity: u64) -> io::Result<Self> {
-        // A device I/O error is distinct from a torn/invalid slot. In the
-        // former case we cannot know which payloads the unread slot pins.
-        let read = |slot| match roots(&device, slot, capacity) {
+        Self::open_inner(device, capacity, false).map(|(volume, _)| volume)
+    }
+
+    pub fn open_for_copy(device: D, capacity: u64) -> io::Result<(Self, Option<u64>)> {
+        Self::open_inner(device, capacity, true)
+    }
+
+    fn open_inner(device: D, capacity: u64, copy_only: bool) -> io::Result<(Self, Option<u64>)> {
+        // With an unreadable slot, only a separate destination can be written.
+        let mut unreadable = None;
+        let mut read = |slot| match roots(&device, slot, capacity) {
             Ok(root) => Ok(Some(root)),
             Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(None),
+            Err(e) if copy_only && e.raw_os_error() == Some(libc::EIO) => {
+                unreadable = Some((slot, e));
+                Ok(None)
+            }
             Err(e) => Err(e),
         };
         let a = read(0)?;
@@ -198,16 +210,22 @@ impl<D: Device> Volume<D> {
                 (latest, Some(old.1))
             }
             (Some(a), None) | (None, Some(a)) => (a, None),
-            (None, None) => return Err(corrupt("no valid checkpoint")),
+            (None, None) => {
+                return Err(unreadable.map_or_else(|| corrupt("no valid checkpoint"), |(_, e)| e));
+            }
         };
         live_ranges(&snapshot, previous.as_ref(), data_start(current.version))?;
-        Ok(Self {
-            device,
-            current,
-            snapshot,
-            previous,
-            frozen: false,
-        })
+        let unreadable = unreadable.map(|(slot, _)| slot);
+        Ok((
+            Self {
+                device,
+                current,
+                snapshot,
+                previous,
+                frozen: unreadable.is_some(),
+            },
+            unreadable,
+        ))
     }
 
     fn child(&self, parent: u16, name: &[u8]) -> Option<usize> {

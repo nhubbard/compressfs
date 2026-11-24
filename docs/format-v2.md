@@ -154,7 +154,11 @@ damage is confined to the newest checkpoint, the tool copies the older
 checkpoint and reports its sequence. Changes exclusive to the damaged
 checkpoint are lost from the repaired copy. Both output roots initially
 describe the selected state. A verified repair returns 1. The source stays
-intact, including after a failed repair.
+intact, including after a failed repair. If a device read returns
+`EIO` for one checkpoint slot or metadata bank, copy recovery reports
+the unreadable slot and can proceed from the other checkpoint once its
+payloads verify. In-place repair and ordinary checks surface the read
+error.
 
 If neither checkpoint has a complete set of readable payloads,
 `fsck.compressfs --salvage-copy OUTPUT SOURCE` can use the newest
@@ -163,7 +167,7 @@ file sizes and replaces damaged extents with sparse holes. The command
 reports each lost logical byte range with its quoted, escaped path
 and zero-based inode slot. Unlinked inodes have only a slot identifier.
 The checker publishes a verified copy under an unused name. A successful salvage
-returns 1. Conflicting checkpoint metadata and operational read errors
+returns 1. Conflicting checkpoint metadata and operational payload read errors
 still require separate recovery. `--repair-copy` preserves complete
 payloads when a fully readable checkpoint is available.
 

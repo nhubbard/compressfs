@@ -17,6 +17,12 @@ pub(super) enum Repair<'a> {
     InPlace,
 }
 
+impl Repair<'_> {
+    pub(super) fn writes_copy(&self) -> bool {
+        matches!(self, Self::Copy(_) | Self::Salvage(_))
+    }
+}
+
 pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     let args: Vec<_> = args.collect();
     let (path, repair) = match args.as_slice() {
@@ -35,7 +41,13 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     };
     let (file, capacity) = open_source(Path::new(path), matches!(repair, Repair::InPlace))?;
     let mut header = [0; format::HEADER];
-    file.read_exact_at(&mut header, 0)?;
+    match file.read_exact_at(&mut header, 0) {
+        Ok(()) => {}
+        Err(error) if repair.writes_copy() && error.raw_os_error() == Some(libc::EIO) => {
+            return writable::check_image(&file, capacity, repair);
+        }
+        Err(error) => return Err(error),
+    }
     if &header[..format::MAGIC.len()] == format::MAGIC {
         match load_v1(&file, &header, capacity) {
             Ok(metadata) => {

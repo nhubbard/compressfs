@@ -2323,6 +2323,23 @@ static void concurrent_nvme_probe(int writable)
 	puts("COMPRESSFS_CONCURRENT_NVME_PASS");
 }
 
+static void expect_checkpoint_copy(const char *device, const char *output, int expected)
+{
+	int status;
+	pid_t child = fork();
+
+	check(child >= 0, "fork checkpoint copy checker");
+	if (!child) {
+		if (output)
+			execl("/fsck.compressfs", "fsck.compressfs", "--repair-copy", output, device, NULL);
+		else
+			execl("/fsck.compressfs", "fsck.compressfs", "-n", device, NULL);
+		_exit(127);
+	}
+	check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+	      WEXITSTATUS(status) == expected, "checkpoint copy checker status");
+}
+
 static void checkpoint_read_fault(void)
 {
 	int fd, root;
@@ -2344,6 +2361,11 @@ static void checkpoint_read_fault(void)
 	close(fd);
 	close(root);
 	check(umount(ROOT) == 0, "unmount checkpoint read fault fixture");
+	if (getenv("compressfs_fsck")) {
+		expect_checkpoint_copy(device, NULL, 8);
+		expect_checkpoint_copy(device, "/recovered.cfs", 1);
+		expect_checkpoint_copy("/recovered.cfs", NULL, 0);
+	}
 	puts("COMPRESSFS_CHECKPOINT_READ_FAULT_PASS");
 }
 
