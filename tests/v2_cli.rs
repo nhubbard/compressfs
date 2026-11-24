@@ -410,6 +410,22 @@ fn grow_copy_preserves_checkpoints_and_refuses_invalid_destinations() {
     assert!(String::from_utf8_lossy(&verification)
         .contains("sequence 2, 2 valid checkpoint(s), 2 unique payload(s)"));
 
+    let mut damaged = original.clone();
+    damaged[794624] ^= 1; // Payload reachable only from the older checkpoint.
+    fs::write(scratch.0.join("damaged"), &damaged).unwrap();
+    let copy = scratch.run(&["grow-copy", "damaged", "rejected", "806912"]);
+    assert!(!copy.status.success());
+    assert!(
+        String::from_utf8_lossy(&copy.stderr).contains("payload checksum mismatch while copying")
+    );
+    assert!(!scratch.0.join("rejected").exists());
+    assert_eq!(fs::read(scratch.0.join("damaged")).unwrap(), damaged);
+    assert!(fs::read_dir(&scratch.0).unwrap().all(|entry| !entry
+        .unwrap()
+        .file_name()
+        .as_bytes()
+        .starts_with(b".mkcompressfs-")));
+
     let grown = OpenOptions::new()
         .write(true)
         .open(scratch.0.join("grown"))

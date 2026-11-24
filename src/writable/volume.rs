@@ -798,7 +798,6 @@ impl<D: Device> Volume<D> {
             ));
         }
         self.require_retained_roots()?;
-        self.verify()?;
         let ranges = live_ranges(
             &self.snapshot,
             self.previous.as_ref(),
@@ -828,6 +827,8 @@ impl<D: Device> Volume<D> {
             publish(&mut device, previous, self.current.sequence - 1)?;
         }
         publish(&mut device, &self.snapshot, self.current.sequence)?;
+        // Copying checks the stored CRC. Decode the destination so the full
+        // verification also checks the bytes that will actually be published.
         Self::open(device, capacity)?.verify()?;
         Ok(())
     }
@@ -843,7 +844,7 @@ impl<D: Device> Volume<D> {
             let bytes = &mut payload[..extent.stored as usize];
             self.device.read(extent.offset, bytes)?;
             if crc32(bytes) != extent.crc {
-                return Err(corrupt("payload changed during copy"));
+                return Err(corrupt("payload checksum mismatch while copying"));
             }
             let offset = extent
                 .offset

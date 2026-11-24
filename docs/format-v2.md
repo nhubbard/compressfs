@@ -254,8 +254,9 @@ physical space reclaimed depend on the device.
 sparse image with a larger capacity in bytes, aligned to 4096.
 Use `--v3` or `--v4` for a newer image. The copy preserves the source UUID, both
 retained checkpoint sequences when present, and all payloads referenced
-by those checkpoints. The tool verifies source and destination before
-publishing the new image. A degraded source requires repair first.
+by those checkpoints. The tool checks the stored checksum while copying
+each source payload and verifies the destination checkpoints and decoded
+payloads before publishing the new image. A degraded source requires repair first.
 The source image and any existing destination are preserved. The
 filesystem's inode and extent count limits still apply after growth.
 
