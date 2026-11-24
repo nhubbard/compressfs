@@ -2223,6 +2223,12 @@ static void verify_paged(void)
 	      "verify allocations across both retained paged roots");
 	check(statfs(ROOT, &space) == 0 && space.f_bfree == 35 && !space.f_bavail,
 	      "account for shared and private allocations in retained roots");
+	root = open_file(ROOT);
+	check(report_metric(root, STATS_XATTR, "free_data_bytes") == 35 * 4096 &&
+	      report_metric(root, STATS_XATTR, "free_data_ranges") == 1 &&
+	      report_metric(root, STATS_XATTR, "largest_free_data_range_bytes") == 35 * 4096,
+	      "verified paged accounting reports the free tail");
+	close(root);
 	check(umount(ROOT) == 0, "unmount verified paged allocation map");
 	detach(loop);
 

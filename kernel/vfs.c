@@ -134,6 +134,7 @@ struct cfs_read_workspace {
 
 struct cfs_sb {
 	bool verify_allocations;
+	struct cfs_paged_space paged_space;
 	atomic64_t metrics[CFS_METRICS];
 	u64 mount_id[2];
 	struct cfs_read_state read;
@@ -1996,6 +1997,8 @@ static int cfs_show_options(struct seq_file *seq, struct dentry *root)
 	seq_printf(seq, ",max_folio_order=%u", s->max_folio_order);
 	if (s->pair_readahead)
 		seq_puts(seq, ",pair_readahead");
+	if (s->verify_allocations)
+		seq_puts(seq, ",verify_allocations");
 	return 0;
 }
 
@@ -2059,6 +2062,12 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 				       s->commit.degraded);
 		else
 			seq_buf_printf(&report, "inode_number=%llu\n", (u64)inode->i_ino);
+		if (root && s->verify_allocations)
+			seq_buf_printf(&report,
+				       "free_data_bytes=%llu\nfree_data_ranges=%llu\n"
+				       "largest_free_data_range_bytes=%llu\n",
+				       s->paged_space.free_bytes, s->paged_space.free_ranges,
+				       s->paged_space.largest_free_range);
 		goto copy_report;
 	}
 	if (root)
@@ -2350,7 +2359,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		if (ret == -EUCLEAN && size >= 3 * CFS_BLOCK) {
 			ret = cfs_load_paged(sb, size, &s->metadata, &s->length, &s->info,
 					     s->commit.uuid, &s->commit.sequence, &s->commit.degraded,
-					     opts->verify_allocations);
+					     opts->verify_allocations ? &s->paged_space : NULL);
 			if (!ret)
 				s->commit.version = CFS_PAGED_VERSION;
 		}

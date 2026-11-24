@@ -369,7 +369,9 @@ extent walk are omitted by default. The read-only `verify_allocations`
 mount option walks both retained trees before exposing the mount. It
 rejects degraded checkpoints, overlapping claims, and inconsistent
 inode block or metadata page totals. It reports free blocks through
-`statfs` after counting shared allocations once. The scan holds one
+`statfs` after counting shared allocations once. The root accounting
+report also includes `free_data_bytes`, `free_data_ranges`, and
+`largest_free_data_range_bytes` for these verified mounts. The scan holds one
 record per reference in a virtually contiguous buffer. Total claimed
 bytes in each tree cannot exceed its volume capacity. The scan sorts
 the claims to detect allocation conflicts. Reads and offline fsck

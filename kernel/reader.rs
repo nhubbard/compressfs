@@ -430,7 +430,23 @@ struct PagedClaim {
     payload: Option<(extent_wire::Key, extent_wire::Extent)>,
 }
 
-fn paged_free_blocks(sb: *mut c_void, retained: &paged_wire::Retained) -> Result<u64> {
+#[repr(C)]
+#[derive(Default)]
+struct PagedSpace {
+    free_bytes: u64,
+    free_ranges: u64,
+    largest_free_range: u64,
+}
+
+impl PagedSpace {
+    fn add_gap(&mut self, bytes: u64) {
+        self.free_bytes += bytes;
+        self.free_ranges += u64::from(bytes != 0);
+        self.largest_free_range = self.largest_free_range.max(bytes);
+    }
+}
+
+fn paged_space(sb: *mut c_void, retained: &paged_wire::Retained) -> Result<PagedSpace> {
     if retained.degraded {
         return Err(EUCLEAN);
     }
@@ -493,7 +509,8 @@ fn paged_free_blocks(sb: *mut c_void, retained: &paged_wire::Retained) -> Result
     }
 
     claims.sort_unstable_by_key(|claim| claim.offset);
-    let mut free = retained.current.capacity - paged_wire::DATA_START;
+    let mut space = PagedSpace::default();
+    let mut cursor = paged_wire::DATA_START;
     let mut last: Option<PagedClaim> = None;
     for &claim in claims.iter() {
         if let Some(previous) = last {
@@ -510,10 +527,12 @@ fn paged_free_blocks(sb: *mut c_void, retained: &paged_wire::Retained) -> Result
                 continue;
             }
         }
-        free -= claim.end - claim.offset;
+        space.add_gap(claim.offset - cursor);
+        cursor = claim.end;
         last = Some(claim);
     }
-    Ok(free / extent_wire::PAGE_SIZE as u64)
+    space.add_gap(retained.current.capacity - cursor);
+    Ok(space)
 }
 
 #[no_mangle]
@@ -526,7 +545,7 @@ unsafe extern "C" fn cfs_load_paged(
     uuid: *mut [u8; 16],
     sequence: *mut u64,
     degraded: *mut bool,
-    verify_allocations: bool,
+    verified_space: *mut PagedSpace,
 ) -> i32 {
     let result = (|| -> Result {
         let mut left = Buffer::new(extent_wire::PAGE_SIZE)?;
@@ -591,8 +610,13 @@ unsafe extern "C" fn cfs_load_paged(
         let checkpoint = retained.current;
         let degraded_mount = retained.degraded;
         let entries = u32::from(checkpoint.inode.is_some());
-        let free_blocks = if verify_allocations {
-            paged_free_blocks(sb, &retained)?
+        let space = if verified_space.is_null() {
+            None
+        } else {
+            Some(paged_space(sb, &retained)?)
+        };
+        let free_blocks = if let Some(space) = &space {
+            space.free_bytes / extent_wire::PAGE_SIZE as u64
         } else if alternate_blank && checkpoint.sequence == 0 {
             checkpoint.fresh_free_blocks().unwrap_or(0)
         } else {
@@ -623,6 +647,9 @@ unsafe extern "C" fn cfs_load_paged(
             uuid.write(checkpoint.uuid);
             sequence.write(checkpoint.sequence);
             degraded.write(degraded_mount);
+            if let Some(space) = space {
+                verified_space.write(space);
+            }
         }
         Ok(())
     })();
