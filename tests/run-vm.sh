@@ -36,6 +36,16 @@ if [[ -n "${VM_READ_WORKSPACES:-}" ]]; then
     *) printf 'VM_READ_WORKSPACES must be one of 1, 2, 4, 8, 16, 32\n' >&2; exit 2 ;;
   esac
 fi
+nvme_payload=${VM_NVME_PAYLOAD:-packed}
+case "$nvme_payload" in
+  packed) ;;
+  wide)
+    if [[ "$mode" != --concurrent ]]; then
+      printf 'VM_NVME_PAYLOAD=wide requires the read-only NVMe concurrency probe\n' >&2
+      exit 2
+    fi ;;
+  *) printf 'VM_NVME_PAYLOAD must be packed or wide\n' >&2; exit 2 ;;
+esac
 qemu=${QEMU:-qemu-system-x86_64}
 vcpus=${VM_VCPUS:-2}
 if [[ ! "$vcpus" =~ ^[1-9][0-9]*$ ]]; then
@@ -101,10 +111,16 @@ fi
 if [[ "$mode" == --concurrent* ]]; then
   args=()
   for i in {0..3}; do
-    python3 -c 'import sys
+    python3 -c 'import hashlib, sys
 i = int(sys.argv[1])
 for chunk in range(128):
-    sys.stdout.buffer.write(bytes([i * 32 + chunk]) * 131072)' "$i" > "$work/file$i"
+    fill = bytes([i * 32 + chunk])
+    if sys.argv[2] == "wide":
+        # Keep the sampled page identical and force about 64 KiB of I/O per chunk.
+        noise = hashlib.shake_128(bytes([i, chunk])).digest(65536)
+        sys.stdout.buffer.write(fill * 4096 + noise + fill * (65536 - 4096))
+    else:
+        sys.stdout.buffer.write(fill * 131072)' "$i" "$nvme_payload" > "$work/file$i"
     args+=(--file "file$i" "$work/file$i")
   done
   if [[ "$mode" == --concurrent-rw ]]; then
@@ -196,6 +212,9 @@ qemu_args=(
   -kernel "$KERNEL_IMAGE" -initrd "$work/initramfs.gz"
 )
 cmdline="console=ttyS0 rdinit=/init panic=-1 ${VM_CMDLINE:-}"
+if [[ "$nvme_payload" == wide ]]; then
+  cmdline+=" compressfs_nvme_wide=1"
+fi
 if [[ -n "${VM_READ_WORKSPACES:-}" ]]; then
   cmdline+=" compressfs_read_workspaces=$VM_READ_WORKSPACES"
 fi

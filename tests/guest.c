@@ -2735,6 +2735,7 @@ static void concurrent_nvme_probe(int writable)
 {
 	const char *device;
 	const char *workspace_option = getenv("compressfs_read_workspaces");
+	bool wide_payload = getenv("compressfs_nvme_wide") != NULL;
 	const size_t samples = NVME_FILES * NVME_SAMPLES_PER_FILE;
 	const size_t bytes = (samples + 1) * sizeof(uint64_t);
 	uint64_t *latencies = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
@@ -2839,6 +2840,9 @@ static void concurrent_nvme_probe(int writable)
 		}
 		elapsed = monotonic_ns() - start;
 		sectors = nvme_sectors_read() - sectors;
+		if (wide_payload)
+			check(sectors * 512 >= samples * 65536,
+			      "wide NVMe probe fetches at least 64 KiB per sampled chunk on average");
 		qsort(latencies, samples, sizeof(*latencies), compare_latency);
 		contentions = io_metric(root, "read_lock_contentions");
 		wait = io_metric(root, "read_lock_wait_ns");

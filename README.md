@@ -172,6 +172,9 @@ concurrency target to measure a specific workspace count. Each pass
 reports the count observed on the mount.
 Set `VM_VCPUS=4` to run the four-reader probe on four guest CPUs. The
 runner defaults to two vCPUs and NVMe modes require at least two.
+Set `VM_NVME_PAYLOAD=wide` with `make vm-nvme-concurrent` to sample
+larger Zstd extents. Each cold pass verifies at least 16 MiB of
+backing reads for 1 MiB returned to the readers.
 
 `make vm-nvme-trim` runs offline discard on an emulated NVMe namespace.
 It verifies that mounted devices are refused, both checkpoints survive,

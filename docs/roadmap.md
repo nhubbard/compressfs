@@ -60,6 +60,15 @@ from the emulated device, so this fixture primarily exercises decode
 and locking under concurrent reads. Queue enumeration confirms the
 guest configuration. It leaves concurrent queue utilization unmeasured.
 
+The optional wide fixture embeds 64 KiB of deterministic high-entropy
+data per 128 KiB chunk and preserves the sampled page contents. Each
+four-reader run fetched 16,801,792 bytes from the emulated device.
+On four vCPUs, one run at four workspaces took 241.4 ms with a p99 of
+19.29 ms. A run at eight workspaces took 130.0 ms with a p99 of 6.49 ms.
+These single-run TCG results show how extent size can change the
+workspace tradeoff. They leave queue overlap and physical NVMe
+performance to be measured.
+
 On a writable checkpointed v2 image, `vm-nvme-concurrent-rw` measured
 38.7 ms with one reader and 39.2 ms with four readers. The four readers
 recorded 103 contended acquisitions and 36.6 ms of cumulative wait.
