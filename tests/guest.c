@@ -633,9 +633,20 @@ static void verify_v2_writes(const char *image, const char *options)
 	check(io_metric(root, "decode_attempts") == decodes,
 	      "unrelated checkpoint preserves decoded allocation");
 	unsigned long long windows = io_metric(root, "read_windows");
+	unsigned long long sequence = space_stats(root).sequence;
 
-	check(pwrite(other, "Y", 1, 0) == 1 && fsync(other) == 0 &&
-	      io_metric(root, "read_windows") == windows,
+	check(pwrite(other, "Y", 1, 0) == 1, "replace a short allocation");
+	if (options) {
+		struct space_stats stats = space_stats(root);
+
+		for (int attempt = 0; stats.sequence == sequence && attempt < 200; attempt++) {
+			usleep(10000);
+			stats = space_stats(root);
+		}
+		check(stats.sequence == sequence + 1 && !stats.pending,
+		      "idle deferred write publishes without a sync call");
+	}
+	check(fsync(other) == 0 && io_metric(root, "read_windows") == windows,
 	      "replacing a short allocation does not read overwritten bytes");
 	check_window(other, (const unsigned char *)"Y", 1, 0, 1);
 	close(other);

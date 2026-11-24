@@ -47,7 +47,6 @@
 #define CFS_RECOMPRESS_BATCH 8
 #define CFS_RECOMPRESS_BUDGET_NS (20 * NSEC_PER_MSEC)
 #define CFS_RECOMPRESS_ACTIVE_MS 100
-#define CFS_WRITEBACK_DELAY_MS 25
 #define CFS_ORPHAN_DELAY_MS 100
 #define CFS_ORPHAN_SLOTS 256
 #define CFS_READ_WORKSPACES_DEFAULT 4
@@ -1172,8 +1171,7 @@ static ssize_t cfs_update_inode(struct inode *inode, u64 offset, const u8 *input
 			s->info.free_blocks -= min(s->info.free_blocks, written.reserved_blocks);
 			ihold(inode);
 			s->pending_inode = inode;
-			schedule_delayed_work(&s->writeback_work,
-					      msecs_to_jiffies(CFS_WRITEBACK_DELAY_MS));
+			schedule_delayed_work(&s->writeback_work, 0);
 		}
 		inode_set_mtime_to_ts(inode, stamp);
 		inode_set_ctime_to_ts(inode, stamp);
