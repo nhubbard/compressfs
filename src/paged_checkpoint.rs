@@ -61,6 +61,17 @@ impl Checkpoint {
     }
 }
 
+pub(crate) fn publish_checkpoint(
+    checkpoint: &Checkpoint,
+    mut write: impl FnMut(u64, &[u8; PAGE_SIZE]) -> io::Result<()>,
+    mut flush: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    let page = checkpoint.encode()?;
+    flush()?;
+    write(checkpoint.slot() * PAGE_SIZE as u64, &page)?;
+    flush()
+}
+
 #[derive(Debug)]
 pub struct CheckpointSet {
     current: Checkpoint,
@@ -241,6 +252,82 @@ impl CheckpointSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_never_exposes_a_checkpoint_before_its_payload_is_durable() {
+        use std::cell::{Cell, RefCell};
+
+        let old = Checkpoint {
+            uuid: [1; 16],
+            capacity: 16384,
+            sequence: 0,
+            extent_root: 0,
+            inode: None,
+            extent_pages: None,
+        };
+        let new = Checkpoint {
+            sequence: 1,
+            extent_root: DATA_START,
+            ..old
+        };
+        for fail_at in 1..=4 {
+            for persist_before_error in [false, true] {
+                let steps = Cell::new(0);
+                let durable_data = Cell::new(false);
+                let durable_slot = RefCell::new([0; PAGE_SIZE]);
+                let pending_slot = RefCell::new(None);
+                let injected = || io::Error::from_raw_os_error(libc::EIO);
+                let result = publish_checkpoint(
+                    &new,
+                    |offset, page| {
+                        assert_eq!(offset, PAGE_SIZE as u64);
+                        assert!(durable_data.get());
+                        steps.set(steps.get() + 1);
+                        if steps.get() == fail_at {
+                            if persist_before_error {
+                                *durable_slot.borrow_mut() = *page;
+                            } else {
+                                durable_slot.borrow_mut()[..128].copy_from_slice(&page[..128]);
+                            }
+                            return Err(injected());
+                        }
+                        *pending_slot.borrow_mut() = Some(*page);
+                        Ok(())
+                    },
+                    || {
+                        steps.set(steps.get() + 1);
+                        if steps.get() != fail_at || persist_before_error {
+                            durable_data.set(true);
+                            if let Some(page) = pending_slot.borrow_mut().take() {
+                                *durable_slot.borrow_mut() = page;
+                            }
+                        }
+                        if steps.get() == fail_at {
+                            Err(injected())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                );
+                assert_eq!(result.is_ok(), fail_at == 4);
+                let recovered = CheckpointSet::open(old.capacity, |offset, page| {
+                    *page = if offset == 0 {
+                        old.encode()?
+                    } else {
+                        *durable_slot.borrow()
+                    };
+                    Ok(())
+                })
+                .unwrap();
+                let published = fail_at == 4 || (fail_at > 1 && persist_before_error);
+                assert_eq!(recovered.current(), if published { &new } else { &old });
+                if published {
+                    assert!(durable_data.get());
+                    assert_eq!(recovered.previous(), Some(&old));
+                }
+            }
+        }
+    }
 
     #[test]
     fn copy_repair_can_select_either_surviving_slot_after_eio() {

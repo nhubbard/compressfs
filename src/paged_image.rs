@@ -252,9 +252,11 @@ fn overwrite_chunk(image: &Path, name: &[u8], chunk: u32, input: &Path) -> io::R
         extent_pages: None,
         ..*current
     };
-    file.sync_all()?;
-    file.write_all_at(&next.encode()?, next.slot() * PAGE_SIZE as u64)?;
-    file.sync_all()?;
+    crate::paged_checkpoint::publish_checkpoint(
+        &next,
+        |offset, page| file.write_all_at(page, offset),
+        || file.sync_all(),
+    )?;
     let reopened = CheckpointSet::open(capacity, read)?;
     if reopened.current() != &next
         || reopened.previous() != Some(current)
