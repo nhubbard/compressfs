@@ -33,7 +33,9 @@ with `recompress=60`.
 
 The indexed format is ready for experiments on disposable partitions.
 The QEMU `make vm-nvme-indexed-format` test formats an actual NVMe
-partition, reads compressed data, writes and syncs a new file, renames it,
+partition with `--preserve-mtime` and verifies imported file and
+directory modification times. It reads compressed data, writes and syncs
+a new file, renames it,
 changes its permissions, remounts, and checks it offline. The runner also
 checks the partition table and a guard after the partition. It then
 damages the newest inode root in an extracted copy, repairs from the

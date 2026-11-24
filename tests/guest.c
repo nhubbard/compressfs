@@ -1336,7 +1336,7 @@ static void expect_device_maintenance(const char *device, const char *operation,
 }
 
 static void expect_format_device_at(const char *device, const char *format,
-				    const char *source, int expected)
+				    const char *source, const char *option, int expected)
 {
 	int status;
 	pid_t child = fork();
@@ -1344,7 +1344,7 @@ static void expect_format_device_at(const char *device, const char *format,
 	check(child >= 0, "fork device formatter");
 	if (!child) {
 		execl("/mkcompressfs", "mkcompressfs", format, "format-device", device,
-		      "--force", "82a67fe781144c36aa19f4817be3dd3b", source, NULL);
+		      "--force", "82a67fe781144c36aa19f4817be3dd3b", source, option, NULL);
 		perror("exec guest device formatter");
 		_exit(127);
 	}
@@ -1354,7 +1354,7 @@ static void expect_format_device_at(const char *device, const char *format,
 
 static void expect_format_device(int expected)
 {
-	expect_format_device_at(LOOP, "--v3", "sample", expected);
+	expect_format_device_at(LOOP, "--v3", "sample", NULL, expected);
 }
 
 static void inspect_device(const char *format, const char *device, char *report, size_t capacity)
@@ -4370,8 +4370,14 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	check(chmod("/tree/inside", 03777) == 0 &&
 	      link("/tree/sample", "/tree/inside/alias") == 0,
 	      "prepare an imported sticky directory with a hard link");
-	expect_format_device_at(device, "--indexed", "/tree", 0);
-	expect_format_device_at(device, "--indexed", "/tree", 1);
+	struct timespec imported_file_time[] = {{0, UTIME_OMIT}, {-2, 123456789}};
+	struct timespec imported_dir_time[] = {{0, UTIME_OMIT}, {5678, 987654321}};
+
+	check(utimensat(AT_FDCWD, "/tree/sample", imported_file_time, 0) == 0 &&
+	      utimensat(AT_FDCWD, "/tree/inside", imported_dir_time, 0) == 0,
+	      "set source modification times before NVMe format");
+	expect_format_device_at(device, "--indexed", "/tree", "--preserve-mtime", 0);
+	expect_format_device_at(device, "--indexed", "/tree", NULL, 1);
 	check(mkdir("/trace", 0700) == 0 && mount("tracefs", "/trace", "tracefs", 0, NULL) == 0,
 	      "mount indexed NVMe tracefs");
 	trace_setting("/trace/tracing_on", "0");
@@ -4390,15 +4396,20 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	struct stat source, alias, imported;
 	check(stat(ROOT "/inside", &imported) == 0 && (imported.st_mode & 07777) == 03777,
 	      "indexed direct formatter preserves the source directory sticky and setgid bits");
+	check(imported.st_mtim.tv_sec == 5678 && imported.st_mtim.tv_nsec == 987654321,
+	      "indexed direct formatter preserves directory modification time");
 	check(fstat(fd, &source) == 0 && stat(ROOT "/inside/alias", &alias) == 0 &&
 	      source.st_ino == alias.st_ino && source.st_nlink == 2,
 	      "indexed direct formatter preserves imported hard links");
+	check(source.st_mtim.tv_sec == -2 && source.st_mtim.tv_nsec == 123456789 &&
+	      alias.st_mtim.tv_sec == -2 && alias.st_mtim.tv_nsec == 123456789,
+	      "indexed direct formatter preserves the hard-linked file modification time");
 	close(fd);
 	fd = open_file(ROOT "/inside/sample");
 	check(pread(fd, data, sizeof(data), 0) == 6 && !memcmp(data, "nested", 6),
 	      "read indexed nested source from NVMe");
 	close(fd);
-	expect_format_device_at(device, "--indexed", "/tree", 1);
+	expect_format_device_at(device, "--indexed", "/tree", NULL, 1);
 	expect_device_maintenance_format(device, "trim-device", "--indexed", "--force", 1);
 	expect_device_maintenance_format(device, "reclaim", "--indexed", NULL, 1);
 	check(umount(ROOT) == 0, "unmount indexed NVMe partition");
@@ -4427,11 +4438,11 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	      io_metric(root_fd, "readahead_pairs") == 1,
 	      "pair adjacent extents on a writable indexed mount");
 	close(root_fd);
-	struct timespec legacy_times[] = {{0, UTIME_OMIT}, {4321, 123}};
-	check(utimensat(AT_FDCWD, ROOT "/sample", legacy_times, 0) == 0 &&
+	struct timespec updated_times[] = {{0, UTIME_OMIT}, {4321, 123}};
+	check(utimensat(AT_FDCWD, ROOT "/sample", updated_times, 0) == 0 &&
 	      stat(ROOT "/sample", &source) == 0 && source.st_mtim.tv_sec == 4321 &&
 	      source.st_mtim.tv_nsec == 123,
-	      "promote the imported legacy inode leaf on timestamp update");
+	      "update the imported inode modification time");
 	check(stat(ROOT "/inside/alias", &alias) == 0 && alias.st_ino == source.st_ino &&
 	      alias.st_nlink == 2 && alias.st_mtim.tv_nsec == 123,
 	      "timestamp update preserves the imported alias");
@@ -4646,8 +4657,8 @@ static void raw_powercut(bool recovered, bool indexed)
 		const char *format = indexed ? "--indexed" : "--paged";
 		const char *source = indexed ? "/tree" : "/sample";
 
-		expect_format_device_at(device, format, source, 0);
-		expect_format_device_at(device, format, source, 1);
+		expect_format_device_at(device, format, source, NULL, 0);
+		expect_format_device_at(device, format, source, NULL, 1);
 	}
 	check(mount(device, ROOT, "compressfs", 0,
 		    recovered ? "verify_allocations,recompress=1" : "verify_allocations,recompress=60") == 0,
