@@ -458,41 +458,49 @@ impl IndexedExtentEdit {
         let added = &mut added[..=metadata.len()];
         sort_paged_claims(added);
 
-        let obsolete = &self.obsolete[..self.obsolete_count];
-        let mut removed = 0;
-        let mut pending = merge_indexed_claims(namespace.iter(), added.iter()).peekable();
-        let mut prior: &[PagedClaim] = &previous.sorted;
-        // Each old namespace claim or superseded extent ends a reusable run.
-        // Insertions split those runs further without copying claims one by one.
-        while !prior.is_empty() {
-            let end = prior.iter().position(|claim| {
-                if claim.kind != 0 {
-                    return true;
-                }
-                let replaced = self.replaced.as_ref() == Some(claim)
-                    || (claim.payload.is_none() && obsolete.contains(&claim.offset));
-                removed += usize::from(replaced);
-                replaced
-            }).unwrap_or(prior.len());
-            let (mut run, rest) = prior.split_at(end);
-            while let Some(claim) = pending.peek() {
-                let split = run.partition_point(|old| old.offset < claim.offset);
-                if split == run.len() {
-                    break;
-                }
-                record(&run[..split])?;
-                record(core::slice::from_ref(*claim))?;
-                pending.next();
-                run = &run[split..];
+        let prior = &previous.sorted[..];
+        let mut removed = [0; extent_wire::MAX_LEVEL as usize + 2];
+        let replacements = self.obsolete[..self.obsolete_count]
+            .iter()
+            .copied()
+            .map(PagedClaim::node)
+            .chain(self.replaced);
+        let removed_count = self.obsolete_count + usize::from(self.replaced.is_some());
+        let removed = &mut removed[..removed_count];
+        for (index, expected) in removed.iter_mut().zip(replacements) {
+            *index = prior
+                .binary_search_by_key(&expected.offset, |claim| claim.offset)
+                .map_err(|_| EUCLEAN)?;
+            if prior[*index] != expected {
+                return Err(EUCLEAN);
             }
-            record(run)?;
-            prior = rest.get(1..).unwrap_or_default();
+        }
+        removed.sort_unstable();
+        if removed.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(EUCLEAN);
+        }
+        let mut pending = merge_indexed_claims(namespace.iter(), added.iter()).peekable();
+        let mut start = 0;
+        for stop in removed.iter().copied().chain(core::iter::once(prior.len())) {
+            // Namespace claims are replaced as a set. Split again only where
+            // an insertion belongs inside an unchanged physical range.
+            for mut run in prior[start..stop].split(|claim| claim.kind != 0) {
+                while let Some(claim) = pending.peek() {
+                    let split = run.partition_point(|old| old.offset < claim.offset);
+                    if split == run.len() {
+                        break;
+                    }
+                    record(&run[..split])?;
+                    record(core::slice::from_ref(*claim))?;
+                    pending.next();
+                    run = &run[split..];
+                }
+                record(run)?;
+            }
+            start = stop + 1;
         }
         for claim in pending {
             record(core::slice::from_ref(claim))?;
-        }
-        if removed != obsolete.len() + usize::from(self.replaced.is_some()) {
-            return Err(EUCLEAN);
         }
         Ok(())
     }

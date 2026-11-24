@@ -92,6 +92,9 @@ map still passes the same overlap and free-space validation before
 checkpoint publication. A subsequent 5,340,577-extent run measured
 2.51 s of validation, including 319 ms for the retained merge, with
 seven backing read windows.
+Extent updates now locate replaced allocations in the sorted prior map
+before copying the unchanged runs. A later million-extent run spent
+165 ms in validation and used six backing read windows.
 The sparse fixture has one visible byte in each mapped 128 KiB chunk.
 Set `VM_INDEXED_WIDE_PAYLOAD=compressed` to use full RLE chunks. In that
 mode, a 32 MiB sequential read reports successful Rust decodes and
