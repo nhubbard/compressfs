@@ -133,6 +133,33 @@ checkpoint write. `vm-payload-write-fault` injects an error within the
 merged request, checks that the guest reports the writeback error, then
 cuts VM power and verifies the previous checkpoint offline.
 
+## Compression accounting
+
+The root directory exposes a volume report through
+`system.compressfs.stats`. A regular file exposes the same fields for
+its own extents. One query walks the validated metadata under the mount
+mutex. It does no payload I/O and reads a single committed generation.
+The report is UTF-8 text with one decimal `key=value` field per line.
+
+| Field | Meaning |
+| --- | --- |
+| `version`, `format` | Report version (currently 1) and on-disk format (1 or 2). |
+| `sequence` | Committed checkpoint sequence, or zero for v1. |
+| `logical_bytes` | Sum of logical file sizes, including holes. |
+| `mapped_bytes` | Bytes covered by visible extent prefixes. Subtract from logical bytes to count holes. |
+| `stored_bytes` | Bytes of current raw and Zstd payloads, including invisible suffixes still present after clipping. |
+| `allocated_bytes` | v2 payload allocation rounded per extent to 4 KiB. v1 frames are packed, so this field equals stored bytes and excludes final image padding. |
+| `raw_extents`, `zstd_extents` | Current extent counts by encoding. |
+| `pending` | One if staged writeback affects the reported object. Ordinary reads may see those staged bytes before this report counts them. |
+| `frozen` | One if a commit error has halted v2 write operations on the mount. |
+
+Compare stored bytes with mapped bytes to separate hole savings from
+payload size. The report excludes metadata and payloads reachable
+exclusively from the older checkpoint. Use `statfs` on a writable mount
+for remaining allocation capacity. Accounting survives remount because
+it comes from checkpoint metadata. Historical samples and I/O timing
+counters are outside this report.
+
 ## Zstd linkage and codec boundary
 
 `compressfs.ko` is a relocatable kernel object. Kbuild's modpost checks

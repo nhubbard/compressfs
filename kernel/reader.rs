@@ -1345,3 +1345,102 @@ unsafe extern "C" fn cfs_recompress_commit(
     })();
     result.map_or_else(|e| e.to_errno(), i32::from)
 }
+
+#[repr(C)]
+#[derive(Default)]
+struct SpaceStats {
+    logical: u64,
+    mapped: u64,
+    stored: u64,
+    allocated: u64,
+    raw_extents: u64,
+    zstd_extents: u64,
+}
+
+impl SpaceStats {
+    fn add_extent(&mut self, visible: u64, stored: u64, raw: bool) {
+        self.mapped += visible;
+        self.stored += stored;
+        self.allocated += disk_v2::blocks(stored);
+        if raw {
+            self.raw_extents += 1;
+        } else {
+            self.zstd_extents += 1;
+        }
+    }
+
+    fn v1(bytes: &[u8], index: Option<usize>) -> format::Result<Self> {
+        let image = Image::open(bytes, u64::MAX)?;
+        let mut stats = Self::default();
+        let files = index.map_or(0..image.header.entries, |i| i..i + 1);
+        for i in files {
+            let record = image.record(i)?;
+            stats.logical += record.size;
+            for slot in record.first..record.first + record.count {
+                let extent = image.extent(slot)?;
+                stats.add_extent(extent.logical as u64, extent.stored as u64, false);
+            }
+        }
+        // v1 packs frames back to back. The image-level tail padding
+        // cannot be attributed to a particular extent or file.
+        stats.allocated = stats.stored;
+        Ok(stats)
+    }
+
+    fn v2(view: &View<'_>, index: Option<usize>) -> Result<Self> {
+        let mut stats = Self::default();
+        let files = index.map_or(0..view.files, |i| i..i + 1);
+        for i in files {
+            stats.logical += view.file(i).map_err(|_| EUCLEAN)?.1;
+        }
+        let start = match index {
+            Some(i) => find_index(view.extents, i as u32, |slot| Ok(view.extent(slot)?.key.0))
+                .map_err(|_| EUCLEAN)?,
+            None => 0,
+        };
+        for slot in start..view.extents {
+            let row = view.extent(slot).map_err(|_| EUCLEAN)?;
+            if index.is_some_and(|i| row.key.0 as usize != i) {
+                break;
+            }
+            let extent = row.extent;
+            stats.add_extent(
+                u64::from(extent.visible),
+                u64::from(extent.stored),
+                extent.codec == disk_v2::RAW,
+            );
+        }
+        Ok(stats)
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_space_stats(
+    v2: bool,
+    metadata: *const u8,
+    length: usize,
+    capacity: u64,
+    sequence: u64,
+    index: usize,
+    out: *mut SpaceStats,
+) -> i32 {
+    // SAFETY: The mount mutex pins the validated metadata buffer. The C
+    // caller lends a distinct result slot and a live inode index or SIZE_MAX.
+    let bytes = unsafe { slice::from_raw_parts(metadata, length) };
+    let index = (index != usize::MAX).then_some(index);
+    let result = if v2 {
+        View::tables(bytes, capacity, sequence)
+            .map_err(|_| EUCLEAN)
+            .and_then(|view| SpaceStats::v2(&view, index))
+    } else {
+        SpaceStats::v1(bytes, index).map_err(|_| EUCLEAN)
+    };
+    match result {
+        Ok(stats) => {
+            // SAFETY: The result slot is exclusively borrowed for this call.
+            unsafe { out.write(stats) };
+            0
+        }
+        Err(error) => error.to_errno(),
+    }
+}

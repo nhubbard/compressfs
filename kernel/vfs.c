@@ -17,6 +17,7 @@
 #include <linux/uio.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
+#include <linux/xattr.h>
 #include "bridge.h"
 
 #define CFS_BLOCK 4096
@@ -784,6 +785,53 @@ static int cfs_freeze_fs(struct super_block *sb)
 	return ret;
 }
 
+#define CFS_STATS_XATTR "system.compressfs.stats"
+
+static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *dentry,
+			 struct inode *inode, const char *name, void *buffer, size_t size)
+{
+	struct cfs_sb *s = inode->i_sb->s_fs_info;
+	bool root = inode->i_ino == CFS_ROOT_INO;
+	size_t index = root ? SIZE_MAX : inode->i_ino - CFS_FIRST_INO;
+	struct cfs_space_stats stats;
+	char value[512];
+	int ret;
+
+	if (!root && !S_ISREG(inode->i_mode))
+		return -ENODATA;
+	mutex_lock(&s->lock);
+	ret = cfs_space_stats(s->v2, s->metadata, s->length, s->info.image_len,
+			      s->commit.sequence, index, &stats);
+	if (!ret)
+		ret = scnprintf(value, sizeof(value),
+				"version=1\nformat=%u\nsequence=%llu\n"
+				"logical_bytes=%llu\nmapped_bytes=%llu\n"
+				"stored_bytes=%llu\nallocated_bytes=%llu\n"
+				"raw_extents=%llu\nzstd_extents=%llu\n"
+				"pending=%u\nfrozen=%u\n",
+				s->v2 ? 2 : 1, s->commit.sequence,
+				stats.logical, stats.mapped, stats.stored, stats.allocated,
+				stats.raw_extents, stats.zstd_extents,
+				s->pending && (root || inode == s->pending_inode), s->commit.frozen);
+	mutex_unlock(&s->lock);
+	if (ret < 0 || !buffer)
+		return ret;
+	if (size < ret)
+		return -ERANGE;
+	memcpy(buffer, value, ret);
+	return ret;
+}
+
+static const struct xattr_handler cfs_stats_xattr = {
+	.name = CFS_STATS_XATTR,
+	.get = cfs_get_stats,
+};
+
+static const struct xattr_handler * const cfs_xattrs[] = {
+	&cfs_stats_xattr,
+	NULL,
+};
+
 static const struct super_operations cfs_super_ops = {
 	.statfs = cfs_statfs,
 	.sync_fs = cfs_sync_fs,
@@ -859,6 +907,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 
 	sb->s_magic = CFS_MAGIC;
 	sb->s_op = &cfs_super_ops;
+	sb->s_xattr = cfs_xattrs;
 	sb->s_maxbytes = s->v2 ? s->info.max_file_size : MAX_LFS_FILESIZE;
 	sb->s_time_gran = 1;
 	sb->s_flags |= SB_NOATIME;

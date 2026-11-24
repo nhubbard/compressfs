@@ -20,6 +20,7 @@
 #include <sys/sysmacros.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #define CHUNK (128 * 1024)
@@ -287,14 +288,42 @@ static void verify_multiple_files(const unsigned char *sample, size_t size)
 	check(munmap((void *)other, size) == 0, "unmap second fixture");
 }
 
-static void verify_v2(const char *name, const char *fixture)
+#define STATS_XATTR "system.compressfs.stats"
+
+struct space_stats {
+	unsigned int format, pending, frozen;
+	unsigned long long sequence, logical, mapped, stored, allocated, raw, zstd;
+};
+
+static struct space_stats space_stats(int fd)
+{
+	struct space_stats stats;
+	char report[512];
+	ssize_t len = fgetxattr(fd, STATS_XATTR, report, sizeof(report) - 1);
+
+	check(len > 0 && (size_t)len < sizeof(report), "read statistics xattr");
+	report[len] = 0;
+	check(sscanf(report, "version=1\nformat=%u\nsequence=%llu\n"
+		    "logical_bytes=%llu\nmapped_bytes=%llu\n"
+		    "stored_bytes=%llu\nallocated_bytes=%llu\n"
+		    "raw_extents=%llu\nzstd_extents=%llu\n"
+		    "pending=%u\nfrozen=%u\n",
+		    &stats.format, &stats.sequence, &stats.logical, &stats.mapped,
+		    &stats.stored, &stats.allocated, &stats.raw, &stats.zstd,
+		    &stats.pending, &stats.frozen) == 10, "parse statistics report");
+	return stats;
+}
+
+static void verify_v2(const char *name, const char *fixture, size_t tail_mapped)
 {
 	int loop = attach(name, 0);
 	int source = open_file(fixture);
 	struct stat st, source_st;
 	const unsigned char *expected;
 	size_t size;
-	int fd;
+	int fd, root;
+	struct space_stats stats, total;
+	char small;
 
 	check(fstat(source, &source_st) == 0 && source_st.st_size > CHUNK * 2,
 	      "v2 fixture size");
@@ -308,6 +337,18 @@ static void verify_v2(const char *name, const char *fixture)
 	fd = open_file(ROOT "/sample");
 	check(fstat(fd, &st) == 0 && st.st_size == source_st.st_size &&
 	      st.st_mtime > 0 && st.st_blocks == 16, "v2 file metadata");
+	stats = space_stats(fd);
+	root = open_file(ROOT);
+	total = space_stats(root);
+	check(fgetxattr(root, STATS_XATTR, &small, 1) < 0 && errno == ERANGE,
+	      "short statistics xattr buffer");
+	close(root);
+	check(stats.format == 2 && stats.logical == size && stats.mapped == CHUNK + tail_mapped &&
+	      stats.stored < stats.allocated && stats.allocated == 8192 &&
+	      stats.raw == 1 && stats.zstd == 1 && !stats.pending && !stats.frozen,
+	      "v2 sparse compressed accounting");
+	check(total.logical == stats.logical && total.stored == stats.stored &&
+	      total.sequence == stats.sequence, "v2 mount aggregates");
 	for (size_t offset = 0; offset < size; offset += 4093)
 		check_window(fd, expected, size, offset, 4099);
 	check_window(fd, expected, size, CHUNK - 11, 41);
@@ -316,6 +357,9 @@ static void verify_v2(const char *name, const char *fixture)
 
 	fd = open_file(ROOT "/empty");
 	check(fstat(fd, &st) == 0 && st.st_size == 0, "v2 empty inode");
+	stats = space_stats(fd);
+	check(!stats.logical && !stats.mapped && !stats.stored && !stats.zstd,
+	      "v2 empty-file accounting");
 	close(fd);
 	check(umount(ROOT) == 0, "v2 unmount");
 	detach(loop);
@@ -502,6 +546,7 @@ static void verify_online_recompression(void)
 	unsigned char *expected = calloc(CHUNK, 1);
 	struct stat raw, compressed, level10, level19;
 	int fd, stronger;
+	struct space_stats stats;
 
 	check(expected != NULL, "online fixture allocation");
 	memset(expected, 0xcd, CHUNK);
@@ -517,6 +562,9 @@ static void verify_online_recompression(void)
 	check(fd >= 0, "online fixture open");
 	check(write(fd, expected, CHUNK) == CHUNK, "write raw extent");
 	check(fstat(fd, &raw) == 0 && raw.st_blocks == CHUNK / 512, "raw allocation");
+	stats = space_stats(fd);
+	check(stats.logical == CHUNK && stats.stored == CHUNK && stats.raw == 1 &&
+	      stats.zstd == 0, "account raw extent before recompression");
 	for (int i = 0; i < 24; i++) {
 		check_window(fd, expected, CHUNK, i, 61);
 		check(fstat(fd, &compressed) == 0 && compressed.st_blocks == raw.st_blocks,
@@ -533,6 +581,10 @@ static void verify_online_recompression(void)
 	check(compressed.st_blocks == 8 && compressed.st_size == raw.st_size &&
 	      compressed.st_mtim.tv_sec == raw.st_mtim.tv_sec &&
 	      compressed.st_mtim.tv_nsec == raw.st_mtim.tv_nsec, "cold compression and unchanged metadata");
+	stats = space_stats(fd);
+	check(stats.logical == CHUNK && stats.mapped == CHUNK && stats.stored < 4096 &&
+	      stats.allocated == 4096 && stats.raw == 0 && stats.zstd == 1,
+	      "account recompressed extent");
 	for (size_t offset = 0; offset < CHUNK; offset += 4093)
 		check_window(fd, expected, CHUNK, offset, 4099);
 	close(fd);
@@ -754,6 +806,14 @@ static void run(void)
 		check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "valid mount");
 		list(ROOT, 31);
 		verify_empty();
+		fd = open_file(ROOT "/sample");
+		struct space_stats stats = space_stats(fd);
+
+		check(stats.format == 1 && stats.logical == size && stats.mapped == size &&
+		      stats.raw == 0 && stats.zstd == (size + CHUNK - 1) / CHUNK &&
+		      stats.stored < size && stats.allocated == stats.stored,
+		      "v1 packed compression accounting");
+		close(fd);
 		verify_readahead(expected, size);
 		concurrent_reads(expected, size, NULL);
 		verify_sample(expected, size, crc);
@@ -761,10 +821,10 @@ static void run(void)
 	}
 	detach(loop);
 	verify_multiple_files(expected, size);
-	verify_v2("v2", "/fixtures/v2-expected");
-	verify_v2("v2-bad-latest-snapshot", "/fixtures/v2-fallback-expected");
-	verify_v2("v2-repaired", "/fixtures/v2-fallback-expected");
-	verify_v2("v2-bad-slot-zero", "/fixtures/v2-slot-one-expected");
+	verify_v2("v2", "/fixtures/v2-expected", 26);
+	verify_v2("v2-bad-latest-snapshot", "/fixtures/v2-fallback-expected", 26);
+	verify_v2("v2-repaired", "/fixtures/v2-fallback-expected", 26);
+	verify_v2("v2-bad-slot-zero", "/fixtures/v2-slot-one-expected", 44);
 	verify_v2_faults();
 	verify_v2_writes("v2", NULL);
 	verify_v2_space("v2-small", NULL);
@@ -774,6 +834,7 @@ static void run(void)
 	puts("VM: explicit readahead remained coherent with concurrent overwrites");
 	verify_batch();
 	verify_online_recompression();
+	puts("VM: compression accounting verified across v1, sparse v2, repair and online recompression");
 	puts("VM: v2 native writes, append, truncate, fsync, remount and ENOSPC verified");
 	puts("VM: v2 raw, Zstd, sparse and clipped reads, checkpoint fallback, fsck repair and errors verified");
 	munmap((void *)expected, size);
@@ -842,6 +903,11 @@ static void powercut(int inject_error)
 	if (inject_error) {
 		check(fsync(fd) < 0 && errno == EIO, "async device write error");
 		check(fsync(fd) < 0 && errno == EIO, "frozen checkpoint stays failed");
+		struct space_stats stats = space_stats(fd);
+
+		check(stats.format == 2 && stats.sequence == 0 && !stats.logical &&
+		      !stats.stored && stats.pending && stats.frozen,
+		      "frozen accounting retains durable checkpoint");
 		check(pwrite(fd, "x", 1, 0) < 0 && errno == EIO, "frozen mount rejects writes");
 		check_window(fd, (const unsigned char *)payload, size, 0, 4096);
 		check_window(fd, (const unsigned char *)payload, size, CHUNK - 2, 64);

@@ -14,6 +14,7 @@ tools:
 
 install-tools: tools
 	install -Dm755 "$${CARGO_TARGET_DIR:-target}/release/mkcompressfs" "$(DESTDIR)$(BINDIR)/mkcompressfs"
+	install -Dm755 "$${CARGO_TARGET_DIR:-target}/release/cfsstat" "$(DESTDIR)$(BINDIR)/cfsstat"
 	install -Dm755 "$${CARGO_TARGET_DIR:-target}/release/fsck-compressfs" "$(DESTDIR)$(SBINDIR)/fsck.compressfs"
 
 module:

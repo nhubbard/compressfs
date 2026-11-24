@@ -95,6 +95,15 @@ the order is `nvme-auth`, `nvme-keyring`, `nvme-core`, then `nvme`.
 The runner accepts compressed module files. A guest with built-in
 NVMe needs no `NVME_MODULES` setting.
 
+## Compression accounting
+
+Run `cfsstat /path/to/mount` for volume totals or
+`cfsstat /path/to/mount/file` for one file. The tool is built by
+`make tools` and installed by `make install-tools`. Applications can
+read the same versioned report from the `system.compressfs.stats`
+extended attribute. Reports describe the committed image, so they
+remain available after remount. [Accounting fields](docs/architecture.md#compression-accounting)
+
 ## Offline filesystem checks
 
 `make tools` builds `target/release/fsck-compressfs`. The
