@@ -239,7 +239,10 @@ Collectors sharing a database wait up to five seconds for SQLite locks
 before returning an error.
 Run `cfsstat --history history.sqlite` after unmount to export samples as
 newline-delimited JSON in insertion order. The output preserves mount path
-bytes in `mount_path_hex` and uses decimal strings for timestamps and
+bytes in `mount_path_hex`. To resume an export, pass
+`--after-id ID` after the database path, using the last exported row's
+`id` for that database.
+The export uses decimal strings for timestamps and
 counters to retain their full precision. New samples
 from checkpointed volumes include the persistent volume UUID as the two
 decimal strings `volume_uuid_hi` and `volume_uuid_lo` in `space_json`. Use both
