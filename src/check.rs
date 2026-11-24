@@ -69,6 +69,14 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     match file.read_exact_at(&mut header, 0) {
         Ok(()) => {}
         Err(error) if repair.can_read_degraded() && error.raw_os_error() == Some(libc::EIO) => {
+            if let Repair::Copy(output) = repair {
+                let mut magic = [0; 8];
+                if file.read_exact_at(&mut magic, PAGE_SIZE as u64).is_ok()
+                    && &magic == paged_checkpoint::MAGIC
+                {
+                    return repair_paged_copy(&file, capacity, output);
+                }
+            }
             return writable::check_image(&file, capacity, repair);
         }
         Err(error) => return Err(error),
@@ -152,8 +160,13 @@ fn verify_or_copy_paged(
 
 fn repair_paged_copy(file: &File, capacity: u64, output: &Path) -> io::Result<u8> {
     use paged_checkpoint::{Checkpoint, CheckpointSet};
-    let checkpoints =
-        CheckpointSet::open(capacity, |offset, page| file.read_exact_at(page, offset))?;
+    let (checkpoints, unreadable) =
+        CheckpointSet::open_for_copy_repair(capacity, |offset, page| {
+            file.read_exact_at(page, offset)
+        })?;
+    if let Some(slot) = unreadable {
+        eprintln!("fsck.compressfs: paged checkpoint slot {slot} could not be read");
+    }
     let recoverable = |error: &io::Error| {
         matches!(
             error.kind(),

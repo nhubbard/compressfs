@@ -304,7 +304,9 @@ index and its payloads.
 checkpoint whose tree and payloads verify. It copies the reachable
 blocks to a new sparse image with two checkpoints and verifies the copy
 before publication. It returns status 1 when a copy is published.
-Unreadable checkpoint slots still require separate recovery tooling.
+Copy repair can use either surviving slot after an I/O error in the
+alternate slot. It reports which slot was unreadable. Ordinary checks
+and reads still return the I/O error.
 
 `mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]` creates a new
 experimental image. With a source, it streams chunks into the extent

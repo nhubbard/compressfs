@@ -81,14 +81,37 @@ impl CheckpointSet {
     /// the caller because an unreadable slot may hide a newer generation.
     pub fn open(
         device_capacity: u64,
-        mut read: impl FnMut(u64, &mut [u8; PAGE_SIZE]) -> io::Result<()>,
+        read: impl FnMut(u64, &mut [u8; PAGE_SIZE]) -> io::Result<()>,
     ) -> io::Result<Self> {
+        Self::open_inner(device_capacity, false, read).map(|(set, _)| set)
+    }
+
+    pub(crate) fn open_for_copy_repair(
+        device_capacity: u64,
+        read: impl FnMut(u64, &mut [u8; PAGE_SIZE]) -> io::Result<()>,
+    ) -> io::Result<(Self, Option<u64>)> {
+        Self::open_inner(device_capacity, true, read)
+    }
+
+    fn open_inner(
+        device_capacity: u64,
+        allow_unreadable: bool,
+        mut read: impl FnMut(u64, &mut [u8; PAGE_SIZE]) -> io::Result<()>,
+    ) -> io::Result<(Self, Option<u64>)> {
         if device_capacity < DATA_START + PAGE_SIZE as u64 {
             return Err(invalid("device too small for paged checkpoints"));
         }
+        let mut unreadable = None;
         let mut read_slot = |slot| {
             let mut page = [0; PAGE_SIZE];
-            read(slot * PAGE_SIZE as u64, &mut page)?;
+            match read(slot * PAGE_SIZE as u64, &mut page) {
+                Ok(()) => {}
+                Err(error) if allow_unreadable && error.raw_os_error() == Some(libc::EIO) => {
+                    unreadable = Some((slot, error));
+                    return Ok((None, false));
+                }
+                Err(error) => return Err(error),
+            }
             Ok::<_, io::Error>((
                 Checkpoint::decode(&page, slot, device_capacity).ok(),
                 page.iter().all(|&byte| byte == 0),
@@ -120,9 +143,12 @@ impl CheckpointSet {
                 previous: None,
                 degraded: current.sequence != 0 || !right_blank,
             },
-            (None, None) => return Err(invalid("no valid paged checkpoint")),
+            (None, None) => {
+                return Err(unreadable
+                    .map_or_else(|| invalid("no valid paged checkpoint"), |(_, error)| error));
+            }
         };
-        Ok(result)
+        Ok((result, unreadable.map(|(slot, _)| slot)))
     }
 
     pub fn current(&self) -> &Checkpoint {
@@ -215,6 +241,47 @@ impl CheckpointSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_repair_can_select_either_surviving_slot_after_eio() {
+        let checkpoint = Checkpoint {
+            uuid: [1; 16],
+            capacity: 16384,
+            sequence: 0,
+            extent_root: 0,
+            inode: None,
+            extent_pages: None,
+        };
+        for failed_slot in [0, 1] {
+            let surviving = Checkpoint {
+                sequence: 1 - failed_slot,
+                ..checkpoint
+            };
+            let read = |offset, page: &mut [u8; PAGE_SIZE]| {
+                if offset == failed_slot * PAGE_SIZE as u64 {
+                    return Err(io::Error::from_raw_os_error(libc::EIO));
+                }
+                *page = surviving.encode()?;
+                Ok(())
+            };
+            assert_eq!(
+                CheckpointSet::open(checkpoint.capacity, read)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::EIO)
+            );
+            let (set, unreadable) =
+                CheckpointSet::open_for_copy_repair(checkpoint.capacity, read).unwrap();
+            assert_eq!(unreadable, Some(failed_slot));
+            assert_eq!(set.current(), &surviving);
+            assert!(set.degraded());
+        }
+        let error = CheckpointSet::open_for_copy_repair(checkpoint.capacity, |_, _| {
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+    }
 
     #[test]
     fn selects_retained_headers_and_falls_back_only_on_invalid_metadata() {
