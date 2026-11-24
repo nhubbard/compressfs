@@ -2923,6 +2923,56 @@ static void verify_contended_nvme_readahead(int root, int stride)
 	       stride, skips);
 }
 
+static void compare_sequential_nvme_folios(const char *device)
+{
+	const size_t size = 128 * CHUNK;
+	const unsigned int orders[] = { 0, 2, 2, 0 };
+	unsigned char *data = malloc(size);
+
+	check(data != NULL, "allocate sequential NVMe output");
+	for (size_t pass = 0; pass < sizeof(orders) / sizeof(orders[0]); pass++) {
+		unsigned int order = orders[pass];
+		char options[32];
+		unsigned long long sectors, large_folios;
+		uint64_t start, elapsed;
+		int block = open_file(device);
+
+		check(ioctl(block, BLKFLSBUF, 0) == 0, "drop detached NVMe cache for folio comparison");
+		close(block);
+		snprintf(options, sizeof(options), "max_folio_order=%u", order);
+		check(mount(device, ROOT, "compressfs", MS_RDONLY, options) == 0,
+		      "mount sequential NVMe fixture");
+		int root = open_file(ROOT);
+		int fd = open_file(ROOT "/file0");
+
+		sectors = nvme_sectors_read();
+		start = monotonic_ns();
+		for (size_t offset = 0; offset < size; offset += 16384)
+			check(read(fd, data + offset, 16384) == 16384, "sequential NVMe file read");
+		elapsed = monotonic_ns() - start;
+		sectors = nvme_sectors_read() - sectors;
+		for (unsigned int chunk = 0; chunk < 128; chunk++) {
+			const unsigned char *bytes = data + chunk * CHUNK;
+
+			for (size_t i = 0; i < CHUNK; i++) {
+				if (i < 4096 || i >= 4096 + 65536)
+					check(bytes[i] == chunk, "verify sequential NVMe chunk markers");
+			}
+		}
+		large_folios = io_metric(root, "large_read_folios");
+		check(io_metric(root, "max_folio_order") == order && (order || !large_folios),
+		      "sequential NVMe folio cap is active");
+		check(io_metric(root, "decode_attempts") == 128 && sectors * 512 >= size / 2,
+		      "sequential NVMe pass decodes each cold chunk once");
+		printf("VM: sequential NVMe order %u, %llu large folios, %llu device bytes, %llu ns elapsed\n",
+		       order, large_folios, sectors * 512, (unsigned long long)elapsed);
+		close(fd);
+		close(root);
+		check(umount(ROOT) == 0, "unmount sequential NVMe fixture");
+	}
+	free(data);
+}
+
 static void concurrent_nvme_probe(int writable)
 {
 	const char *device;
@@ -2941,6 +2991,7 @@ static void concurrent_nvme_probe(int writable)
 	device = probe_device();
 	check(mount("sysfs", "/sys", "sysfs", 0, NULL) == 0, "mount sysfs for NVMe stats");
 	if (wide_payload) {
+		compare_sequential_nvme_folios(device);
 		check(stat(device, &device_stat) == 0, "stat traced NVMe namespace");
 		check(mkdir("/trace", 0700) == 0, "create tracefs mount point");
 		check(mount("tracefs", "/trace", "tracefs", 0, NULL) == 0, "mount NVMe tracefs");

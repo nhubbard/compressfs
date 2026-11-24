@@ -148,6 +148,12 @@ different allocation and metadata costs.
   order-two folios, capped at one logical chunk. The VFS chooses the
   actual folio size. The guest suite exercises cache invalidation after
   synchronous and deferred overwrites, truncate, and hole punch.
+  The wide NVMe probe compares order limits 0, 2, 2, and 0 on the
+  same 16 MiB sequential read, dropping the guest backing cache each
+  time. One QEMU run fetched 8,396,800 bytes and decoded 128 frames
+  per pass. The order-two passes filled 1,022 large folios and took
+  226 and 213 ms. The base-page passes took 389 and 237 ms.
+  The elapsed times include emulation and host-cache effects.
 - Evaluate direct multi-page bios and bounded in-flight chunks against the
   existing plugged read batches. Preserve buffer-cache coherence and use
   multiple bios for parallelism when the underlying queue can use them. Keep sleeping decode

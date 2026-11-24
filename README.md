@@ -194,7 +194,9 @@ backing reads for 1 MiB returned to the readers. The wide probe requires
 tracefs block request issue and completion events and the NVMe command
 setup event. It reconciles traced sectors with device statistics,
 verifies that concurrent reads overlap, and reports read commands per
-NVMe submission queue. This target defaults to four guest CPUs.
+NVMe submission queue. This target defaults to four guest CPUs and
+compares sequential reads with folio order limits 0 and 2. The guest
+clears its backing-device cache before each sequential pass.
 
 `make vm-nvme-trim` runs offline discard on an emulated NVMe namespace.
 It verifies that mounted devices are refused, both checkpoints survive,
