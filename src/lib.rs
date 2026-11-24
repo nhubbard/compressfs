@@ -110,7 +110,6 @@ fn publish(output: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let parent_dir = File::open(parent)?;
     let output_name = output
         .file_name()
         .ok_or_else(|| invalid("missing output filename"))?;
@@ -125,6 +124,12 @@ fn publish(output: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io
         return Err(invalid("output must name a file"));
     }
     let new_path = CString::new(output_name.as_bytes())?;
+    // Require a directory at open time so special files such as FIFOs cannot
+    // block image publication while masquerading as the output parent.
+    let parent_dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(parent)?;
     let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: The descriptor and name are live and metadata can hold a stat result.
     if unsafe {
