@@ -7,11 +7,14 @@ mod format;
 use format::{aligned, crc32, valid_name, Image, CHUNK, DIR, ENTRY, EXTENT, FILE};
 use std::{
     env,
-    ffi::{c_int, c_uint, c_void, OsString},
-    fs::{File, OpenOptions},
+    ffi::{c_char, c_int, c_uint, c_void, CString, OsString},
+    fs::{self, DirBuilder, File},
     io::{self, Read, Seek, SeekFrom, Write},
-    os::unix::ffi::OsStringExt,
-    path::PathBuf,
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::DirBuilderExt,
+    },
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 
@@ -70,9 +73,79 @@ fn put64(b: &mut [u8], at: usize, value: u64) {
     b[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+struct StagingDir(PathBuf);
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.0.join("image"));
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+extern "C" {
+    fn renameat2(
+        old_dir: c_int,
+        old_path: *const c_char,
+        new_dir: c_int,
+        new_path: *const c_char,
+        flags: c_uint,
+    ) -> c_int;
+}
+
+fn publish(output: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    const AT_FDCWD: c_int = -100;
+    const RENAME_NOREPLACE: c_uint = 1;
+
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let new_path = CString::new(output.as_os_str().as_bytes())?;
+    match output.symlink_metadata() {
+        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut dirs = DirBuilder::new();
+    dirs.mode(0o700);
+    let mut id = 0u64;
+    let stage = loop {
+        let path = parent.join(format!(".mkcompressfs-{}-{id}", std::process::id()));
+        match dirs.create(&path) {
+            Ok(()) => break StagingDir(path),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => id += 1,
+            Err(error) => return Err(error),
+        }
+    };
+
+    let path = stage.0.join("image");
+    let mut image = File::create_new(&path)?;
+    write(&mut image)?;
+    image.sync_all()?;
+    let old_path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: Both C strings live through the call. AT_FDCWD selects the
+    // process working directory for any relative path.
+    if unsafe {
+        renameat2(
+            AT_FDCWD,
+            old_path.as_ptr(),
+            AT_FDCWD,
+            new_path.as_ptr(),
+            RENAME_NOREPLACE,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn create(output: PathBuf, mut inputs: Vec<Input>) -> io::Result<()> {
     if inputs.len() > format::MAX_ENTRIES {
         return Err(invalid("too many directory entries"));
+    }
+    if inputs.iter().any(|input| !valid_name(&input.name)) {
+        return Err(invalid("invalid entry name"));
     }
     inputs.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     if inputs.windows(2).any(|pair| pair[0].name == pair[1].name) {
@@ -101,13 +174,13 @@ fn create(output: PathBuf, mut inputs: Vec<Input>) -> io::Result<()> {
         sources.push(Source { name, path, size });
     }
 
+    publish(&output, |image| write_image(image, &sources, count))
+}
+
+fn write_image(image: &mut File, sources: &[Source], count: u64) -> io::Result<()> {
     let metadata_len = format::HEADER + sources.len() * ENTRY + count as usize * EXTENT;
     let mut metadata = vec![0; metadata_len];
     let mut offset = aligned(metadata_len as u64).map_err(|_| invalid("image too large"))?;
-    let mut image = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output)?;
     image.seek(SeekFrom::Start(offset))?;
     let mut raw = vec![0; CHUNK];
     let mut packed = vec![0; format::MAX_STORED];
@@ -172,9 +245,7 @@ fn create(output: PathBuf, mut inputs: Vec<Input>) -> io::Result<()> {
         .map_err(|_| invalid("invalid image metadata"))?;
     image.set_len(image_len)?;
     image.seek(SeekFrom::Start(0))?;
-    image.write_all(&metadata)?;
-    image.sync_all()?;
-    Ok(())
+    image.write_all(&metadata)
 }
 
 const USAGE: &str = "Usage: mkcompressfs IMAGE [--file NAME SOURCE | --dir NAME]...";
@@ -192,9 +263,6 @@ fn run(args: impl IntoIterator<Item = OsString>) -> io::Result<()> {
             return Err(invalid(USAGE));
         }
         let name = args.next().ok_or_else(|| invalid(USAGE))?.into_vec();
-        if !valid_name(&name) {
-            return Err(invalid("invalid entry name"));
-        }
         let path = if flag == "--file" {
             Some(args.next().ok_or_else(|| invalid(USAGE))?.into())
         } else {

@@ -155,3 +155,43 @@ fn empty_root() {
     assert_eq!(image.header.entries, 0);
     assert_eq!(image.header.extents, 0);
 }
+
+#[test]
+fn publication_hides_partial_output_and_preserves_a_racing_destination() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("image");
+    let result = publish(&path, |image| {
+        image.write_all(b"partial")?;
+        assert!(!path.exists());
+        Err(io::Error::other("injected write failure"))
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+
+    let result = publish(&path, |image| {
+        image.write_all(b"complete")?;
+        fs::write(&path, b"racing output")
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&path).unwrap(), b"racing output");
+    assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
+}
+
+#[test]
+fn accepts_the_longest_raw_byte_name() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("image");
+    let name = vec![255; format::NAME_MAX];
+    create(
+        path.clone(),
+        vec![Input {
+            name: name.clone(),
+            path: None,
+        }],
+    )
+    .unwrap();
+    let bytes = fs::read(path).unwrap();
+    let image = parse(&bytes).unwrap();
+    assert_eq!(image.lookup(&name).unwrap(), Some(0));
+    assert_eq!(image.record(0).unwrap().name, name);
+}

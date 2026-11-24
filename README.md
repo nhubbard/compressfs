@@ -25,7 +25,9 @@ make test
 
 The tool sorts entries by raw name bytes and uses Zstd level 10. Run it with the
 same libzstd version and inputs for byte-identical output. The destination must
-be new. An interrupted build or I/O error can leave a partial destination file.
+be new. The tool stages the image in a private directory beside the destination
+and publishes it atomically using Linux `renameat2(RENAME_NOREPLACE)`. An
+abrupt process kill can leave the private staging directory.
 
 ## Build the module and run the VM tests
 

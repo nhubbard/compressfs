@@ -58,6 +58,28 @@ buf = bytearray(good)
 buf[64 + 24] ^= 1
 save("bad-table-crc", buf)
 
+for name, offset, value in [
+    ("bad-version", 8, 2),
+    ("bad-algorithm", 16, 2),
+    ("bad-entry-count", 20, 4097),
+    ("bad-reserved", tables + 20, 1),
+]:
+    buf = bytearray(good)
+    set32(buf, offset, value)
+    metadata_crc(buf)
+    save(name, buf)
+
+buf = bytearray(good)
+buf[64 + 88 + 1] = len(b"empty")
+buf[64 + 88 + 24 : 64 + 2 * 88] = b"empty" + bytes(59)
+metadata_crc(buf)
+save("duplicate-name", buf)
+
+buf = bytearray(good)
+struct.pack_into("<Q", buf, tables + 24, start)
+metadata_crc(buf)
+save("overlapping-extents", buf)
+
 buf = bytearray(good)
 struct.pack_into("<Q", buf, tables, (1 << 64) - 1)
 metadata_crc(buf)

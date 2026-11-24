@@ -240,6 +240,12 @@ static void run(void)
 	reject_mount("valid", 0, EROFS);
 	reject_mount("bad-magic", MS_RDONLY, EUCLEAN);
 	reject_mount("bad-table-crc", MS_RDONLY, EUCLEAN);
+	reject_mount("bad-version", MS_RDONLY, EUCLEAN);
+	reject_mount("bad-algorithm", MS_RDONLY, EUCLEAN);
+	reject_mount("bad-entry-count", MS_RDONLY, EUCLEAN);
+	reject_mount("bad-reserved", MS_RDONLY, EUCLEAN);
+	reject_mount("duplicate-name", MS_RDONLY, EUCLEAN);
+	reject_mount("overlapping-extents", MS_RDONLY, EUCLEAN);
 	reject_mount("bad-extent-offset", MS_RDONLY, EUCLEAN);
 	reject_mount("bad-size", MS_RDONLY, EUCLEAN);
 	reject_mount("short-device", MS_RDONLY, EUCLEAN);
