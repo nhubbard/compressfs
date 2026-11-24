@@ -1052,7 +1052,9 @@ unsafe extern "C" fn cfs_write_indexed(
         };
         let sb = state.sb;
         let current = mount.checkpoint;
-        let inode = mount.inode(number)?;
+        let mounted_inode = &mount.inodes[mount.inode_index(number)?];
+        let inode = mounted_inode.record;
+        let fits_timestamps = mounted_inode.fits_timestamps;
         if directory(inode) {
             return Err(EINVAL);
         }
@@ -1083,26 +1085,29 @@ unsafe extern "C" fn cfs_write_indexed(
         let old = path.old();
         let old_visible = old.map_or(0, |extent| extent.visible as usize);
         let visible = old_visible.max(within + length);
-        let mut merged = Buffer::new(visible)?;
-        if let Some(extent) = old {
-            if u64::from(key.1) * CHUNK as u64 + u64::from(extent.visible) > inode.size {
-                return Err(EUCLEAN);
-            }
-            if within != 0 || length < old_visible {
+        if old.is_some_and(|extent| {
+            u64::from(key.1) * CHUNK as u64 + u64::from(extent.visible) > inode.size
+        }) {
+            return Err(EUCLEAN);
+        }
+        let mut merged;
+        let data = if within == 0 && length >= old_visible {
+            input
+        } else {
+            merged = Buffer::new(visible)?;
+            if let Some(extent) = old {
                 // SAFETY: The verified extent fits the exclusive read workspace.
-                unsafe {
-                    fill_paged_chunk(state, extent)?;
-                }
+                unsafe { fill_paged_chunk(state, extent)? };
                 // SAFETY: The successful read initialized the old visible prefix.
                 let decoded = unsafe { slice::from_raw_parts(state.decoded, old_visible) };
                 merged.bytes_mut()[..old_visible].copy_from_slice(decoded);
             }
-        }
-        merged.bytes_mut()[within..within + length].copy_from_slice(input);
+            merged.bytes_mut()[within..within + length].copy_from_slice(input);
+            merged.bytes()
+        };
         let mut payload = Buffer::new(disk_v2::blocks(format::MAX_STORED as u64) as usize)?;
         let raw_bytes = disk_v2::blocks(visible as u64);
         let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
-        let fits_timestamps = mount.inodes[mount.inode_index(number)?].fits_timestamps;
         // A normal update copies exactly one page per inode level.
         // Legacy repacking always changes at least the leaf containing this inode.
         let inode_pages = if fits_timestamps { u64::from(mount.inode_height) } else { 1 };
@@ -1117,7 +1122,7 @@ unsafe extern "C" fn cfs_write_indexed(
             let workspace = mount.encoder.workspace_bytes();
             let result = mount
                 .encoder
-                .encode_chunk(merged.bytes(), payload.bytes_mut());
+                .encode_chunk(data, payload.bytes_mut());
             // SAFETY: sb stays pinned for the accounting call.
             unsafe {
                 super::cfs_account_encode(
@@ -1135,7 +1140,7 @@ unsafe extern "C" fn cfs_write_indexed(
         let (stored, blocks, codec) = if packed > 0 && disk_v2::blocks(packed as u64) < raw_bytes {
             (packed, disk_v2::blocks(packed as u64), disk_v2::ZSTD)
         } else {
-            payload.bytes_mut()[..visible].copy_from_slice(merged.bytes());
+            payload.bytes_mut()[..visible].copy_from_slice(data);
             (visible, raw_bytes, disk_v2::RAW)
         };
         if blocks > mount.space.largest_free_range
