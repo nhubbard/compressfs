@@ -18,7 +18,7 @@ use std::{
     os::fd::AsRawFd,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
-        fs::{FileExt, OpenOptionsExt},
+        fs::{FileExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -408,7 +408,8 @@ pub(super) fn punch_image_range(file: &File, offset: u64, length: u64) -> io::Re
 
 pub(super) fn open_image(path: &Path, writable: bool) -> io::Result<(File, u64)> {
     // Reject block devices before opening them and check again on the open file.
-    if !path.metadata()?.is_file() {
+    let expected = path.metadata()?;
+    if !expected.is_file() {
         return Err(invalid("operation requires a regular image file"));
     }
     let file = OpenOptions::new()
@@ -416,8 +417,9 @@ pub(super) fn open_image(path: &Path, writable: bool) -> io::Result<(File, u64)>
         .write(writable)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(invalid("operation requires a regular image file"));
+    let opened = file.metadata()?;
+    if !opened.is_file() || opened.dev() != expected.dev() || opened.ino() != expected.ino() {
+        return Err(invalid("image file changed while opening"));
     }
     if writable {
         file.try_lock()?;

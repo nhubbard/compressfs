@@ -182,10 +182,12 @@ fn fsck_literal_sources_preserve_exit_statuses() {
         "sample",
     ]);
     fs::rename(scratch.0.join("image"), scratch.0.join("--help")).unwrap();
+    std::os::unix::fs::symlink("--help", scratch.0.join("image-link")).unwrap();
     fs::write(scratch.0.join("-truncated"), b"short").unwrap();
     for (args, status) in [
         (&["--", "--help"][..], 0),
         (&["-n", "--", "--help"], 0),
+        (&["-n", "image-link"], 0),
         (&["-p", "--", "--help"], 0),
         (&["-a", "--", "--help"], 0),
         (&["-a", "-f", "--", "--help"], 0),
