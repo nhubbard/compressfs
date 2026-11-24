@@ -103,12 +103,14 @@ impl<D: Device> Volume<D> {
             return Err(bad_input("invalid v2 geometry or file names"));
         }
         let snapshot = Snapshot {
+            owned: version == 3,
             files: names
                 .into_iter()
                 .map(|name| FileRecord {
                     name,
                     size: 0,
                     mtime_ns: 0,
+                    attrs: FileAttrs::default(),
                 })
                 .collect(),
             ..Snapshot::default()
@@ -205,10 +207,12 @@ impl<D: Device> Volume<D> {
             return Err(full());
         }
         let mut transaction = self.transaction()?;
+        transaction.snapshot.owned = true;
         transaction.snapshot.files.push(FileRecord {
             name: name.to_vec(),
             size: 0,
             mtime_ns,
+            attrs: FileAttrs::default(),
         });
         self.commit(transaction)
     }

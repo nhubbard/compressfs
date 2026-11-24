@@ -12,7 +12,7 @@ case "$mode" in
   --nvme-power-cut) nvme=1; mode=--power-cut ;;
 esac
 case "$mode" in
-  ''|--power-cut|--writeback-fault|--payload-write-fault|--io-trace|--write-io-trace|--read-fault) ;;
+  ''|--power-cut|--writeback-fault|--payload-write-fault|--create-fault|--io-trace|--write-io-trace|--read-fault) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
 if [[ -z "$mode" ]]; then
@@ -49,7 +49,9 @@ if (( nvme )) && [[ -n "${NVME_MODULES:-}" ]]; then
 fi
 
 if [[ -n "$mode" ]]; then
-  "$mkfs" --v2 format "$work/powercut.cfs" 2097152 829e2b2fcbcd49d7a1dfbd492dfb4320 sample
+  format=--v2
+  if [[ "$mode" == --create-fault ]]; then format=--v3; fi
+  "$mkfs" "$format" format "$work/powercut.cfs" 2097152 829e2b2fcbcd49d7a1dfbd492dfb4320 sample
   if [[ "$mode" == --io-trace || "$mode" == --read-fault ]]; then
     python3 -c 'import sys; sys.stdout.buffer.write(b"Z" * 131072 + b"y" * 131072)' > "$work/input"
     "$mkfs" --v2 write "$work/powercut.cfs" sample 0 "$work/input"
@@ -108,7 +110,7 @@ if [[ -z "$mode" && "${GUEST_FSCK:-0}" == 1 ]]; then
   cmdline+=" compressfs_fsck=1"
 fi
 faults='COMPRESSFS_VM_FAIL|BUG:|Oops:|WARNING:|Kernel panic|general protection fault|KASAN:|UBSAN:'
-if [[ "$mode" == --power-cut || "$mode" == --writeback-fault || "$mode" == --payload-write-fault ]]; then
+if [[ "$mode" == --power-cut || "$mode" == --writeback-fault || "$mode" == --payload-write-fault || "$mode" == --create-fault ]]; then
   drive=$work/powercut.cfs
   marker=COMPRESSFS_CUT_AFTER_FSYNC
   guest_mode=1
@@ -131,6 +133,11 @@ RULE
     drive=blkdebug:$work/blkdebug.conf:$drive
     marker=COMPRESSFS_CUT_AFTER_WRITEBACK_ERROR
     guest_mode=error
+    if [[ "$mode" == --create-fault ]]; then
+      marker=COMPRESSFS_CUT_AFTER_CREATE_ERROR
+      guest_mode=create-error
+      pass=COMPRESSFS_CREATE_FAULT_PASS
+    fi
     : > "$work/expected"
   fi
   if (( !nvme )); then
@@ -139,9 +146,16 @@ RULE
   python3 tests/powercut.py "${VM_TIMEOUT:-180}" "$marker" "${qemu_args[@]}" \
     -append "$cmdline compressfs_powercut=$guest_mode" 2>&1 | tee "$log"
   if rg -n "$faults" "$log"; then exit 1; fi
-  "$mkfs" --v2 read "$work/powercut.cfs" sample > "$work/recovered"
+  "$mkfs" "$format" read "$work/powercut.cfs" sample > "$work/recovered"
   cmp "$work/expected" "$work/recovered"
-  "$mkfs" --v2 verify "$work/powercut.cfs" | tee -a "$log"
+  if [[ "$mode" == --create-fault ]]; then
+    if "$mkfs" "$format" read "$work/powercut.cfs" fail-create > "$work/new" 2> "$work/create-error"; then
+      printf 'Failed create is visible in the recovered image\n' >&2
+      exit 1
+    fi
+    rg -q 'entity not found' "$work/create-error"
+  fi
+  "$mkfs" "$format" verify "$work/powercut.cfs" | tee -a "$log"
   printf '%s\n' "$pass" | tee -a "$log"
   exit
 fi

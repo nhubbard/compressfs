@@ -16,6 +16,9 @@ struct cfs_entry {
 	u64 mtime_ns;
 	size_t index;
 	bool directory;
+	u16 mode;
+	u32 uid;
+	u32 gid;
 };
 
 struct cfs_mount_info {
@@ -24,6 +27,7 @@ struct cfs_mount_info {
 	u64 max_file_size;
 	size_t max_extents;
 	u32 entries;
+	u32 file_slots;
 	u32 subdirs;
 	size_t max_stored;
 	size_t chunk_size;
@@ -117,6 +121,9 @@ int cfs_validate(const u8 *bytes, size_t length, u64 device,
 int cfs_load_v2(struct super_block *sb, u64 device, u8 **metadata,
 		size_t *length, struct cfs_mount_info *info,
 		struct cfs_commit_state *commit);
+int cfs_create_file(struct cfs_read_state *state, struct cfs_commit_state *commit,
+		    u64 capacity, u8 **metadata, size_t *length, const struct cfs_entry *entry,
+		    u64 *free_blocks);
 int cfs_update_file(struct cfs_read_state *state, struct cfs_commit_state *commit,
 		    u64 capacity, u8 **metadata, size_t *length, size_t index,
 		    u64 offset, const u8 *input, size_t len, u64 mtime_ns,

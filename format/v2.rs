@@ -18,6 +18,33 @@ pub(crate) const RAW: u32 = 0;
 pub(crate) const ZSTD: u32 = 1;
 pub(crate) const MAGIC: &[u8; 8] = b"CFS2COW\0";
 pub(crate) const FILE: usize = 88;
+pub(crate) const OWNED_FILE: usize = 100;
+pub(crate) const OWNED_RECORDS: u32 = 1 << 31;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FileAttrs {
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) mode: u16,
+}
+
+impl Default for FileAttrs {
+    fn default() -> Self {
+        Self {
+            uid: 0,
+            gid: 0,
+            mode: 0o644,
+        }
+    }
+}
+
+impl FileAttrs {
+    pub(crate) fn encode(self, row: &mut [u8]) {
+        put(row, FILE, self.uid.to_le_bytes());
+        put(row, FILE + 4, self.gid.to_le_bytes());
+        put(row, FILE + 8, self.mode.to_le_bytes());
+    }
+}
 pub(crate) const EXTENT: usize = 48;
 
 pub(crate) fn blocks(n: u64) -> u64 {
@@ -148,6 +175,7 @@ pub(crate) struct Range {
 pub(crate) struct View<'a> {
     bytes: &'a [u8],
     pub(crate) files: usize,
+    pub(crate) file_width: usize,
     pub(crate) extents: usize,
     capacity: u64,
     sequence: u64,
@@ -167,16 +195,23 @@ impl<'a> View<'a> {
             return Err(Invalid("missing metadata header"));
         }
         let files = n32(bytes, 0) as usize;
-        let extents = n32(bytes, 4) as usize;
+        let flags = n32(bytes, 4);
+        let extents = (flags & !OWNED_RECORDS) as usize;
+        let file_width = if flags & OWNED_RECORDS != 0 {
+            OWNED_FILE
+        } else {
+            FILE
+        };
         if files > MAX_FILES
             || extents > MAX_EXTENTS
-            || bytes.len() != 8 + files * FILE + extents * EXTENT
+            || bytes.len() != 8 + files * file_width + extents * EXTENT
         {
             return Err(Invalid("invalid metadata table size"));
         }
         Ok(Self {
             bytes,
             files,
+            file_width,
             extents,
             capacity,
             sequence,
@@ -187,7 +222,7 @@ impl<'a> View<'a> {
         if index >= self.files {
             return Err(Invalid("invalid inode number"));
         }
-        let at = 8 + index * FILE;
+        let at = self.file_offset(index);
         let row = &self.bytes[at..at + FILE];
         let length = row[16] as usize;
         if length > NAME_MAX {
@@ -202,11 +237,45 @@ impl<'a> View<'a> {
         Ok((name, size, n64(row, 8)))
     }
 
+    pub(crate) fn file_offset(&self, index: usize) -> usize {
+        8 + index * self.file_width
+    }
+
+    #[allow(dead_code, reason = "kernel snapshot mutation")]
+    pub(crate) fn extent_count_word(&self, count: usize) -> u32 {
+        count as u32
+            | if self.file_width == OWNED_FILE {
+                OWNED_RECORDS
+            } else {
+                0
+            }
+    }
+
+    pub(crate) fn attrs(&self, index: usize) -> Result<FileAttrs> {
+        if index >= self.files {
+            return Err(Invalid("invalid inode attributes index"));
+        }
+        if self.file_width == FILE {
+            return Ok(FileAttrs::default());
+        }
+        let at = self.file_offset(index) + FILE;
+        let mode = u16::from_le_bytes(self.bytes[at + 8..at + 10].try_into().unwrap());
+        if mode & !0o7777 != 0 || !zero(&self.bytes[at + 10..at + 12]) {
+            return Err(Invalid("invalid inode attributes"));
+        }
+        let uid = n32(self.bytes, at);
+        let gid = n32(self.bytes, at + 4);
+        if uid == u32::MAX || gid == u32::MAX {
+            return Err(Invalid("invalid inode owner"));
+        }
+        Ok(FileAttrs { uid, gid, mode })
+    }
+
     pub(crate) fn extent(&self, index: usize) -> Result<Range> {
         if index >= self.extents {
             return Err(Invalid("invalid extent index"));
         }
-        let at = 8 + self.files * FILE + index * EXTENT;
+        let at = self.file_offset(self.files) + index * EXTENT;
         let row = &self.bytes[at..at + EXTENT];
         let key = (n32(row, 0), n32(row, 4));
         let (_, size, _) = self.file(key.0 as usize)?;
@@ -250,29 +319,32 @@ impl<'a> View<'a> {
         if self.extents != ranges.len() {
             return Err(Invalid("invalid validation workspace"));
         }
+        if version == 2 && self.file_width != FILE {
+            return Err(Invalid("ownership records require v3"));
+        }
         let mut last_name: &[u8] = &[];
         for i in 0..self.files {
             let (name, _, _) = self.file(i)?;
+            self.attrs(i)?;
             if version == 2 && name <= last_name {
                 return Err(Invalid("file names out of order"));
             }
             last_name = name;
         }
         if version == 3 {
-            // File records are validated above. Sort only their bounded indices
-            // so uniqueness checking does not allocate or reorder inode keys.
-            let mut order = [0u8; MAX_FILES];
-            let order = &mut order[..self.files];
-            for (i, slot) in order.iter_mut().enumerate() {
-                *slot = i as u8;
-            }
-            let name = |index: u8| {
-                let at = 8 + usize::from(index) * FILE;
-                &self.bytes[at + 24..at + 24 + usize::from(self.bytes[at + 16])]
-            };
-            order.sort_unstable_by(|&a, &b| name(a).cmp(name(b)));
-            if order.windows(2).any(|pair| name(pair[0]) == name(pair[1])) {
-                return Err(Invalid("duplicate file name"));
+            // The table is at most half full. Store index plus one so
+            // zero marks an empty bucket without allocating on lookup.
+            let mut names = [0u16; MAX_FILES * 2];
+            for i in 0..self.files {
+                let name = self.file(i)?.0;
+                let mut slot = crc32(name) as usize % names.len();
+                while names[slot] != 0 {
+                    if self.file(usize::from(names[slot] - 1))?.0 == name {
+                        return Err(Invalid("duplicate file name"));
+                    }
+                    slot = (slot + 1) % names.len();
+                }
+                names[slot] = (i + 1) as u16;
             }
         }
         let mut previous = None;

@@ -59,3 +59,7 @@ vm-nvme: tools module
 .PHONY: vm-fsck-block
 vm-fsck-block: tools module
 	GUEST_FSCK=1 VM_LOG="$${VM_LOG:-build/vm-fsck-block.log}" ./tests/run-vm.sh
+
+.PHONY: vm-create-fault
+vm-create-fault: tools module
+	VM_LOG="$${VM_LOG:-build/vm-create-fault.log}" ./tests/run-vm.sh --create-fault

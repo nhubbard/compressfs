@@ -206,6 +206,25 @@ v3("write", image_v3, "z", 0, source)
 v3("create", image_v3, "a")
 source.unlink()
 
+# Re-encode the fixture with the original v3 record width, retaining extents.
+legacy = bytearray(image_v3.read_bytes())
+for slot in (0, 4096):
+    bank, length = struct.unpack_from("<QI", legacy, slot + 48)
+    metadata = legacy[bank:bank + length]
+    files, flags = struct.unpack_from("<II", metadata)
+    assert flags & (1 << 31)
+    rows = b"".join(metadata[8 + i * 100:8 + i * 100 + 88] for i in range(files))
+    compact = struct.pack("<II", files, flags & ~(1 << 31)) + rows + metadata[8 + files * 100:]
+    legacy[bank:bank + len(compact)] = compact
+    set32(legacy, slot + 56, len(compact))
+    set32(legacy, slot + 60, zlib.crc32(compact))
+    set32(legacy, slot + 4092, 0)
+    set32(legacy, slot + 4092, zlib.crc32(legacy[slot:slot + 4096]))
+image_v3.write_bytes(legacy)
+
+v3("format", out / "v3-full", 2 * 1024 * 1024,
+   "6cc2f6e3dce24f6186623a9b6f71242e", *(f"file-{i}" for i in range(256)))
+
 v2("format", out / "v2-remount", 2 * 1024 * 1024,
    "60bcec92889041d09cc6bd79a87605f9", "sample")
 v2("format", out / "v2-batch", 4 * 1024 * 1024,

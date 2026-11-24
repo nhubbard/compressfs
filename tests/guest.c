@@ -855,9 +855,11 @@ static void verify_v3(void)
 	int loop = attach("v3-appended", 1);
 	struct stat original, appended;
 	struct space_stats stats;
-	int fd, old;
+	int fd, old, dir;
+	struct statfs capacity;
 
-	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "mount v3 appended namespace");
+	check(mount(LOOP, ROOT, "compressfs", 0, "writeback,recompress=60") == 0,
+	      "mount v3 appended namespace");
 	old = open_file(ROOT "/z");
 	check(fstat(old, &original) == 0 && original.st_ino == 2, "first inode keeps its key");
 	check_window(old, (const unsigned char *)"original inode", 14, 0, 14);
@@ -869,6 +871,27 @@ static void verify_v3(void)
 	check(stats.format == 3 && stats.sequence == 3 && stats.logical == 11,
 	      "v3 version survives kernel commit");
 	close(fd);
+	check(statfs(ROOT, &capacity) == 0 && capacity.f_ffree == 254, "initial v3 inode count");
+	mode_t mask = umask(0027);
+	gid_t gid = getegid();
+
+	check(setegid(1234) == 0, "choose create group");
+	fd = open(ROOT "/first", O_CREAT | O_EXCL | O_RDWR, 0666);
+	check(setegid(gid) == 0, "restore create group");
+	umask(mask);
+	check(fd >= 0 && fstat(fd, &appended) == 0 && appended.st_ino == 4 &&
+	      (appended.st_mode & 0777) == 0640 && appended.st_size == 0 &&
+	      appended.st_uid == 0 && appended.st_gid == 1234,
+	      "live create persists requested mode and stable inode");
+	check(open(ROOT "/first", O_CREAT | O_EXCL | O_RDWR, 0600) < 0 && errno == EEXIST,
+	      "exclusive duplicate create");
+	check(write(fd, "created", 7) == 7, "write newly created file");
+	close(fd);
+	dir = open_file(ROOT);
+	check(fsync(dir) == 0, "root directory fsync drains staged data");
+	close(dir);
+	check(statfs(ROOT, &capacity) == 0 && capacity.f_ffree == 253, "updated v3 inode count");
+	check_window(old, (const unsigned char *)"original inode", 14, 0, 14);
 	close(old);
 	check(umount(ROOT) == 0, "unmount v3");
 	detach(loop);
@@ -878,9 +901,21 @@ static void verify_v3(void)
 	fd = open_file(ROOT "/a");
 	check_window(fd, (const unsigned char *)"new payload", 11, 0, 11);
 	close(fd);
+	fd = open_file(ROOT "/first");
+	check(fstat(fd, &appended) == 0 && appended.st_ino == 4 &&
+	      (appended.st_mode & 0777) == 0640 && appended.st_gid == 1234,
+	      "recovered created inode mode, owner and key");
+	check_window(fd, (const unsigned char *)"created", 7, 0, 7);
+	close(fd);
 	check(umount(ROOT) == 0, "unmount reopened v3");
 	detach(loop);
-	puts("VM: v3 append-only namespace preserves inode keys and durable file data");
+	loop = attach("v3-full", 1);
+	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "mount full v3 namespace");
+	check(open(ROOT "/overflow", O_CREAT | O_EXCL | O_RDWR, 0600) < 0 && errno == ENOSPC,
+	      "full v3 namespace reports ENOSPC");
+	check(umount(ROOT) == 0, "unmount full v3 namespace");
+	detach(loop);
+	puts("VM: v3 live create, stable inode keys, permissions, directory fsync and ENOSPC verified");
 }
 
 static void run(void)
@@ -1013,6 +1048,25 @@ static const char *probe_device(void)
 	check(queues >= 2, "NVMe namespace exposes at least two hardware queues");
 	printf("VM: NVMe namespace has %u blk-mq hardware queues\n", queues);
 	return device;
+}
+
+static void create_fault(void)
+{
+	int dir;
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "create-fault devtmpfs");
+	load("/compressfs.ko", "");
+	check(mount(probe_device(), ROOT, "compressfs", 0, NULL) == 0, "create-fault mount");
+	check(open(ROOT "/fail-create", O_CREAT | O_EXCL | O_RDWR, 0600) < 0 &&
+	      errno == EIO, "failed checkpoint reports create EIO");
+	check(open(ROOT "/fail-create", O_RDONLY) < 0 && errno == ENOENT,
+	      "failed create stays invisible");
+	dir = open_file(ROOT);
+	check(fsync(dir) < 0 && errno == EIO, "directory fsync reports failed create");
+	close(dir);
+	puts("COMPRESSFS_CUT_AFTER_CREATE_ERROR");
+	for (;;)
+		pause();
 }
 
 static void powercut(int inject_error)
@@ -1186,6 +1240,8 @@ int main(void)
 		const char *mode = getenv("compressfs_powercut");
 		const char *probe = getenv("compressfs_io_probe");
 
+		if (mode && !strcmp(mode, "create-error"))
+			create_fault();
 		if (mode)
 			powercut(strcmp(mode, "error") == 0);
 		if (probe)

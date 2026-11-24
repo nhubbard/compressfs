@@ -142,7 +142,7 @@ static int cfs_start_recompress(struct cfs_sb *s, u32 delay)
 
 	if (!delay)
 		return 0;
-	s->last_touch = kvcalloc(max_t(u32, 1, s->info.entries), sizeof(*s->last_touch), GFP_KERNEL);
+	s->last_touch = kvcalloc(max_t(u32, 1, s->info.file_slots), sizeof(*s->last_touch), GFP_KERNEL);
 	s->attempts = kvcalloc(s->info.max_extents, sizeof(*s->attempts), GFP_KERNEL);
 	s->compress_input = vmalloc(s->info.chunk_size);
 	s->compress_output = vmalloc(s->info.max_stored);
@@ -676,12 +676,17 @@ static struct inode *cfs_iget(struct super_block *sb, unsigned long ino,
 	inode_set_mtime_to_ts(inode, epoch);
 	inode_set_ctime_to_ts(inode, epoch);
 	if (!entry || entry->directory) {
-		inode->i_mode = S_IFDIR | 0555;
+		inode->i_mode = S_IFDIR | (!entry && s->commit.version == 3 ? 0755 : 0555);
 		set_nlink(inode, entry ? 2 : 2 + s->info.subdirs);
 		inode->i_op = entry ? &simple_dir_inode_operations : &cfs_root_iops;
 		inode->i_fop = entry ? &simple_dir_operations : &cfs_root_fops;
 	} else {
 		inode->i_mode = S_IFREG | (s->mounted_writable ? 0644 : 0444);
+		if (s->commit.version == 3) {
+			inode->i_mode = S_IFREG | entry->mode;
+			i_uid_write(inode, entry->uid);
+			i_gid_write(inode, entry->gid);
+		}
 		i_size_write(inode, entry->size);
 		inode_set_mtime_to_ts(inode, (struct timespec64) {
 			.tv_sec = entry->mtime_ns / NSEC_PER_SEC,
@@ -753,7 +758,71 @@ static int cfs_dir_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struc
 	return -EOPNOTSUPP;
 }
 
+static int cfs_create(struct mnt_idmap *idmap, struct inode *dir,
+		      struct dentry *dentry, umode_t mode)
+{
+	struct super_block *sb = dir->i_sb;
+	struct cfs_sb *s = sb->s_fs_info;
+	struct cfs_entry entry = {
+		.name = dentry->d_name.name,
+		.len = dentry->d_name.len,
+		.mode = mode & S_IALLUGO,
+	};
+	struct inode *inode = NULL;
+	struct timespec64 now = current_time(dir);
+	unsigned int nofs;
+	int ret;
+
+	if (s->commit.version != 3)
+		return -EOPNOTSUPP;
+	if (entry.len > s->info.name_max)
+		return -ENAMETOOLONG;
+	entry.mtime_ns = timespec64_to_ns(&now);
+	nofs = memalloc_nofs_save();
+	mutex_lock(&s->lock);
+	while (s->pending && !s->commit.frozen) {
+		mutex_unlock(&s->lock);
+		cfs_drain_writeback(s);
+		mutex_lock(&s->lock);
+	}
+	if (s->remounting_ro || s->commit.frozen) {
+		ret = s->commit.frozen ? -EIO : -EROFS;
+		goto out;
+	}
+	entry.index = s->info.entries;
+	if (entry.index >= s->info.file_slots) {
+		ret = -ENOSPC;
+		goto out;
+	}
+
+	/* Allocate the inode before publication so allocation cannot fail after commit. */
+	inode = cfs_iget(sb, entry.index + CFS_FIRST_INO, &entry);
+	if (!inode) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	inode_init_owner(idmap, inode, dir, S_IFREG | entry.mode);
+	entry.mode = inode->i_mode & S_IALLUGO;
+	entry.uid = i_uid_read(inode);
+	entry.gid = i_gid_read(inode);
+	ret = cfs_create_file(&s->read, &s->commit, s->info.image_len,
+			      &s->metadata, &s->length, &entry, &s->info.free_blocks);
+	if (!ret) {
+		s->info.entries++;
+		cfs_note_access(inode);
+	}
+out:
+	mutex_unlock(&s->lock);
+	if (!ret)
+		d_instantiate(dentry, inode);
+	else
+		iput(inode);
+	memalloc_nofs_restore(nofs);
+	return ret;
+}
+
 static const struct inode_operations cfs_root_iops = {
+	.create = cfs_create,
 	.setattr = cfs_dir_setattr,
 	.lookup = cfs_lookup,
 };
@@ -762,6 +831,7 @@ static const struct file_operations cfs_root_fops = {
 	.llseek = generic_file_llseek,
 	.read = generic_read_dir,
 	.iterate_shared = cfs_iterate,
+	.fsync = cfs_rw_fsync,
 };
 
 static int cfs_statfs(struct dentry *dentry, struct kstatfs *buf)
@@ -771,14 +841,18 @@ static int cfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 
 	buf->f_bsize = CFS_BLOCK;
 	buf->f_blocks = s->info.image_len / CFS_BLOCK;
-	buf->f_files = s->info.entries + 1;
 	buf->f_namelen = s->info.name_max;
+	mutex_lock(&s->lock);
+	buf->f_files = s->info.entries + 1;
 	if (!sb_rdonly(dentry->d_sb)) {
-		mutex_lock(&s->lock);
+		if (s->commit.version == 3) {
+			buf->f_files = s->info.file_slots + 1;
+			buf->f_ffree = s->info.file_slots - s->info.entries;
+		}
 		buf->f_bfree = s->info.free_blocks;
 		buf->f_bavail = s->commit.frozen ? 0 : buf->f_bfree;
-		mutex_unlock(&s->lock);
 	}
+	mutex_unlock(&s->lock);
 	return ret;
 }
 

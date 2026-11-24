@@ -9,7 +9,7 @@ use core::{
 };
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox, KVec},
-    error::code::{EAGAIN, EFBIG, EIO, ENOMEM, ENOSPC, EUCLEAN},
+    error::code::{EAGAIN, EEXIST, EFBIG, EINVAL, EIO, ENOMEM, ENOSPC, EUCLEAN},
     prelude::*,
 };
 
@@ -71,6 +71,9 @@ struct Entry {
     mtime_ns: u64,
     index: usize,
     directory: bool,
+    mode: u16,
+    uid: u32,
+    gid: u32,
 }
 
 #[repr(C)]
@@ -80,6 +83,7 @@ struct MountInfo {
     max_file_size: u64,
     max_extents: usize,
     entries: u32,
+    file_slots: u32,
     subdirs: u32,
     max_stored: usize,
     chunk_size: usize,
@@ -138,6 +142,7 @@ unsafe extern "C" fn cfs_validate(
             max_file_size: 0,
             max_extents: 0,
             entries: image.header.entries as u32,
+            file_slots: image.header.entries as u32,
             subdirs: image.validate()?,
             max_stored: format::MAX_STORED,
             chunk_size: CHUNK,
@@ -175,6 +180,9 @@ fn entry(image: &Image<'_>, index: usize) -> format::Result<Option<Entry>> {
         mtime_ns: 0,
         index,
         directory: record.kind == DIR,
+        mode: 0,
+        uid: 0,
+        gid: 0,
     }))
 }
 
@@ -216,6 +224,7 @@ fn v2_entry(
         return Ok(None);
     }
     let (name, size, mtime_ns) = view.file(index)?;
+    let attrs = view.attrs(index)?;
     if query.is_some_and(|query| name != query) {
         return Ok(None);
     }
@@ -235,6 +244,9 @@ fn v2_entry(
         mtime_ns,
         index,
         directory: false,
+        mode: attrs.mode,
+        uid: attrs.uid,
+        gid: attrs.gid,
     }))
 }
 
@@ -567,6 +579,11 @@ unsafe extern "C" fn cfs_load_v2(
                 device,
             ),
             entries: view.files as u32,
+            file_slots: if root.checkpoint.version == 3 {
+                disk_v2::MAX_FILES as u32
+            } else {
+                view.files as u32
+            },
             subdirs: 0,
             max_stored: format::MAX_STORED,
             chunk_size: CHUNK,
@@ -644,14 +661,19 @@ fn build_snapshot(
     size: u64,
     mtime_ns: u64,
 ) -> Result<(Buffer, usize)> {
-    let table = 8 + view.files * disk_v2::FILE;
+    let table = view.file_offset(view.files);
     let len = bytes.len() + new_extents * disk_v2::EXTENT;
     let mut snapshot = Buffer::new(disk_v2::blocks(len as u64) as usize)?;
     let out = snapshot.bytes_mut();
     out[..table].copy_from_slice(&bytes[..table]);
-    disk_v2::put(out, 4, ((view.extents + new_extents) as u32).to_le_bytes());
-    disk_v2::put(out, 8 + index * disk_v2::FILE, size.to_le_bytes());
-    disk_v2::put(out, 16 + index * disk_v2::FILE, mtime_ns.to_le_bytes());
+    disk_v2::put(
+        out,
+        4,
+        view.extent_count_word(view.extents + new_extents)
+            .to_le_bytes(),
+    );
+    disk_v2::put(out, view.file_offset(index), size.to_le_bytes());
+    disk_v2::put(out, view.file_offset(index) + 8, mtime_ns.to_le_bytes());
 
     let mut staged = payloads.iter().peekable();
     let mut count = 0;
@@ -890,6 +912,95 @@ unsafe fn publish_prepared(
     Ok(())
 }
 
+fn append_file(bytes: &[u8], view: &View<'_>, name: &[u8], entry: &Entry) -> Result<Change> {
+    if !format::valid_name(name) || entry.index != view.files {
+        return Err(EINVAL);
+    }
+    if view.files == disk_v2::MAX_FILES {
+        return Err(ENOSPC);
+    }
+    let old_table = view.file_offset(view.files);
+    let new_table = 8 + (view.files + 1) * disk_v2::OWNED_FILE;
+    let len = new_table + bytes.len() - old_table;
+    let mut snapshot = Buffer::new(disk_v2::blocks(len as u64) as usize)?;
+    let out = snapshot.bytes_mut();
+    disk_v2::put(out, 0, ((view.files + 1) as u32).to_le_bytes());
+    disk_v2::put(
+        out,
+        4,
+        (view.extents as u32 | disk_v2::OWNED_RECORDS).to_le_bytes(),
+    );
+    for i in 0..view.files {
+        if view.file(i).map_err(|_| EUCLEAN)?.0 == name {
+            return Err(EEXIST);
+        }
+        let old = view.file_offset(i);
+        let at = 8 + i * disk_v2::OWNED_FILE;
+        out[at..at + view.file_width].copy_from_slice(&bytes[old..old + view.file_width]);
+        view.attrs(i)
+            .map_err(|_| EUCLEAN)?
+            .encode(&mut out[at..at + disk_v2::OWNED_FILE]);
+    }
+    let at = new_table - disk_v2::OWNED_FILE;
+    let row = &mut out[at..new_table];
+    disk_v2::put(row, 8, entry.mtime_ns.to_le_bytes());
+    row[16] = name.len() as u8;
+    row[24..24 + name.len()].copy_from_slice(name);
+    disk_v2::FileAttrs {
+        mode: entry.mode,
+        uid: entry.uid,
+        gid: entry.gid,
+    }
+    .encode(row);
+    out[new_table..len].copy_from_slice(&bytes[old_table..]);
+    Ok(Change {
+        snapshot,
+        len,
+        size: 0,
+        accepted: 0,
+        payloads: Payloads::new(),
+    })
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_create_file(
+    state: *mut ReadState,
+    commit: *mut CommitState,
+    capacity: u64,
+    metadata: *mut *mut u8,
+    length: *mut usize,
+    entry: *const Entry,
+    free_blocks: *mut u64,
+) -> i32 {
+    // SAFETY: The mount mutex pins the existing snapshot and protects the
+    // mutable slots. The VFS lends the new name and inode attributes.
+    let (state, commit, bytes, entry) = unsafe {
+        (
+            &mut *state,
+            &mut *commit,
+            slice::from_raw_parts(*metadata, *length),
+            &*entry,
+        )
+    };
+    let result = (|| -> Result {
+        if commit.frozen {
+            return Err(EIO);
+        }
+        let view = View::tables(bytes, capacity, commit.sequence).map_err(|_| EUCLEAN)?;
+        // SAFETY: The dentry name remains immutable under the VFS directory lock.
+        let name = unsafe { slice::from_raw_parts(entry.name, entry.len) };
+        let change = append_file(bytes, &view, name, entry)?;
+        let mut prepared = prepare_snapshot(commit, capacity, &view, entry.index, change)?;
+        // SAFETY: The mount mutex protects all slots and the result counter.
+        unsafe {
+            publish_prepared(state, commit, metadata, length, &mut prepared)?;
+            free_blocks.write(prepared.written.free_blocks);
+        }
+        Ok(())
+    })();
+    result.map_or_else(|e| e.to_errno(), |()| 0)
+}
+
 #[no_mangle]
 unsafe extern "C" fn cfs_apply_pending(
     state: *mut ReadState,
@@ -1110,12 +1221,12 @@ fn build_resize(
     size: u64,
     stamp: u64,
 ) -> Result<(Buffer, usize)> {
-    let table = 8 + view.files * disk_v2::FILE;
+    let table = view.file_offset(view.files);
     let mut snapshot = Buffer::new(disk_v2::blocks(bytes.len() as u64) as usize)?;
     let out = snapshot.bytes_mut();
     out[..table].copy_from_slice(&bytes[..table]);
-    disk_v2::put(out, 8 + index * disk_v2::FILE, size.to_le_bytes());
-    disk_v2::put(out, 16 + index * disk_v2::FILE, stamp.to_le_bytes());
+    disk_v2::put(out, view.file_offset(index), size.to_le_bytes());
+    disk_v2::put(out, view.file_offset(index) + 8, stamp.to_le_bytes());
     let mut count = 0;
     for i in 0..view.extents {
         let mut record = view.extent(i).map_err(|_| EUCLEAN)?;
@@ -1130,7 +1241,7 @@ fn build_resize(
         record.encode(&mut out[at..at + disk_v2::EXTENT]);
         count += 1;
     }
-    disk_v2::put(out, 4, (count as u32).to_le_bytes());
+    disk_v2::put(out, 4, view.extent_count_word(count).to_le_bytes());
     Ok((snapshot, table + count * disk_v2::EXTENT))
 }
 

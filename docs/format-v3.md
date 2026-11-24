@@ -14,6 +14,15 @@ the older namespace is an exact prefix of names in the same order.
 The shared extent validator continues to check payload ownership and
 overlaps across both roots.
 
+Bit 31 of the snapshot extent-count word selects 100-byte file
+records. The low 31 bits contain the extent count. The first 88 bytes
+of each file record retain the original v3 layout. Offsets 88 and 92
+store the UID and GID as little-endian u32 values. Offset 96 stores
+permission and special mode bits as a little-endian u16. The final
+two bytes are reserved and zero. Original 88-byte v3 records remain
+readable and default to UID 0, GID 0, and mode 0644. Creation converts
+an original snapshot to the extended representation in one checkpoint.
+
 ```sh
 tool=target/release/mkcompressfs
 "$tool" --v3 format build/example-v3.cfs 2097152 f384df0ea30e48a584d13a47c6234aa0 z
@@ -21,8 +30,14 @@ tool=target/release/mkcompressfs
 "$tool" --v3 verify build/example-v3.cfs
 ```
 
-The offline tools can append empty files to a detached image. V3
-mounts support reading and writing those files. Creation on a live
-mount, unlink, rename, and nested directories still require VFS and
-on-disk work. V3 currently uses the same fixed ownership and mode
-policy as v2 and retains its 256-file and 4096-extent limits.
+The offline tools can append empty files to a detached image. On a
+writable v3 mount, the root directory is owned by root with mode 0755
+and supports regular-file creation. The kernel writes and flushes the
+checkpoint before instantiating the directory entry. Newly created
+files retain the mode and owner assigned at creation. A root-directory
+fsync also drains queued writes. The `vm-create-fault` probe verifies
+recovery after a failed checkpoint write.
+
+Unlink, rename, nested directories, and changes to ownership and
+permissions remain pending. The snapshot is limited to 256 files and
+4096 extents.
