@@ -82,6 +82,14 @@ replacement that extends an existing extent's visible length. Timings
 varied between QEMU runs, and allocation ownership still requires
 an in-memory scan.
 
+When a commit reuses verified claims, it now reserves the next map
+using the preceding map length, staged namespace page count, and
+maximum number of new extent claims. Attribute-only commits use the
+same approach for their copied inode pages. This avoids repeated map
+growth during the scan. One wide-fixture run measured 54 ms for
+insertion and fsync, including 43 ms of validation and 2 ms of
+checkpoint I/O, with six backing read windows.
+
 The filesystem is a client of the Linux block layer. Backing reads
 submit up to 64 adjacent 4 KiB buffer heads. Aligned write windows can
 submit up to 64 blocks spanning multiple payloads.

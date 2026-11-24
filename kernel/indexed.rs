@@ -620,6 +620,16 @@ fn load_namespace(
             sort_paged_claims(&mut sorted);
             sorted
         });
+        if let Some((previous, namespace)) = verified_extents.zip(namespace.as_ref()) {
+            // The previous map includes its namespace and any replaced claims.
+            // Counting them gives an upper bound without scanning the map.
+            let additions = extent_edit.map_or(0, |edit| edit.reservation.metadata().len() + 1);
+            let capacity = previous.sorted.len()
+                .checked_add(namespace.len())
+                .and_then(|count| count.checked_add(additions))
+                .ok_or(EOVERFLOW)?;
+            claims.sorted = KVVec::with_capacity(capacity, GFP_KERNEL)?;
+        }
         if let Some(previous) = verified_mount {
             let mut staged = mount.inodes.iter_mut();
             let mut next = staged.next();
@@ -1019,7 +1029,10 @@ unsafe fn finish_indexed_attrs(
             .copied()
             .filter(|claim| claim.kind != Index::Inode as u8);
         let mut claims = PagedClaims {
-            sorted: KVVec::new(),
+            sorted: KVVec::with_capacity(
+                current_claims.sorted.len().checked_add(inode_pages.len()).ok_or(EOVERFLOW)?,
+                GFP_KERNEL,
+            )?,
             payload: current_claims.payload,
         };
         for claim in merge_indexed_claims(inode_pages.iter().copied(), unchanged) {
