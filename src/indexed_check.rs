@@ -347,14 +347,17 @@ fn verify_layout_with_link_targets(
     for address in metadata.into_keys() {
         usage.claim_namespace_page(address)?;
     }
-    if namespaces
-        .iter()
-        .flat_map(BTreeMap::values)
-        .any(|inode| inode.record.allocated != inode.allocated)
-    {
-        return Err(malformed(
-            "indexed inode allocation total does not match its extents",
-        ));
+    for (checkpoint, namespace) in checkpoints.iter().zip(&namespaces) {
+        if let Some(inode) = namespace
+            .values()
+            .find(|inode| inode.record.allocated != inode.allocated)
+        {
+            return Err(malformed(&format!(
+                "checkpoint sequence {}, inode {}: allocation total does not match its extents \
+                 (inode records {} bytes, extents account for {} bytes)",
+                checkpoint.sequence, inode.record.number, inode.record.allocated, inode.allocated,
+            )));
+        }
     }
     let current = namespaces
         .last()
