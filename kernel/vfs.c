@@ -94,6 +94,8 @@ enum cfs_metric {
 	CFS_DISCARD_ERRORS,
 	CFS_PAGED_RAW_DEFERRALS,
 	CFS_PAGED_RAW_DEFERRED_BYTES,
+	CFS_INDEXED_RAW_DEFERRALS,
+	CFS_INDEXED_RAW_DEFERRED_BYTES,
 	CFS_ENCODE_ATTEMPTS,
 	CFS_ENCODE_INPUT_BYTES,
 	CFS_ENCODE_NS,
@@ -601,6 +603,14 @@ void cfs_account_paged_raw_deferral(struct super_block *sb, size_t bytes)
 
 	atomic64_inc(&s->metrics[CFS_PAGED_RAW_DEFERRALS]);
 	atomic64_add(bytes, &s->metrics[CFS_PAGED_RAW_DEFERRED_BYTES]);
+}
+
+void cfs_account_indexed_raw_deferral(struct super_block *sb, size_t bytes)
+{
+	struct cfs_sb *s = sb->s_fs_info;
+
+	atomic64_inc(&s->metrics[CFS_INDEXED_RAW_DEFERRALS]);
+	atomic64_add(bytes, &s->metrics[CFS_INDEXED_RAW_DEFERRED_BYTES]);
 }
 
 void cfs_account_encode(struct super_block *sb, size_t bytes, size_t old_workspace,
@@ -2977,6 +2987,8 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_DISCARD_ERRORS] = "discard_errors",
 		[CFS_PAGED_RAW_DEFERRALS] = "paged_raw_deferrals",
 		[CFS_PAGED_RAW_DEFERRED_BYTES] = "paged_raw_deferred_bytes",
+		[CFS_INDEXED_RAW_DEFERRALS] = "indexed_raw_deferrals",
+		[CFS_INDEXED_RAW_DEFERRED_BYTES] = "indexed_raw_deferred_bytes",
 		[CFS_ENCODE_ATTEMPTS] = "encode_attempts",
 		[CFS_ENCODE_INPUT_BYTES] = "encode_input_bytes",
 		[CFS_ENCODE_NS] = "encode_ns",

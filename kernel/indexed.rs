@@ -678,7 +678,8 @@ unsafe extern "C" fn cfs_write_indexed(
         let raw_bytes = disk_v2::blocks(visible as u64);
         let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
         let inode_path_budget = u64::from(namespace_tree::MAX_LEVEL) + 1;
-        let defer = mount.inodes[mount.inode_index(number)?].fits_timestamps
+        let defer = raw_bytes > PAGE as u64
+            && mount.inodes[mount.inode_index(number)?].fits_timestamps
             && raw_bytes / PAGE as u64 + path.required() as u64 + inode_path_budget <= raw_budget
             && gaps.iter().any(|gap| gap.end - gap.start >= raw_bytes);
         let packed = if !defer && raw_bytes > PAGE as u64 {
@@ -772,6 +773,10 @@ unsafe extern "C" fn cfs_write_indexed(
         // SAFETY: C pins the device and serializes the live transaction.
         unsafe {
             finish_indexed(sb, mount, next, &mut scratch, failure_stage)?;
+        }
+        if defer {
+            // SAFETY: C pins sb. Account only durable publications.
+            unsafe { super::cfs_account_indexed_raw_deferral(sb, visible) };
         }
         // SAFETY: C lends distinct writable accounting outputs.
         unsafe {

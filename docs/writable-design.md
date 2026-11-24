@@ -371,7 +371,10 @@ chunk to stdout. Unmapped chunks return an error.
 A writable indexed mount can opt into the cold-data worker with
 `recompress=SECONDS`. With free space for a contiguous raw payload and
 both metadata paths, hot writes can defer encoding. Otherwise they use
-inline compression. The worker copies the decoded candidate under the
+inline compression. The I/O report counts durable deferred writes and
+their logical bytes as `indexed_raw_deferrals` and
+`indexed_raw_deferred_bytes`. The `cfsstat` SQLite recorder captures these
+counters with the other mount metrics. The worker copies the decoded candidate under the
 snapshot lock and encodes it outside the lock. Before replacing it, the
 worker checks the inode, extent generation, and access age again.
 It publishes only when compression saves at least one allocation block,

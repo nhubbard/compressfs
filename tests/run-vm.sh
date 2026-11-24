@@ -203,6 +203,7 @@ elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
 elif [[ "$mode" == --indexed-format ]]; then
   stage_tool "$mkfs" /mkcompressfs
   stage_tool "$fsck" /fsck.compressfs
+  stage_tool "${CFSSTAT:-target/release/cfsstat}" /cfsstat
   for tool in cp mv rm tar; do
     if [[ -n "${GUEST_PARTITION_TOOLS:-}" ]]; then
       stage_tool "$GUEST_PARTITION_TOOLS/$tool" "/bin/$tool"

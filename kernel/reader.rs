@@ -83,6 +83,7 @@ unsafe extern "C" {
     fn cfs_measure_start() -> u64;
     fn cfs_account_encode(sb: *mut c_void, bytes: usize, old_workspace: usize, workspace: usize, start: u64);
     fn cfs_account_paged_raw_deferral(sb: *mut c_void, bytes: usize);
+    fn cfs_account_indexed_raw_deferral(sb: *mut c_void, bytes: usize);
     fn cfs_account_write_allocation(sb: *mut c_void, start: u64);
     fn cfs_account_payload_crc(sb: *mut c_void, start: u64, len: usize, failed: bool);
     fn cfs_account_decode(sb: *mut c_void, start: u64, len: usize, failed: bool);

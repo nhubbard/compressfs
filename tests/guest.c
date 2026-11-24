@@ -3797,8 +3797,10 @@ static void verify_indexed_cold_write(const char *device)
 	check(write(fd, data, CHUNK) == CHUNK && fsync(fd) == 0,
 	      "write and sync hot indexed data");
 	check(fstat(fd, &before) == 0 && before.st_blocks == CHUNK / 512 &&
-	      report_metric(fd, STATS_XATTR, "raw_extents") == 1,
-	      "indexed hot write starts with a raw extent");
+	      report_metric(fd, STATS_XATTR, "raw_extents") == 1 &&
+	      io_metric(root, "indexed_raw_deferrals") == 1 &&
+	      io_metric(root, "indexed_raw_deferred_bytes") == CHUNK,
+	      "indexed hot write accounts for one committed raw deferral");
 	check(fstatfs(root, &space) == 0 && space.f_bavail <= 64,
 	      "hot raw extent takes the volume below the background reclaim threshold");
 	raw_free = space.f_bavail;
@@ -3825,6 +3827,22 @@ static void verify_indexed_cold_write(const char *device)
 	      fstatfs(root, &space) == 0 && space.f_bavail > raw_free &&
 	      report_metric(root, STATS_XATTR, "retained_only_bytes") == 0,
 	      "indexed background reclaim makes the saved blocks available");
+	char *record[] = {"/cfsstat", "--record", "/cold.sqlite", ROOT, NULL};
+	char *line = NULL;
+	size_t line_capacity = 0;
+
+	run_partition_command(record);
+	export_stats_history("/cold.sqlite", "/cold.jsonl");
+	FILE *history = fopen("/cold.jsonl", "r");
+
+	check(history && getline(&line, &line_capacity, history) > 0 &&
+	      strstr(line, "\"indexed_raw_deferrals\":\"1\"") &&
+	      strstr(line, "\"indexed_raw_deferred_bytes\":\"131072\"") &&
+	      strstr(line, "\"level10_commits\":\"1\"") &&
+	      strstr(line, "\"recompress_reclaims\":\"1\""),
+	      "indexed compression accounting survives SQLite export");
+	free(line);
+	fclose(history);
 	for (size_t offset = 0; offset < CHUNK; offset += 8192)
 		check_window(fd, data, CHUNK, offset, 8192);
 	check(mount(device, ROOT, "compressfs", MS_REMOUNT, "recompress=0") == 0,
