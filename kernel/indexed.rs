@@ -609,7 +609,8 @@ unsafe extern "C" fn cfs_set_indexed_attrs(
     let result = (|| -> Result<i32> {
         // SAFETY: The caller pins the mount and holds the snapshot lock for write.
         let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
-        let mounted_inode = &mount.inodes[mount.inode_index(number)?];
+        let index = mount.inode_index(number)?;
+        let mounted_inode = &mount.inodes[index];
         let inode = mounted_inode.record;
         let atime_ns = if set_atime { atime_ns } else { inode.atime_ns };
         let mtime_ns = if set_mtime { mtime_ns } else { inode.mtime_ns };
@@ -637,6 +638,7 @@ unsafe extern "C" fn cfs_set_indexed_attrs(
             inode.mtime_ns = mtime_ns;
             inode.ctime_ns = ctime_ns;
         };
+        let repack = update_times && !mounted_inode.fits_timestamps;
         let inode_root = edit_inode_tree(
             mount,
             geometry,
@@ -662,12 +664,108 @@ unsafe extern "C" fn cfs_set_indexed_attrs(
             ..current
         };
         // SAFETY: The caller pins the device and serializes the transaction.
-        unsafe { finish_indexed(sb, mount, next, &mut scratch, failure_stage)? };
+        unsafe {
+            if repack {
+                finish_indexed(sb, mount, next, &mut scratch, failure_stage)?;
+            } else {
+                let mut expected = inode;
+                edit(&mut expected);
+                finish_indexed_attrs(sb, mount, next, expected, &mut scratch, failure_stage)?;
+            }
+        }
         // SAFETY: C lends this output slot exclusively.
         unsafe { free_blocks.write(mount.space.free_bytes / PAGE as u64) };
         Ok(1)
     })();
     result.unwrap_or_else(|error| error.to_errno())
+}
+
+// SAFETY: The caller pins the device and serializes validation and publication.
+unsafe fn finish_indexed_attrs(
+    sb: *mut c_void,
+    mount: &mut IndexedMount,
+    next: IndexedCheckpoint,
+    expected: InodeRecord,
+    scratch: &mut Buffer,
+    failure_stage: *mut u32,
+) -> Result {
+    let current = mount.checkpoint;
+    let edited = mount.inode_index(expected.number)?;
+    let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
+    let geometry = extent_wire::Geometry::new(START, next.capacity, next.sequence)?;
+    // SAFETY: The timestamp helper takes no pointers.
+    let started = unsafe { super::cfs_measure_start() };
+    let checked = (|| -> Result<_> {
+        let mut claims = PagedClaims {
+            sorted: KVVec::new(),
+            payload: current_claims.payload,
+        };
+        for claim in &current_claims.sorted {
+            if claim.kind != Index::Inode as u8 {
+                claims.sorted.push(*claim, GFP_KERNEL)?;
+            }
+        }
+        let mut seen = 0;
+        namespace_tree::walk(
+            next.inode_root,
+            Index::Inode,
+            geometry,
+            scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
+            |offset, page| {
+                // SAFETY: The device is pinned and the walker exclusively borrows this page.
+                kernel::error::to_result(unsafe {
+                    cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE)
+                })
+            },
+            |address, page| {
+                claims.sorted.push(
+                    PagedClaim {
+                        kind: Index::Inode as u8,
+                        ..PagedClaim::node(address)
+                    },
+                    GFP_KERNEL,
+                )?;
+                if let Some(page) = page {
+                    let leaf = InodeLeaf::decode(page, address, START, next.capacity)
+                        .map_err(|_| EUCLEAN)?;
+                    for record in leaf.records() {
+                        let cached = mount.inodes.get(seen).ok_or(EUCLEAN)?;
+                        let wanted = if seen == edited {
+                            expected
+                        } else {
+                            cached.record
+                        };
+                        if record != wanted || leaf.fits_timestamps() != cached.fits_timestamps {
+                            return Err(EUCLEAN);
+                        }
+                        seen += 1;
+                    }
+                }
+                Ok::<_, kernel::error::Error>(())
+            },
+        )?;
+        if seen != mount.inodes.len() {
+            return Err(EUCLEAN);
+        }
+        sort_paged_claims(&mut claims.sorted);
+        let mut gaps = PagedGaps::new();
+        let space = merge_paged_claims(&claims, &current_claims.sorted, next.capacity, |gap| {
+            gaps.push(gap, GFP_KERNEL)?;
+            Ok(())
+        })?;
+        Ok((claims, gaps, space))
+    })();
+    // SAFETY: The caller pins the device until accounting and publication complete.
+    unsafe { super::cfs_account_indexed_checkpoint(sb, started, true) };
+    let (claims, gaps, space) = checked?;
+    // SAFETY: The transaction pins the device, scratch, and result slot.
+    unsafe { publish_indexed_checkpoint(sb, current, next, scratch, failure_stage)? };
+    mount.checkpoint = next;
+    mount.inodes[edited].record = expected;
+    mount.allocator = Some((claims, gaps));
+    mount.space = space;
+    mount.roots = 2;
+    Ok(())
 }
 
 // SAFETY: C pins the device, owns the failure output, and serializes publication.

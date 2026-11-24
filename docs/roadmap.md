@@ -41,7 +41,12 @@ Indexed mounts expose `indexed_validation_calls` and
 publication separately. The baseline guest records both timings for a
 permission change on a 251-inode indexed volume. One QEMU run measured
 6.37 ms of validation and 2.60 ms of checkpoint I/O on the loop-backed
-fixture.
+fixture. After inode-only changes began reusing verified directory and
+extent allocation claims, a run of the same fixture measured 0.98 ms
+of validation and 0.56 ms of checkpoint I/O. These are individual
+guest measurements. Validation still walks the staged inode tree and
+rebuilds the merged allocation ranges. An edit that expands a legacy
+inode leaf still uses full checkpoint validation.
 
 The `vm-nvme-concurrent` probe measures 256 cold file-cache pages on two
 QEMU vCPUs. Each page comes from a different 128 KiB Zstd chunk, with
