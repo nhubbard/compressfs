@@ -259,7 +259,11 @@ if it saves allocated blocks. With more than one raw chunk free, it
 reserves that much space for foreground allocation. At or below that
 threshold it can still reclaim space, provided it leaves one data block
 free. The replaced allocation stays pinned by the prior checkpoint
-until the next publication.
+until the next publication. When a scan finds no ready candidate and
+the latest checkpoint is still the worker's replacement, the worker
+can publish an identical snapshot to release the remaining pins. This
+metadata-only commit runs only when it releases blocks and there are
+no foreground mutations or staged writes.
 An encoding-only commit preserves file bytes, size, and modification time.
 The worker drains before unmount. The cold policy uses one timer per file
 and in-memory attempt history.

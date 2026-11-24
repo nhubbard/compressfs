@@ -65,6 +65,7 @@ enum cfs_metric {
 	CFS_DECODE_ERRORS,
 	CFS_READ_LOCK_CONTENTIONS,
 	CFS_READ_LOCK_WAIT_NS,
+	CFS_RECOMPRESS_RECLAIMS,
 	CFS_METRICS,
 };
 
@@ -101,6 +102,7 @@ struct cfs_sb {
 	atomic64_t *last_touch;
 	struct cfs_recompress_attempt *attempts;
 	size_t scan_cursor;
+	u64 recompress_sequence;
 	u8 *compress_input;
 	u8 *compress_output;
 };
@@ -152,6 +154,16 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		picked = cfs_recompress_pick(&s->read, &s->commit, s->info.image_len,
 					     s->metadata, s->length, s->attempts,
 					     &s->scan_cursor, s->compress_input, &candidate);
+	if (!picked && s->recompress_sequence &&
+	    s->recompress_sequence == s->commit.sequence && !s->pending &&
+	    !atomic_read(&s->foreground)) {
+		int reclaimed = cfs_recompress_reclaim(&s->read, &s->commit, s->info.image_len,
+						       &s->metadata, &s->length, &s->info.free_blocks);
+
+		if (reclaimed > 0)
+			atomic64_inc(&s->metrics[CFS_RECOMPRESS_RECLAIMS]);
+		s->recompress_sequence = 0;
+	}
 	up_write(&s->snapshot_lock);
 	memalloc_nofs_restore(nofs);
 	sb_end_write(sb);
@@ -183,9 +195,11 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 			picked = cfs_recompress_commit(&s->read, &s->commit, s->info.image_len,
 						       &s->metadata, &s->length, &candidate,
 						       s->compress_output, stored, &s->info.free_blocks, s->attempts);
-		if (picked > 0)
+		if (picked > 0) {
+			s->recompress_sequence = s->commit.sequence;
 			atomic64_inc(&s->metrics[candidate.level == 10 ?
 						 CFS_LEVEL10_COMMITS : CFS_LEVEL19_COMMITS]);
+		}
 		up_write(&s->snapshot_lock);
 	}
 	if (picked == -EAGAIN || picked == -ENOSPC)
@@ -1489,6 +1503,7 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_ENCODE_NS] = "encode_ns",
 		[CFS_LEVEL10_COMMITS] = "level10_commits",
 		[CFS_LEVEL19_COMMITS] = "level19_commits",
+		[CFS_RECOMPRESS_RECLAIMS] = "recompress_reclaims",
 		[CFS_CHUNK_CACHE_HITS] = "chunk_cache_hits",
 		[CFS_CHUNK_CACHE_MISSES] = "chunk_cache_misses",
 		[CFS_DECODE_ATTEMPTS] = "decode_attempts",

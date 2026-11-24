@@ -106,6 +106,8 @@ struct cfs_read_state {
 	u32 version;
 };
 
+int cfs_recompress_reclaim(struct cfs_read_state *state, struct cfs_commit_state *commit,
+			   u64 capacity, u8 **metadata, size_t *length, u64 *free_blocks);
 bool cfs_recompress_cold(struct super_block *sb, u32 index, u32 level);
 int cfs_recompress_pick(struct cfs_read_state *state, const struct cfs_commit_state *commit,
 			u64 capacity, const u8 *metadata, size_t length,

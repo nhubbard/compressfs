@@ -726,25 +726,27 @@ static void verify_low_space_recompression(void)
 	struct statfs space;
 	struct space_stats stats;
 	unsigned char *data = malloc(2 * CHUNK);
-	int fd;
+	int fd, root;
 
 	check(data != NULL, "allocate low-space compression data");
 	memset(data, 'L', 2 * CHUNK);
 	check(mount(LOOP, ROOT, "compressfs", 0, "recompress=1") == 0,
 	      "mount low-space compression fixture");
+	root = open_file(ROOT);
 	fd = open(ROOT "/sample", O_RDWR);
 	check(fd >= 0 && write(fd, data, 2 * CHUNK) == 2 * CHUNK &&
 	      fstatfs(fd, &space) == 0 && space.f_bavail == 3,
 	      "leave less than one raw chunk free");
 	for (int i = 0; i < 80; i++) {
 		stats = space_stats(fd);
-		if (stats.zstd == 2)
+		if (stats.zstd == 2 && io_metric(root, "recompress_reclaims"))
 			break;
 		usleep(100000);
 	}
 	check(stats.zstd == 2 && stats.allocated == 2 * 4096 &&
-	      fstatfs(fd, &space) == 0 && space.f_bavail == CHUNK / 4096 + 1,
-	      "low-space compression releases first raw chunk after checkpoint rotation");
+	      fstatfs(fd, &space) == 0 && space.f_bavail == 2 * CHUNK / 4096 + 1,
+	      "idle checkpoint rotation releases both replaced chunks");
+	close(root);
 	check(fsync(fd) == 0, "sync low-space compression");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount low-space compression fixture");
@@ -1988,15 +1990,19 @@ static void powercut(int inject_error)
 		puts("COMPRESSFS_CUT_AFTER_WRITEBACK_ERROR");
 	} else {
 		struct stat st;
+		int root = open_file(ROOT);
 
 		check(fsync(fd) == 0, "power-cut fsync");
 		for (int i = 0; i < 80; i++) {
 			check(fstat(fd, &st) == 0, "poll encoded recovery extent");
-			if (st.st_blocks == 16)
+			if (st.st_blocks == 16 && io_metric(root, "recompress_reclaims"))
 				break;
 			usleep(100000);
 		}
 		check(st.st_blocks == 16, "kernel encoded the recovery extent");
+		check(io_metric(root, "recompress_reclaims") == 1,
+		      "kernel rotated the recompression checkpoint before abrupt stop");
+		close(root);
 		check(fsync(fd) == 0, "power-cut fsync after encoding");
 		puts("COMPRESSFS_CUT_AFTER_FSYNC");
 	}

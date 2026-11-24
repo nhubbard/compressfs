@@ -2206,6 +2206,52 @@ unsafe extern "C" fn cfs_recompress_commit(
     result.map_or_else(|e| e.to_errno(), i32::from)
 }
 
+#[no_mangle]
+unsafe extern "C" fn cfs_recompress_reclaim(
+    state: *mut ReadState,
+    commit: *mut CommitState,
+    capacity: u64,
+    metadata: *mut *mut u8,
+    length: *mut usize,
+    free_blocks: *mut u64,
+) -> i32 {
+    // SAFETY: C holds the exclusive snapshot lock and supplies live slots.
+    let (state, commit, bytes, available) = unsafe {
+        (
+            &mut *state,
+            &mut *commit,
+            slice::from_raw_parts(*metadata, *length),
+            &mut *free_blocks,
+        )
+    };
+    let result = (|| -> Result<bool> {
+        let free = disk_v2::free_blocks(
+            commit.current_ranges.ranges(),
+            &[],
+            capacity,
+            disk_v2::data_start(commit.version),
+        );
+        if commit.frozen || free <= *available {
+            return Ok(false);
+        }
+        let mut snapshot = Buffer::new(disk_v2::blocks(bytes.len() as u64) as usize)?;
+        snapshot.bytes_mut()[..bytes.len()].copy_from_slice(bytes);
+        let change = Change {
+            snapshot,
+            len: bytes.len(),
+            size: 0,
+            accepted: 0,
+            payloads: Payloads::new(),
+        };
+        let mut prepared = prepare_snapshot(commit, capacity, usize::MAX, change)?;
+        // SAFETY: This publishes an identical snapshot using the normal checkpoint protocol.
+        unsafe { publish_prepared(state, commit, metadata, length, &mut prepared)? };
+        *available = prepared.written.free_blocks;
+        Ok(true)
+    })();
+    result.map_or_else(|e| e.to_errno(), i32::from)
+}
+
 #[repr(C)]
 #[derive(Default)]
 struct SpaceStats {

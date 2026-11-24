@@ -219,7 +219,8 @@ operations can contain values from slightly different instants.
 - `encode_attempts`, `encode_input_bytes`, and `encode_ns` cover
   background Zstd encoding, including attempts that produce no committed
   replacement. `level10_commits` and `level19_commits` count published
-  replacements by level.
+  replacements by level. `recompress_reclaims` counts metadata-only
+  checkpoint publications that release allocations after recompression.
 
 Counters start at each mount and include the mount's own metadata reads.
 They reset on unmount. `cfsstat --record DATABASE MOUNT` reads both reports
