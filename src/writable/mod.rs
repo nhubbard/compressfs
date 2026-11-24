@@ -238,23 +238,7 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
     if command == "trim-image" && params.is_empty() {
         let mut trimmed = 0;
         volume.visit_free_ranges(|offset, length| {
-            let offset =
-                libc::off_t::try_from(offset).map_err(|_| invalid("image offset too large"))?;
-            let size =
-                libc::off_t::try_from(length).map_err(|_| invalid("image range too large"))?;
-            // SAFETY: The live regular-file descriptor is exclusively locked.
-            // The validated checkpoint ranges exclude metadata and all live payloads.
-            let result = unsafe {
-                libc::fallocate(
-                    file.as_raw_fd(),
-                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-                    offset,
-                    size,
-                )
-            };
-            if result != 0 {
-                return Err(io::Error::last_os_error());
-            }
+            punch_image_range(&file, offset, length)?;
             trimmed += length;
             Ok(())
         })?;
@@ -366,6 +350,26 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
         }
         _ => Err(invalid(USAGE)),
     }
+}
+
+/// Punch a free range in a detached regular image held under an exclusive lock.
+pub(super) fn punch_image_range(file: &File, offset: u64, length: u64) -> io::Result<()> {
+    let offset = libc::off_t::try_from(offset).map_err(|_| invalid("image offset too large"))?;
+    let size = libc::off_t::try_from(length).map_err(|_| invalid("image range too large"))?;
+    // SAFETY: The caller supplies a live regular-file descriptor. The offset
+    // and length are representable and the operation preserves file size.
+    let result = unsafe {
+        libc::fallocate(
+            file.as_raw_fd(),
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            offset,
+            size,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub(super) fn open_image(path: &Path, writable: bool) -> io::Result<(File, u64)> {

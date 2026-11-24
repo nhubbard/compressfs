@@ -361,6 +361,11 @@ enlarged, detached regular image. It verifies the retained checkpoints,
 flushes the backing image, then publishes the new capacity in the
 alternate slot. The preceding checkpoint retains its original capacity.
 
+`mkcompressfs --paged trim-image IMAGE` verifies the checkpoint pair
+of a detached regular image and punches holes in ranges unused by
+either tree. It preserves the image length and both checkpoints.
+Reclaim can release older-checkpoint blocks before a subsequent trim.
+
 `mkcompressfs --paged reclaim IMAGE` verifies both retained generations
 and rotates the older checkpoint if it owns blocks absent from the
 current tree. The current file and extent root remain intact. The command

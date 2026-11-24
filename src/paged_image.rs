@@ -23,7 +23,7 @@ use std::{
     path::Path,
 };
 
-const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged inspect IMAGE\n       mkcompressfs --paged grow IMAGE\n       mkcompressfs --paged reclaim IMAGE\n       mkcompressfs --paged grow-copy IMAGE OUTPUT CAPACITY\n       mkcompressfs --paged read IMAGE NAME OFFSET LENGTH\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK\n       mkcompressfs --paged overwrite-chunk IMAGE NAME CHUNK SOURCE";
+const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged inspect IMAGE\n       mkcompressfs --paged grow IMAGE\n       mkcompressfs --paged reclaim IMAGE\n       mkcompressfs --paged trim-image IMAGE\n       mkcompressfs --paged grow-copy IMAGE OUTPUT CAPACITY\n       mkcompressfs --paged read IMAGE NAME OFFSET LENGTH\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK\n       mkcompressfs --paged overwrite-chunk IMAGE NAME CHUNK SOURCE";
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
@@ -36,6 +36,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             Some("inspect") => return inspect(Path::new(image)),
             Some("grow") => return grow(Path::new(image)),
             Some("reclaim") => return reclaim(Path::new(image)),
+            Some("trim-image") => return trim_image(Path::new(image)),
             _ => {}
         }
     }
@@ -156,6 +157,25 @@ fn reclaim(image: &Path) -> io::Result<()> {
         publish_successor(&file, capacity, current, current.capacity)?;
     }
     println!("Reclaimed {released} bytes from the older paged checkpoint");
+    Ok(())
+}
+
+fn trim_image(image: &Path) -> io::Result<()> {
+    let (file, capacity) = crate::writable::open_image(image, true)?;
+    let checkpoints =
+        CheckpointSet::open(capacity, |offset, page| file.read_exact_at(page, offset))?;
+    if checkpoints.degraded() {
+        return Err(invalid("repair paged checkpoints before trimming"));
+    }
+    let usage = crate::check::verify_paged_allocations(&file, &checkpoints)?;
+    let mut trimmed = 0;
+    for gap in usage.free_ranges(DATA_START, checkpoints.current().capacity) {
+        let length = gap.end - gap.start;
+        crate::writable::punch_image_range(&file, gap.start, length)?;
+        trimmed += length;
+    }
+    file.sync_all()?;
+    println!("Trimmed {trimmed} free paged image bytes");
     Ok(())
 }
 

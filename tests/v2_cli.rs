@@ -1168,6 +1168,58 @@ fn paged_overwrites_rotate_checkpoints_and_reuse_retired_blocks() {
 }
 
 #[test]
+fn paged_trim_image_releases_backing_blocks_without_changing_retained_data() {
+    const FREE_START: usize = 6 * 4096;
+    const CAPACITY: usize = 8 * 4096;
+    let scratch = Scratch::create();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_mkcompressfs"))
+            .current_dir(&scratch.0)
+            .arg("--paged")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    fs::write(scratch.0.join("input"), b"old").unwrap();
+    fs::write(scratch.0.join("replace"), b"new").unwrap();
+    let id = "1bfb0449885b9ae2ce530fa87a304326";
+    assert!(run(&["format", "image", "32768", id, "input"])
+        .status
+        .success());
+    assert!(run(&["overwrite-chunk", "image", "input", "0", "replace"])
+        .status
+        .success());
+    let path = scratch.0.join("image");
+    let file = OpenOptions::new().write(true).open(&path).unwrap();
+    file.write_all_at(&[0xab; CAPACITY - FREE_START], FREE_START as u64)
+        .unwrap();
+    file.sync_all().unwrap();
+    let before = fs::read(&path).unwrap();
+    let allocated = file.metadata().unwrap().blocks();
+
+    let trim = run(&["trim-image", "image"]);
+    assert!(
+        trim.status.success(),
+        "{}",
+        String::from_utf8_lossy(&trim.stderr)
+    );
+    assert_eq!(trim.stdout, b"Trimmed 8192 free paged image bytes\n");
+    let after = fs::read(&path).unwrap();
+    assert_eq!(after.len(), CAPACITY);
+    assert_eq!(after[..FREE_START], before[..FREE_START]);
+    assert_eq!(after[FREE_START..], [0; CAPACITY - FREE_START]);
+    assert!(file.metadata().unwrap().blocks() <= allocated);
+    assert_eq!(scratch.fsck(&["-n", "image"]).status.code(), Some(0));
+
+    let mut degraded = before;
+    degraded[4096] ^= 1;
+    let degraded_path = scratch.0.join("degraded");
+    fs::write(&degraded_path, &degraded).unwrap();
+    assert!(!run(&["trim-image", "degraded"]).status.success());
+    assert_eq!(fs::read(degraded_path).unwrap(), degraded);
+}
+
+#[test]
 fn paged_overwrite_allocates_in_separate_free_ranges() {
     use compressfs::{
         extent_tree::{self, Extent, PAGE_SIZE},
