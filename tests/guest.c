@@ -2391,6 +2391,10 @@ static void powercut(int inject_error, int reclaim_error, int failed_flush)
 	check(fd >= 0, "power-cut file open");
 	check(write(fd, payload, size) == (ssize_t)size, "multi-chunk power-cut write");
 	if (inject_error) {
+		int root = open_file(ROOT);
+
+		check(syncfs(root) < 0 && errno == EIO,
+		      "syncfs reports failed filesystem publication");
 		check(fsync(fd) < 0 && errno == EIO, "async device write error");
 		check(fsync(fd) < 0 && errno == EIO, "frozen checkpoint stays failed");
 		struct space_stats stats = space_stats(fd);
@@ -2398,9 +2402,9 @@ static void powercut(int inject_error, int reclaim_error, int failed_flush)
 		check(stats.format == 2 && stats.sequence == 0 && !stats.logical &&
 		      !stats.stored && stats.pending && stats.frozen,
 		      "frozen accounting retains durable checkpoint");
-		int root = open_file(ROOT);
-
 		uint64_t stage = report_metric(root, STATS_XATTR, "checkpoint_error_stage");
+		check(ioctl(root, FIFREEZE, 0) < 0 && errno == EIO,
+		      "freeze refuses an uncertain checkpoint");
 		check(io_metric(root, "file_prepare_calls") == 1 &&
 		      io_metric(root, "checkpoint_io_calls") == 1,
 		      "account for deferred preparation and failed publication");

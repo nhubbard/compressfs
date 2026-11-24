@@ -113,8 +113,8 @@ with the offline tool. See `build/vm-powercut.log`,
 `make vm-flush-fault` fails the flush before the checkpoint write and
 verifies that the previous checkpoint remains active on disk.
 `make vm-final-flush-fault` fails the flush after the checkpoint write.
-Both require `fsync` to return `EIO` and the running mount to freeze
-publication. After a final flush error, offline recovery can find either
+Both verify that `syncfs`, `fsync`, and filesystem freeze report `EIO`
+and that the running mount stops publishing checkpoints. After a final flush error, offline recovery can find either
 complete checkpoint depending on what reached storage. QEMU process
 termination leaves the host page cache intact.
 
