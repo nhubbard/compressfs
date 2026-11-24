@@ -29,6 +29,13 @@ be new. The tool stages the image in a private directory beside the destination
 and publishes it atomically using Linux `renameat2(RENAME_NOREPLACE)`. An
 abrupt process kill can leave the private staging directory.
 
+For direct block-device provisioning, run
+`mkcompressfs --v4 format-device DEVICE --force UUID [NAME ...]`.
+It uses the device's full capacity and takes an exclusive claim so mounted
+devices are refused. This operation overwrites existing metadata and is
+intended for a dedicated, unmounted device. `UUID` is a nonzero 32-digit
+hexadecimal value. The v2 and v3 selectors also support `format-device`.
+
 The experimental [offline v2 image tool](docs/format-v2.md) supports
 transactional raw writes, truncate, recovery, verification, and manual Zstd
 recompression.
@@ -133,10 +140,10 @@ to restore redundancy from a verified surviving v2 through v4 checkpoint.
 block device or detached image.
 [Recovery behavior and exit statuses](docs/format-v2.md#offline-checking-and-checkpoint-recovery)
 
-`make vm-fsck-block` also runs the checker inside the disposable guest.
-It checks the loop device before mount, confirms the mounted device is
-busy, and checks it again after unmount. The guest must support the
-checker binary and its libraries. Set `GUEST_FSCK_RUNTIME` to a directory
+`make vm-fsck-block` exercises formatting, mounting, writing, offline
+checking and repair inside a disposable guest. It also checks that the
+formatter and checker refuse mounted devices. The guest must support
+the userspace tools and their libraries. Set `GUEST_FSCK_RUNTIME` to a directory
 with compatible copies of the ELF interpreter and libraries when the
 host libraries require CPU features unavailable in the guest.
 

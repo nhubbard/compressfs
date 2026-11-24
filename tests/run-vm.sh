@@ -117,6 +117,8 @@ else
   stage_module "$LOOP_MODULE" "$work/root/loop.ko"
   if [[ "${GUEST_FSCK:-0}" == 1 ]]; then
     stage_tool "$fsck" /fsck.compressfs
+    stage_tool "$mkfs" /mkcompressfs
+    truncate -s 2M "$work/root/fixtures/format-device"
     stage_tool "${CFSSTAT:-target/release/cfsstat}" /cfsstat
   fi
   python3 tests/fixtures.py "$work/root/fixtures" "$mkfs"

@@ -359,3 +359,19 @@ fn fsck_repairs_in_place_only_when_needed() {
         b"last good checkpoint"
     );
 }
+
+#[test]
+fn device_format_refuses_regular_images() {
+    let scratch = Scratch::create();
+    let path = scratch.0.join("existing.img");
+    fs::write(&path, b"preserve this file").unwrap();
+    let uuid = "82a67fe781144c36aa19f4817be3dd3b";
+
+    for args in [
+        vec!["format-device", "existing.img", "--force", uuid],
+        vec!["format-device", "existing.img", uuid],
+    ] {
+        assert!(!scratch.run(&args).status.success());
+        assert_eq!(fs::read(&path).unwrap(), b"preserve this file");
+    }
+}

@@ -879,6 +879,46 @@ static void verify_stats_recorder(void)
 	puts("VM: cfsstat records mounted filesystem samples in SQLite");
 }
 
+static void expect_format_device(int expected)
+{
+	int status;
+	pid_t child = fork();
+
+	check(child >= 0, "fork device formatter");
+	if (!child) {
+		execl("/mkcompressfs", "mkcompressfs", "--v3", "format-device", LOOP,
+		      "--force", "82a67fe781144c36aa19f4817be3dd3b", "sample", NULL);
+		perror("exec guest device formatter");
+		_exit(127);
+	}
+	check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+	      WEXITSTATUS(status) == expected, "device formatter exit status");
+}
+
+static void verify_block_format(void)
+{
+	int loop = attach("format-device", 1);
+	int fd;
+	char byte;
+
+	expect_format_device(0);
+	expect_fsck_status("-n", 0);
+	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "mount newly formatted device");
+	expect_format_device(1);
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0 && write(fd, "F", 1) == 1 && fsync(fd) == 0, "write newly formatted device");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount newly formatted device");
+	expect_fsck_status("-n", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "remount formatted device");
+	fd = open_file(ROOT "/sample");
+	check(read(fd, &byte, 1) == 1 && byte == 'F', "read durable data after device format");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount formatted device");
+	detach(loop);
+	puts("VM: format, mount, write, fsck and remount on a disposable block device");
+}
+
 static void verify_block_fsck(void)
 {
 	int loop = attach("v2", 0);
@@ -1663,8 +1703,10 @@ static void run(void)
 	verify_grown_image();
 	verify_large_extent_table();
 	verify_upgraded_image();
-	if (getenv("compressfs_fsck"))
+	if (getenv("compressfs_fsck")) {
 		verify_block_fsck();
+		verify_block_format();
+	}
 	verify_v2_writes("v2", NULL);
 	verify_v2_space("v2-small", NULL);
 	verify_v2_writes("v2-writeback", "writeback,recompress=60");

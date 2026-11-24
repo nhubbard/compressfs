@@ -57,6 +57,13 @@ fn open_source(path: &Path, writable: bool) -> io::Result<(File, u64)> {
     if !kind.is_block_device() {
         return Err(invalid("checker requires a regular image or block device"));
     }
+    open_block_device(path, writable)
+}
+
+pub(super) fn open_block_device(path: &Path, writable: bool) -> io::Result<(File, u64)> {
+    if !path.metadata()?.file_type().is_block_device() {
+        return Err(invalid("operation requires a block device"));
+    }
 
     // Linux treats O_EXCL without O_CREAT as a block-device claim. Keep it
     // for the whole check so a filesystem mount cannot race the reads.
@@ -66,7 +73,7 @@ fn open_source(path: &Path, writable: bool) -> io::Result<(File, u64)> {
         .custom_flags(libc::O_EXCL | libc::O_NONBLOCK)
         .open(path)?;
     if !file.metadata()?.file_type().is_block_device() {
-        return Err(invalid("checker source changed while opening"));
+        return Err(invalid("block device changed while opening"));
     }
     let capacity = file.seek(SeekFrom::End(0))?;
     Ok((file, capacity))

@@ -7,7 +7,10 @@ mod wire;
 mod tests;
 
 use self::volume::{Device, Volume, MAX_WRITE};
-use crate::{check::Repair, invalid, publish};
+use crate::{
+    check::{open_block_device, Repair},
+    invalid, publish,
+};
 use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
@@ -65,7 +68,7 @@ fn now() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-const USAGE: &str = "Usage: mkcompressfs <--v2|--v3|--v4> <command>\n  format IMAGE CAPACITY UUID [NAME ...]\n  create IMAGE NAME (v3 or v4)\n  mkdir IMAGE PATH (v3 or v4)\n  rename IMAGE OLD NEW (v3 or v4)\n  remove IMAGE NAME (v3 or v4)\n  exchange IMAGE FIRST SECOND (v3 or v4)\n  write IMAGE NAME OFFSET SOURCE\n  truncate IMAGE NAME SIZE\n  read IMAGE NAME [OFFSET LENGTH]\n  verify IMAGE\n  grow-copy IMAGE OUTPUT CAPACITY\n  upgrade-v4 IMAGE OUTPUT (v2 or v3)\n  recompress IMAGE NAME CHUNK LEVEL";
+const USAGE: &str = "Usage: mkcompressfs <--v2|--v3|--v4> <command>\n  format IMAGE CAPACITY UUID [NAME ...]\n  format-device DEVICE --force UUID [NAME ...]\n  create IMAGE NAME (v3 or v4)\n  mkdir IMAGE PATH (v3 or v4)\n  rename IMAGE OLD NEW (v3 or v4)\n  remove IMAGE NAME (v3 or v4)\n  exchange IMAGE FIRST SECOND (v3 or v4)\n  write IMAGE NAME OFFSET SOURCE\n  truncate IMAGE NAME SIZE\n  read IMAGE NAME [OFFSET LENGTH]\n  verify IMAGE\n  grow-copy IMAGE OUTPUT CAPACITY\n  upgrade-v4 IMAGE OUTPUT (v2 or v3)\n  recompress IMAGE NAME CHUNK LEVEL";
 
 pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
@@ -88,6 +91,24 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
             Volume::format(ImageFile(file), capacity, version, uuid, names)?;
             Ok(())
         });
+    }
+
+    if command == "format-device" {
+        let [force, id, names @ ..] = params else {
+            return Err(invalid(USAGE));
+        };
+        if force != "--force" {
+            return Err(invalid("format-device requires --force"));
+        }
+        let uuid = uuid(id)?;
+        let names = names.iter().cloned().map(OsStringExt::into_vec).collect();
+        let (file, capacity) = open_block_device(Path::new(path), true)?;
+        Volume::format(ImageFile(&file), capacity, version, uuid, names)?;
+        let (sequence, roots, payloads) = Volume::open(ImageFile(&file), capacity)?.verify()?;
+        if (sequence, roots, payloads) != (0, 1, 0) {
+            return Err(io::Error::other("unexpected checkpoint after format"));
+        }
+        return Ok(());
     }
 
     let writable = match command.to_str() {
