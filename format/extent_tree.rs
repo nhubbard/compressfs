@@ -308,6 +308,68 @@ pub(crate) fn seek<E: From<Invalid>>(
     }
 }
 
+/// A physical allocation referenced by a tree.
+#[allow(dead_code, reason = "used by offline validation")]
+pub(crate) enum Item {
+    Node(u64),
+    Payload(Key, Extent),
+}
+
+/// Visit every reference with one caller-owned page per tree level.
+/// The visitor must detect conflicting or repeated allocations.
+#[allow(dead_code, reason = "used by offline validation")]
+pub(crate) fn walk_items<E: From<Invalid>>(
+    root: u64,
+    geometry: Geometry,
+    scratch: &mut [Page],
+    mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+    mut visit: impl FnMut(Item) -> Result<(), E>,
+) -> Result<(), E> {
+    fn descend<E: From<Invalid>>(
+        reference: NodeRef,
+        geometry: Geometry,
+        scratch: &mut [Page],
+        read: &mut impl FnMut(u64, &mut Page) -> Result<(), E>,
+        visit: &mut impl FnMut(Item) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if !geometry.contains_page(reference.offset) {
+            return Err(Invalid("extent node outside volume").into());
+        }
+        visit(Item::Node(reference.offset))?;
+        let (page, remaining) = scratch
+            .split_first_mut()
+            .ok_or(Invalid("extent walk scratch exhausted"))?;
+        let node = read_node(page, reference, geometry, read)?;
+        if node.level == 0 {
+            for row in node.rows() {
+                visit(Item::Payload(
+                    key(row),
+                    extent(row, geometry.start, geometry.capacity, geometry.sequence)?,
+                ))?;
+            }
+        } else {
+            for child in node.children(reference.upper) {
+                descend(child, geometry, remaining, read, visit)?;
+            }
+        }
+        Ok(())
+    }
+
+    if root != 0 {
+        descend(
+            NodeRef {
+                offset: root,
+                ..NodeRef::default()
+            },
+            geometry,
+            scratch,
+            &mut read,
+            &mut visit,
+        )?;
+    }
+    Ok(())
+}
+
 /// A valid tree can lack the requested key or need more reserved pages.
 #[allow(dead_code, reason = "used by the offline writer")]
 pub(crate) enum ReplaceError {

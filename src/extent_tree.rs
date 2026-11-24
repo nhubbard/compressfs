@@ -9,8 +9,8 @@ use std::{
 };
 
 use crate::extent_wire::{
-    extent, key, put_extent, read_node, valid_offset, Geometry, Invalid, NodeRef, Page, BRANCH_ROW,
-    CRC_OFFSET, HEADER, LEAF_ROW, MAGIC, MAX_LEVEL,
+    extent, put_extent, read_node, valid_offset, Geometry, Invalid, Item, NodeRef, Page,
+    BRANCH_ROW, CRC_OFFSET, HEADER, LEAF_ROW, MAGIC, MAX_LEVEL,
 };
 pub use crate::extent_wire::{Extent, Key, PAGE_SIZE};
 
@@ -80,56 +80,14 @@ pub fn walk(
     )
 }
 
-enum Item {
-    Node(u64),
-    Payload(Key, Extent),
-}
-
 fn walk_items(
     root: u64,
     geometry: Geometry,
-    mut read: impl FnMut(u64, &mut Page) -> io::Result<()>,
-    mut visit: impl FnMut(Item) -> io::Result<()>,
+    read: impl FnMut(u64, &mut Page) -> io::Result<()>,
+    visit: impl FnMut(Item) -> io::Result<()>,
 ) -> io::Result<()> {
-    fn descend(
-        reference: NodeRef,
-        geometry: Geometry,
-        read: &mut impl FnMut(u64, &mut Page) -> io::Result<()>,
-        visit: &mut impl FnMut(Item) -> io::Result<()>,
-    ) -> io::Result<()> {
-        if !geometry.contains_page(reference.offset) {
-            return Err(invalid("extent node outside volume"));
-        }
-        visit(Item::Node(reference.offset))?;
-        let mut page = [0; PAGE_SIZE];
-        let node = read_node(&mut page, reference, geometry, read)?;
-        if node.level == 0 {
-            for row in node.rows() {
-                visit(Item::Payload(
-                    key(row),
-                    extent(row, geometry.start, geometry.capacity, geometry.sequence)?,
-                ))?;
-            }
-        } else {
-            for child in node.children(reference.upper) {
-                descend(child, geometry, read, visit)?;
-            }
-        }
-        Ok(())
-    }
-
-    if root != 0 {
-        descend(
-            NodeRef {
-                offset: root,
-                ..NodeRef::default()
-            },
-            geometry,
-            &mut read,
-            &mut visit,
-        )?;
-    }
-    Ok(())
+    let mut scratch = vec![[0; PAGE_SIZE]; usize::from(MAX_LEVEL) + 1];
+    crate::extent_wire::walk_items(root, geometry, &mut scratch, read, visit)
 }
 
 /// Verify that metadata and payload allocations reached by one extent root

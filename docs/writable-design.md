@@ -392,7 +392,10 @@ the slot outcome uncertain. A live writer must resolve an uncertain
 slot before reusing blocks referenced by either possible checkpoint set. It refuses degraded images or images
 without a free run large enough for the payload or enough free metadata
 blocks. This offline allocator builds
-an in-memory map. Native writable mounts and an on-disk allocation
+an in-memory map. The shared extent walker takes one caller-provided
+page per level so it can feed an ownership map without putting wire
+pages on the kernel stack. The visitor remains responsible for detecting
+repeated references and conflicting allocations. Native writable mounts and an on-disk allocation
 index remain pending.
 The guest regression mounts a multileaf image after an offline
 overwrite and checks both its new data and its unchanged leaf. It
