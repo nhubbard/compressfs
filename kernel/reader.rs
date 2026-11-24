@@ -3430,12 +3430,17 @@ unsafe extern "C" fn cfs_recompress_publish_paged(
     verified_space: *mut PagedSpace,
     failure_stage: *mut u32,
 ) -> i32 {
-    // SAFETY: The exclusive snapshot lock pins the mount. The worker owns
-    // the encoded prefix, candidate, and output slots.
-    let (mount, candidate, encoded) = unsafe {
-        (&mut *metadata.cast::<PagedMount>(), &*candidate, slice::from_raw_parts(encoded, stored))
-    };
     let result = (|| -> Result<bool> {
+        if stored == 0 || stored > format::MAX_STORED {
+            return Err(EINVAL);
+        }
+        let bytes = disk_v2::blocks(stored as u64);
+        // SAFETY: The snapshot lock pins the mount. The worker owns the
+        // candidate, output slots, and encoded bytes with initialized padding.
+        let (mount, candidate, payload) = unsafe {
+            (&mut *metadata.cast::<PagedMount>(), &*candidate,
+             slice::from_raw_parts(encoded, bytes as usize))
+        };
         let current = mount.index.retained.current;
         let inode = current.inode.ok_or(EAGAIN)?;
         if inode.size != candidate.size {
@@ -3445,7 +3450,6 @@ unsafe extern "C" fn cfs_recompress_publish_paged(
         if !unsafe { cfs_recompress_cold(sb, 0, candidate.level) } {
             return Err(EAGAIN);
         }
-        let bytes = disk_v2::blocks(stored as u64);
         if bytes >= disk_v2::blocks(u64::from(candidate.stored)) {
             return Ok(false);
         }
@@ -3467,17 +3471,15 @@ unsafe extern "C" fn cfs_recompress_publish_paged(
         if (old.generation, old.visible, old.stored) != (candidate.id, candidate.visible, candidate.stored) {
             return Err(EAGAIN);
         }
-        let mut packed = Buffer::new(bytes as usize)?;
-        packed.bytes_mut()[..stored].copy_from_slice(encoded);
         let replacement = extent_wire::Extent {
             offset: 0, generation: current.sequence.checked_add(1).ok_or(ENOSPC)?,
             stored: stored as u32, logical: old.visible, visible: old.visible,
-            codec: disk_v2::ZSTD, crc: kernel_crc32(encoded),
+            codec: disk_v2::ZSTD, crc: kernel_crc32(&payload[..stored]),
         };
         // SAFETY: C pins the mount and serializes the transaction.
         let space = unsafe {
             publish_paged_extent(sb, &mut mount.index, path, sibling, staged, key, replacement,
-                                 inode, packed.bytes(), failure_stage)?
+                                 inode, payload, failure_stage)?
         };
         // SAFETY: The caller lends a distinct accounting result.
         unsafe { verified_space.write(space) };

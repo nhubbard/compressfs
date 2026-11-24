@@ -422,6 +422,9 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	if (!stored || (indexed && DIV_ROUND_UP(stored, CFS_BLOCK) >=
 				    DIV_ROUND_UP(candidate.stored, CFS_BLOCK)))
 		return true;
+	/* Paged and indexed publication borrow the worker's block-rounded buffer. */
+	if (paged || indexed)
+		memset(s->compress_output + stored, 0, round_up(stored, CFS_BLOCK) - stored);
 	if (!sb_start_write_trylock(sb)) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
 		cfs_recompress_retry(s->recompress_attempt_count, s->attempts, &candidate);
@@ -442,8 +445,6 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		else if (indexed) {
 			u32 failure_stage = 0;
 
-			/* The worker owns a block-rounded output buffer. */
-			memset(s->compress_output + stored, 0, blocks * CFS_BLOCK - stored);
 			start = ktime_get_ns();
 			picked = cfs_recompress_publish_indexed(sb, s->metadata, &candidate,
 				s->compress_output, stored, s->info.free_blocks - reserve,
