@@ -599,17 +599,21 @@ impl<D: Device> Volume<D> {
         }
     }
 
-    pub fn grow(&mut self, capacity: u64) -> io::Result<()> {
-        if capacity <= self.current.capacity || !capacity.is_multiple_of(BLOCK) {
+    pub fn grow(&mut self, capacity: u64) -> io::Result<bool> {
+        if capacity < self.current.capacity || !capacity.is_multiple_of(BLOCK) {
             return Err(bad_input(
-                "backing storage must be larger and 4096-byte aligned",
+                "backing storage must cover the current capacity and be 4096-byte aligned",
             ));
         }
         self.verify()?;
+        if capacity == self.current.capacity {
+            return Ok(false);
+        }
         // Leave the old geometry readable until the new checkpoint is durable.
         let mut transaction = self.transaction()?;
         transaction.capacity = capacity;
-        self.commit(transaction)
+        self.commit(transaction)?;
+        Ok(true)
     }
 
     pub fn reclaim(&mut self) -> io::Result<u64> {

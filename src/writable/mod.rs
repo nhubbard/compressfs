@@ -191,8 +191,11 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
             return Err(invalid("image format does not match the selected version"));
         }
         if command == "grow" {
-            volume.grow(capacity)?;
-            println!("Grew filesystem to {capacity} bytes");
+            if volume.grow(capacity)? {
+                println!("Grew filesystem to {capacity} bytes");
+            } else {
+                println!("Filesystem already spans {capacity} bytes");
+            }
         } else {
             let reclaimed = volume.reclaim()?;
             println!("Reclaimed {reclaimed} data bytes");

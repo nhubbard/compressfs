@@ -702,10 +702,24 @@ fn interrupted_growth_preserves_the_pre_growth_checkpoint() {
             disk.fail = Some((at, mode));
             let mut volume = Volume::open(disk, new).unwrap();
             assert!(volume.grow(new).is_err(), "{at} {mode:?}");
-            let recovered = Volume::open(volume.device.crash(), new).unwrap();
+            let mut recovered = Volume::open(volume.device.crash(), new).unwrap();
             assert!(matches!(recovered.current.capacity, n if n == old || n == new));
             assert_eq!(bytes(&recovered, 0), b"durable before growth");
             recovered.verify().unwrap();
+            let needs_growth = recovered.current.capacity == old;
+            let sequence = recovered.current.sequence;
+            assert_eq!(recovered.grow(new).unwrap(), needs_growth);
+            assert_eq!(recovered.current.capacity, new);
+            assert_eq!(
+                recovered.current.sequence,
+                sequence + u64::from(needs_growth)
+            );
+            assert!(!recovered.grow(new).unwrap());
+            assert_eq!(
+                recovered.current.sequence,
+                sequence + u64::from(needs_growth)
+            );
+            assert_eq!(bytes(&recovered, 0), b"durable before growth");
         }
     }
 }

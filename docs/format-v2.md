@@ -223,6 +223,9 @@ publication, the mount uses the old capacity. Both checkpoints can
 remain valid with different capacities. Readers validate each against
 its own recorded limit and require capacity to be nondecreasing across
 the retained pair. Existing payloads stay in place.
+After an interrupted run, repeat the command with the same backing size.
+If the larger checkpoint is already present, the tool verifies the
+volume and exits successfully without publishing another checkpoint.
 
 Use a kernel module and tools that support this operation before
 enlarging the backing storage. Older builds required each checkpoint

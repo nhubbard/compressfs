@@ -527,7 +527,8 @@ fn offline_growth_publishes_capacity_and_preserves_the_previous_root() {
     image.set_len(3 * 1024 * 1024).unwrap();
     assert_eq!(scratch.fsck(&["-n", "grow.img"]).status.code(), Some(0));
     scratch.expect(&["grow", "grow.img"]);
-    assert!(!scratch.run(&["grow", "grow.img"]).status.success());
+    let already_grown = scratch.expect(&["grow", "grow.img"]);
+    assert_eq!(already_grown, b"Filesystem already spans 3145728 bytes\n");
     assert_eq!(scratch.fsck(&["-n", "grow.img"]).status.code(), Some(0));
     assert_eq!(scratch.expect(&["read", "grow.img", "sample"]), b"keep me");
 }
