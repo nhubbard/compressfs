@@ -72,6 +72,10 @@ vm-nvme-paged-powercut: tools module
 vm-nvme-paged-unlink-powercut: tools module
 	VM_LOG="$${VM_LOG:-build/vm-nvme-paged-unlink-powercut.log}" ./tests/run-vm.sh --nvme-paged-unlink-power-cut
 
+.PHONY: vm-nvme-indexed-salvage
+vm-nvme-indexed-salvage: tools module
+	VM_LOG="$${VM_LOG:-build/vm-nvme-indexed-salvage.log}" ./tests/run-vm.sh --nvme-indexed-salvage
+
 .PHONY: vm-nvme-indexed-wide
 vm-nvme-indexed-wide: tools module
 	VM_LOG="$${VM_LOG:-build/vm-nvme-indexed-wide.log}" ./tests/run-vm.sh --nvme-indexed-wide
@@ -156,7 +160,7 @@ check-full: test vm-fsck-block vm-powercut vm-writeback-fault vm-flush-fault vm-
 	vm-io-trace vm-write-io-trace vm-read-fault vm-checkpoint-read-fault vm-paged-checkpoint-read-fault vm-paged-flush-fault vm-paged-namespace-fault vm-paged-slot-fault vm-paged-batch-fault \
 	vm-paged-older-root-read-fault vm-indexed-checkpoint-read-fault vm-paged-truncate-batch-fault vm-payload-write-fault vm-punch-fault vm-reclaim-fault vm-v4-limit \
 	vm-orphan-recovery-fault vm-create-fault vm-rename-fault \
-	vm-nvme vm-nvme-indexed-wide vm-nvme-indexed-format vm-nvme-indexed-powercut vm-nvme-indexed-punch-powercut vm-nvme-indexed-punch-flush-fault vm-nvme-indexed-unlink-powercut vm-nvme-indexed-symlink-powercut vm-nvme-paged-powercut vm-nvme-paged-unlink-powercut vm-nvme-paged-flush-fault vm-nvme-concurrent vm-nvme-wide vm-nvme-concurrent-rw vm-nvme-trim vm-nvme-fitrim vm-nvme-paged-fitrim
+	vm-nvme vm-nvme-indexed-salvage vm-nvme-indexed-wide vm-nvme-indexed-format vm-nvme-indexed-powercut vm-nvme-indexed-punch-powercut vm-nvme-indexed-punch-flush-fault vm-nvme-indexed-unlink-powercut vm-nvme-indexed-symlink-powercut vm-nvme-paged-powercut vm-nvme-paged-unlink-powercut vm-nvme-paged-flush-fault vm-nvme-concurrent vm-nvme-wide vm-nvme-concurrent-rw vm-nvme-trim vm-nvme-fitrim vm-nvme-paged-fitrim
 
 clean:
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" clean

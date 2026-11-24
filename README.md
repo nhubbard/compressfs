@@ -425,6 +425,10 @@ volumes, it selects a structurally readable checkpoint, preserves file
 sizes and names, and verifies both checkpoints in the output before
 publishing it. The source is read-only. Damaged symbolic-link targets
 and unrecoverable namespace corruption still require separate recovery.
+`make vm-nvme-indexed-salvage` damages a regular-file chunk, verifies
+the salvage copy, and mounts it on an emulated NVMe device. It checks
+the preserved symlink and zero-filled hole, then writes through the
+symlink and verifies the bytes after remount and offline fsck.
 [Recovery behavior and exit statuses](docs/format-v2.md#offline-checking-and-checkpoint-recovery)
 
 The system checker can dispatch through `fsck -t compressfs -a -f SOURCE`

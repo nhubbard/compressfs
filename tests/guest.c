@@ -6472,6 +6472,47 @@ static void nvme_trim_probe(int mounted)
 	puts("COMPRESSFS_NVME_TRIM_PASS");
 }
 
+static void verify_indexed_salvage(void)
+{
+	struct stat info;
+	unsigned char *expected = malloc(3 * CHUNK);
+	const char *device;
+	int fd;
+
+	check(expected != NULL, "allocate indexed salvage read oracle");
+	memset(expected, 'A', CHUNK);
+	memset(expected + CHUNK, 0, CHUNK);
+	memset(expected + 2 * CHUNK, 'C', CHUNK);
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed salvage devtmpfs");
+	load("/compressfs.ko", "");
+	device = probe_device();
+	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount the salvaged indexed NVMe volume writable");
+	fd = open(ROOT "/link", O_RDWR);
+	check(fd >= 0 && fstat(fd, &info) == 0 && info.st_size == 3 * CHUNK &&
+	      info.st_blocks == 16 && lseek(fd, 0, SEEK_HOLE) == CHUNK &&
+	      lseek(fd, CHUNK, SEEK_DATA) == 2 * CHUNK,
+	      "salvage keeps the symlink, file size, and exact recovered hole");
+	for (size_t offset = 0; offset < 3 * CHUNK; offset += 4096)
+		check_window(fd, expected, 3 * CHUNK, offset, 4096);
+	check(pwrite(fd, "new!", 4, CHUNK + 100) == 4 && fsync(fd) == 0,
+	      "write into the recovered hole and sync");
+	memcpy(expected + CHUNK + 100, "new!", 4);
+	close(fd);
+	check(umount(ROOT) == 0 &&
+	      mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "remount the updated salvage copy read-only");
+	fd = open_file(ROOT "/link");
+	check(fstat(fd, &info) == 0 && info.st_size == 3 * CHUNK && info.st_blocks == 24,
+	      "recover the updated inode size and allocations");
+	for (size_t offset = 0; offset < 3 * CHUNK; offset += 4096)
+		check_window(fd, expected, 3 * CHUNK, offset, 4096);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount the verified salvage copy");
+	free(expected);
+	puts("COMPRESSFS_INDEXED_SALVAGE_PASS");
+}
+
 static void verify_indexed_wide(void)
 {
 	const off_t count = 131073;
@@ -6846,6 +6887,8 @@ int main(void)
 			paged_checkpoint_read_fault();
 		else if (probe && !strncmp(probe, "paged-recovered-", sizeof("paged-recovered-") - 1))
 			paged_flush_recovered(probe);
+		else if (probe && !strcmp(probe, "indexed-salvage"))
+			verify_indexed_salvage();
 		else if (probe && !strcmp(probe, "indexed-wide"))
 			verify_indexed_wide();
 		else if (probe && !strcmp(probe, "v4-limit"))

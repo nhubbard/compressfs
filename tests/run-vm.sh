@@ -15,6 +15,7 @@ case "$mode" in
   --nvme-fitrim) nvme=1; mode=--fitrim ;;
   --nvme-trim) nvme=1; mode=--trim ;;
   --nvme-write) nvme=1; mode=--write-io-trace ;;
+  --nvme-indexed-salvage) nvme=1; mode=--indexed-salvage ;;
   --nvme-indexed-wide) nvme=1; mode=--indexed-wide ;;
   --nvme-indexed-format) nvme=1; mode=--indexed-format ;;
   --nvme-indexed-symlink-power-cut) nvme=1; mode=--indexed-symlink-power-cut ;;
@@ -32,14 +33,14 @@ case "$mode" in
   --nvme-sync-final-flush-fault) nvme=1; mode=--sync-final-flush-fault ;;
 esac
 case "$mode" in
-  ''|--concurrent|--concurrent-rw|--power-cut|--paged-power-cut|--indexed-power-cut|--indexed-punch-power-cut|--paged-unlink-power-cut|--indexed-unlink-power-cut|--indexed-symlink-power-cut|--indexed-format|--indexed-wide|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--indexed-checkpoint-read-fault|--paged-older-root-read-fault|--paged-preflush-fault|--paged-final-flush-fault|--paged-slot-fault|--paged-batch-fault|--paged-truncate-batch-fault|--paged-create-final-flush-fault|--paged-rename-final-flush-fault|--v4-limit|--trim|--fitrim|--paged-fitrim) ;;
+  ''|--concurrent|--concurrent-rw|--power-cut|--paged-power-cut|--indexed-power-cut|--indexed-punch-power-cut|--paged-unlink-power-cut|--indexed-unlink-power-cut|--indexed-symlink-power-cut|--indexed-format|--indexed-wide|--indexed-salvage|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--indexed-checkpoint-read-fault|--paged-older-root-read-fault|--paged-preflush-fault|--paged-final-flush-fault|--paged-slot-fault|--paged-batch-fault|--paged-truncate-batch-fault|--paged-create-final-flush-fault|--paged-rename-final-flush-fault|--v4-limit|--trim|--fitrim|--paged-fitrim) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
 paged_flush=0
 case "$mode" in
   --paged*-preflush-fault|--paged*-final-flush-fault|--paged-slot-fault|--paged-batch-fault|--paged-truncate-batch-fault) paged_flush=1 ;;
 esac
-if [[ ( "$mode" == --concurrent* || "$mode" == --trim || "$mode" == --fitrim || "$mode" == --paged-fitrim || "$mode" == --paged-power-cut || "$mode" == --indexed-power-cut || "$mode" == --indexed-punch-power-cut || "$mode" == --paged-unlink-power-cut || "$mode" == --indexed-format || "$mode" == --indexed-wide || "$mode" == --indexed-symlink-power-cut ) && "$nvme" == 0 ]]; then
+if [[ ( "$mode" == --concurrent* || "$mode" == --trim || "$mode" == --fitrim || "$mode" == --paged-fitrim || "$mode" == --paged-power-cut || "$mode" == --indexed-power-cut || "$mode" == --indexed-punch-power-cut || "$mode" == --paged-unlink-power-cut || "$mode" == --indexed-format || "$mode" == --indexed-wide || "$mode" == --indexed-salvage || "$mode" == --indexed-symlink-power-cut ) && "$nvme" == 0 ]]; then
   printf 'This probe requires the --nvme variant\n' >&2
   exit 2
 fi
@@ -235,6 +236,39 @@ with open(sys.argv[1], "r+b") as disk:
     disk.write(b"guard")
 PARTITION
   dd if="$work/powercut.cfs" of="$work/mbr" bs=512 count=1 status=none
+elif [[ "$mode" == --indexed-salvage ]]; then
+  mkdir "$work/tree"
+  python3 - "$work/tree/sample" <<'PYTHON_PAYLOAD'
+import pathlib
+import random
+import sys
+
+chunk = 128 * 1024
+payload = b"A" * chunk + random.Random(0xC0FFEE).randbytes(chunk) + b"C" * chunk
+pathlib.Path(sys.argv[1]).write_bytes(payload)
+PYTHON_PAYLOAD
+  ln -s sample "$work/tree/link"
+  "$mkfs" --indexed format "$work/damaged.cfs" 1048576 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/tree" --extended-format
+  "$fsck" -n "$work/damaged.cfs"
+  python3 - "$work/damaged.cfs" "$work/tree/sample" <<'PYTHON_DAMAGE'
+import pathlib
+import sys
+
+image = pathlib.Path(sys.argv[1])
+contents = bytearray(image.read_bytes())
+chunk = 128 * 1024
+middle = pathlib.Path(sys.argv[2]).read_bytes()[chunk:2 * chunk]
+offset = contents.index(middle)
+assert contents.find(middle, offset + 1) == -1
+contents[offset] ^= 1
+image.write_bytes(contents)
+PYTHON_DAMAGE
+  before=$(sha256sum "$work/damaged.cfs")
+  result=0
+  "$fsck" --salvage-copy "$work/powercut.cfs" "$work/damaged.cfs" || result=$?
+  [[ "$result" == 1 ]]
+  [[ "$before" == "$(sha256sum "$work/damaged.cfs")" ]]
+  "$fsck" -n "$work/powercut.cfs"
 elif [[ "$mode" == --indexed-symlink-power-cut ]]; then
   mkdir "$work/tree"
   printf 'seed' > "$work/tree/sample"
@@ -970,7 +1004,10 @@ RULE
 fi
 
 probe_marker=
-if [[ "$mode" == --indexed-wide ]]; then
+if [[ "$mode" == --indexed-salvage ]]; then
+  cmdline+=" compressfs_io_probe=indexed-salvage"
+  probe_marker=COMPRESSFS_INDEXED_SALVAGE_PASS
+elif [[ "$mode" == --indexed-wide ]]; then
   cmdline+=" compressfs_io_probe=indexed-wide"
   if [[ "$fixture" == --indexed-wide-compressed ]]; then
     cmdline+=" compressfs_indexed_wide_compressed=1"
@@ -1107,7 +1144,7 @@ if [[ "$mode" == --write-io-trace ]]; then
   "$mkfs" --v2 verify "$work/powercut.cfs" | tee -a "$log"
 fi
 
-if [[ "$mode" == --v4-limit || "$mode" == --indexed-wide ]]; then
+if [[ "$mode" == --v4-limit || "$mode" == --indexed-wide || "$mode" == --indexed-salvage ]]; then
   "$fsck" -n "$work/powercut.cfs" | tee -a "$log"
 fi
 
