@@ -43,7 +43,22 @@ fn namespace(
     metadata: &mut BTreeMap<u64, (Index, u64)>,
 ) -> io::Result<BTreeMap<u64, InodeUsage>> {
     let geometry = Geometry::new(DATA_START, checkpoint.capacity, checkpoint.sequence)?;
-    let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
+    let address = std::cell::Cell::new(DATA_START);
+    let read = |offset, page: &mut [u8; PAGE_SIZE]| {
+        address.set(offset);
+        file.read_exact_at(page, offset)
+    };
+    let tree_error = |name, error: io::Error| match error.kind() {
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => io::Error::new(
+            error.kind(),
+            format!(
+                "checkpoint sequence {}, {name} index, byte offset {}: {error}",
+                checkpoint.sequence,
+                address.get()
+            ),
+        ),
+        _ => error,
+    };
     let mut scratch = vec![[0; PAGE_SIZE]; usize::from(namespace_tree::MAX_LEVEL) + 1];
     let mut claim = |address, index| {
         if metadata
@@ -85,7 +100,8 @@ fn namespace(
             }
             Ok(())
         },
-    )?;
+    )
+    .map_err(|error| tree_error("inode", error))?;
     if !inodes.get(&1).is_some_and(InodeUsage::directory) {
         return Err(malformed("missing indexed root directory"));
     }
@@ -125,7 +141,8 @@ fn namespace(
             }
             Ok(())
         },
-    )?;
+    )
+    .map_err(|error| tree_error("directory", error))?;
     for inode in inodes.values() {
         if inode.directory() {
             if Some(inode.record.links) != inode.subdirectories.checked_add(2) {
