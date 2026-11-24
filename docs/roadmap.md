@@ -170,6 +170,14 @@ disorder. In the v4 limit probe, two slot-reuse preparation samples took
 159 and 526 ms with heapsort and 69 and 75 ms with the fast path. All
 four guest runs verified the reopened data and both checkpoints.
 
+Checkpoint preparation now computes one metadata checksum using the
+kernel CRC-32 routine and validates the same buffer's table and ranges.
+Mount and offline verification still check the stored checksum.
+Two QEMU overwrite samples took about 181–183 ms with the single
+checksum pass and 94–100 ms with the prior code. An earlier run with
+one pass took 66 ms. The probe times full preparation and does not
+isolate checksum cost.
+
 - The current VFS readahead groups locked folios by logical chunk and
   decodes each requested span once with a synchronous demand fallback.
   Measure cold-cache misses and contention before adding asynchronous

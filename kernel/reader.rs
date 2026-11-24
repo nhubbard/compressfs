@@ -67,7 +67,7 @@ unsafe extern "C" {
     fn crc32_le(crc: u32, data: *const c_void, len: usize) -> u32;
 }
 
-fn payload_crc(data: &[u8]) -> u32 {
+fn kernel_crc32(data: &[u8]) -> u32 {
     // SAFETY: The kernel CRC routine reads exactly len bytes without retaining
     // the pointer. The initial seed and final complement match the disk format.
     !unsafe { crc32_le(!0, data.as_ptr().cast(), data.len()) }
@@ -597,7 +597,7 @@ unsafe fn fill_chunk(state: &mut ReadState, ext: ChunkRead) -> Result {
     let stored = unsafe { slice::from_raw_parts(target, ext.stored) };
     // SAFETY: The clock helper has no lifetime requirements.
     let start = unsafe { cfs_measure_start() };
-    let bad_crc = payload_crc(stored) != ext.crc;
+    let bad_crc = kernel_crc32(stored) != ext.crc;
     // SAFETY: The live mount owns the counters and start uses the same clock.
     unsafe { cfs_account_payload_crc(state.sb, start, stored.len(), bad_crc) };
     if bad_crc {
@@ -1130,11 +1130,14 @@ fn prepare_snapshot(
         capacity,
         sequence,
         length: len,
-        snapshot_crc: format::crc32(&snapshot.bytes()[..len]),
+        snapshot_crc: kernel_crc32(&snapshot.bytes()[..len]),
     };
     let mut block = Buffer::new(disk_v2::BLOCK as usize)?;
     checkpoint.encode_into(block.bytes_mut().try_into().map_err(|_| EIO)?);
-    let candidate = View::open(&snapshot.bytes()[..len], &checkpoint).map_err(|_| EUCLEAN)?;
+    // The checksum was just computed over this immutable buffer. Validate
+    // the table and ranges without re-reading every byte for the same CRC.
+    let candidate = View::tables(&snapshot.bytes()[..len], capacity, sequence, commit.version)
+        .map_err(|_| EUCLEAN)?;
     let mut ranges = Buffer::new(candidate.extents * size_of::<Range>())?;
     candidate
         .validate(commit.version, ranges.ranges())
@@ -1910,7 +1913,7 @@ unsafe fn build_write(
                 logical: logical as u32,
                 visible: logical as u32,
                 codec: disk_v2::RAW,
-                crc: payload_crc(&payload.bytes()[..logical]),
+                crc: kernel_crc32(&payload.bytes()[..logical]),
             },
         };
         let pos = reserved[..reserved_len].partition_point(|entry| entry.extent.offset < physical);
@@ -2068,7 +2071,7 @@ fn build_punch(
                 logical: visible as u32,
                 visible: visible as u32,
                 codec: disk_v2::RAW,
-                crc: payload_crc(out),
+                crc: kernel_crc32(out),
             };
             payloads
                 .push(
@@ -2292,7 +2295,7 @@ unsafe extern "C" fn cfs_prepare_recompress(
                 logical: candidate.visible,
                 visible: candidate.visible,
                 codec: disk_v2::ZSTD,
-                crc: payload_crc(encoded),
+                crc: kernel_crc32(encoded),
             },
         };
         let mut payloads = Payloads::with_capacity(1, GFP_KERNEL)?;
