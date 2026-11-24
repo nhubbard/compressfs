@@ -76,6 +76,11 @@ mapped byte and extent counts stay constant. The probe verifies the
 updated data after remount and checks both checkpoints offline. Use
 `VM_INDEXED_WIDE_EXTENTS` to increase the number of mapped
 chunks. For example, 1048577 extents exercise writes beyond 128 GiB.
+With 1,048,577 permuted sparse extents and a 1 GiB QEMU guest, the
+mount took 2.23 s and an extent insertion with fsync took 292 ms.
+Staged validation accounted for 174 ms and checkpoint I/O for 99 ms.
+Full-file FIEMAP counted the mappings without reading the extent tree.
+The remount and offline verification passed after further mutations.
 To exercise the 700 GB logical address range, run
 `VM_INDEXED_WIDE_EXTENTS=5340577 VM_MEMORY_MIB=2048 VM_TIMEOUT=300 make vm-nvme-indexed-wide`.
 This uses one visible byte per mapped chunk and measures the cost of
