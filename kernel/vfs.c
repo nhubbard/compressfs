@@ -1261,9 +1261,9 @@ static void cfs_lock_read_span(struct cfs_sb *s, struct mutex *lock)
  */
 static void cfs_end_read(struct cfs_sb *s, struct cfs_read_workspace *workspace)
 {
-	mutex_unlock(&workspace->lock);
 	if (s->mounted_writable)
 		up_read(&s->snapshot_lock);
+	mutex_unlock(&workspace->lock);
 }
 
 static struct cfs_read_workspace *cfs_begin_read(struct cfs_sb *s, struct inode *inode,
@@ -1275,15 +1275,17 @@ static struct cfs_read_workspace *cfs_begin_read(struct cfs_sb *s, struct inode 
 	struct cfs_read_workspace *workspace = &s->parallel_reads[key & (s->read_workspaces - 1)];
 
 	if (readahead) {
-		if (s->mounted_writable && !down_read_trylock(&s->snapshot_lock))
+		if (!mutex_trylock(&workspace->lock))
 			return NULL;
-		if (mutex_trylock(&workspace->lock))
-			goto prepare;
-		if (s->mounted_writable)
-			up_read(&s->snapshot_lock);
-		return NULL;
+		if (s->mounted_writable && !down_read_trylock(&s->snapshot_lock)) {
+			mutex_unlock(&workspace->lock);
+			return NULL;
+		}
+		goto prepare;
 	}
 
+	/* A reader queued for scratch must not pin the checkpoint. */
+	cfs_lock_read_span(s, &workspace->lock);
 	if (s->mounted_writable && !down_read_trylock(&s->snapshot_lock)) {
 		u64 start = ktime_get_ns();
 		u64 wait;
@@ -1295,8 +1297,6 @@ static struct cfs_read_workspace *cfs_begin_read(struct cfs_sb *s, struct inode 
 		atomic64_inc(&s->metrics[CFS_SNAPSHOT_READ_CONTENTIONS]);
 		atomic64_add(wait, &s->metrics[CFS_SNAPSHOT_READ_WAIT_NS]);
 	}
-	cfs_lock_read_span(s, &workspace->lock);
-
 prepare:
 	if (!workspace->state.decoder) {
 		/* The folio and snapshot locks prohibit filesystem reclaim here. */

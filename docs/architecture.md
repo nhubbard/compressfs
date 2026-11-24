@@ -379,6 +379,8 @@ a volume sample.
   work on the writer and background recompression paths.
 - `read_lock_contentions` counts contended acquisitions of the workspace
   mutex and, on mounts opened writable, the shared snapshot lock.
+  Readers acquire the workspace first so a wait for scratch does not
+  hold the checkpoint lock. Readahead tries both locks without waiting.
   `read_lock_wait_ns` sums the wait time for those acquisitions. Warm
   page-cache reads bypass these callbacks.
   `snapshot_read_contentions` and `snapshot_read_wait_ns` count the subset
