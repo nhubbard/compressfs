@@ -78,7 +78,10 @@ Inputs must be regular files and should stay stable while the image is built.
 The builder checks each input's identity, size, and modification and
 change timestamps before and after reading it. The indexed formatter also
 checks source directories for changes before publishing and requires the
-image destination to be outside the source tree.
+image destination to be outside the source tree. Pass `--preserve-mtime`
+after the source directory to retain file and directory modification
+times when formatting an indexed image or block device. The default
+initializes timestamps to the Unix epoch.
 
 ```sh
 make tools

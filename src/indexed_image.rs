@@ -29,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed inspect SOURCE\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime]\n       mkcompressfs --indexed inspect SOURCE\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
 
 struct Input {
     inode: InodeRecord,
@@ -44,6 +44,7 @@ struct Name {
 
 #[derive(Default)]
 struct SourceTree {
+    preserve_mtime: bool,
     inputs: Vec<Input>,
     entries: Vec<Name>,
     hardlinks: BTreeMap<(u64, u64), usize>,
@@ -88,6 +89,18 @@ impl SourceTree {
         }
         let index = self.inputs.len();
         let number = index as u64 + 1;
+        let mtime_ns = if self.preserve_mtime {
+            let nanos =
+                i128::from(metadata.mtime()) * 1_000_000_000 + i128::from(metadata.mtime_nsec());
+            i64::try_from(nanos).map_err(|_| {
+                invalid(&format!(
+                    "indexed source mtime is out of range for {:?}",
+                    path
+                ))
+            })?
+        } else {
+            0
+        };
         let inode = InodeRecord {
             number,
             mode: (metadata.mode() & if directory { 0o173777 } else { 0o170777 }) as u16,
@@ -97,7 +110,7 @@ impl SourceTree {
             size: if directory { 0 } else { metadata.len() },
             allocated: 0,
             atime_ns: 0,
-            mtime_ns: 0,
+            mtime_ns,
             ctime_ns: 0,
         };
         let source = if directory {
@@ -875,8 +888,13 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             );
         }
     }
-    let [command, target, capacity_or_force, id, source] = args.as_slice() else {
+    let [command, target, capacity_or_force, id, source, options @ ..] = args.as_slice() else {
         return Err(invalid(USAGE));
+    };
+    let preserve_mtime = match options {
+        [] => false,
+        [option] if option == "--preserve-mtime" => true,
+        _ => return Err(invalid(USAGE)),
     };
     let target = Path::new(target);
     let source = Path::new(source);
@@ -892,23 +910,34 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
                 .filter(|path| !path.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
             if parent.canonicalize()?.starts_with(source.canonicalize()?) {
-                return Err(invalid("indexed image destination is inside the source tree"));
+                return Err(invalid(
+                    "indexed image destination is inside the source tree",
+                ));
             }
             publish(target, |image| {
                 image.set_len(capacity)?;
-                format(image, capacity, id, source)
+                format(image, capacity, id, source, preserve_mtime)
             })
         }
         Some("format-device") if capacity_or_force == "--force" => {
             let (device, capacity) = crate::check::open_blank_paged_device(target)?;
-            format(&device, capacity, id, source)
+            format(&device, capacity, id, source, preserve_mtime)
         }
         _ => Err(invalid(USAGE)),
     }
 }
 
-fn format(image: &File, capacity: u64, id: [u8; 16], source: &Path) -> io::Result<()> {
-    let mut tree = SourceTree::default();
+fn format(
+    image: &File,
+    capacity: u64,
+    id: [u8; 16],
+    source: &Path,
+    preserve_mtime: bool,
+) -> io::Result<()> {
+    let mut tree = SourceTree {
+        preserve_mtime,
+        ..SourceTree::default()
+    };
     tree.collect(source, 0, OsStr::new(""))?;
     let chunk_count = tree
         .inputs
@@ -1017,6 +1046,47 @@ fn format(image: &File, capacity: u64, id: [u8; 16], source: &Path) -> io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_formatter_preserves_file_and_directory_mtime_on_request() {
+        use std::{
+            fs::FileTimes,
+            time::{Duration, UNIX_EPOCH},
+        };
+
+        let scratch = crate::tests::Scratch::new();
+        let source = scratch.0.join("source");
+        fs::create_dir(&source).unwrap();
+        let file = File::create(source.join("file")).unwrap();
+        let root = File::open(&source).unwrap();
+        file.set_times(FileTimes::new().set_modified(UNIX_EPOCH - Duration::from_millis(1234)))
+            .unwrap();
+        root.set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_millis(5678)))
+            .unwrap();
+
+        for (preserve, expected) in [(false, [0, 0]), (true, [5_678_000_000, -1_234_000_000])] {
+            let target = scratch
+                .0
+                .join(if preserve { "preserved" } else { "default" });
+            let mut args = vec![
+                OsString::from("format"),
+                target.clone().into_os_string(),
+                OsString::from("65536"),
+                OsString::from("1bfb0449885b9ae2ce530fa87a304326"),
+                source.clone().into_os_string(),
+            ];
+            if preserve {
+                args.push(OsString::from("--preserve-mtime"));
+            }
+            run(args.into_iter()).unwrap();
+            let image = File::open(target).unwrap();
+            let checkpoint = indexed_check::load(&image, 65536).unwrap().current;
+            for (index, expected) in expected.into_iter().enumerate() {
+                let inode = find_inode(&image, checkpoint, index as u64 + 1).unwrap();
+                assert_eq!(inode.mtime_ns, expected);
+            }
+        }
+    }
 
     #[test]
     fn indexed_formatter_detects_a_replaced_source_directory() {
