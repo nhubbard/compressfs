@@ -133,6 +133,7 @@ struct cfs_read_workspace {
 };
 
 struct cfs_sb {
+	bool verify_allocations;
 	atomic64_t metrics[CFS_METRICS];
 	u64 mount_id[2];
 	struct cfs_read_state read;
@@ -182,6 +183,7 @@ struct cfs_sb {
 };
 
 struct cfs_mount_options {
+	bool verify_allocations;
 	u32 cold_seconds;
 	u32 read_workspaces;
 	u32 max_folio_order;
@@ -2347,7 +2349,8 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		s->v2 = !ret;
 		if (ret == -EUCLEAN && size >= 3 * CFS_BLOCK) {
 			ret = cfs_load_paged(sb, size, &s->metadata, &s->length, &s->info,
-					     s->commit.uuid, &s->commit.sequence, &s->commit.degraded);
+					     s->commit.uuid, &s->commit.sequence, &s->commit.degraded,
+					     opts->verify_allocations);
 			if (!ret)
 				s->commit.version = CFS_PAGED_VERSION;
 		}
@@ -2357,6 +2360,9 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (ret)
 		return ret;
 
+	if (opts->verify_allocations && s->commit.version != CFS_PAGED_VERSION)
+		return -EOPNOTSUPP;
+	s->verify_allocations = opts->verify_allocations;
 	if (!s->v2 && !sb_rdonly(sb))
 		return -EROFS;
 	if (s->v2 || s->commit.version == CFS_PAGED_VERSION)
@@ -2504,7 +2510,8 @@ static int cfs_get_tree(struct fs_context *fc)
 	if (ret || !opts)
 		return ret;
 	s = fc->root->d_sb->s_fs_info;
-	if ((opts->recompress_set && READ_ONCE(s->cold_seconds) != opts->cold_seconds) ||
+	if ((opts->verify_allocations && !s->verify_allocations) ||
+	    (opts->recompress_set && READ_ONCE(s->cold_seconds) != opts->cold_seconds) ||
 	    (opts->writeback && !s->writeback) ||
 	    (opts->read_workspaces && opts->read_workspaces != s->read_workspaces) ||
 	    (opts->folio_order_set && opts->max_folio_order != s->max_folio_order) ||
@@ -2514,6 +2521,7 @@ static int cfs_get_tree(struct fs_context *fc)
 }
 
 enum cfs_parameter {
+	Opt_verify_allocations,
 	Opt_recompress,
 	Opt_writeback,
 	Opt_read_workspaces,
@@ -2523,6 +2531,7 @@ enum cfs_parameter {
 };
 
 static const struct fs_parameter_spec cfs_parameters[] = {
+	fsparam_flag("verify_allocations", Opt_verify_allocations),
 	fsparam_u32("recompress", Opt_recompress),
 	fsparam_flag("writeback", Opt_writeback),
 	fsparam_u32("read_workspaces", Opt_read_workspaces),
@@ -2540,6 +2549,10 @@ static int cfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 
 	if (ret < 0)
 		return ret;
+	if (ret == Opt_verify_allocations) {
+		opts->verify_allocations = true;
+		return 0;
+	}
 	if (ret == Opt_writeback) {
 		opts->writeback = true;
 		return 0;
@@ -2631,7 +2644,8 @@ static int cfs_reconfigure(struct fs_context *fc)
 	bool change_ro = (fc->sb_flags_mask & SB_RDONLY) &&
 			 !!(fc->sb_flags & SB_RDONLY) != sb_rdonly(sb);
 
-	if (opts && ((opts->writeback && !s->writeback) ||
+	if (opts && ((opts->verify_allocations && !s->verify_allocations) ||
+		     (opts->writeback && !s->writeback) ||
 		     (opts->read_workspaces && opts->read_workspaces != s->read_workspaces) ||
 		     (opts->folio_order_set && opts->max_folio_order != s->max_folio_order) ||
 		     (opts->pair_readahead_set && opts->pair_readahead != s->pair_readahead)))

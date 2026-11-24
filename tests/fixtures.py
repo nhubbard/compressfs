@@ -432,6 +432,14 @@ paged = bytearray((out / "paged").read_bytes())
 paged[5 * 4096] ^= 1  # Two leaves and one branch follow the checkpoint slots.
 save("paged-bad-payload", paged)
 
+paged = bytearray((out / "paged").read_bytes())
+leaf = 8192
+assert paged[leaf:leaf + 8] == b"CFSEXT01"
+# Keep the second key but give it the first chunk's physical allocation.
+paged[leaf + 124:leaf + 132] = paged[leaf + 76:leaf + 84]
+set32(paged, leaf + 4092, zlib.crc32(paged[leaf:leaf + 4092]))
+save("paged-overlapping-payloads", paged)
+
 # A newer checkpoint shares the unchanged tree and extends the inode sparsely.
 paged = bytearray((out / "paged").read_bytes())
 newer = bytearray(paged[:4096])

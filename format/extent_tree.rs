@@ -309,7 +309,6 @@ pub(crate) fn seek<E: From<Invalid>>(
 }
 
 /// A physical allocation referenced by a tree.
-#[allow(dead_code, reason = "used by offline validation")]
 pub(crate) enum Item {
     Node(u64),
     Payload(Key, Extent),
@@ -317,7 +316,6 @@ pub(crate) enum Item {
 
 /// Visit every reference with one caller-owned page per tree level.
 /// The visitor must detect conflicting or repeated allocations.
-#[allow(dead_code, reason = "used by offline validation")]
 pub(crate) fn walk_items<E: From<Invalid>>(
     root: u64,
     geometry: Geometry,

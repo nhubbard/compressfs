@@ -365,7 +365,13 @@ can save it alongside the I/O counters. The root report sets
 `checkpoint_degraded` when a slot or either retained root page fails
 validation. A fresh image with a blank alternate slot
 reports zero. Fields that require a full
-extent walk are omitted.
+extent walk are omitted by default. The read-only `verify_allocations`
+mount option walks both retained trees before exposing the mount. It
+rejects degraded checkpoints, overlapping claims, and inconsistent
+inode block or metadata page totals. It reports free blocks through
+`statfs` after counting shared allocations once. The scan holds one
+record per reference in memory and checks metadata and allocation
+ownership. Payload CRCs remain checked on read or by offline fsck.
 
 The shared Rust extent update primitive replaces an existing key by
 writing a new leaf and its ancestors, while both versions share

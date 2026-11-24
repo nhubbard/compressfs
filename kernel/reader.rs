@@ -422,6 +422,95 @@ fn paged_entry(
     })
 }
 
+#[derive(Clone, Copy)]
+struct PagedClaim {
+    offset: u64,
+    end: u64,
+    root: usize,
+    payload: Option<(extent_wire::Key, extent_wire::Extent)>,
+}
+
+fn paged_free_blocks(sb: *mut c_void, retained: &paged_wire::Retained) -> Result<u64> {
+    if retained.degraded {
+        return Err(EUCLEAN);
+    }
+
+    const LEVELS: usize = extent_wire::MAX_LEVEL as usize + 1;
+    let mut scratch = Buffer::new(LEVELS * extent_wire::PAGE_SIZE)?;
+    let (pages, _) = scratch.bytes_mut().as_chunks_mut::<{ extent_wire::PAGE_SIZE }>();
+    let mut claims = KVec::<PagedClaim>::new();
+    for (root, checkpoint) in [Some(&retained.current), retained.previous.as_ref()]
+        .into_iter().flatten()
+        .enumerate()
+    {
+        let geometry = extent_wire::Geometry::new(
+            paged_wire::DATA_START, checkpoint.capacity, checkpoint.sequence,
+        )?;
+        let mut nodes = 0;
+        let mut payload_bytes = 0;
+        extent_wire::walk_items(
+            checkpoint.extent_root,
+            geometry,
+            pages,
+            |offset, page| {
+                // SAFETY: Mount owns the block device and the walker lends a writable page.
+                kernel::error::to_result(unsafe {
+                    cfs_read_bytes(sb, offset, page.as_mut_ptr(), page.len())
+                })
+            },
+            |item| -> Result {
+                let (offset, length, payload) = match item {
+                    extent_wire::Item::Node(offset) => {
+                        nodes += 1;
+                        (offset, extent_wire::PAGE_SIZE as u64, None)
+                    }
+                    extent_wire::Item::Payload(key, extent) => {
+                        checkpoint.validate_extent(key, extent)?;
+                        let length = disk_v2::blocks(u64::from(extent.stored));
+                        payload_bytes += length;
+                        (extent.offset, length, Some((key, extent_wire::Extent {
+                            visible: extent.logical, ..extent
+                        })))
+                    }
+                };
+                claims.push(PagedClaim {
+                    offset, end: offset + length, root, payload,
+                }, GFP_KERNEL).map_err(|_| ENOMEM)?;
+                Ok(())
+            },
+        )?;
+        if checkpoint.extent_pages.is_some_and(|pages| pages != nodes)
+            || checkpoint.inode.and_then(|inode| inode.allocated_bytes)
+                .is_some_and(|bytes| bytes != payload_bytes)
+        {
+            return Err(EUCLEAN);
+        }
+    }
+
+    claims.sort_unstable_by_key(|claim| claim.offset);
+    let mut free = retained.current.capacity - paged_wire::DATA_START;
+    let mut last: Option<PagedClaim> = None;
+    for &claim in claims.iter() {
+        if let Some(previous) = last {
+            if previous.end > claim.offset {
+                if previous.offset != claim.offset || previous.end != claim.end
+                    || previous.root == claim.root || previous.root == usize::MAX
+                    || previous.payload != claim.payload
+                {
+                    return Err(EUCLEAN);
+                }
+                // An exact allocation can appear once in each retained tree.
+                // A third claim would necessarily repeat one of the roots.
+                last = Some(PagedClaim { root: usize::MAX, ..claim });
+                continue;
+            }
+        }
+        free -= claim.end - claim.offset;
+        last = Some(claim);
+    }
+    Ok(free / extent_wire::PAGE_SIZE as u64)
+}
+
 #[no_mangle]
 unsafe extern "C" fn cfs_load_paged(
     sb: *mut c_void,
@@ -432,6 +521,7 @@ unsafe extern "C" fn cfs_load_paged(
     uuid: *mut [u8; 16],
     sequence: *mut u64,
     degraded: *mut bool,
+    verify_allocations: bool,
 ) -> i32 {
     let result = (|| -> Result {
         let mut left = Buffer::new(extent_wire::PAGE_SIZE)?;
@@ -496,7 +586,9 @@ unsafe extern "C" fn cfs_load_paged(
         let checkpoint = retained.current;
         let degraded_mount = retained.degraded;
         let entries = u32::from(checkpoint.inode.is_some());
-        let free_blocks = if alternate_blank && checkpoint.sequence == 0 {
+        let free_blocks = if verify_allocations {
+            paged_free_blocks(sb, &retained)?
+        } else if alternate_blank && checkpoint.sequence == 0 {
             checkpoint.fresh_free_blocks().unwrap_or(0)
         } else {
             0

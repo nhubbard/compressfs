@@ -2218,6 +2218,20 @@ static void verify_paged(void)
 	}
 	puts("VM: native paged reads verified both retained offline overwrite generations");
 
+	loop = attach("paged-overwritten", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "verify allocations across both retained paged roots");
+	check(statfs(ROOT, &space) == 0 && space.f_bfree == 35 && !space.f_bavail,
+	      "account for shared and private allocations in retained roots");
+	check(umount(ROOT) == 0, "unmount verified paged allocation map");
+	detach(loop);
+
+	loop = attach("paged-overlapping-payloads", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") < 0 &&
+	      errno == EUCLEAN, "reject overlapping payload ownership on verified mount");
+	detach(loop);
+	puts("VM: paged allocation verification counts shared space and rejects overlaps");
+
 	loop = attach("paged-bad-older-root", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
 	      "paged mount keeps the valid newest root when the older root is damaged");
