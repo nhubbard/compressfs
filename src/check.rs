@@ -11,7 +11,11 @@ use std::{
     path::Path,
 };
 
-const USAGE: &str = "Usage: fsck.compressfs [-n | --repair-copy OUTPUT | --salvage-copy OUTPUT | --repair-in-place] [--] SOURCE";
+const USAGE: &str = "Usage: fsck.compressfs [-n | -p | -a | --repair-copy OUTPUT | --salvage-copy OUTPUT | --repair-in-place] [--] SOURCE";
+
+fn check_flag(flag: &OsStr) -> bool {
+    matches!(flag.as_bytes(), b"-n" | b"-p" | b"-a")
+}
 
 pub(super) enum Repair<'a> {
     Check,
@@ -32,7 +36,9 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     // Keep option arguments in place so a copy destination may also be named '--'.
     let source_is_literal = match args.as_slice() {
         [separator, _] => separator == "--",
-        [flag, separator, _] => (flag == "-n" || flag == "--repair-in-place") && separator == "--",
+        [flag, separator, _] => {
+            (check_flag(flag) || flag == "--repair-in-place") && separator == "--"
+        }
         [flag, _, separator, _] => {
             (flag == "--repair-copy" || flag == "--salvage-copy") && separator == "--"
         }
@@ -49,7 +55,8 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         [path] if source_is_literal || !path.as_encoded_bytes().starts_with(b"-") => {
             (path, Repair::Check)
         }
-        [flag, path] if flag == "-n" => (path, Repair::Check),
+        // Boot-time checks must not choose a recovery checkpoint on their own.
+        [flag, path] if check_flag(flag) => (path, Repair::Check),
         [flag, path] if flag == "--repair-in-place" => (path, Repair::InPlace),
         [flag, output, path] if flag == "--repair-copy" => (path, Repair::Copy(Path::new(output))),
         [flag, output, path] if flag == "--salvage-copy" => {

@@ -142,6 +142,9 @@ The exit status is 0 for a clean image, 4 for corruption or
 degraded checkpoint redundancy, 8 for operational errors, or 16 for
 invalid usage. Put `--` immediately before a source name beginning
 with a dash, as in `fsck.compressfs -n -- -snapshot.cfs`.
+The boot-time flags `-p` and `-a` perform the same read-only check
+as `-n`. A damaged volume returns status 4 for operator-directed
+recovery.
 A fresh v2 image with a sequence-zero checkpoint and an
 unused, zeroed second slot is clean. On payload damage, the read-only
 check reports every affected file and visible range on v1. On checkpointed

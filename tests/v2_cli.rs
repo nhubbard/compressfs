@@ -162,6 +162,8 @@ fn fsck_literal_sources_preserve_exit_statuses() {
     for (args, status) in [
         (&["--", "--help"][..], 0),
         (&["-n", "--", "--help"], 0),
+        (&["-p", "--", "--help"], 0),
+        (&["-a", "--", "--help"], 0),
         (&["--", "-truncated"], 4),
         (&["--", "-missing"], 8),
         (&["-missing"], 16),
@@ -505,6 +507,11 @@ fn fsck_repairs_in_place_only_when_needed() {
     let image = OpenOptions::new().write(true).open(&source).unwrap();
     image.write_all_at(b"bad root", 0).unwrap();
     assert_eq!(scratch.fsck(&["-n", "repair.img"]).status.code(), Some(4));
+    let degraded = fs::read(&source).unwrap();
+    for flag in ["-p", "-a"] {
+        assert_eq!(scratch.fsck(&[flag, "repair.img"]).status.code(), Some(4));
+        assert_eq!(fs::read(&source).unwrap(), degraded);
+    }
     assert_eq!(scratch.fsck(&repair).status.code(), Some(1));
     let repaired = fs::read(&source).unwrap();
     assert_eq!(scratch.fsck(&repair).status.code(), Some(0));
