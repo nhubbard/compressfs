@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+mod codec;
+mod volume;
+mod wire;
+
+#[cfg(test)]
+mod tests;
+
+use self::volume::{Device, Volume, MAX_WRITE};
+use crate::{invalid, publish};
+use std::{
+    ffi::OsString,
+    fs::{File, OpenOptions},
+    io::{self, Read, Write},
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::FileExt,
+    },
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+struct ImageFile<'a>(&'a File);
+
+impl Device for ImageFile<'_> {
+    fn read(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+        self.0.read_exact_at(bytes, offset)
+    }
+
+    fn write(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.0.write_all_at(bytes, offset)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.sync_all()
+    }
+}
+
+fn number(value: &OsString) -> io::Result<u64> {
+    value
+        .to_str()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| invalid("expected an unsigned decimal integer"))
+}
+
+fn uuid(value: &OsString) -> io::Result<[u8; 16]> {
+    let bytes = value.as_os_str().as_bytes();
+    if bytes.len() != 32 || !bytes.iter().all(u8::is_ascii_hexdigit) {
+        return Err(invalid("UUID must contain 32 hexadecimal digits"));
+    }
+    let mut result = [0; 16];
+    for (i, byte) in result.iter_mut().enumerate() {
+        let pair = std::str::from_utf8(&bytes[2 * i..2 * i + 2]).unwrap();
+        *byte = u8::from_str_radix(pair, 16).unwrap();
+    }
+    Ok(result)
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
+const USAGE: &str = "Usage: mkcompressfs --v2 <command>\n  format IMAGE CAPACITY UUID [NAME ...]\n  write IMAGE NAME OFFSET SOURCE\n  truncate IMAGE NAME SIZE\n  read IMAGE NAME [OFFSET LENGTH]\n  recompress IMAGE NAME CHUNK LEVEL";
+
+pub(crate) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let args: Vec<_> = args.collect();
+    if args.as_slice() == ["--help"] {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let [command, path, params @ ..] = args.as_slice() else {
+        return Err(invalid(USAGE));
+    };
+    if command == "format" {
+        let [capacity, id, names @ ..] = params else {
+            return Err(invalid(USAGE));
+        };
+        let capacity = number(capacity)?;
+        let uuid = uuid(id)?;
+        let names = names.iter().cloned().map(OsStringExt::into_vec).collect();
+        return publish(&PathBuf::from(path), |file| {
+            file.set_len(capacity)?;
+            Volume::format(ImageFile(file), capacity, uuid, names)?;
+            Ok(())
+        });
+    }
+
+    let writable = match command.to_str() {
+        Some("read") => false,
+        Some("write" | "truncate" | "recompress") => true,
+        _ => return Err(invalid(USAGE)),
+    };
+    let [name, arguments @ ..] = params else {
+        return Err(invalid(USAGE));
+    };
+    // Reject block devices before opening them and check again on the open file.
+    let path = PathBuf::from(path);
+    if !path.metadata()?.is_file() {
+        return Err(invalid(
+            "v2 commands require a disposable regular image file",
+        ));
+    }
+    let file = OpenOptions::new().read(true).write(writable).open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(invalid(
+            "v2 commands require a disposable regular image file",
+        ));
+    }
+    if writable {
+        file.try_lock()?;
+    } else {
+        file.try_lock_shared()?;
+    }
+    let mut volume = Volume::open(ImageFile(&file), metadata.len())?;
+    let inode = volume.inode(name.as_os_str().as_bytes())?;
+
+    match (command.to_str(), arguments) {
+        (Some("write"), [offset, source]) => {
+            let mut bytes = Vec::new();
+            File::open(source)?
+                .take(MAX_WRITE as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            volume.write(inode, number(offset)?, &bytes, now())
+        }
+        (Some("truncate"), [size]) => volume.truncate(inode, number(size)?, now()),
+        (Some("recompress"), [index, level]) => {
+            let index =
+                u32::try_from(number(index)?).map_err(|_| invalid("invalid chunk index"))?;
+            let level =
+                i32::try_from(number(level)?).map_err(|_| invalid("invalid compression level"))?;
+            volume.recompress(inode, index, level)?;
+            Ok(())
+        }
+        (Some("read"), [] | [_, _]) => {
+            let (mut offset, mut remaining) = match arguments {
+                [offset, len] => (number(offset)?, number(len)?),
+                _ => (0, volume.size(inode)?),
+            };
+            let mut buffer = vec![0; crate::format::CHUNK];
+            let mut stdout = io::stdout().lock();
+            while remaining != 0 {
+                let len = remaining.min(buffer.len() as u64) as usize;
+                let n = volume.read(inode, offset, &mut buffer[..len])?;
+                if n == 0 {
+                    break;
+                }
+                stdout.write_all(&buffer[..n])?;
+                offset += n as u64;
+                remaining -= n as u64;
+            }
+            stdout.flush()
+        }
+        _ => Err(invalid(USAGE)),
+    }
+}

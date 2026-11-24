@@ -29,6 +29,11 @@ be new. The tool stages the image in a private directory beside the destination
 and publishes it atomically using Linux `renameat2(RENAME_NOREPLACE)`. An
 abrupt process kill can leave the private staging directory.
 
+The experimental [offline v2 image tool](docs/format-v2.md) supports
+transactional raw writes, truncate, recovery, and manual Zstd recompression.
+It requires userspace Rust 1.89 or newer for file locking. The native
+module mounts v1 images.
+
 ## Build the module and run the VM tests
 
 Point Kbuild at the prepared build tree for the guest kernel. Use the same

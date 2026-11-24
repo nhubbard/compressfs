@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use super::{
+    volume::{Device, Volume},
+    wire::*,
+};
+use crate::format::{crc32, CHUNK};
+use std::io;
+
+#[derive(Clone, Copy, Debug)]
+enum Failure {
+    Before,
+    After,
+    Tear,
+}
+
+#[derive(Clone)]
+struct Disk {
+    stable: Vec<u8>,
+    visible: Vec<u8>,
+    pending: Vec<(usize, Vec<u8>)>,
+    operation: usize,
+    fail: Option<(usize, Failure)>,
+}
+
+impl Disk {
+    fn new(size: u64) -> Self {
+        Self {
+            stable: vec![0; size as usize],
+            visible: vec![0; size as usize],
+            pending: Vec::new(),
+            operation: 0,
+            fail: None,
+        }
+    }
+
+    fn fault(&mut self) -> Option<Failure> {
+        self.operation += 1;
+        self.fail
+            .filter(|&(at, _)| at == self.operation)
+            .map(|(_, mode)| mode)
+    }
+
+    fn crash(&self) -> Self {
+        Self {
+            stable: self.stable.clone(),
+            visible: self.stable.clone(),
+            pending: Vec::new(),
+            operation: 0,
+            fail: None,
+        }
+    }
+}
+
+fn injected() -> io::Error {
+    io::Error::other("injected device failure")
+}
+
+impl Device for Disk {
+    fn read(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+        let offset = offset as usize;
+        bytes.copy_from_slice(&self.visible[offset..offset + bytes.len()]);
+        Ok(())
+    }
+
+    fn write(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        let fault = self.fault();
+        let offset = offset as usize;
+        if matches!(fault, Some(Failure::Before)) {
+            return Err(injected());
+        }
+        self.visible[offset..offset + bytes.len()].copy_from_slice(bytes);
+        self.pending.push((offset, bytes.to_vec()));
+        if let Some(mode) = fault {
+            let len = if matches!(mode, Failure::Tear) {
+                bytes.len() / 2
+            } else {
+                bytes.len()
+            };
+            self.stable[offset..offset + len].copy_from_slice(&bytes[..len]);
+            return Err(injected());
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let fault = self.fault();
+        if matches!(fault, Some(Failure::Before)) {
+            return Err(injected());
+        }
+        if matches!(fault, Some(Failure::Tear)) {
+            if let Some((offset, bytes)) = self.pending.last() {
+                let len = bytes.len() / 2;
+                self.stable[*offset..*offset + len].copy_from_slice(&bytes[..len]);
+            }
+            return Err(injected());
+        }
+        self.stable.copy_from_slice(&self.visible);
+        self.pending.clear();
+        if fault.is_some() {
+            Err(injected())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn volume(blocks: u64) -> Volume<Disk> {
+    let capacity = DATA + blocks * BLOCK;
+    Volume::format(
+        Disk::new(capacity),
+        capacity,
+        [0x74; 16],
+        vec![b"a".to_vec(), b"z".to_vec()],
+    )
+    .unwrap()
+}
+
+fn bytes(volume: &Volume<Disk>, file: u32) -> Vec<u8> {
+    let mut result = vec![0; volume.size(file).unwrap() as usize];
+    assert_eq!(volume.read(file, 0, &mut result).unwrap(), result.len());
+    result
+}
+
+#[test]
+fn raw_overwrite_sparse_extend_truncate_and_reopen() {
+    let mut vol = volume(240);
+    let mut expected = vec![0x11; CHUNK + 10];
+    vol.write(0, 0, &expected, 1).unwrap();
+    vol.write(0, CHUNK as u64 - 2, b"across", 2).unwrap();
+    expected[CHUNK - 2..CHUNK + 4].copy_from_slice(b"across");
+    vol.write(1, (CHUNK * 2 + 32) as u64, b"isolated", 3)
+        .unwrap();
+    assert_eq!(bytes(&vol, 0), expected);
+    let other = bytes(&vol, 1);
+    assert!(other[..CHUNK * 2 + 32].iter().all(|&b| b == 0));
+    assert_eq!(&other[CHUNK * 2 + 32..], b"isolated");
+    vol.truncate(0, CHUNK as u64 - 3, 4).unwrap();
+    vol.truncate(0, (CHUNK + 47) as u64, 5).unwrap();
+    expected.truncate(CHUNK - 3);
+    expected.resize(CHUNK + 47, 0);
+    let vol = Volume::open(vol.device.crash(), vol.current.capacity).unwrap();
+    assert_eq!(bytes(&vol, 0), expected);
+    assert_eq!(bytes(&vol, 1), other);
+    assert_eq!(vol.snapshot.files[0].mtime_ns, 5);
+}
+
+#[test]
+fn each_commit_boundary_recovers_a_complete_transaction() {
+    let mut seed = volume(260);
+    let before = vec![0x33; CHUNK + 4096];
+    seed.write(0, 0, &before, 1).unwrap();
+    seed.write(1, 0, b"other inode", 2).unwrap();
+    let capacity = seed.current.capacity;
+    let offset = CHUNK - 7;
+    let patch = vec![0x77; 32];
+    let mut after = before.clone();
+    after[offset..offset + patch.len()].copy_from_slice(&patch);
+
+    // Two payload writes, metadata write, first flush, checkpoint write, final flush.
+    for at in 1..=6 {
+        for mode in [Failure::Before, Failure::After, Failure::Tear] {
+            let mut disk = seed.device.crash();
+            disk.fail = Some((at, mode));
+            let mut vol = Volume::open(disk, capacity).unwrap();
+            assert!(
+                vol.write(0, offset as u64, &patch, 3).is_err(),
+                "{at} {mode:?}"
+            );
+            assert_eq!(bytes(&vol, 0), before);
+            if at >= 5 {
+                assert!(
+                    vol.truncate(0, 0, 4).is_err(),
+                    "ambiguous outcome can never reuse space"
+                );
+            }
+            let reopened = Volume::open(vol.device.crash(), capacity).unwrap();
+            let actual = bytes(&reopened, 0);
+            if at < 5 {
+                assert_eq!(actual, before, "{at} {mode:?}");
+            } else {
+                assert!(actual == before || actual == after, "{at} {mode:?}");
+            }
+            assert_eq!(bytes(&reopened, 1), b"other inode");
+        }
+    }
+    let mut vol = Volume::open(seed.device.crash(), capacity).unwrap();
+    vol.write(0, offset as u64, &patch, 3).unwrap();
+    assert_eq!(
+        bytes(&Volume::open(vol.device.crash(), capacity).unwrap(), 0),
+        after
+    );
+}
+
+#[test]
+fn enospc_pins_both_recovery_roots_until_rotation() {
+    let mut vol = volume(2);
+    vol.write(0, 0, b"one", 1).unwrap();
+    let first = vol.snapshot.extents[&(0, 0)].offset;
+    vol.write(0, 0, b"two", 2).unwrap();
+    assert_ne!(vol.snapshot.extents[&(0, 0)].offset, first);
+    let seq = vol.current.sequence;
+    assert_eq!(
+        vol.write(0, 0, b"xxx", 3).unwrap_err().kind(),
+        io::ErrorKind::StorageFull
+    );
+    assert_eq!(vol.current.sequence, seq);
+    assert_eq!(bytes(&vol, 0), b"two");
+    // Metadata has reserved space even while both data blocks are pinned.
+    vol.truncate(0, 5, 4).unwrap();
+    vol.write(0, 0, b"new", 5).unwrap();
+    assert_eq!(vol.snapshot.extents[&(0, 0)].offset, first);
+    assert_eq!(bytes(&vol, 0), b"new\0\0");
+}
+
+#[test]
+fn recompression_is_durable_and_preserves_bytes_and_times() {
+    let mut vol = volume(120);
+    let initial = vec![0xc3; CHUNK];
+    vol.write(0, 0, &initial, 101).unwrap();
+    let old = vol.snapshot.extents[&(0, 0)].clone();
+    assert!(vol.recompress(0, 0, 10).unwrap());
+    let new = &vol.snapshot.extents[&(0, 0)];
+    assert_eq!(new.codec, ZSTD);
+    assert_ne!(new.offset, old.offset);
+    assert!(blocks(new.stored as u64) < blocks(old.stored as u64));
+    assert!(!vol.recompress(0, 0, 19).unwrap());
+    let reopened = Volume::open(vol.device.crash(), vol.current.capacity).unwrap();
+    assert_eq!(reopened.snapshot.files[0].mtime_ns, 101);
+    assert_eq!(bytes(&reopened, 0), initial);
+    let mut vol = reopened;
+    let payload = vol.snapshot.extents[&(0, 0)].offset as usize;
+    vol.device.visible[payload] ^= 1;
+    assert_eq!(
+        vol.read(0, 0, &mut [0]).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn damaged_latest_metadata_falls_back_and_renews_checkpoint() {
+    let mut vol = volume(8);
+    vol.write(0, 0, b"previous", 1).unwrap();
+    vol.write(0, 0, b"new data", 2).unwrap();
+    let bank = vol.current.bank() as usize;
+    vol.device.stable[bank] ^= 1;
+    let mut reopened = Volume::open(vol.device.crash(), vol.current.capacity).unwrap();
+    assert_eq!(bytes(&reopened, 0), b"previous");
+    reopened.write(0, 0, b"renewed!", 3).unwrap();
+    assert_eq!(
+        bytes(
+            &Volume::open(reopened.device.crash(), vol.current.capacity).unwrap(),
+            0
+        ),
+        b"renewed!"
+    );
+}
+
+#[test]
+fn wire_rejects_overlapping_payloads_even_with_valid_crcs() {
+    let mut vol = volume(8);
+    vol.write(0, 0, b"a", 1).unwrap();
+    vol.write(1, 0, b"b", 2).unwrap();
+    let mut root = vol.snapshot.clone();
+    root.extents.get_mut(&(1, 0)).unwrap().offset = root.extents[&(0, 0)].offset;
+    let packed = root.encode();
+    let cp = Checkpoint {
+        snapshot_crc: crc32(&packed),
+        ..vol.current
+    };
+    assert_eq!(
+        Snapshot::decode(&packed, &cp).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn partial_shrink_can_commit_when_data_space_is_full() {
+    let mut vol = volume(2);
+    vol.write(0, 0, b"first payload", 1).unwrap();
+    vol.write(0, 0, b"newer payload", 2).unwrap();
+    vol.truncate(0, 3, 3).unwrap();
+    vol.truncate(0, 13, 4).unwrap();
+    let reopened = Volume::open(vol.device.crash(), vol.current.capacity).unwrap();
+    assert_eq!(bytes(&reopened, 0), b"new\0\0\0\0\0\0\0\0\0\0");
+}
+
+#[test]
+fn mixed_operations_match_a_byte_model_across_checkpoint_rotations() {
+    let mut vol = volume(256);
+    let mut model = [Vec::new(), Vec::new()];
+    let mut rng = 77u64;
+    for tick in 1..=48 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let file = ((rng >> 40) & 1) as usize;
+        let offset = ((rng >> 32) % (3 * CHUNK as u64)) as usize;
+        if rng.is_multiple_of(4) {
+            vol.truncate(file as u32, offset as u64, tick).unwrap();
+            model[file].resize(offset, 0);
+        } else {
+            let len = ((rng >> 16) % 3001 + 1) as usize;
+            let patch = vec![(rng >> 24) as u8; len];
+            vol.write(file as u32, offset as u64, &patch, tick).unwrap();
+            let new_len = model[file].len().max(offset + len);
+            model[file].resize(new_len, 0);
+            model[file][offset..offset + len].copy_from_slice(&patch);
+        }
+        vol = Volume::open(vol.device.crash(), vol.current.capacity).unwrap();
+        for (file, expected) in model.iter().enumerate() {
+            assert_eq!(
+                bytes(&vol, file as u32),
+                *expected,
+                "file {file}, operation {tick}"
+            );
+        }
+    }
+}

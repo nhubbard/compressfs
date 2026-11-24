@@ -1,5 +1,10 @@
 # Phase 5 · Writable CompressFS design
 
+The [offline v2 image engine and wire format](format-v2.md) implement
+checkpoint recovery, extent allocation, and synchronous transactional image
+operations. The page-cache, writeback, and background worker sections
+below still describe the native implementation work.
+
 The first writable milestone is buffered append and overwrite of existing
 regular files on disposable v2 images, with sparse extension, shrink, and
 durable file size. The initial namespace comes from mkfs and stays fixed.

@@ -1,0 +1,413 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use super::{codec, wire::*};
+use crate::format::{crc32, valid_name, CHUNK};
+use std::{collections::BTreeMap, io};
+
+pub const MAX_WRITE: usize = 16 * CHUNK;
+
+pub trait Device {
+    fn read(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()>;
+    fn write(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()>;
+    fn flush(&mut self) -> io::Result<()>;
+}
+
+pub struct Volume<D> {
+    pub(crate) device: D,
+    pub(crate) current: Checkpoint,
+    pub(crate) snapshot: Snapshot,
+    previous: Option<Snapshot>,
+    frozen: bool,
+}
+
+fn bad_input(reason: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, reason)
+}
+
+fn full() -> io::Error {
+    io::Error::from(io::ErrorKind::StorageFull)
+}
+
+#[derive(PartialEq, Eq)]
+struct LiveExtent {
+    end: u64,
+    key: (u32, u32),
+    payload: Extent,
+}
+
+fn live_ranges(
+    snapshot: &Snapshot,
+    previous: Option<&Snapshot>,
+) -> io::Result<BTreeMap<u64, LiveExtent>> {
+    let mut ranges = BTreeMap::new();
+    for root in previous.into_iter().chain([snapshot]) {
+        for (&key, extent) in &root.extents {
+            // A truncate can narrow visibility without changing the immutable payload.
+            let payload = Extent {
+                visible: extent.logical,
+                ..extent.clone()
+            };
+            let value = LiveExtent {
+                end: extent.end(),
+                key,
+                payload,
+            };
+            if let Some(old) = ranges.get(&extent.offset) {
+                if *old != value {
+                    return Err(corrupt("checkpoints alias different payloads"));
+                }
+            } else {
+                ranges.insert(extent.offset, value);
+            }
+        }
+    }
+    let mut end = DATA;
+    for (&start, value) in &ranges {
+        if start < end {
+            return Err(corrupt("overlap between retained checkpoints"));
+        }
+        end = value.end;
+    }
+    Ok(ranges)
+}
+
+fn roots(device: &impl Device, slot: u64, capacity: u64) -> io::Result<(Checkpoint, Snapshot)> {
+    let mut header = [0; BLOCK as usize];
+    device.read(slot * BLOCK, &mut header)?;
+    let checkpoint = Checkpoint::decode(header, slot, capacity)?;
+    let mut metadata = vec![0; checkpoint.length];
+    device.read(checkpoint.bank(), &mut metadata)?;
+    let root = Snapshot::decode(&metadata, &checkpoint)?;
+    Ok((checkpoint, root))
+}
+
+impl<D: Device> Volume<D> {
+    pub fn format(
+        mut device: D,
+        capacity: u64,
+        uuid: [u8; 16],
+        mut names: Vec<Vec<u8>>,
+    ) -> io::Result<Self> {
+        names.sort_unstable();
+        if names.len() > MAX_FILES
+            || names.windows(2).any(|pair| pair[0] == pair[1])
+            || names.iter().any(|name| !valid_name(name))
+            || capacity < DATA + BLOCK
+            || !capacity.is_multiple_of(BLOCK)
+            || uuid == [0; 16]
+        {
+            return Err(bad_input("invalid v2 geometry or file names"));
+        }
+        let snapshot = Snapshot {
+            files: names
+                .into_iter()
+                .map(|name| FileRecord {
+                    name,
+                    size: 0,
+                    mtime_ns: 0,
+                })
+                .collect(),
+            ..Snapshot::default()
+        };
+        let bytes = snapshot.encode();
+        let current = Checkpoint {
+            uuid,
+            capacity,
+            sequence: 0,
+            length: bytes.len(),
+            snapshot_crc: crc32(&bytes),
+        };
+        // Formatting requires fresh storage. Clear both slots before publishing the first root.
+        device.write(0, &[0; (2 * BLOCK) as usize])?;
+        device.write(current.bank(), &bytes)?;
+        device.flush()?;
+        device.write(0, &current.encode())?;
+        device.flush()?;
+        Ok(Self {
+            device,
+            current,
+            snapshot,
+            previous: None,
+            frozen: false,
+        })
+    }
+
+    pub fn open(device: D, capacity: u64) -> io::Result<Self> {
+        // A device I/O error is distinct from a torn/invalid slot. In the
+        // former case we cannot know which payloads the unread slot pins.
+        let read = |slot| match roots(&device, slot, capacity) {
+            Ok(root) => Ok(Some(root)),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(None),
+            Err(e) => Err(e),
+        };
+        let a = read(0)?;
+        let b = read(1)?;
+        let ((current, snapshot), previous) = match (a, b) {
+            (Some(a), Some(b)) => {
+                if a.0.uuid != b.0.uuid
+                    || a.0.sequence.abs_diff(b.0.sequence) != 1
+                    || !a.1.files.iter().map(|file| &file.name).eq(b
+                        .1
+                        .files
+                        .iter()
+                        .map(|file| &file.name))
+                {
+                    return Err(corrupt("conflicting checkpoints"));
+                }
+                let (latest, old) = if a.0.sequence > b.0.sequence {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                (latest, Some(old.1))
+            }
+            (Some(a), None) | (None, Some(a)) => (a, None),
+            (None, None) => return Err(corrupt("no valid checkpoint")),
+        };
+        live_ranges(&snapshot, previous.as_ref())?;
+        Ok(Self {
+            device,
+            current,
+            snapshot,
+            previous,
+            frozen: false,
+        })
+    }
+
+    pub fn inode(&self, name: &[u8]) -> io::Result<u32> {
+        self.snapshot
+            .files
+            .binary_search_by(|file| file.name.as_slice().cmp(name))
+            .map(|i| i as u32)
+            .map_err(|_| io::ErrorKind::NotFound.into())
+    }
+
+    pub fn size(&self, file: u32) -> io::Result<u64> {
+        self.snapshot
+            .files
+            .get(file as usize)
+            .map(|file| file.size)
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
+    fn chunk(&self, file: u32, index: u32, output: &mut [u8]) -> io::Result<()> {
+        output.fill(0);
+        let Some(extent) = self.snapshot.extents.get(&(file, index)) else {
+            return Ok(());
+        };
+        let mut packed = vec![0; extent.stored as usize];
+        self.device.read(extent.offset, &mut packed)?;
+        if crc32(&packed) != extent.crc {
+            return Err(corrupt("payload checksum mismatch"));
+        }
+        let dst = &mut output[..extent.logical as usize];
+        if extent.codec == RAW {
+            dst.copy_from_slice(&packed);
+        } else {
+            codec::decode(&packed, dst)?;
+        }
+        output[extent.visible as usize..].fill(0);
+        Ok(())
+    }
+
+    pub fn read(&self, file: u32, offset: u64, output: &mut [u8]) -> io::Result<usize> {
+        let total = self
+            .size(file)?
+            .saturating_sub(offset)
+            .min(output.len() as u64) as usize;
+        let mut copied = 0;
+        let mut chunk = vec![0; CHUNK];
+        while copied < total {
+            let at = offset + copied as u64;
+            self.chunk(file, (at / CHUNK as u64) as u32, &mut chunk)?;
+            let within = (at % CHUNK as u64) as usize;
+            let len = (total - copied).min(CHUNK - within);
+            output[copied..copied + len].copy_from_slice(&chunk[within..within + len]);
+            copied += len;
+        }
+        Ok(total)
+    }
+
+    pub fn write(&mut self, file: u32, offset: u64, input: &[u8], mtime_ns: u64) -> io::Result<()> {
+        let old_size = self.size(file)?;
+        if input.is_empty() {
+            return Ok(());
+        }
+        if input.len() > MAX_WRITE {
+            return Err(bad_input("write exceeds the transaction limit"));
+        }
+        let end = offset
+            .checked_add(input.len() as u64)
+            .filter(|&end| end <= MAX_SIZE)
+            .ok_or_else(|| bad_input("write exceeds maximum file size"))?;
+        let size = old_size.max(end);
+        let mut txn = self.transaction()?;
+        let mut copied = 0;
+        while copied < input.len() {
+            let at = offset + copied as u64;
+            let base = at / CHUNK as u64 * CHUNK as u64;
+            let within = (at - base) as usize;
+            let index = (base / CHUNK as u64) as u32;
+            let len = (input.len() - copied).min(CHUNK - within);
+            let mut data = vec![0; CHUNK];
+            if within != 0 || len != CHUNK {
+                self.chunk(file, index, &mut data)?;
+            }
+            data[within..within + len].copy_from_slice(&input[copied..copied + len]);
+            data.truncate((size - base).min(CHUNK as u64) as usize);
+            txn.stage(
+                (file, index),
+                data,
+                RAW,
+                (size - base).min(CHUNK as u64) as u32,
+            )?;
+            copied += len;
+        }
+        txn.snapshot.files[file as usize].size = size;
+        txn.snapshot.files[file as usize].mtime_ns = mtime_ns;
+        self.commit(txn)
+    }
+
+    pub fn truncate(&mut self, file: u32, size: u64, mtime_ns: u64) -> io::Result<()> {
+        let old = self.size(file)?;
+        if size == old {
+            return Ok(());
+        }
+        if size > MAX_SIZE {
+            return Err(bad_input("truncate exceeds maximum file size"));
+        }
+        let mut txn = self.transaction()?;
+        if size < old {
+            let chunks = size.div_ceil(CHUNK as u64);
+            txn.snapshot
+                .extents
+                .retain(|&(ino, index), _| ino != file || u64::from(index) < chunks);
+            let tail = (size % CHUNK as u64) as u32;
+            if tail != 0 {
+                let index = (chunks - 1) as u32;
+                if let Some(extent) = txn.snapshot.extents.get_mut(&(file, index)) {
+                    extent.visible = extent.visible.min(tail);
+                }
+            }
+        }
+        txn.snapshot.files[file as usize].size = size;
+        txn.snapshot.files[file as usize].mtime_ns = mtime_ns;
+        self.commit(txn)
+    }
+
+    pub fn recompress(&mut self, file: u32, index: u32, level: i32) -> io::Result<bool> {
+        if ![10, 19].contains(&level) {
+            return Err(bad_input("recompression level must be 10 or 19"));
+        }
+        self.size(file)?;
+        let Some(old) = self.snapshot.extents.get(&(file, index)) else {
+            return Ok(false);
+        };
+        let mut decoded = vec![0; CHUNK];
+        self.chunk(file, index, &mut decoded)?;
+        let packed = codec::encode(&decoded[..old.visible as usize], level)?;
+        if blocks(packed.len() as u64) >= blocks(old.stored as u64) {
+            return Ok(false);
+        }
+        let mut txn = self.transaction()?;
+        txn.stage((file, index), packed, ZSTD, old.visible)?;
+        self.commit(txn)?;
+        Ok(true)
+    }
+
+    fn transaction(&self) -> io::Result<Transaction> {
+        if self.frozen {
+            return Err(io::Error::other(
+                "checkpoint outcome unknown; reopen the device",
+            ));
+        }
+        Ok(Transaction {
+            ranges: live_ranges(&self.snapshot, self.previous.as_ref())?
+                .into_iter()
+                .map(|(start, entry)| (start, entry.end))
+                .collect(),
+            capacity: self.current.capacity,
+            sequence: self
+                .current
+                .sequence
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("checkpoint sequence exhausted"))?,
+            snapshot: self.snapshot.clone(),
+            payloads: Vec::new(),
+        })
+    }
+
+    fn commit(&mut self, txn: Transaction) -> io::Result<()> {
+        let bytes = txn.snapshot.encode();
+        let checkpoint = Checkpoint {
+            sequence: txn.sequence,
+            length: bytes.len(),
+            snapshot_crc: crc32(&bytes),
+            ..self.current.clone()
+        };
+        Snapshot::decode(&bytes, &checkpoint)?;
+        for (offset, payload) in txn.payloads {
+            self.device.write(offset, &payload)?;
+        }
+        self.device.write(checkpoint.bank(), &bytes)?;
+        self.device.flush()?;
+
+        // From this point even a device error can leave a valid new checkpoint.
+        self.frozen = true;
+        self.device
+            .write(checkpoint.slot() * BLOCK, &checkpoint.encode())?;
+        self.device.flush()?;
+        self.previous = Some(std::mem::replace(&mut self.snapshot, txn.snapshot));
+        self.current = checkpoint;
+        self.frozen = false;
+        Ok(())
+    }
+}
+
+struct Transaction {
+    ranges: BTreeMap<u64, u64>,
+    capacity: u64,
+    sequence: u64,
+    snapshot: Snapshot,
+    payloads: Vec<(u64, Vec<u8>)>,
+}
+
+impl Transaction {
+    fn stage(
+        &mut self,
+        key: (u32, u32),
+        bytes: Vec<u8>,
+        codec: u32,
+        logical: u32,
+    ) -> io::Result<()> {
+        if !self.snapshot.extents.contains_key(&key) && self.snapshot.extents.len() == MAX_EXTENTS {
+            return Err(full());
+        }
+        let allocated = blocks(bytes.len() as u64);
+        let mut offset = DATA;
+        for (&start, &end) in &self.ranges {
+            if start - offset >= allocated {
+                break;
+            }
+            offset = end;
+        }
+        let end = offset
+            .checked_add(allocated)
+            .filter(|&end| end <= self.capacity)
+            .ok_or_else(full)?;
+        self.ranges.insert(offset, end);
+        self.snapshot.extents.insert(
+            key,
+            Extent {
+                offset,
+                id: self.sequence,
+                stored: bytes.len() as u32,
+                logical,
+                visible: logical,
+                codec,
+                crc: crc32(&bytes),
+            },
+        );
+        self.payloads.push((offset, bytes));
+        Ok(())
+    }
+}

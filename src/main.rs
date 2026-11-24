@@ -3,6 +3,7 @@
 #[cfg_attr(not(test), allow(dead_code, reason = "kernel-only read helpers"))]
 #[path = "../format/v1.rs"]
 mod format;
+mod writable;
 
 use format::{aligned, crc32, valid_name, Image, CHUNK, DIR, ENTRY, EXTENT, FILE};
 use std::{
@@ -253,6 +254,9 @@ const USAGE: &str = "Usage: mkcompressfs IMAGE [--file NAME SOURCE | --dir NAME]
 fn run(args: impl IntoIterator<Item = OsString>) -> io::Result<()> {
     let mut args = args.into_iter().peekable();
     let output = args.next().ok_or_else(|| invalid(USAGE))?;
+    if output == "--v2" {
+        return writable::run(args);
+    }
     if output == "--help" && args.peek().is_none() {
         println!("{USAGE}");
         return Ok(());
