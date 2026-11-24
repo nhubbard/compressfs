@@ -2616,11 +2616,15 @@ static void verify_read_overlap(dev_t device, unsigned long long sectors, bool c
 	FILE *trace = fopen("/trace/trace", "r");
 	unsigned long long issued = 0, completed = 0, peak = 0;
 	unsigned int requests = 0, overlapping = 0;
+	unsigned int commands = 0, queues = 0;
+	unsigned int *queue_reads = calloc(UINT16_MAX + 1U, sizeof(*queue_reads));
 	size_t capacity = 0;
 	char *line = NULL;
 
 	check(trace != NULL, "open NVMe request trace");
+	check(queue_reads != NULL, "allocate NVMe queue counters");
 	while (getline(&line, &capacity, trace) > 0) {
+		const char *command = strstr(line, "nvme_setup_cmd: nvme0:");
 		const char *event = strstr(line, "block_rq_issue:");
 		bool issue = event != NULL;
 		unsigned int maj, min, count;
@@ -2628,6 +2632,18 @@ static void verify_read_overlap(dev_t device, unsigned long long sectors, bool c
 		char rw[16];
 		int parsed;
 
+		/* The runner attaches one namespace to controller nvme0. */
+		if (command && strstr(command, ", nsid=1,") &&
+		    strstr(command, "cmd=(nvme_cmd_read ")) {
+			const char *qid = strstr(command, "qid=");
+			unsigned int queue = 0;
+
+			check(qid && sscanf(qid, "qid=%u", &queue) == 1 &&
+			      queue && queue <= UINT16_MAX, "parse NVMe read queue ID");
+			queue_reads[queue]++;
+			commands++;
+			continue;
+		}
 		if (issue)
 			parsed = sscanf(event, "block_rq_issue: %u,%u %15s %*u () %llu + %u",
 					&maj, &min, rw, &start, &count);
@@ -2658,6 +2674,16 @@ static void verify_read_overlap(dev_t device, unsigned long long sectors, bool c
 	check(requests && issued == completed && completed == sectors,
 	      "NVMe trace covers all sectors reported by device");
 	check(!concurrent || overlapping, "concurrent cold NVMe requests overlap");
+	check(commands == requests, "NVMe commands account for all traced block reads");
+	for (unsigned int queue = 1; queue <= UINT16_MAX; queue++) {
+		if (!queue_reads[queue])
+			continue;
+		printf("VM: NVMe submission queue %u carried %u read commands\n",
+		       queue, queue_reads[queue]);
+		queues++;
+	}
+	free(queue_reads);
+	printf("VM: %u NVMe submission queues carried reads\n", queues);
 	printf("VM: %u NVMe read requests, %u issued before earlier reads drained, %llu peak bytes in flight\n",
 	       requests, overlapping, peak * 512);
 }
@@ -2808,6 +2834,7 @@ static void concurrent_nvme_probe(int writable)
 		trace_setting("/trace/buffer_size_kb", "1024");
 		trace_setting("/trace/events/block/block_rq_issue/enable", "1");
 		trace_setting("/trace/events/block/block_rq_complete/enable", "1");
+		trace_setting("/trace/events/nvme/nvme_setup_cmd/enable", "1");
 	}
 
 	for (int pass = 0; pass < (writable ? 4 : 2); pass++) {
@@ -2976,6 +3003,7 @@ static void concurrent_nvme_probe(int writable)
 	if (wide_payload) {
 		trace_setting("/trace/events/block/block_rq_issue/enable", "0");
 		trace_setting("/trace/events/block/block_rq_complete/enable", "0");
+		trace_setting("/trace/events/nvme/nvme_setup_cmd/enable", "0");
 		check(umount("/trace") == 0, "unmount NVMe tracefs");
 	}
 	check(munmap(latencies, bytes) == 0, "unmap latency samples");
