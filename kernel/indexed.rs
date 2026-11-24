@@ -49,6 +49,7 @@ struct MountedInode {
     links: u32,
     rooted: bool,
     payload: extent_wire::PayloadTotals,
+    payload_end: u64,
 }
 
 #[no_mangle]
@@ -448,6 +449,7 @@ fn load_namespace(
                             links: if directory(record) { 2 } else { 0 },
                             rooted: record.number == 1,
                             payload: extent_wire::PayloadTotals::default(),
+                            payload_end: 0,
                         },
                         GFP_KERNEL,
                     )?;
@@ -511,14 +513,36 @@ fn load_namespace(
             sort_paged_claims(&mut sorted);
             sorted
         });
+        if reuse_candidates {
+            let previous = verified_mount.ok_or(EUCLEAN)?;
+            let mut staged = mount.inodes.iter_mut();
+            let mut next = staged.next();
+            for prior in previous.inodes.iter().filter(|inode| inode.payload_end != 0) {
+                while next.as_ref().is_some_and(|inode| inode.record.number < prior.record.number) {
+                    next = staged.next();
+                }
+                let inode = next.take().ok_or(EUCLEAN)?;
+                if inode.record.number != prior.record.number
+                    || directory(inode.record)
+                    || inode.record.size < prior.payload_end
+                {
+                    return Err(EUCLEAN);
+                }
+                inode.payload = prior.payload;
+                inode.payload_end = prior.payload_end;
+                next = staged.next();
+            }
+            claims.payload = verified_extents.ok_or(EUCLEAN)?.payload;
+        }
         let mut record_claim = |claim: PagedClaim| -> Result {
-            if let Some((key, extent)) = claim.payload {
+            if let Some((key, extent)) = claim.payload.filter(|_| !reuse_candidates) {
                 let index = mount.inode_index(key.0)?;
                 let inode = &mut mount.inodes[index];
                 let end = u64::from(key.1) * format::CHUNK as u64 + u64::from(extent.visible);
                 if directory(inode.record) || end > inode.record.size {
                     return Err(EUCLEAN);
                 }
+                inode.payload_end = inode.payload_end.max(end);
                 let totals = extent_wire::PayloadTotals::from_extent(extent);
                 if let Some(candidates) = &mut mount.recompressible_offsets {
                     if inode.links != 0 && totals.allocated > PAGE as u64 {
