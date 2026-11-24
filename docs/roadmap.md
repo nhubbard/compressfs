@@ -48,6 +48,14 @@ guest measurements. Validation still walks the staged inode tree and
 rebuilds the merged allocation ranges. An edit that expands a legacy
 inode leaf still uses full checkpoint validation.
 
+The direct NVMe partition workflow also creates 192 empty files in one
+directory, syncs the directory, unlinks them out of key order, and syncs
+again. One QEMU run took 392 ms for creation and 734 ms for deletion,
+including the directory syncs. These are guest baselines for namespace
+changes that still repack indexes. The workflow continues through
+unmount, offline verification, and checkpoint recovery on the same
+partition.
+
 The `vm-nvme-concurrent` probe measures 256 cold file-cache pages on two
 QEMU vCPUs. Each page comes from a different 128 KiB Zstd chunk, with
 readahead disabled. With the original mount-wide lock, a single reader took 32.3 ms with no

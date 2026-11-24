@@ -3878,6 +3878,42 @@ static void run_partition_command(char *const argv[])
 	check(WIFEXITED(status) && WEXITSTATUS(status) == 0, argv[0]);
 }
 
+static void partition_namespace_churn(void)
+{
+	enum { FILES = 192 };
+	struct timespec start, end;
+	char path[128];
+	int dir;
+
+	check(mkdir(ROOT "/churn", 0755) == 0, "create NVMe churn directory");
+	dir = open_file(ROOT "/churn");
+	check(clock_gettime(CLOCK_MONOTONIC, &start) == 0, "start NVMe create timer");
+	for (unsigned int i = 0; i < FILES; i++) {
+		snprintf(path, sizeof(path), "entry-%03u", i);
+		int fd = openat(dir, path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+
+		check(fd >= 0 && close(fd) == 0, "create file in expanding NVMe namespace");
+	}
+	check(fsync(dir) == 0 && clock_gettime(CLOCK_MONOTONIC, &end) == 0,
+	      "sync the expanded NVMe namespace");
+	printf("VM: indexed NVMe create and sync %u files in %lld ms\n", FILES,
+	       (long long)(end.tv_sec - start.tv_sec) * 1000 +
+	       (end.tv_nsec - start.tv_nsec) / 1000000);
+
+	check(clock_gettime(CLOCK_MONOTONIC, &start) == 0, "start NVMe unlink timer");
+	/* Delete out of key order to exercise the first, middle and last leaves. */
+	for (unsigned int i = 0; i < FILES; i++) {
+		snprintf(path, sizeof(path), "entry-%03u", (i * 73) % FILES);
+		check(unlinkat(dir, path, 0) == 0, "unlink from branching NVMe namespace");
+	}
+	check(fsync(dir) == 0 && clock_gettime(CLOCK_MONOTONIC, &end) == 0,
+	      "sync the contracted NVMe namespace");
+	printf("VM: indexed NVMe unlink and sync %u files in %lld ms\n", FILES,
+	       (long long)(end.tv_sec - start.tv_sec) * 1000 +
+	       (end.tv_nsec - start.tv_nsec) / 1000000);
+	check(close(dir) == 0 && rmdir(ROOT "/churn") == 0, "remove empty NVMe churn directory");
+}
+
 static void partition_sparse_copy(void)
 {
 	const off_t tail = 16 * CHUNK;
@@ -4302,6 +4338,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	struct timespec epoch[] = {{0, UTIME_OMIT}, {0, 0}};
 	struct stat dir;
 
+	partition_namespace_churn();
 	partition_sparse_copy();
 	partition_file_commands();
 	punch_indexed_fixture();
