@@ -92,12 +92,11 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             && file.read_exact_at(&mut alternate, PAGE_SIZE as u64).is_ok()
             && &alternate == paged_checkpoint::MAGIC)
     {
-        if !matches!(repair, Repair::Check) {
-            return Err(invalid(
-                "experimental paged images support read-only checking",
-            ));
-        }
-        return check_paged(&file, capacity);
+        return match repair {
+            Repair::Check => check_paged(&file, capacity),
+            Repair::Copy(output) => repair_paged_copy(&file, capacity, output),
+            _ => Err(invalid("paged images support only copy repair")),
+        };
     }
     writable::check_image(&file, capacity, repair)
 }
@@ -123,14 +122,95 @@ pub(super) fn verify_paged(
     file: &File,
     checkpoints: &paged_checkpoint::CheckpointSet,
 ) -> io::Result<(u64, u64)> {
-    let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
+    verify_or_copy_paged(file, checkpoints, None)
+}
+
+fn verify_or_copy_paged(
+    file: &File,
+    checkpoints: &paged_checkpoint::CheckpointSet,
+    destination: Option<&File>,
+) -> io::Result<(u64, u64)> {
+    let read = |offset, page: &mut [u8; PAGE_SIZE]| {
+        file.read_exact_at(page, offset)?;
+        if let Some(destination) = destination {
+            destination.write_all_at(page, offset)?;
+        }
+        Ok(())
+    };
     let mut packed = vec![0; format::MAX_STORED];
     let mut output = vec![0; format::CHUNK];
     checkpoints
         .verify_extents(read, |extent| {
-            read_paged_payload(file, extent, &mut packed, &mut output)
+            read_paged_payload(file, extent, &mut packed, &mut output)?;
+            if let Some(destination) = destination {
+                destination.write_all_at(&packed[..extent.stored as usize], extent.offset)?;
+            }
+            Ok(())
         })
         .map(|usage| (usage.nodes, usage.payloads))
+}
+
+fn repair_paged_copy(file: &File, capacity: u64, output: &Path) -> io::Result<u8> {
+    use paged_checkpoint::{Checkpoint, CheckpointSet};
+    let checkpoints =
+        CheckpointSet::open(capacity, |offset, page| file.read_exact_at(page, offset))?;
+    let recoverable = |error: &io::Error| {
+        matches!(
+            error.kind(),
+            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+        ) || error.raw_os_error() == Some(libc::EIO)
+    };
+    if !checkpoints.degraded() {
+        match verify_paged(file, &checkpoints) {
+            Ok(_) => return Err(invalid("paged checkpoints and payloads are healthy")),
+            Err(error) if recoverable(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let current = *checkpoints.current();
+    let selected = match verify_paged(file, &CheckpointSet::single(current)) {
+        Ok(_) => current,
+        Err(error) if recoverable(&error) => {
+            let previous = *checkpoints.previous().ok_or(error)?;
+            verify_paged(file, &CheckpointSet::single(previous))?;
+            previous
+        }
+        Err(error) => return Err(error),
+    };
+    let latest = Checkpoint {
+        sequence: selected
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| invalid("paged checkpoint sequence exhausted"))?,
+        extent_pages: None,
+        ..selected
+    };
+    crate::publish(output, |destination| {
+        destination.set_len(selected.capacity)?;
+        verify_or_copy_paged(file, &CheckpointSet::single(selected), Some(destination))?;
+        destination.sync_all()?;
+        for checkpoint in [selected, latest] {
+            destination
+                .write_all_at(&checkpoint.encode()?, checkpoint.slot() * PAGE_SIZE as u64)?;
+            destination.sync_all()?;
+        }
+        let reopened = CheckpointSet::open(selected.capacity, |offset, page| {
+            destination.read_exact_at(page, offset)
+        })?;
+        if reopened.current() != &latest || reopened.previous() != Some(&selected) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "paged copy did not retain the selected checkpoint",
+            ));
+        }
+        verify_paged(destination, &reopened)?;
+        Ok(())
+    })?;
+    println!(
+        "Published a repaired paged copy from sequence {}",
+        selected.sequence
+    );
+    Ok(1)
 }
 
 pub(super) fn read_paged_payload(

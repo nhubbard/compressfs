@@ -797,6 +797,27 @@ fn fsck_checks_paged_checkpoints_and_payloads() {
     assert_eq!(checked.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&checked.stdout).contains("1 unique payload(s)"));
     assert_eq!(
+        scratch
+            .fsck(&["--repair-copy", "healthy-copy", "paged"])
+            .status
+            .code(),
+        Some(16)
+    );
+    let broken_newest = Checkpoint {
+        extent_root: payload_offset,
+        ..checkpoint
+    };
+    file.write_all_at(&broken_newest.encode().unwrap(), PAGE_SIZE as u64)
+        .unwrap();
+    let bytes_before = fs::read(scratch.0.join("paged")).unwrap();
+    let recovered = scratch.fsck(&["--repair-copy", "recovered", "paged"]);
+    assert_eq!(recovered.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&recovered.stdout).contains("from sequence 0"));
+    assert_eq!(scratch.fsck(&["-n", "recovered"]).status.code(), Some(0));
+    assert_eq!(fs::read(scratch.0.join("paged")).unwrap(), bytes_before);
+    file.write_all_at(&checkpoint.encode().unwrap(), PAGE_SIZE as u64)
+        .unwrap();
+    assert_eq!(
         scratch.fsck(&["--repair-in-place", "paged"]).status.code(),
         Some(16)
     );
@@ -808,6 +829,14 @@ fn fsck_checks_paged_checkpoints_and_payloads() {
     let damaged = scratch.fsck(&["-n", "paged"]);
     assert_eq!(damaged.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&damaged.stderr).contains("paged payload checksum mismatch"));
+    assert_eq!(
+        scratch
+            .fsck(&["--repair-copy", "unrecoverable", "paged"])
+            .status
+            .code(),
+        Some(4)
+    );
+    assert!(!scratch.0.join("unrecoverable").exists());
 }
 
 #[test]

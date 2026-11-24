@@ -69,6 +69,14 @@ pub struct CheckpointSet {
 }
 
 impl CheckpointSet {
+    pub(crate) fn single(current: Checkpoint) -> Self {
+        Self {
+            current,
+            previous: None,
+            degraded: true,
+        }
+    }
+
     /// Select the newest valid checkpoint header. A read error is returned to
     /// the caller because an unreadable slot may hide a newer generation.
     pub fn open(

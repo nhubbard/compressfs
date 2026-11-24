@@ -297,8 +297,14 @@ root's own recorded capacity.
 `fsck.compressfs -n` recognizes experimental paged checkpoint records.
 It checks both retained extent roots and verifies each unique payload's
 CRC and Zstd frame where applicable. It exits with status 4 for a
-degraded checkpoint set or invalid data and refuses repair operations
-on this format. This check covers the extent index and its payloads.
+degraded checkpoint set or invalid data. This check covers the extent
+index and its payloads.
+
+`fsck.compressfs --repair-copy OUTPUT SOURCE` selects the newest
+checkpoint whose tree and payloads verify. It copies the reachable
+blocks to a new sparse image with two checkpoints and verifies the copy
+before publication. It returns status 1 when a copy is published.
+Unreadable checkpoint slots still require separate recovery tooling.
 
 `mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]` creates a new
 experimental image. With a source, it streams chunks into the extent
