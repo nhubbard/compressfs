@@ -1361,6 +1361,7 @@ static void verify_block_format(void)
 		"growable_bytes",
 		"logical_bytes", "mapped_bytes", "stored_bytes", "allocated_bytes",
 		"raw_extents", "zstd_extents", "retained_only_bytes", "free_data_bytes",
+		"extent_limit", "free_extent_slots",
 	};
 	unsigned long long mounted[sizeof(fields) / sizeof(fields[0])];
 	char offline[1024];
@@ -3625,8 +3626,10 @@ static void verify_v4_extent_limit(void)
 		      "read a marker from the full v4 checkpoint");
 	int root = open_file(ROOT);
 
-	check(report_metric(root, STATS_XATTR, "allocatable_data_bytes") >= 4096,
-	      "v4 fixture still has free payload blocks");
+	check(report_metric(root, STATS_XATTR, "allocatable_data_bytes") >= 4096 &&
+	      report_metric(root, STATS_XATTR, "extent_limit") == (unsigned long long)extent_count &&
+	      !report_metric(root, STATS_XATTR, "free_extent_slots"),
+	      "v4 fixture has free payload blocks and no free extent slots");
 	close(root);
 	check(pwrite(fd, "X", 1, extent_count * CHUNK) < 0 && errno == ENOSPC &&
 	      fstat(fd, &st) == 0 && st.st_size == last + 1 &&

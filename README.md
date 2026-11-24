@@ -51,6 +51,9 @@ The `growable_bytes` field matches the mounted report and is zero when
 the backing size is unaligned or already fully incorporated.
 The `raw_extents` and `zstd_extents` fields count extents in the
 selected checkpoint.
+Use `extent_limit` and `free_extent_slots` to check whether the
+committed extent table can grow. A volume can exhaust its extent table
+while still having free payload blocks.
 The command checks metadata. Use `fsck.compressfs -n` to verify payloads.
 
 After enlarging the backing storage, use `mkcompressfs --v4 grow DEVICE`

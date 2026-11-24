@@ -216,6 +216,8 @@ The report is UTF-8 text with one decimal `key=value` field per line.
 | `checkpoint_error` | Checkpointed volume root only. Positive errno for the failure that froze publication. Zero on a healthy mount. |
 | `checkpoint_error_stage` | Checkpointed volume root only. Zero on a healthy mount. Stages 1 through 7 are validation, payload write, metadata write, first flush, checkpoint slot write, final flush, and in-memory installation. |
 | `allocatable_data_bytes` | Checkpointed volume root only. Free data bytes available to the writable mount. A read-only, transitioning, or frozen mount reports zero. |
+| `extent_limit` | Checkpointed volume root only. Maximum extent records for the volume format. |
+| `free_extent_slots` | Checkpointed volume root only. Unused extent records in the selected committed checkpoint. A pending write can consume slots when it publishes. |
 | `free_data_bytes` | Checkpointed volume root only. Bytes free of current allocations, retained allocations, and pending reservations. On a degraded mount this describes the readable checkpoint set. |
 
 Compare stored bytes with mapped bytes to separate hole savings from

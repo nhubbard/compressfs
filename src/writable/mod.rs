@@ -156,6 +156,9 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
             .count();
         let zstd = volume.snapshot.extents.len() - raw;
         println!("raw_extents={raw}\nzstd_extents={zstd}");
+        let extent_limit = crate::disk_v2::max_extents(root.version);
+        let free_extent_slots = extent_limit - volume.snapshot.extents.len();
+        println!("extent_limit={extent_limit}\nfree_extent_slots={free_extent_slots}");
         let complete = unreadable.is_none() && volume.has_complete_root_set()?;
         println!("checkpoint_degraded={}", u8::from(!complete));
         if complete {

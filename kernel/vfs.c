@@ -2001,7 +2001,7 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 	bool root = inode->i_ino == CFS_ROOT_INO;
 	size_t index = root ? SIZE_MAX : inode->i_ino - CFS_FIRST_INO;
 	struct cfs_space_stats stats;
-	char value[768];
+	char value[896];
 	struct seq_buf report;
 	int ret;
 
@@ -2045,14 +2045,17 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 				 get_unaligned_be64(s->commit.uuid + 8));
 	if (!ret && root && s->v2) {
 		u64 available = s->info.free_blocks * CFS_BLOCK;
+		u64 extents = stats.raw_extents + stats.zstd_extents;
 
 		seq_buf_printf(&report,
 				 "retained_only_bytes=%llu\npending_reserved_bytes=%llu\n"
 				 "free_data_bytes=%llu\nallocatable_data_bytes=%llu\n"
+				 "extent_limit=%zu\nfree_extent_slots=%llu\n"
 				 "checkpoint_roots=%u\ncheckpoint_degraded=%u\n"
 				 "checkpoint_error=%u\ncheckpoint_error_stage=%u\n",
 				 stats.retained, stats.committed_free - min(stats.committed_free, available),
 				 available, cfs_can_allocate(inode->i_sb, s) ? available : 0,
+				 s->info.max_extents, s->info.max_extents - extents,
 				 s->commit.previous ? 2 : 1, s->commit.degraded,
 				 (unsigned int)-s->checkpoint_error, s->checkpoint_error_stage);
 	}
