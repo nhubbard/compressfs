@@ -362,7 +362,10 @@ SOURCE INODE CHUNK LEVEL` takes an exclusive claim and copies a mapped
 chunk to a new Zstd extent at level 10 or 19 when the result saves at
 least one allocation block. It replaces both the extent and inode paths
 in one checkpoint, preserving the logical bytes, timestamps, and older
-generation. Indexed background recompression remains pending.
+generation. It verifies both generations' metadata and reads back the
+modified chunk before publication. Full payload checks remain available
+through `fsck.compressfs -n`. Indexed background recompression remains
+pending.
 The optional `verify_allocations` mount checks ownership across both
 retained checkpoints and reconciles per-inode allocation totals.
 Verified mounts report the resulting free space through `statfs`.

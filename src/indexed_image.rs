@@ -335,18 +335,27 @@ fn publish_update(
         degraded: false,
     };
     indexed_check::verify(file, &expected)?;
-    next.publish_successor(
-        current,
-        &mut [0; PAGE_SIZE],
-        |offset, page| file.write_all_at(page, offset),
-        || file.sync_all(),
-    )
-    .map_err(|failure| match failure {
-        PublishFailure::BeforeSlot(error) => error,
-        PublishFailure::SlotUncertain(error) => io::Error::other(format!(
-            "indexed successor checkpoint may have been published: {error}"
-        )),
-    })?;
+    publish_verified(file, capacity, expected)
+}
+
+fn publish_verified(file: &File, capacity: u64, expected: IndexedCheckpoints) -> io::Result<()> {
+    let previous = expected
+        .previous
+        .ok_or_else(|| invalid("missing indexed predecessor"))?;
+    expected
+        .current
+        .publish_successor(
+            previous,
+            &mut [0; PAGE_SIZE],
+            |offset, page| file.write_all_at(page, offset),
+            || file.sync_all(),
+        )
+        .map_err(|failure| match failure {
+            PublishFailure::BeforeSlot(error) => error,
+            PublishFailure::SlotUncertain(error) => io::Error::other(format!(
+                "indexed successor checkpoint may have been published: {error}"
+            )),
+        })?;
     if indexed_check::load(file, capacity)? != expected {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -403,7 +412,7 @@ fn recompress(source: &Path, number: u64, chunk: u32, level: i32) -> io::Result<
     if retained.degraded {
         return Err(invalid("repair indexed checkpoints before recompressing"));
     }
-    let (_, usage) = indexed_check::verify(&file, &retained)?;
+    let (_, usage) = indexed_check::verify_layout(&file, &retained, |_| Ok(()))?;
     let current = retained.current;
     let geometry = Geometry::new(DATA_START, current.capacity, current.sequence)?;
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
@@ -449,16 +458,17 @@ fn recompress(source: &Path, number: u64, chunk: u32, level: i32) -> io::Result<
         .filter(|address| !plan.metadata().contains(address) && !payload.contains(address));
     packed[stored..new_blocks as usize].fill(0);
     file.write_all_at(&packed[..new_blocks as usize], plan.payload)?;
+    let replacement = Extent {
+        offset: plan.payload,
+        generation: sequence,
+        stored: stored as u32,
+        logical: old.visible,
+        visible: old.visible,
+        codec: crate::disk_v2::ZSTD,
+        crc: crc32(&packed[..stored]),
+    };
     let extent_root = path.replace(
-        Extent {
-            offset: plan.payload,
-            generation: sequence,
-            stored: stored as u32,
-            logical: old.visible,
-            visible: old.visible,
-            codec: crate::disk_v2::ZSTD,
-            crc: crc32(&packed[..stored]),
-        },
+        replacement,
         plan.metadata(),
         &mut [0; PAGE_SIZE],
         read,
@@ -476,17 +486,36 @@ fn recompress(source: &Path, number: u64, chunk: u32, level: i32) -> io::Result<
         put,
     )?
     .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "indexed inode not found"))?;
-    publish_update(
-        &file,
-        capacity,
-        current,
-        IndexedCheckpoint {
-            sequence,
-            extent_root,
-            inode_root,
-            ..current
-        },
+    let next = IndexedCheckpoint {
+        sequence,
+        extent_root,
+        inode_root,
+        ..current
+    };
+    let expected = IndexedCheckpoints {
+        current: next,
+        previous: Some(current),
+        degraded: false,
+    };
+    indexed_check::verify_layout(&file, &expected, |_| Ok(()))?;
+    let installed = extent_tree::lookup(
+        next.extent_root,
+        DATA_START,
+        next.capacity,
+        next.sequence,
+        (number, chunk),
+        read,
     )?;
+    let mut readback = vec![0; CHUNK];
+    crate::check::read_paged_payload(&file, replacement, &mut packed, &mut readback)?;
+    let visible = old.visible as usize;
+    if installed != Some(replacement) || readback[..visible] != bytes[..visible] {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "indexed recompression readback mismatch",
+        ));
+    }
+    publish_verified(&file, capacity, expected)?;
     println!(
         "Reduced indexed payload allocation by {} bytes",
         old_blocks - new_blocks

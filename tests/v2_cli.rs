@@ -1473,10 +1473,10 @@ fn fsck_checks_indexed_namespace_and_extents_together() {
         mode: 0o100644,
         ..root
     };
-    let empty = InodeRecord {
+    let sibling = InodeRecord {
         number: 4,
-        size: 0,
-        allocated: 0,
+        size: 1,
+        allocated: 4096,
         ..file
     };
     InodeLeaf::encode(
@@ -1484,7 +1484,7 @@ fn fsck_checks_indexed_namespace_and_extents_together() {
         inode_root,
         8192,
         capacity,
-        &[root, subdir, file, empty],
+        &[root, subdir, file, sibling],
     )
     .unwrap();
     image.write_all_at(&page, inode_root).unwrap();
@@ -1513,39 +1513,60 @@ fn fsck_checks_indexed_namespace_and_extents_together() {
         8192,
         capacity,
         0,
-        [Ok((
-            (3, 0),
-            Extent {
-                offset: payload,
-                generation: 0,
-                stored: 8192,
-                logical: 8192,
-                visible: 8192,
-                codec: 0,
-                crc: 0x123905c5,
-            },
-        ))],
+        [
+            Ok((
+                (3, 0),
+                Extent {
+                    offset: payload,
+                    generation: 0,
+                    stored: 8192,
+                    logical: 8192,
+                    visible: 8192,
+                    codec: 0,
+                    crc: 0x123905c5,
+                },
+            )),
+            Ok((
+                (4, 0),
+                Extent {
+                    offset: payload + 8192,
+                    generation: 0,
+                    stored: 1,
+                    logical: 1,
+                    visible: 1,
+                    codec: 0,
+                    crc: 0x8cdc1683,
+                },
+            )),
+        ],
         |offset, page| image.write_all_at(page, offset),
     )
     .unwrap();
     image.write_all_at(&[b'x'; 8192], payload).unwrap();
+    image.write_all_at(b"x", payload + 8192).unwrap();
     let checked = scratch.fsck(&["-n", "indexed"]);
     assert_eq!(checked.status.code(), Some(0), "{:?}", checked.stderr);
-    assert!(String::from_utf8_lossy(&checked.stdout).contains("4 inode(s), 1 unique payload(s)"));
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("4 inode(s), 2 unique payload(s)"));
 
     image.write_all_at(b"y", payload).unwrap();
     let damaged = scratch.fsck(&["-n", "indexed"]);
     assert_eq!(damaged.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&damaged.stderr).contains("payload checksum mismatch"));
+    let run = |args: &[&str]| scratch.run_version("--indexed", args);
+    let refused = run(&["recompress", "indexed", "3", "0", "19"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("payload checksum mismatch"));
     image.write_all_at(b"x", payload).unwrap();
 
-    let run = |args: &[&str]| scratch.run_version("--indexed", args);
+    image.write_all_at(b"y", payload + 8192).unwrap();
     let recompressed = run(&["recompress", "indexed", "3", "0", "19"]);
     assert!(recompressed.status.success(), "{:?}", recompressed.stderr);
     assert!(String::from_utf8_lossy(&recompressed.stdout).contains("4096 bytes"));
+    assert_eq!(scratch.fsck(&["-n", "indexed"]).status.code(), Some(4));
+    image.write_all_at(b"x", payload + 8192).unwrap();
     let checked = scratch.fsck(&["-n", "indexed"]);
     assert_eq!(checked.status.code(), Some(0), "{:?}", checked.stderr);
-    assert!(String::from_utf8_lossy(&checked.stdout).contains("2 unique payload(s)"));
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("3 unique payload(s)"));
     let mut previous_bytes = [0; 8192];
     let reopened = fs::File::open(scratch.0.join("indexed")).unwrap();
     reopened
@@ -1554,7 +1575,7 @@ fn fsck_checks_indexed_namespace_and_extents_together() {
     assert_eq!(previous_bytes, [b'x'; 8192]);
     let report = run(&["inspect", "indexed"]);
     let report = String::from_utf8_lossy(&report.stdout);
-    assert!(report.lines().any(|line| line == "allocated_bytes=4096"));
+    assert!(report.lines().any(|line| line == "allocated_bytes=8192"));
     assert!(report.lines().any(|line| line == "zstd_extents=1"));
     let before = fs::read(scratch.0.join("indexed")).unwrap();
     let repeated = run(&["recompress", "indexed", "3", "0", "19"]);
