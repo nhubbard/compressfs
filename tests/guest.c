@@ -1260,6 +1260,21 @@ static void verify_stats_recorder(uint64_t counters[2][HISTORY_METRICS])
 	puts("VM: cfsstat records mounted filesystem samples in SQLite");
 }
 
+static void record_volume_sample(const char *database)
+{
+	int status;
+	pid_t child = fork();
+
+	check(child >= 0, "fork volume accounting recorder");
+	if (!child) {
+		execl("/cfsstat", "cfsstat", "--record", database, ROOT, NULL);
+		perror("exec cfsstat");
+		_exit(127);
+	}
+	check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+	      WEXITSTATUS(status) == 0, "record volume accounting sample");
+}
+
 static void export_stats_history(const char *database, const char *path)
 {
 	int status;
@@ -2615,6 +2630,10 @@ static void verify_indexed(void)
 	      report_metric(root, STATS_XATTR, "orphan_allocated_bytes") ==
 	      (uint64_t)left.st_blocks * 512,
 	      "mounted accounting includes the open indexed orphan");
+	uint64_t orphan_bytes = (uint64_t)left.st_blocks * 512;
+
+	if (getenv("compressfs_fsck"))
+		record_volume_sample("/indexed-orphans.sqlite");
 	close(fd);
 	for (int attempt = 0; attempt < 100; attempt++) {
 		check(statfs(ROOT, &space) == 0, "poll indexed orphan retirement");
@@ -2627,13 +2646,36 @@ static void verify_indexed(void)
 	      report_metric(root, STATS_XATTR, "orphan_inodes") == 0 &&
 	      report_metric(root, STATS_XATTR, "orphan_allocated_bytes") == 0,
 	      "mounted accounting drops the retired indexed orphan");
+	if (getenv("compressfs_fsck"))
+		record_volume_sample("/indexed-orphans.sqlite");
 	close(root);
 	check(stat(ROOT "/moved", &right) == 0 && S_ISDIR(right.st_mode) &&
 	      stat(ROOT, &right) == 0 && right.st_nlink == 3,
 	      "indexed removal preserves the other directory and parent links");
 	check(umount(ROOT) == 0, "unmount after indexed removal");
-	if (getenv("compressfs_fsck"))
+	if (getenv("compressfs_fsck")) {
+		char *line = NULL;
+		size_t capacity = 0;
+		char expected[64];
+
 		expect_fsck_status("-n", 0);
+		export_stats_history("/indexed-orphans.sqlite", "/indexed-orphans.jsonl");
+		FILE *history = fopen("/indexed-orphans.jsonl", "r");
+
+		snprintf(expected, sizeof(expected), "\"orphan_allocated_bytes\":\"%llu\"",
+			 (unsigned long long)orphan_bytes);
+		check(history && getline(&line, &capacity, history) > 0 &&
+		      strstr(line, "\"orphan_inodes\":\"1\"") && strstr(line, expected),
+		      "SQLite history preserves the open orphan accounting");
+		check(getline(&line, &capacity, history) > 0 &&
+		      strstr(line, "\"orphan_inodes\":\"0\"") &&
+		      strstr(line, "\"orphan_allocated_bytes\":\"0\""),
+		      "SQLite history preserves the reclaimed orphan accounting");
+		check(getline(&line, &capacity, history) < 0 && feof(history),
+		      "exactly two orphan accounting samples");
+		free(line);
+		fclose(history);
+	}
 	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
 	      "mount indexed volume for replacement rename");
 	fd = open(ROOT "/victim", O_CREAT | O_EXCL | O_RDWR, 0644);
