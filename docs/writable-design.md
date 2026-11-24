@@ -265,9 +265,9 @@ and matching immutable payloads, including clipped visible prefixes.
 A complete checker must also reconcile the inode and physical allocation indexes.
 
 The userspace builder consumes extent records in key order and writes
-leaves followed by parent levels to a reserved metadata range. It
-streams the input records and retains only node references between
-levels. It refuses payloads overlapping that reservation. The caller
+leaves and parent pages to a reserved metadata range as each fills.
+It retains at most one pending batch of child references per level.
+It refuses payloads overlapping that reservation. The caller
 must withhold checkpoint publication until the complete image has
 been written and verified.
 

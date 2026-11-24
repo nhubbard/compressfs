@@ -251,7 +251,7 @@ pub(crate) fn pages_for_records(records: u64) -> u64 {
     let mut level = records.div_ceil(((CRC_OFFSET - HEADER) / LEAF_ROW) as u64);
     let mut pages = level;
     while level > 1 {
-        level = level.div_ceil(((CRC_OFFSET - HEADER) / BRANCH_ROW) as u64);
+        level = level.div_ceil(BRANCH_FANOUT as u64);
         pages += level;
     }
     pages
@@ -297,7 +297,7 @@ pub fn build(
     };
 
     let mut records = records.into_iter().peekable();
-    let mut children = Vec::new();
+    let mut pending: [Vec<(Key, u64)>; MAX_LEVEL as usize + 1] = Default::default();
     let mut previous = None;
     while records.peek().is_some() {
         let mut page = [0; PAGE_SIZE];
@@ -328,30 +328,68 @@ pub fn build(
             count += 1;
         }
         let offset = emit(0, count, page)?;
-        children.push((first.expect("nonempty leaf"), offset));
+        queue_child(
+            &mut pending,
+            0,
+            (first.expect("nonempty leaf"), offset),
+            &mut emit,
+        )?;
     }
 
-    let fanout = (CRC_OFFSET - HEADER) / BRANCH_ROW;
-    for level in 1..=MAX_LEVEL {
-        if children.len() <= 1 {
-            break;
+    for level in 0..pending.len() {
+        if pending[level].is_empty() {
+            continue;
         }
-        let mut parents = Vec::new();
-        for group in children.chunks(fanout) {
-            let mut page = [0; PAGE_SIZE];
-            for (row, &(key, offset)) in page[HEADER..].chunks_exact_mut(BRANCH_ROW).zip(group) {
-                put_key(row, key);
-                put64(row, 16, offset);
-            }
-            parents.push((group[0].0, emit(level, group.len(), page)?));
+        if pending[level].len() == 1 && pending[level + 1..].iter().all(Vec::is_empty) {
+            return Ok(pending[level][0].1);
         }
-        children = parents;
+        let parent = emit_branch(level, &mut pending[level], &mut emit)?;
+        queue_child(&mut pending, level + 1, parent, &mut emit)?;
     }
-    match children.as_slice() {
-        [] => Ok(0),
-        [(_, offset)] => Ok(*offset),
-        _ => Err(invalid("extent tree exceeds maximum depth")),
+    Ok(0)
+}
+
+const BRANCH_FANOUT: usize = (CRC_OFFSET - HEADER) / BRANCH_ROW;
+
+fn queue_child(
+    pending: &mut [Vec<(Key, u64)>],
+    mut level: usize,
+    mut child: (Key, u64),
+    emit: &mut impl FnMut(u8, usize, Page) -> io::Result<u64>,
+) -> io::Result<()> {
+    loop {
+        let children = pending
+            .get_mut(level)
+            .ok_or_else(|| invalid("extent tree exceeds maximum depth"))?;
+        children.push(child);
+        if children.len() < BRANCH_FANOUT {
+            return Ok(());
+        }
+        child = emit_branch(level, children, emit)?;
+        level += 1;
     }
+}
+
+fn emit_branch(
+    child_level: usize,
+    children: &mut Vec<(Key, u64)>,
+    emit: &mut impl FnMut(u8, usize, Page) -> io::Result<u64>,
+) -> io::Result<(Key, u64)> {
+    if child_level >= MAX_LEVEL as usize {
+        return Err(invalid("extent tree exceeds maximum depth"));
+    }
+    let mut page = [0; PAGE_SIZE];
+    for (row, &(key, offset)) in page[HEADER..]
+        .chunks_exact_mut(BRANCH_ROW)
+        .zip(children.iter())
+    {
+        put_key(row, key);
+        put64(row, 16, offset);
+    }
+    let first = children[0].0;
+    let offset = emit((child_level + 1) as u8, children.len(), page)?;
+    children.clear();
+    Ok((first, offset))
 }
 
 fn put32(bytes: &mut [u8], offset: usize, value: u32) {
@@ -425,20 +463,28 @@ mod tests {
         let count = 15_000;
         let capacity = payload_start + u64::from(count) * PAGE_SIZE as u64;
         let mut pages = BTreeMap::new();
+        let consumed = std::cell::Cell::new(0);
+        let mut streamed_parent = false;
         let root = build(
             4096,
             payload_start,
             4096,
             capacity,
             2,
-            (0..count).map(|chunk| Ok(record(chunk))),
+            (0..count).map(|chunk| {
+                consumed.set(chunk + 1);
+                Ok(record(chunk))
+            }),
             |offset, page| {
+                streamed_parent |= page[16] != 0 && consumed.get() < count;
                 assert!(pages.insert(offset, *page).is_none());
                 Ok(())
             },
         )
         .unwrap();
         assert_eq!(pages[&root][16], 2);
+        assert!(streamed_parent);
+        assert_eq!(pages.len() as u64, pages_for_records(u64::from(count)));
         let read = |offset, dest: &mut Page| {
             *dest = pages[&offset];
             Ok(())
