@@ -2588,6 +2588,14 @@ static void verify_indexed(void)
 	      !memcmp(bytes, "WWXXla\0\0", sizeof(bytes)) &&
 	      lseek(fd, 3 * CHUNK, SEEK_DATA) < 0 && errno == ENXIO,
 	      "indexed sparse growth cannot reveal truncated bytes after remount");
+	root = open_file(ROOT);
+	uint64_t tail_reads = io_metric(root, "read_windows");
+
+	check(pread(fd, bytes, sizeof(bytes), 2 * CHUNK) == sizeof(bytes) &&
+	      !memcmp(bytes, "\0\0\0\0\0\0\0\0", sizeof(bytes)) &&
+	      io_metric(root, "read_windows") == tail_reads,
+	      "verified sparse-tail read avoids the extent tree");
+	close(root);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount indexed truncate readback");
 	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,

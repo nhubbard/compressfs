@@ -108,6 +108,7 @@ struct IndexedReport {
 }
 
 struct IndexedMount {
+    verified: bool,
     checkpoint: IndexedCheckpoint,
     inodes: KVVec<MountedInode>,
     inode_height: u8,
@@ -390,6 +391,7 @@ fn load_namespace(
 ) -> Result<(IndexedMount, PagedClaims)> {
     let mut claims = PagedClaims::default();
     let mut mount = IndexedMount {
+        verified: verify,
         checkpoint,
         inodes: KVVec::new(),
         inode_height: 0,
@@ -2524,11 +2526,11 @@ pub(super) unsafe fn read_span(
     // SAFETY: The caller pins immutable indexed metadata and exclusive scratch.
     let mount = unsafe { &*bytes.cast::<IndexedMount>() };
     let number = (index as u64).checked_add(2).ok_or(EUCLEAN)?;
-    let inode = mount.inode(number)?;
-    if directory(inode) {
+    let inode = &mount.inodes[mount.inode_index(number)?];
+    if directory(inode.record) {
         return Err(EUCLEAN);
     }
-    if offset >= inode.size {
+    if offset >= inode.record.size || (mount.verified && offset >= inode.payload_end) {
         return Ok((state.decoded, 0));
     }
     let checkpoint = mount.checkpoint;
@@ -2552,7 +2554,7 @@ pub(super) unsafe fn read_span(
     else {
         return Ok((state.decoded, 0));
     };
-    if chunk * format::CHUNK as u64 + u64::from(extent.visible) > inode.size {
+    if chunk * format::CHUNK as u64 + u64::from(extent.visible) > inode.record.size {
         return Err(EUCLEAN);
     }
     let within = (offset % format::CHUNK as u64) as usize;
