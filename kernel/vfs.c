@@ -380,7 +380,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	/* Foreground operations win both snapshot lock acquisitions. */
 	if (!(READ_ONCE(sb->s_flags) & SB_ACTIVE) || sb_rdonly(sb))
 		return false;
-	if (!sb_start_write_trylock(sb)) {
+	if (cfs_recompress_foreground(s) || !sb_start_write_trylock(sb)) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
 		return false;
 	}

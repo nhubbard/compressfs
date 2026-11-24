@@ -4704,6 +4704,8 @@ static void verify_indexed_tmpfile(void)
 	verify_published_tmpfile();
 }
 
+static void indexed_foreground_latency(const char *device);
+
 static void indexed_format_device(bool recovered, bool repair_in_place)
 {
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed format devtmpfs");
@@ -4937,6 +4939,8 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	verify_indexed_tmpfile();
 	verify_indexed_cold_write(device);
 	create_live_indexed_symlink();
+	if (getenv("compressfs_indexed_write_latency"))
+		indexed_foreground_latency(device);
 	root_fd = open_file(ROOT);
 	struct fstrim_range all = { .len = UINT64_MAX };
 
@@ -5858,6 +5862,74 @@ static int compare_latency(const void *left, const void *right)
 	uint64_t b = *(const uint64_t *)right;
 
 	return (a > b) - (a < b);
+}
+
+static void indexed_foreground_latency(const char *device)
+{
+	enum { SAMPLES = 4096 };
+	uint64_t *latency = malloc(SAMPLES * sizeof(*latency));
+	unsigned char data[8192], actual[4096];
+	int root = open_file(ROOT);
+	int hot = open(ROOT "/work/latency-hot", O_CREAT | O_EXCL | O_RDWR, 0600);
+	int cold = open(ROOT "/work/latency-cold", O_CREAT | O_EXCL | O_RDWR, 0600);
+
+	check(latency && hot >= 0 && cold >= 0, "prepare indexed foreground latency files");
+	memset(data, 'H', sizeof(data));
+	check(pwrite(hot, data, sizeof(actual), 0) == sizeof(actual) &&
+	      mount(device, ROOT, "compressfs", MS_REMOUNT, "recompress=1") == 0,
+	      "initialize the hot block and enable cold compression for setup");
+	memset(data, 'C', sizeof(data));
+	check(pwrite(cold, data, sizeof(data), 0) == sizeof(data) &&
+	      report_metric(cold, STATS_XATTR, "raw_extents") == 1 &&
+	      mount(device, ROOT, "compressfs", MS_REMOUNT, "recompress=0") == 0,
+	      "leave a compressible cold extent waiting for the latency probe");
+	uint64_t initial_commits = io_metric(root, "level10_commits");
+
+	for (int enabled = 0; enabled <= 1; enabled++) {
+		if (enabled)
+			check(mount(device, ROOT, "compressfs", MS_REMOUNT, "recompress=1") == 0,
+			      "enable background recompression for the second latency pass");
+		uint64_t deferrals = io_metric(root, "recompress_foreground_deferrals");
+		uint64_t busy = io_metric(root, "recompress_busy");
+		uint64_t commits = io_metric(root, "level10_commits");
+		uint64_t started = monotonic_ns();
+
+		for (int sample = 0; sample < SAMPLES; sample++) {
+			data[0] = (unsigned char)sample;
+			uint64_t start = monotonic_ns();
+			ssize_t written = pwrite(hot, data, sizeof(actual), 0);
+
+			latency[sample] = monotonic_ns() - start;
+			check(written == sizeof(actual), "write the indexed hot block");
+		}
+		uint64_t elapsed = monotonic_ns() - started;
+
+		check(fsync(hot) == 0 && pread(hot, actual, sizeof(actual), 0) == sizeof(actual) &&
+		      !memcmp(actual, data, sizeof(actual)), "verify final bytes from latency pass");
+		qsort(latency, SAMPLES, sizeof(*latency), compare_latency);
+		printf("VM: indexed foreground pwrite with recompression %s: %u samples in %llu ms, "
+		       "p50 %llu ns, p95 %llu ns, p99 %llu ns, busy %llu, "
+		       "foreground deferrals %llu, level10 commits %llu\n",
+		       enabled ? "enabled" : "disabled", SAMPLES,
+		       (unsigned long long)(elapsed / 1000000),
+		       (unsigned long long)latency[(SAMPLES * 50 + 99) / 100 - 1],
+		       (unsigned long long)latency[(SAMPLES * 95 + 99) / 100 - 1],
+		       (unsigned long long)latency[(SAMPLES * 99 + 99) / 100 - 1],
+		       io_metric(root, "recompress_busy") - busy,
+		       io_metric(root, "recompress_foreground_deferrals") - deferrals,
+		       io_metric(root, "level10_commits") - commits);
+	}
+	for (int attempt = 0; attempt < 100 &&
+	     !report_metric(cold, STATS_XATTR, "zstd_extents"); attempt++)
+		usleep(100000);
+	check(report_metric(cold, STATS_XATTR, "zstd_extents") == 1 &&
+	      io_metric(root, "level10_commits") > initial_commits &&
+	      mount(device, ROOT, "compressfs", MS_REMOUNT, "recompress=0") == 0,
+	      "verify the queued extent recompressed and pause the worker");
+	close(cold);
+	close(hot);
+	close(root);
+	free(latency);
 }
 
 static unsigned long long nvme_sectors_read(void)

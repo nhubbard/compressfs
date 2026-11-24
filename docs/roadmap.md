@@ -176,8 +176,22 @@ On a writable indexed mount, the recompression scan keeps one in-memory
 physical offset per linked extent that occupies more than a block.
 An indexed write keeps its foreground activity registered across every
 chunk in the syscall. The worker sees a continuous foreground operation
-while the writer releases and reacquires the checkpoint lock. Short
-writes and failed writes release the activity count.
+while the writer releases and reacquires the checkpoint lock. It checks
+for active writers before trying the mount or snapshot locks, and
+checks again after taking the snapshot lock. Short and failed writes
+release the activity count.
+Set `VM_CMDLINE=compressfs_indexed_write_latency=1` when running
+`make vm-nvme-indexed-format` to measure foreground latency. The guest
+overwrites the same 4 KiB file range 4,096 times per pass, first with
+recompression paused and then with a queued cold extent. It checks the
+written bytes and reports p50, p95, p99, busy attempts, foreground deferrals, and
+level-10 commits observed during each pass. These are QEMU timings,
+and the cold extent must eventually recompress for the probe to pass.
+In one run, p95 and p99 were 3.75 ms and 7.29 ms with the worker paused,
+and 4.81 ms and 8.26 ms with it enabled. Seven worker attempts deferred
+to foreground activity. The cold extent committed after the timed
+writes, so this run measures worker wakeups and deferrals during the
+workload.
 Read-only mounts and validation of older checkpoints skip that allocation.
 Namespace commits reuse the candidate list when both the extent root and
 the set of orphan inode numbers stay the same. Its bounded scan advances
