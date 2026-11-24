@@ -384,20 +384,26 @@ unsafe extern "C" fn cfs_seek_paged(
     let checkpoint = unsafe { &(*state.cast::<PagedMount>()).index.retained.current };
     let result = (|| -> Result<u64> {
         let inode = checkpoint.inode.ok_or(ENXIO)?;
-        let mut scratch = Buffer::new(extent_wire::PAGE_SIZE)?;
-        let page: &mut extent_wire::Page = scratch.bytes_mut().try_into().map_err(|_| EUCLEAN)?;
         let geometry = extent_wire::Geometry::new(
             paged_wire::DATA_START, checkpoint.capacity, checkpoint.sequence,
         )?;
-        extent_wire::seek(checkpoint.extent_root, geometry, 1, inode.size, offset, data, page,
-            |offset, page| {
-                // SAFETY: The file pins the mount and the page is writable.
-                kernel::error::to_result(unsafe {
-                    cfs_read_bytes(sb, offset, page.as_mut_ptr(), page.len())
-                })
-            })?.ok_or(ENXIO)
+        // SAFETY: The file pins the mount and the caller holds the snapshot lock.
+        unsafe { seek_extent_tree(sb, checkpoint.extent_root, geometry, 1, inode.size, offset, data) }
     })();
     result.map_or_else(|error| error.to_errno() as i64, |offset| offset as i64)
+}
+
+// SAFETY: The caller pins sb and the supplied extent root for the lookup.
+unsafe fn seek_extent_tree(
+    sb: *mut c_void, root: u64, geometry: extent_wire::Geometry, inode: u64,
+    size: u64, offset: u64, data: bool,
+) -> Result<u64> {
+    let mut scratch = Buffer::new(extent_wire::PAGE_SIZE)?;
+    let page = scratch.bytes_mut().try_into().map_err(|_| EUCLEAN)?;
+    extent_wire::seek(root, geometry, inode, size, offset, data, page, |offset, page| {
+        // SAFETY: The caller pins sb and this lookup exclusively lends the page.
+        kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), page.len()) })
+    })?.ok_or(ENXIO)
 }
 
 fn paged_entry(

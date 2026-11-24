@@ -2241,7 +2241,7 @@ static void verify_indexed(void)
 	fd = open_file(ROOT "/sample");
 	nested = open_file(ROOT "/empty-dir/sample");
 	check(fstat(fd, &left) == 0 && fstat(nested, &right) == 0 &&
-	      left.st_ino != right.st_ino && left.st_size == CHUNK + 4 &&
+	      left.st_ino != right.st_ino && left.st_size == 3 * CHUNK + 3 &&
 	      (left.st_mode & 0777) == 0640 && right.st_size == 6,
 	      "indexed files keep distinct identities, size, and permissions");
 	check(pread(fd, bytes, sizeof(bytes), CHUNK - 4) == sizeof(bytes) &&
@@ -2249,6 +2249,14 @@ static void verify_indexed(void)
 	      "indexed read crosses a compressed chunk boundary");
 	check(pread(nested, bytes, sizeof(bytes), 0) == 6 && !memcmp(bytes, "nested", 6),
 	      "indexed lookup resolves the nested file with the same name");
+	check(lseek(fd, -1, SEEK_DATA) < 0 && errno == EINVAL &&
+	      lseek(fd, 0, SEEK_HOLE) == 2 * CHUNK &&
+	      lseek(fd, 2 * CHUNK, SEEK_DATA) == 3 * CHUNK &&
+	      lseek(fd, 3 * CHUNK, SEEK_HOLE) == 3 * CHUNK + 3,
+	      "indexed sparse seek reports holes and the next data range");
+	check(lseek(fd, 3 * CHUNK + 3, SEEK_DATA) < 0 && errno == ENXIO &&
+	      lseek(nested, 0, SEEK_HOLE) == 6,
+	      "indexed sparse seek ends at the owning inode's EOF");
 	close(nested);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount indexed image");

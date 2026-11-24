@@ -144,6 +144,39 @@ fn directory(record: InodeRecord) -> bool {
 }
 
 #[no_mangle]
+unsafe extern "C" fn cfs_seek_indexed(
+    sb: *mut c_void,
+    bytes: *const u8,
+    number: u64,
+    offset: u64,
+    data: bool,
+) -> i64 {
+    let result = (|| -> Result<u64> {
+        // SAFETY: The file pins the immutable mount metadata.
+        let mount = unsafe { &*bytes.cast::<IndexedMount>() };
+        let inode = mount.inode(number)?;
+        if directory(inode) {
+            return Err(EUCLEAN);
+        }
+        let checkpoint = mount.checkpoint;
+        let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
+        // SAFETY: The live file pins sb and the immutable checkpoint.
+        unsafe {
+            super::seek_extent_tree(
+                sb,
+                checkpoint.extent_root,
+                geometry,
+                number,
+                inode.size,
+                offset,
+                data,
+            )
+        }
+    })();
+    result.map_or_else(|error| error.to_errno() as i64, |offset| offset as i64)
+}
+
+#[no_mangle]
 unsafe extern "C" fn cfs_load_indexed(
     sb: *mut c_void,
     capacity: u64,

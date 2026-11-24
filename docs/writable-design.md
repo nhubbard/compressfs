@@ -326,7 +326,8 @@ in-memory tables and checks directory ancestry and link counts before
 exposing it. Mount memory scales with the number of inodes, directory
 entries, and bytes in names.
 File reads traverse the existing paged extent tree and use the shared
-folio and Zstd path. A writable mount is refused.
+folio and Zstd path. `SEEK_DATA` and `SEEK_HOLE` traverse that tree
+within the requested inode's logical size. A writable mount is refused.
 
 `mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY`
 builds an offline-testable indexed image from a directory tree.

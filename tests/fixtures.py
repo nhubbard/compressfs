@@ -587,7 +587,10 @@ with TemporaryDirectory(dir=out) as directory:
     tree = pathlib.Path(directory)
     (tree / "empty-dir").mkdir()
     (tree / "empty-dir" / "sample").write_bytes(b"nested")
-    (tree / "sample").write_bytes(b"Z" * 131072 + b"tail")
+    with (tree / "sample").open("wb") as sample:
+        sample.write(b"Z" * 131072 + b"tail")
+        sample.seek(3 * 131072)
+        sample.write(b"end")
     (tree / "sample").chmod(0o640)
     subprocess.run([mkfs, "--indexed", "format", out / "indexed", "65536",
                     "829e2b2fcbcd49d7a1dfbd492dfb4320", tree], check=True)

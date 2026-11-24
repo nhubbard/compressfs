@@ -45,6 +45,8 @@ int cfs_load_indexed(struct super_block *sb, u64 capacity, bool writable,
 void cfs_drop_indexed(u8 *metadata);
 int cfs_indexed_entry(const u8 *metadata, u64 parent, size_t selector,
 		      const u8 *name, struct cfs_entry *out);
+s64 cfs_seek_indexed(struct super_block *sb, const u8 *metadata, u64 number,
+		      u64 offset, bool data);
 
 struct cfs_range_index {
 	u8 *base;
