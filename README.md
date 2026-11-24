@@ -31,7 +31,10 @@ The indexed format is ready for experiments on disposable partitions.
 The QEMU `make vm-nvme-indexed-format` test formats an actual NVMe
 partition, reads compressed data, writes and syncs a new file, renames it,
 changes its permissions, remounts, and checks it offline. The runner also
-checks the partition table and a guard after the partition.
+checks the partition table and a guard after the partition. It then
+damages the newest inode root in an extracted copy, repairs from the
+preceding checkpoint, and boots the guest again to verify the recovered
+file and permissions on the NVMe partition.
 
 The following commands require a loaded CompressFS module. Set
 `DEVICE` to an unmounted, dedicated test partition with zeroed checkpoint

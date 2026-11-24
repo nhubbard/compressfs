@@ -367,6 +367,29 @@ if [[ "$mode" == --indexed-format ]]; then
   dd if="$drive" of="$work/partition.cfs" bs=1M skip=1 count=1 status=none
   "$fsck" -n "$work/partition.cfs" | tee -a "$log"
   cmp <(head -c 5 /dev/zero) <(dd if="$work/partition.cfs" bs=4096 skip=255 count=1 status=none | head -c 5)
+  # Damage the last inode root, so the preceding checkpoint must supply the file.
+  python3 - "$work/partition.cfs" <<'DAMAGE'
+import struct
+import sys
+
+with open(sys.argv[1], "r+b") as image:
+    slots = [image.read(4096), image.read(4096)]
+    latest = max(slots, key=lambda slot: struct.unpack_from("<Q", slot, 32)[0])
+    previous = slots[1 - slots.index(latest)]
+    inode_root = struct.unpack_from("<Q", latest, 40)[0]
+    assert inode_root != struct.unpack_from("<Q", previous, 40)[0]
+    image.seek(inode_root)
+    image.write(b"bad root")
+DAMAGE
+  result=0
+  "$fsck" --repair-copy "$work/recovered.cfs" "$work/partition.cfs" | tee -a "$log" || result=$?
+  [[ "$result" == 1 ]]
+  "$fsck" -n "$work/recovered.cfs" | tee -a "$log"
+  dd if="$work/recovered.cfs" of="$drive" bs=1M seek=1 conv=notrunc status=none
+  timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
+    -append "$cmdline compressfs_io_probe=indexed-partition-recovered" 2>&1 | tee -a "$log"
+  rg -q '^COMPRESSFS_INDEXED_PARTITION_RECOVERY_PASS[[:space:]]*$' "$log"
+  if rg -n "$faults" "$log"; then exit 1; fi
   exit
 fi
 if [[ "$mode" == --indexed-unlink-power-cut ]]; then

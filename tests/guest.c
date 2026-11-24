@@ -3673,12 +3673,35 @@ static void punch_fault(void)
 		pause();
 }
 
-static void indexed_format_device(void)
+static void verify_indexed_partition_file(mode_t expected_mode)
+{
+	struct stat info;
+	char data[8];
+	int fd = open_file(ROOT "/work/output");
+
+	check(fstat(fd, &info) == 0 && (info.st_mode & 0777) == expected_mode &&
+	      info.st_nlink == 1 && read(fd, data, sizeof(data)) == 7 &&
+	      !memcmp(data, "persist", 7), "verify persisted indexed file and metadata");
+	close(fd);
+}
+
+static void indexed_format_device(bool recovered)
 {
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed format devtmpfs");
 	load("/compressfs.ko", "");
 	probe_device();
 	const char *device = "/dev/nvme0n1p1";
+
+	if (recovered) {
+		check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+		      "mount recovered indexed partition");
+		verify_indexed_partition_file(0644);
+		check(access(ROOT "/temporary", F_OK) < 0 && errno == ENOENT,
+		      "recovery preserves the earlier unlink");
+		check(umount(ROOT) == 0, "unmount recovered indexed partition");
+		puts("COMPRESSFS_INDEXED_PARTITION_RECOVERY_PASS");
+		return;
+	}
 
 	check(link("/tree/sample", "/tree/inside/alias") == 0,
 	      "create a source hard link in the guest");
@@ -3721,11 +3744,7 @@ static void indexed_format_device(void)
 	expect_device_maintenance_format(device, "trim-device", "--indexed", "--force", 0);
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "remount the written NVMe partition");
-	fd = open_file(ROOT "/work/output");
-	check(fstat(fd, &source) == 0 && (source.st_mode & 0777) == 0600 &&
-	      source.st_nlink == 1 && read(fd, data, sizeof(data)) == 7 &&
-	      !memcmp(data, "persist", 7), "verify persisted file and metadata");
-	close(fd);
+	verify_indexed_partition_file(0600);
 	check(umount(ROOT) == 0, "unmount the checked NVMe partition");
 }
 
@@ -5381,7 +5400,9 @@ int main(void)
 		else if (probe && !strcmp(probe, "indexed-unlink-recovered"))
 			unlink_powercut(true, true);
 		else if (probe && !strcmp(probe, "indexed-format"))
-			indexed_format_device();
+			indexed_format_device(false);
+		else if (probe && !strcmp(probe, "indexed-partition-recovered"))
+			indexed_format_device(true);
 		else if (probe && !strcmp(probe, "paged-fitrim"))
 			paged_fitrim_probe();
 		else if (probe && (!strcmp(probe, "trim") || !strcmp(probe, "fitrim")))
