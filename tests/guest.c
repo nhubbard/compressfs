@@ -5300,6 +5300,14 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	      "chmod advances indexed ctime");
 	before_attrs = after_attrs;
 	usleep(20000);
+	check(chmod(ROOT "/work/output", 0600) == 0 &&
+	      stat(ROOT "/work/output", &after_attrs) == 0 &&
+	      (after_attrs.st_ctim.tv_sec > before_attrs.st_ctim.tv_sec ||
+	       (after_attrs.st_ctim.tv_sec == before_attrs.st_ctim.tv_sec &&
+		after_attrs.st_ctim.tv_nsec > before_attrs.st_ctim.tv_nsec)),
+	      "chmod with the existing mode advances indexed ctime");
+	before_attrs = after_attrs;
+	usleep(20000);
 	check(chown(ROOT "/work/output", 1234, 2345) == 0, "chown indexed file");
 	check(stat(ROOT "/work/output", &after_attrs) == 0, "stat after chown");
 	check((after_attrs.st_ctim.tv_sec > before_attrs.st_ctim.tv_sec ||

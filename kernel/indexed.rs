@@ -1129,9 +1129,6 @@ unsafe extern "C" fn cfs_set_indexed_attrs(
         let mtime_ns = if set_mtime { mtime_ns } else { inode.mtime_ns };
         let mode_or_owner_changed =
             inode.mode & 0o3777 != mode || inode.uid != uid || inode.gid != gid;
-        if !mode_or_owner_changed && !set_atime && !set_mtime {
-            return Ok(0);
-        }
         let update_times =
             inode.atime_ns != atime_ns || inode.mtime_ns != mtime_ns || inode.ctime_ns != ctime_ns;
         if !mode_or_owner_changed && !update_times {
