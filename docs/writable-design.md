@@ -366,7 +366,10 @@ generation. It verifies both generations' metadata and reads back the
 modified chunk before publication. Full payload checks remain available
 through `fsck.compressfs -n`. Use `mkcompressfs --indexed read-chunk
 SOURCE INODE CHUNK` to write the verified visible bytes of one mapped
-chunk to stdout. Unmapped chunks return an error.
+chunk to stdout. Add `--previous` to select the older checkpoint
+explicitly when both headers are readable. This permits extraction
+when the current payload is damaged and the older generation has a
+separate intact copy. Unmapped chunks return an error.
 
 A writable indexed mount can opt into the cold-data worker with
 `recompress=SECONDS`. With free space for a contiguous raw payload and

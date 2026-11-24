@@ -29,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed inspect SOURCE\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed inspect SOURCE\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
 
 struct Input {
     inode: InodeRecord,
@@ -406,21 +406,39 @@ fn chmod(path: &Path, number: u64, mode: u16) -> io::Result<()> {
     )
 }
 
-fn read_chunk(source: &Path, inode: u64, chunk: u32) -> io::Result<()> {
+fn read_chunk(source: &Path, inode: u64, chunk: u32, previous: bool) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(source, false)?;
-    let (retained, _, _) = indexed_check::readable_layout(&file, capacity)?;
-    let current = retained.current;
-    if retained.degraded {
+    let checkpoint = if previous {
+        let retained = indexed_check::load(&file, capacity)?;
+        let checkpoint = retained.previous.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "no previous indexed checkpoint")
+        })?;
+        let selected = IndexedCheckpoints {
+            current: checkpoint,
+            previous: None,
+            degraded: true,
+        };
+        indexed_check::verify_layout(&file, &selected, |_| Ok(()))?;
         eprintln!(
-            "reading indexed chunk from surviving checkpoint {}",
-            current.sequence
+            "reading indexed chunk from previous checkpoint {}",
+            checkpoint.sequence
         );
-    }
+        checkpoint
+    } else {
+        let (retained, _, _) = indexed_check::readable_layout(&file, capacity)?;
+        if retained.degraded {
+            eprintln!(
+                "reading indexed chunk from surviving checkpoint {}",
+                retained.current.sequence
+            );
+        }
+        retained.current
+    };
     let extent = extent_tree::lookup(
-        current.extent_root,
+        checkpoint.extent_root,
         DATA_START,
-        current.capacity,
-        current.sequence,
+        checkpoint.capacity,
+        checkpoint.sequence,
         (inode, chunk),
         |offset, page| file.read_exact_at(page, offset),
     )?
@@ -658,7 +676,12 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     }
     if let [command, target, inode, argument] = args.as_slice() {
         if command == "read-chunk" {
-            return read_chunk(Path::new(target), number(inode)?, chunk_number(argument)?);
+            return read_chunk(
+                Path::new(target),
+                number(inode)?,
+                chunk_number(argument)?,
+                false,
+            );
         }
         if command == "chmod" {
             let mode = argument
@@ -670,6 +693,14 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         }
     }
     if let [command, target, inode, chunk, level] = args.as_slice() {
+        if command == "read-chunk" && level == "--previous" {
+            return read_chunk(
+                Path::new(target),
+                number(inode)?,
+                chunk_number(chunk)?,
+                true,
+            );
+        }
         if command == "recompress" {
             let level = match number(level)? {
                 level @ (10 | 19) => level as i32,

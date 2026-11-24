@@ -1563,6 +1563,8 @@ fn fsck_checks_indexed_namespace_and_extents_together() {
     let raw = run(&["read-chunk", "indexed", "3", "0"]);
     assert!(raw.status.success(), "{:?}", raw.stderr);
     assert_eq!(raw.stdout, [b'x'; 8192]);
+    let no_previous = run(&["read-chunk", "indexed", "3", "0", "--previous"]);
+    assert!(!no_previous.status.success() && no_previous.stdout.is_empty());
     let hole = run(&["read-chunk", "indexed", "3", "1"]);
     assert!(!hole.status.success());
     assert!(hole.stdout.is_empty());
@@ -1574,13 +1576,38 @@ fn fsck_checks_indexed_namespace_and_extents_together() {
     let decoded = run(&["read-chunk", "indexed", "3", "0"]);
     assert!(decoded.status.success(), "{:?}", decoded.stderr);
     assert_eq!(decoded.stdout, raw.stdout);
+    let reopened = fs::File::open(scratch.0.join("indexed")).unwrap();
+    reopened.read_exact_at(&mut page, 4096).unwrap();
+    let next = IndexedCheckpoint::decode(&page, 4096, capacity).unwrap();
+    let replacement = extent_tree::lookup(
+        next.extent_root,
+        8192,
+        next.capacity,
+        next.sequence,
+        (3, 0),
+        |offset, page| reopened.read_exact_at(page, offset),
+    )
+    .unwrap()
+    .unwrap();
+    let mut frame_byte = [0];
+    reopened
+        .read_exact_at(&mut frame_byte, replacement.offset)
+        .unwrap();
+    image
+        .write_all_at(&[frame_byte[0] ^ 1], replacement.offset)
+        .unwrap();
+    let damaged = run(&["read-chunk", "indexed", "3", "0"]);
+    assert!(!damaged.status.success() && damaged.stdout.is_empty());
+    let older = run(&["read-chunk", "indexed", "3", "0", "--previous"]);
+    assert!(older.status.success(), "{:?}", older.stderr);
+    assert_eq!(older.stdout, raw.stdout);
+    image.write_all_at(&frame_byte, replacement.offset).unwrap();
     assert_eq!(scratch.fsck(&["-n", "indexed"]).status.code(), Some(4));
     image.write_all_at(b"x", payload + 8192).unwrap();
     let checked = scratch.fsck(&["-n", "indexed"]);
     assert_eq!(checked.status.code(), Some(0), "{:?}", checked.stderr);
     assert!(String::from_utf8_lossy(&checked.stdout).contains("3 unique payload(s)"));
     let mut previous_bytes = [0; 8192];
-    let reopened = fs::File::open(scratch.0.join("indexed")).unwrap();
     reopened
         .read_exact_at(&mut previous_bytes, payload)
         .unwrap();
