@@ -20,6 +20,7 @@ struct cfs_mount_info {
 	u64 image_len;
 	u64 free_blocks;
 	u64 max_file_size;
+	size_t max_extents;
 	u32 entries;
 	u32 subdirs;
 	size_t max_stored;
@@ -41,6 +42,23 @@ struct cfs_write_result {
 	u64 free_blocks;
 };
 
+struct cfs_recompress_attempt {
+	u64 id;
+	u32 index;
+	u32 chunk;
+	u8 levels;
+};
+
+struct cfs_recompress_candidate {
+	u64 id;
+	u64 size;
+	u32 index;
+	u32 chunk;
+	u32 visible;
+	u32 level;
+	u32 attempt_slot;
+};
+
 struct cfs_read_state {
 	struct super_block *sb;
 	void *workspace;
@@ -49,6 +67,18 @@ struct cfs_read_state {
 	size_t cached;
 };
 
+bool cfs_recompress_cold(struct super_block *sb, u32 index, u32 level);
+int cfs_recompress_pick(struct cfs_read_state *state, const struct cfs_commit_state *commit,
+			u64 capacity, const u8 *metadata, size_t length,
+			struct cfs_recompress_attempt *attempts, size_t *cursor,
+			u8 *decoded, struct cfs_recompress_candidate *candidate);
+void cfs_recompress_retry(struct cfs_recompress_attempt *attempts,
+			  const struct cfs_recompress_candidate *candidate);
+int cfs_recompress_commit(struct cfs_read_state *state, struct cfs_commit_state *commit,
+			   u64 capacity, u8 **metadata, size_t *length,
+			   const struct cfs_recompress_candidate *candidate,
+			   const u8 *encoded, size_t stored, u64 *free_blocks,
+			   struct cfs_recompress_attempt *attempts);
 int cfs_register(void);
 void cfs_unregister(void);
 u8 *cfs_alloc_zeroed(size_t len);

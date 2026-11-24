@@ -33,7 +33,9 @@ The experimental [offline v2 image tool](docs/format-v2.md) supports
 transactional raw writes, truncate, recovery, and manual Zstd recompression.
 It requires userspace Rust 1.89 or newer for file locking. The native
 module mounts v1 read-only and supports experimental synchronous writes to
-existing files on v2. Edit images with the offline tool while unmounted.
+existing files on v2. Mount a disposable v2 image with `recompress=60` to
+enable optional online recompression. Edit images with the offline tool
+while unmounted.
 
 ## Build the module and run the VM tests
 

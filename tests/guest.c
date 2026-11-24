@@ -416,6 +416,81 @@ static void verify_v2_space(void)
 	detach(loop);
 }
 
+static void verify_online_recompression(void)
+{
+	int loop = attach("v2-online", 1);
+	unsigned char *expected = calloc(CHUNK, 1);
+	struct stat raw, compressed, level10, level19;
+	int fd, stronger;
+
+	check(expected != NULL, "online fixture allocation");
+	memset(expected, 0xcd, CHUNK);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "recompress=2") < 0 &&
+	      errno == EROFS, "read-only worker rejection");
+	check(mount(LOOP, ROOT, "compressfs", 0, "recompress=86401") < 0 &&
+	      errno == EINVAL, "worker interval range");
+	check(mount(LOOP, ROOT, "compressfs", 0, "recompress=2") == 0, "online recompression mount");
+	stronger = open_file(ROOT "/z-level");
+	check(fstat(stronger, &level10) == 0 && level10.st_blocks > 8 &&
+	      level10.st_blocks < CHUNK / 512, "initial level-10 allocation");
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0, "online fixture open");
+	check(write(fd, expected, CHUNK) == CHUNK, "write raw extent");
+	check(fstat(fd, &raw) == 0 && raw.st_blocks == CHUNK / 512, "raw allocation");
+	for (int i = 0; i < 24; i++) {
+		check_window(fd, expected, CHUNK, i, 61);
+		check(fstat(fd, &compressed) == 0 && compressed.st_blocks == raw.st_blocks,
+		      "hot data stays raw");
+		usleep(100000);
+	}
+
+	for (int i = 0; i < 80; i++) {
+		check(fstat(fd, &compressed) == 0, "poll compression stats");
+		if (compressed.st_blocks < raw.st_blocks)
+			break;
+		usleep(100000);
+	}
+	check(compressed.st_blocks == 8 && compressed.st_size == raw.st_size &&
+	      compressed.st_mtim.tv_sec == raw.st_mtim.tv_sec &&
+	      compressed.st_mtim.tv_nsec == raw.st_mtim.tv_nsec, "cold compression and unchanged metadata");
+	for (size_t offset = 0; offset < CHUNK; offset += 4093)
+		check_window(fd, expected, CHUNK, offset, 4099);
+	close(fd);
+	for (int i = 0; i < 80; i++) {
+		check(fstat(stronger, &level19) == 0, "poll level-19 allocation");
+		if (level19.st_blocks < level10.st_blocks)
+			break;
+		usleep(100000);
+	}
+	check(level19.st_blocks < level10.st_blocks && level19.st_size == level10.st_size &&
+	      level19.st_mtim.tv_sec == level10.st_mtim.tv_sec &&
+	      level19.st_mtim.tv_nsec == level10.st_mtim.tv_nsec, "level-19 replacement");
+	close(stronger);
+	check(umount(ROOT) == 0, "drain worker at unmount");
+	detach(loop);
+
+	loop = attach("v2-online", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "compressed remount");
+	fd = open_file(ROOT "/sample");
+	check(fstat(fd, &compressed) == 0 && compressed.st_blocks == 8, "durable compressed allocation");
+	for (size_t offset = 0; offset < CHUNK; offset += 4093)
+		check_window(fd, expected, CHUNK, offset, 4099);
+	close(fd);
+	int level_source = open_file("/fixtures/v2-level19");
+	check(read(level_source, expected, CHUNK) == CHUNK, "level-19 fixture data");
+	close(level_source);
+	stronger = open_file(ROOT "/z-level");
+	check(fstat(stronger, &compressed) == 0 && compressed.st_blocks == level19.st_blocks,
+	      "durable level-19 allocation");
+	for (size_t offset = 0; offset < CHUNK; offset += 4093)
+		check_window(stronger, expected, CHUNK, offset, 4099);
+	close(stronger);
+	check(umount(ROOT) == 0, "compressed unmount");
+	detach(loop);
+	free(expected);
+	puts("VM: hot access delayed online compression, and cold level-10 and level-19 Zstd data persisted");
+}
+
 static void run(void)
 {
 	struct stat st;
@@ -479,6 +554,7 @@ static void run(void)
 	verify_v2_faults();
 	verify_v2_writes();
 	verify_v2_space();
+	verify_online_recompression();
 	puts("VM: v2 native writes, append, truncate, fsync, remount and ENOSPC verified");
 	puts("VM: v2 raw, Zstd, sparse and clipped reads, checkpoint fallback and errors verified");
 	munmap((void *)expected, size);

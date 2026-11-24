@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <linux/atomic.h>
 #include <linux/blkdev.h>
 #include <linux/buffer_head.h>
 #include <linux/fs_context.h>
+#include <linux/fs_parser.h>
 #include <linux/highmem.h>
+#include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pagemap.h>
@@ -12,6 +15,7 @@
 #include <linux/statfs.h>
 #include <linux/uio.h>
 #include <linux/vmalloc.h>
+#include <linux/workqueue.h>
 #include <linux/zstd.h>
 #include "bridge.h"
 
@@ -19,6 +23,8 @@
 #define CFS_MAGIC 0x5a534643
 #define CFS_ROOT_INO 1
 #define CFS_FIRST_INO 2
+#define CFS_COMPRESS_MAX_WORKSPACE (32 * 1024 * 1024)
+#define CFS_RECOMPRESS_MAX_DELAY 86400
 
 struct cfs_sb {
 	struct cfs_read_state read;
@@ -28,7 +34,157 @@ struct cfs_sb {
 	struct cfs_mount_info info;
 	struct cfs_commit_state commit;
 	bool v2;
+	u32 cold_seconds;
+	atomic_t foreground;
+	struct delayed_work recompress;
+	atomic64_t *last_touch;
+	struct cfs_recompress_attempt *attempts;
+	size_t scan_cursor;
+	u8 *compress_input;
+	u8 *compress_output;
 };
+
+struct cfs_mount_options {
+	u32 cold_seconds;
+	bool recompress_set;
+};
+
+static void cfs_note_access(struct inode *inode)
+{
+	struct cfs_sb *s = inode->i_sb->s_fs_info;
+
+	if (s->last_touch)
+		atomic64_set(&s->last_touch[inode->i_ino - CFS_FIRST_INO], get_jiffies_64());
+}
+
+bool cfs_recompress_cold(struct super_block *sb, u32 index, u32 level)
+{
+	struct cfs_sb *s = sb->s_fs_info;
+	u32 seconds = level == 10 ? min(s->cold_seconds, 5U) : s->cold_seconds;
+	u64 touched;
+
+	if (index >= s->info.entries || !s->last_touch || atomic_read(&s->foreground))
+		return false;
+	touched = atomic64_read(&s->last_touch[index]);
+	return time_after_eq64(get_jiffies_64(), touched + (u64)seconds * HZ);
+}
+
+static bool cfs_valid_frame(const u8 *src, size_t src_len, size_t dst_len, size_t max_window)
+{
+	zstd_frame_header frame;
+
+	return !zstd_get_frame_header(&frame, src, src_len) &&
+	       frame.frameType == ZSTD_frame && !frame.dictID &&
+	       frame.windowSize <= max_window && frame.frameContentSize == dst_len &&
+	       zstd_find_frame_compressed_size(src, src_len) == src_len;
+}
+
+#if IS_REACHABLE(CONFIG_ZSTD_COMPRESS)
+static size_t cfs_compress(struct cfs_sb *s, const struct cfs_recompress_candidate *candidate)
+{
+	zstd_parameters params = zstd_get_params(candidate->level, candidate->visible);
+	size_t bound = zstd_cctx_workspace_bound(&params.cParams);
+	size_t stored = 0;
+	void *workspace;
+	zstd_cctx *ctx;
+
+	if (!bound || bound > CFS_COMPRESS_MAX_WORKSPACE)
+		return 0;
+	workspace = vmalloc(bound);
+	if (!workspace)
+		return 0;
+	params.fParams.contentSizeFlag = 1;
+	ctx = zstd_init_cctx(workspace, bound);
+	if (ctx) {
+		stored = zstd_compress_cctx(ctx, s->compress_output, s->info.max_stored,
+					   s->compress_input, candidate->visible, &params);
+		if (zstd_is_error(stored) ||
+		    !cfs_valid_frame(s->compress_output, stored, candidate->visible, s->info.chunk_size))
+			stored = 0;
+	}
+	vfree(workspace);
+	return stored;
+}
+
+static void cfs_recompress_work(struct work_struct *work)
+{
+	struct cfs_sb *s = container_of(to_delayed_work(work), struct cfs_sb, recompress);
+	struct super_block *sb = s->read.sb;
+	struct cfs_recompress_candidate candidate;
+	unsigned int nofs;
+	size_t stored;
+	int picked;
+
+	/* Foreground operations win both mutex acquisitions. */
+	if (!(READ_ONCE(sb->s_flags) & SB_ACTIVE) || !sb_start_write_trylock(sb))
+		goto reschedule;
+	nofs = memalloc_nofs_save();
+	if (!mutex_trylock(&s->lock))
+		goto release;
+	picked = 0;
+	if (!s->commit.frozen && s->info.free_blocks > s->info.chunk_size / CFS_BLOCK)
+		picked = cfs_recompress_pick(&s->read, &s->commit, s->info.image_len,
+					     s->metadata, s->length, s->attempts,
+					     &s->scan_cursor, s->compress_input, &candidate);
+	mutex_unlock(&s->lock);
+	memalloc_nofs_restore(nofs);
+	sb_end_write(sb);
+	if (picked <= 0)
+		goto reschedule;
+
+	/* No device extent or filesystem lock is pinned during CPU work. */
+	stored = cfs_compress(s, &candidate);
+	if (!stored)
+		goto reschedule;
+	if (!sb_start_write_trylock(sb)) {
+		cfs_recompress_retry(s->attempts, &candidate);
+		goto reschedule;
+	}
+	nofs = memalloc_nofs_save();
+	picked = -EAGAIN;
+	if (mutex_trylock(&s->lock)) {
+		u64 blocks = DIV_ROUND_UP(stored, CFS_BLOCK);
+
+		if (s->info.free_blocks >= s->info.chunk_size / CFS_BLOCK + blocks)
+			picked = cfs_recompress_commit(&s->read, &s->commit, s->info.image_len,
+						       &s->metadata, &s->length, &candidate,
+						       s->compress_output, stored, &s->info.free_blocks, s->attempts);
+		mutex_unlock(&s->lock);
+	}
+	if (picked == -EAGAIN || picked == -ENOSPC)
+		cfs_recompress_retry(s->attempts, &candidate);
+release:
+	memalloc_nofs_restore(nofs);
+	sb_end_write(sb);
+reschedule:
+	queue_delayed_work(system_freezable_wq, &s->recompress, HZ);
+}
+
+static int cfs_start_recompress(struct cfs_sb *s, u32 delay)
+{
+	unsigned int i;
+
+	if (!delay)
+		return 0;
+	s->last_touch = kvcalloc(max_t(u32, 1, s->info.entries), sizeof(*s->last_touch), GFP_KERNEL);
+	s->attempts = kvcalloc(s->info.max_extents, sizeof(*s->attempts), GFP_KERNEL);
+	s->compress_input = vmalloc(s->info.chunk_size);
+	s->compress_output = vmalloc(s->info.max_stored);
+	if (!s->last_touch || !s->attempts || !s->compress_input || !s->compress_output)
+		return -ENOMEM;
+	for (i = 0; i < s->info.entries; i++)
+		atomic64_set(&s->last_touch[i], get_jiffies_64());
+	INIT_DELAYED_WORK(&s->recompress, cfs_recompress_work);
+	s->cold_seconds = delay;
+	queue_delayed_work(system_freezable_wq, &s->recompress, HZ);
+	return 0;
+}
+#else
+static int cfs_start_recompress(struct cfs_sb *s, u32 delay)
+{
+	return delay ? -EOPNOTSUPP : 0;
+}
+#endif
 
 u8 *cfs_alloc_zeroed(size_t len)
 {
@@ -98,13 +254,9 @@ int cfs_flush(struct super_block *sb)
 int cfs_decode(void *workspace, const u8 *src, size_t src_len, u8 *dst,
 	       size_t dst_len, size_t max_window)
 {
-	zstd_frame_header frame;
 	zstd_dctx *ctx;
 
-	if (zstd_get_frame_header(&frame, src, src_len) ||
-	    frame.frameType != ZSTD_frame || frame.dictID ||
-	    frame.windowSize > max_window || frame.frameContentSize != dst_len ||
-	    zstd_find_frame_compressed_size(src, src_len) != src_len)
+	if (!cfs_valid_frame(src, src_len, dst_len, max_window))
 		return -EIO;
 
 	ctx = zstd_init_dctx(workspace, zstd_dctx_workspace_bound());
@@ -142,6 +294,7 @@ static ssize_t cfs_rw_read(struct kiocb *iocb, struct iov_iter *to)
 
 	if (iocb->ki_flags & (IOCB_NOWAIT | IOCB_DIRECT))
 		return -EOPNOTSUPP;
+	cfs_note_access(inode);
 	inode_lock_shared(inode);
 	ret = generic_file_read_iter(iocb, to);
 	inode_unlock_shared(inode);
@@ -162,9 +315,11 @@ static int cfs_update_inode(struct inode *inode, u64 offset, const u8 *input, si
 	 * nor page-cache splice. Invalidate before taking the mount lock used
 	 * by read_folio.
 	 */
+	cfs_note_access(inode);
+	atomic_inc(&s->foreground);
 	ret = invalidate_inode_pages2(inode->i_mapping);
 	if (ret)
-		return ret;
+		goto done;
 
 	stamp = current_time(inode);
 	nofs = memalloc_nofs_save();
@@ -183,6 +338,8 @@ static int cfs_update_inode(struct inode *inode, u64 offset, const u8 *input, si
 	}
 	mutex_unlock(&s->lock);
 	memalloc_nofs_restore(nofs);
+done:
+	atomic_dec(&s->foreground);
 	return ret;
 }
 
@@ -202,7 +359,30 @@ static int cfs_rw_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct
 	return cfs_update_inode(inode, attr->ia_size, NULL, 0);
 }
 
+static int cfs_rw_getattr(struct mnt_idmap *idmap, const struct path *path, struct kstat *stat,
+			  u32 request_mask, unsigned int query_flags)
+{
+	struct inode *inode = d_inode(path->dentry);
+	struct cfs_sb *s = inode->i_sb->s_fs_info;
+	struct cfs_entry entry;
+	int ret = 1;
+
+	mutex_lock(&s->lock);
+	generic_fillattr(idmap, request_mask, inode, stat);
+	if (s->cold_seconds) {
+		ret = cfs_entry(true, s->metadata, s->length, inode->i_ino - CFS_FIRST_INO,
+				NULL, &entry);
+		if (ret > 0)
+			stat->blocks = entry.blocks;
+	}
+	mutex_unlock(&s->lock);
+	if (ret < 0)
+		return ret;
+	return ret ? 0 : -EUCLEAN;
+}
+
 static const struct inode_operations cfs_rw_iops = {
+	.getattr = cfs_rw_getattr,
 	.setattr = cfs_rw_setattr,
 };
 
@@ -425,6 +605,7 @@ static int cfs_load_v1(struct super_block *sb, struct cfs_sb *s, u64 size)
 
 static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 {
+	const struct cfs_mount_options *opts = fc->fs_private;
 	struct cfs_sb *s;
 	struct inode *root;
 	u64 size = bdev_nr_bytes(sb->s_bdev);
@@ -450,11 +631,14 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 
 	if (!s->v2 && !sb_rdonly(sb))
 		return -EROFS;
+	if (opts && opts->cold_seconds && (!s->v2 || sb_rdonly(sb)))
+		return -EROFS;
 
 	if (s->info.chunk_size < PAGE_SIZE || s->info.chunk_size % PAGE_SIZE)
 		return -EINVAL;
 
 	mutex_init(&s->lock);
+	atomic_set(&s->foreground, 0);
 	s->read.sb = sb;
 	s->read.workspace = vmalloc(zstd_dctx_workspace_bound());
 	s->read.stored = vmalloc(s->info.max_stored);
@@ -469,15 +653,23 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_flags |= SB_NOATIME;
 	root = cfs_iget(sb, CFS_ROOT_INO, NULL);
 	sb->s_root = d_make_root(root);
-	return sb->s_root ? 0 : -ENOMEM;
+	if (!sb->s_root)
+		return -ENOMEM;
+	return cfs_start_recompress(s, opts ? opts->cold_seconds : 0);
 }
 
 static void cfs_kill_super(struct super_block *sb)
 {
 	struct cfs_sb *s = sb->s_fs_info;
 
+	if (s && s->cold_seconds)
+		disable_delayed_work_sync(&s->recompress);
 	kill_block_super(sb);
 	if (s) {
+		vfree(s->compress_output);
+		vfree(s->compress_input);
+		kvfree(s->attempts);
+		kvfree(s->last_touch);
 		vfree(s->read.decoded);
 		vfree(s->read.stored);
 		vfree(s->read.workspace);
@@ -489,21 +681,62 @@ static void cfs_kill_super(struct super_block *sb)
 
 static int cfs_get_tree(struct fs_context *fc)
 {
-	return get_tree_bdev(fc, cfs_fill_super);
+	const struct cfs_mount_options *opts = fc->fs_private;
+	struct cfs_sb *s;
+	int ret = get_tree_bdev(fc, cfs_fill_super);
+
+	if (ret || !opts || !opts->recompress_set)
+		return ret;
+	s = fc->root->d_sb->s_fs_info;
+	return s->cold_seconds == opts->cold_seconds ? 0 : -EBUSY;
+}
+
+static const struct fs_parameter_spec cfs_parameters[] = {
+	fsparam_u32("recompress", 1),
+	{}
+};
+
+static int cfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
+{
+	struct cfs_mount_options *opts = fc->fs_private;
+	struct fs_parse_result result;
+	int ret = fs_parse(fc, cfs_parameters, param, &result);
+
+	if (ret < 0)
+		return ret;
+	if (result.uint_32 > CFS_RECOMPRESS_MAX_DELAY)
+		return -EINVAL;
+	opts->cold_seconds = result.uint_32;
+	opts->recompress_set = true;
+	return 0;
+}
+
+static void cfs_free_context(struct fs_context *fc)
+{
+	kfree(fc->fs_private);
 }
 
 static int cfs_reconfigure(struct fs_context *fc)
 {
+	const struct cfs_mount_options *opts = fc->fs_private;
+
+	if (opts && opts->recompress_set)
+		return -EOPNOTSUPP;
 	return (fc->sb_flags ^ fc->root->d_sb->s_flags) & SB_RDONLY ? -EROFS : 0;
 }
 
 static const struct fs_context_operations cfs_context_ops = {
+	.free = cfs_free_context,
+	.parse_param = cfs_parse_param,
 	.get_tree = cfs_get_tree,
 	.reconfigure = cfs_reconfigure,
 };
 
 static int cfs_init_context(struct fs_context *fc)
 {
+	fc->fs_private = kzalloc(sizeof(struct cfs_mount_options), GFP_KERNEL);
+	if (!fc->fs_private)
+		return -ENOMEM;
 	fc->ops = &cfs_context_ops;
 	return 0;
 }
@@ -512,6 +745,7 @@ static struct file_system_type cfs_type = {
 	.owner = THIS_MODULE,
 	.name = "compressfs",
 	.init_fs_context = cfs_init_context,
+	.parameters = cfs_parameters,
 	.kill_sb = cfs_kill_super,
 	.fs_flags = FS_REQUIRES_DEV,
 };

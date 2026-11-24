@@ -3,7 +3,7 @@
 //! Rust driver for the CompressFS VFS bridge.
 use core::{ffi::c_void, mem::size_of, ptr::NonNull, slice};
 use kernel::{
-    error::code::{EFBIG, EIO, ENOMEM, ENOSPC, EUCLEAN},
+    error::code::{EAGAIN, EFBIG, EIO, ENOMEM, ENOSPC, EUCLEAN},
     prelude::*,
 };
 
@@ -46,6 +46,7 @@ unsafe extern "C" {
     fn cfs_free(ptr: *mut u8);
     fn cfs_write_blocks(sb: *mut c_void, offset: u64, data: *const u8, len: usize) -> i32;
     fn cfs_flush(sb: *mut c_void) -> i32;
+    fn cfs_recompress_cold(sb: *mut c_void, index: u32, level: u32) -> bool;
     fn cfs_read_bytes(sb: *mut c_void, offset: u64, dst: *mut u8, len: usize) -> i32;
     fn cfs_decode(
         workspace: *mut c_void,
@@ -73,6 +74,7 @@ struct MountInfo {
     image_len: u64,
     free_blocks: u64,
     max_file_size: u64,
+    max_extents: usize,
     entries: u32,
     subdirs: u32,
     max_stored: usize,
@@ -129,6 +131,7 @@ unsafe extern "C" fn cfs_validate(
             image_len: image.header.image_len,
             free_blocks: 0,
             max_file_size: 0,
+            max_extents: 0,
             entries: image.header.entries as u32,
             subdirs: image.validate()?,
             max_stored: format::MAX_STORED,
@@ -540,6 +543,7 @@ unsafe extern "C" fn cfs_load_v2(
         let mount = MountInfo {
             image_len: device,
             max_file_size: disk_v2::MAX_SIZE,
+            max_extents: disk_v2::MAX_EXTENTS,
             free_blocks: disk_v2::free_blocks(
                 root.sorted.ranges(),
                 previous.as_mut().map_or(&[], |root| root.sorted.ranges()),
@@ -679,66 +683,93 @@ unsafe extern "C" fn cfs_update_file(
             };
             (snapshot, len, size, Some(payload))
         };
-        let checkpoint = Checkpoint {
-            uuid: commit.uuid,
-            capacity,
-            sequence,
-            length: len,
-            snapshot_crc: format::crc32(&snapshot.bytes()[..len]),
+        // SAFETY: The mount lock protects live snapshot slots and the device.
+        let written = unsafe {
+            publish_snapshot(
+                state, commit, capacity, metadata, length, &view, index, snapshot, len, size,
+                payload,
+            )?
         };
-        let mut block = Buffer::new(disk_v2::BLOCK as usize)?;
-        checkpoint.encode_into(block.bytes_mut().try_into().map_err(|_| EIO)?);
-        let candidate = View::open(&snapshot.bytes()[..len], &checkpoint).map_err(|_| EUCLEAN)?;
-        let mut ranges = Buffer::new(candidate.extents * size_of::<Range>())?;
-        candidate.validate(ranges.ranges()).map_err(|_| EUCLEAN)?;
-        let mut retained = Buffer::new(view.extents * size_of::<Range>())?;
-        view.validate(retained.ranges()).map_err(|_| EUCLEAN)?;
-        let free_blocks = disk_v2::free_blocks(ranges.ranges(), retained.ranges(), capacity);
-        let blocks = ranges
-            .ranges()
-            .iter()
-            .filter(|entry| entry.key.0 == index as u32)
-            .map(|entry| disk_v2::blocks(entry.extent.stored as u64) / 512)
-            .sum();
-
-        // A failed submission can leave device state uncertain. Freeze before
-        // the first I/O and only reopen mutation after the final flush succeeds.
-        commit.frozen = true;
-        // SAFETY: The allocated payload, bank, and checkpoint are block-aligned.
-        unsafe {
-            if let Some((physical, payload)) = payload {
-                write_blocks(state.sb, physical, payload.bytes())?;
-            }
-            write_blocks(
-                state.sb,
-                checkpoint.bank(),
-                &snapshot.bytes()[..disk_v2::blocks(len as u64) as usize],
-            )?;
-            kernel::error::to_result(cfs_flush(state.sb))?;
-            write_blocks(state.sb, checkpoint.slot() * disk_v2::BLOCK, block.bytes())?;
-            kernel::error::to_result(cfs_flush(state.sb))?;
-        }
-        let snapshot = core::mem::ManuallyDrop::new(snapshot);
-        // SAFETY: No slice is used after changing the metadata. The previous
-        // buffer is retired under the lock, and ownership of snapshot transfers to C.
-        unsafe {
-            cfs_free(commit.previous);
-            commit.previous = *metadata;
-            commit.previous_len = *length;
-            *metadata = snapshot.base.as_ptr();
-            *length = len;
-            output.write(WriteResult {
-                size,
-                blocks,
-                free_blocks,
-            });
-        }
-        commit.sequence = sequence;
-        commit.frozen = false;
-        state.cached = 0;
+        // SAFETY: C exclusively lends this write result slot.
+        unsafe { output.write(written) };
         Ok(())
     })();
     result.map_or_else(|e| e.to_errno(), |()| 0)
+}
+
+// SAFETY: The mount mutex protects live state and metadata slots. The
+// payload and snapshot are block-padded and reference validated free space.
+unsafe fn publish_snapshot(
+    state: &mut ReadState,
+    commit: &mut CommitState,
+    capacity: u64,
+    metadata: *mut *mut u8,
+    length: *mut usize,
+    view: &View<'_>,
+    index: usize,
+    snapshot: Buffer,
+    len: usize,
+    size: u64,
+    payload: Option<(u64, Buffer)>,
+) -> Result<WriteResult> {
+    let sequence = commit.sequence.checked_add(1).ok_or(EFBIG)?;
+    let checkpoint = Checkpoint {
+        uuid: commit.uuid,
+        capacity,
+        sequence,
+        length: len,
+        snapshot_crc: format::crc32(&snapshot.bytes()[..len]),
+    };
+    let mut block = Buffer::new(disk_v2::BLOCK as usize)?;
+    checkpoint.encode_into(block.bytes_mut().try_into().map_err(|_| EIO)?);
+    let candidate = View::open(&snapshot.bytes()[..len], &checkpoint).map_err(|_| EUCLEAN)?;
+    let mut ranges = Buffer::new(candidate.extents * size_of::<Range>())?;
+    candidate.validate(ranges.ranges()).map_err(|_| EUCLEAN)?;
+    let mut retained = Buffer::new(view.extents * size_of::<Range>())?;
+    view.validate(retained.ranges()).map_err(|_| EUCLEAN)?;
+    let free_blocks = disk_v2::free_blocks(ranges.ranges(), retained.ranges(), capacity);
+    let blocks = ranges
+        .ranges()
+        .iter()
+        .filter(|entry| entry.key.0 == index as u32)
+        .map(|entry| disk_v2::blocks(entry.extent.stored as u64) / 512)
+        .sum();
+
+    // A failed submission can leave device state uncertain. Freeze before
+    // the first I/O and only reopen mutation after the final flush succeeds.
+    commit.frozen = true;
+    // SAFETY: The allocated payload, bank, and checkpoint are block-aligned.
+    unsafe {
+        if let Some((physical, payload)) = payload {
+            write_blocks(state.sb, physical, payload.bytes())?;
+        }
+        write_blocks(
+            state.sb,
+            checkpoint.bank(),
+            &snapshot.bytes()[..disk_v2::blocks(len as u64) as usize],
+        )?;
+        kernel::error::to_result(cfs_flush(state.sb))?;
+        write_blocks(state.sb, checkpoint.slot() * disk_v2::BLOCK, block.bytes())?;
+        kernel::error::to_result(cfs_flush(state.sb))?;
+    }
+    let snapshot = core::mem::ManuallyDrop::new(snapshot);
+    // SAFETY: No slice is used after changing the metadata. The previous
+    // buffer is retired under the lock, and ownership of snapshot transfers to C.
+    unsafe {
+        cfs_free(commit.previous);
+        commit.previous = *metadata;
+        commit.previous_len = *length;
+        *metadata = snapshot.base.as_ptr();
+        *length = len;
+    }
+    commit.sequence = sequence;
+    commit.frozen = false;
+    state.cached = 0;
+    Ok(WriteResult {
+        size,
+        blocks,
+        free_blocks,
+    })
 }
 
 // SAFETY: The mount mutex protects all live scratch and retained metadata.
@@ -776,28 +807,10 @@ unsafe fn build_write(
     if old.is_none() && view.extents >= disk_v2::MAX_EXTENTS {
         return Err(ENOSPC);
     }
-    let mut current = Buffer::new(view.extents * size_of::<Range>())?;
-    view.validate(current.ranges()).map_err(|_| EUCLEAN)?;
-    let mut previous = if commit.previous.is_null() {
-        Buffer::new(0)?
-    } else {
-        // SAFETY: The retained snapshot is owned by the mount and held under its mutex.
-        let data = unsafe { slice::from_raw_parts(commit.previous, commit.previous_len) };
-        let root =
-            View::tables(data, capacity, commit.sequence.saturating_sub(1)).map_err(|_| EUCLEAN)?;
-        let mut ranges = Buffer::new(root.extents * size_of::<Range>())?;
-        root.validate(ranges.ranges()).map_err(|_| EUCLEAN)?;
-        ranges
-    };
     let base = offset - within as u64;
     let logical = (size - base).min(CHUNK as u64) as usize;
-    let physical = disk_v2::allocate(
-        current.ranges(),
-        previous.ranges(),
-        capacity,
-        logical as u64,
-    )
-    .ok_or(ENOSPC)?;
+    // SAFETY: The mount lock protects the retained snapshot.
+    let physical = unsafe { allocate_payload(view, commit, capacity, logical as u64)? };
     let mut payload = Buffer::new(disk_v2::blocks(logical as u64) as usize)?;
     if let Some(ext) = old {
         if within != 0 || len != CHUNK {
@@ -843,6 +856,29 @@ unsafe fn build_write(
     Ok((snapshot, len, size, (physical, payload)))
 }
 
+// SAFETY: The retained buffer is live for the locked mount operation.
+unsafe fn allocate_payload(
+    view: &View<'_>,
+    commit: &CommitState,
+    capacity: u64,
+    len: u64,
+) -> Result<u64> {
+    let mut current = Buffer::new(view.extents * size_of::<Range>())?;
+    view.validate(current.ranges()).map_err(|_| EUCLEAN)?;
+    let mut previous = if commit.previous.is_null() {
+        Buffer::new(0)?
+    } else {
+        // SAFETY: The retained snapshot is owned by the mount and held under its mutex.
+        let data = unsafe { slice::from_raw_parts(commit.previous, commit.previous_len) };
+        let root =
+            View::tables(data, capacity, commit.sequence.saturating_sub(1)).map_err(|_| EUCLEAN)?;
+        let mut ranges = Buffer::new(root.extents * size_of::<Range>())?;
+        root.validate(ranges.ranges()).map_err(|_| EUCLEAN)?;
+        ranges
+    };
+    disk_v2::allocate(current.ranges(), previous.ranges(), capacity, len).ok_or(ENOSPC)
+}
+
 fn build_resize(
     bytes: &[u8],
     view: &View<'_>,
@@ -872,4 +908,231 @@ fn build_resize(
     }
     disk_v2::put(out, 4, (count as u32).to_le_bytes());
     Ok((snapshot, table + count * disk_v2::EXTENT))
+}
+
+#[repr(C)]
+struct RecompressAttempt {
+    id: u64,
+    index: u32,
+    chunk: u32,
+    levels: u8,
+}
+
+#[repr(C)]
+struct RecompressCandidate {
+    id: u64,
+    size: u64,
+    index: u32,
+    chunk: u32,
+    visible: u32,
+    level: u32,
+    attempt_slot: u32,
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_recompress_pick(
+    state: *mut ReadState,
+    commit: *const CommitState,
+    capacity: u64,
+    bytes: *const u8,
+    length: usize,
+    attempts: *mut RecompressAttempt,
+    cursor: *mut usize,
+    decoded: *mut u8,
+    candidate: *mut RecompressCandidate,
+) -> i32 {
+    // SAFETY: The mount lock protects the live metadata and scratch, and
+    // worker ownership grants exclusive access to attempts, cursor and output.
+    let (state, commit, bytes, attempts, cursor) = unsafe {
+        (
+            &mut *state,
+            &*commit,
+            slice::from_raw_parts(bytes, length),
+            slice::from_raw_parts_mut(attempts, disk_v2::MAX_EXTENTS),
+            &mut *cursor,
+        )
+    };
+    let result = (|| -> Result<bool> {
+        if commit.frozen {
+            return Ok(false);
+        }
+        let view = View::tables(bytes, capacity, commit.sequence).map_err(|_| EUCLEAN)?;
+        for _ in 0..view.extents.min(256) {
+            let slot = *cursor % view.extents;
+            *cursor = slot + 1;
+            let Range {
+                key: (index, chunk),
+                extent,
+            } = view.extent(slot).map_err(|_| EUCLEAN)?;
+            if disk_v2::blocks(extent.stored as u64) <= disk_v2::BLOCK {
+                continue;
+            }
+            let attempt = &mut attempts[slot];
+            if (attempt.id, attempt.index, attempt.chunk) != (extent.id, index, chunk) {
+                *attempt = RecompressAttempt {
+                    id: extent.id,
+                    index,
+                    chunk,
+                    levels: 0,
+                };
+            }
+            let (level, bit) = if extent.codec == disk_v2::RAW && attempt.levels & 1 == 0 {
+                (10, 1)
+            } else {
+                (19, 2)
+            };
+            // SAFETY: The worker has a live superblock and a valid file index.
+            if attempt.levels & bit != 0 || !unsafe { cfs_recompress_cold(state.sb, index, level) }
+            {
+                continue;
+            }
+            attempt.levels |= bit;
+            let decode = ChunkRead {
+                key: slot,
+                offset: extent.offset,
+                stored: extent.stored as usize,
+                logical: extent.logical as usize,
+                crc: extent.crc,
+                raw: extent.codec == disk_v2::RAW,
+            };
+            // SAFETY: The mount mutex and validated extent protect scratch.
+            unsafe { fill_chunk(state, decode)? };
+            let (_, size, _) = view.file(index as usize).map_err(|_| EUCLEAN)?;
+            // SAFETY: The decoded prefix is initialized and the worker buffer is a
+            // separate CHUNK-byte allocation. No physical reference escapes.
+            unsafe {
+                core::ptr::copy_nonoverlapping(state.decoded, decoded, extent.visible as usize);
+                candidate.write(RecompressCandidate {
+                    id: extent.id,
+                    size,
+                    index,
+                    chunk,
+                    visible: extent.visible,
+                    level,
+                    attempt_slot: slot as u32,
+                });
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    })();
+    result.map_or_else(|e| e.to_errno(), i32::from)
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_recompress_retry(
+    attempts: *mut RecompressAttempt,
+    candidate: *const RecompressCandidate,
+) {
+    // SAFETY: Only the delayed worker touches its attempts array and candidate.
+    let (attempts, candidate) = unsafe {
+        (
+            slice::from_raw_parts_mut(attempts, disk_v2::MAX_EXTENTS),
+            &*candidate,
+        )
+    };
+    if let Some(attempt) = attempts.get_mut(candidate.attempt_slot as usize) {
+        let bit = if candidate.level == 10 { 1 } else { 2 };
+        attempt.levels &= !bit;
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_recompress_commit(
+    state: *mut ReadState,
+    commit: *mut CommitState,
+    capacity: u64,
+    metadata: *mut *mut u8,
+    length: *mut usize,
+    candidate: *const RecompressCandidate,
+    encoded: *const u8,
+    stored: usize,
+    free_blocks: *mut u64,
+    attempts: *mut RecompressAttempt,
+) -> i32 {
+    // SAFETY: The mount mutex protects the metadata and state. The caller
+    // lends initialized encoded bytes, candidate, and a result slot.
+    let (state, commit, bytes, candidate, encoded) = unsafe {
+        (
+            &mut *state,
+            &mut *commit,
+            slice::from_raw_parts(*metadata, *length),
+            &*candidate,
+            slice::from_raw_parts(encoded, stored),
+        )
+    };
+    let result = (|| -> Result<bool> {
+        if commit.frozen || stored == 0 || stored > format::MAX_STORED {
+            return Ok(false);
+        }
+        // SAFETY: The mutex pins the superblock and candidate file index.
+        if !unsafe { cfs_recompress_cold(state.sb, candidate.index, candidate.level) } {
+            return Err(EAGAIN);
+        }
+        let view = View::tables(bytes, capacity, commit.sequence).map_err(|_| EUCLEAN)?;
+        let index = candidate.index as usize;
+        let (_, size, stamp) = view.file(index).map_err(|_| EUCLEAN)?;
+        let key = (candidate.index, candidate.chunk);
+        let slot =
+            find_index(view.extents, key, |i| Ok(view.extent(i)?.key)).map_err(|_| EUCLEAN)?;
+        if slot == view.extents || size != candidate.size {
+            return Ok(false);
+        }
+        let old = view.extent(slot).map_err(|_| EUCLEAN)?;
+        if old.key != key
+            || old.extent.id != candidate.id
+            || old.extent.visible != candidate.visible
+            || disk_v2::blocks(stored as u64) >= disk_v2::blocks(old.extent.stored as u64)
+        {
+            return Ok(false);
+        }
+        let sequence = commit.sequence.checked_add(1).ok_or(EFBIG)?;
+        // SAFETY: The mount lock pins both retained roots.
+        let physical = unsafe { allocate_payload(&view, commit, capacity, stored as u64)? };
+        let mut payload = Buffer::new(disk_v2::blocks(stored as u64) as usize)?;
+        payload.bytes_mut()[..stored].copy_from_slice(encoded);
+        let record = Range {
+            key,
+            extent: disk_v2::Extent {
+                offset: physical,
+                id: sequence,
+                stored: stored as u32,
+                logical: candidate.visible,
+                visible: candidate.visible,
+                codec: disk_v2::ZSTD,
+                crc: format::crc32(encoded),
+            },
+        };
+        let (snapshot, len) = build_snapshot(bytes, &view, index, slot, true, record, size, stamp)?;
+        // SAFETY: The same checkpoint protocol publishes this encoding-only
+        // replacement. Resident page-cache bytes remain valid.
+        let written = unsafe {
+            publish_snapshot(
+                state,
+                commit,
+                capacity,
+                metadata,
+                length,
+                &view,
+                index,
+                snapshot,
+                len,
+                size,
+                Some((physical, payload)),
+            )?
+        };
+        // SAFETY: C lends the counter exclusively under the mount mutex.
+        unsafe {
+            free_blocks.write(written.free_blocks);
+            // The destination slot is validated by the current snapshot.
+            attempts.add(slot).write(RecompressAttempt {
+                id: sequence,
+                index: candidate.index,
+                chunk: candidate.chunk,
+                levels: if candidate.level == 19 { 3 } else { 1 },
+            });
+        }
+        Ok(true)
+    })();
+    result.map_or_else(|e| e.to_errno(), i32::from)
 }

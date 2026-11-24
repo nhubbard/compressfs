@@ -154,6 +154,20 @@ waits for in-progress work and reports any recorded error. The current
 writable file operations omit mmap and page-cache splice. Mount mode is
 fixed for the life of the superblock.
 
+## Online recompression
+
+The optional v2 worker runs once a second on the freezable workqueue. It
+scans at most 256 extent records per invocation and stages at most one
+candidate. In-memory file activity covers page-cache hits. The worker
+copies verified visible bytes while holding the mount mutex, then encodes
+with kernel Zstd outside that mutex and with no live disk mapping borrowed.
+It re-enters the filesystem write section before publication and uses a
+try-lock plus the foreground-writer count to give foreground work priority.
+Rust rechecks the candidate's extent ID and visible length, file size, and
+cold status before using the same checkpoint protocol as a foreground
+write. It discards candidates that save no allocated block. Work shutdown
+runs before block-device teardown. [Linux workqueues](https://docs.kernel.org/core-api/workqueue.html)
+
 ## Upstream Rust API candidates
 
 1. Filesystem type registration and typed mount-context, superblock and

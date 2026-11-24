@@ -182,3 +182,13 @@ save("v2-overlapping-roots", buf)
 
 v2("format", out / "v2-small", 794624 + 2 * 4096,
    "a4f36019712f4b8eb026fee3df4472e4", "sample")
+
+online = out / "v2-online"
+strong_source = out / "v2-level19"
+pattern_rng = random.Random(42)
+patterns = [pattern_rng.randbytes(4) for _ in range(32)]
+strong_source.write_bytes(b"".join(pattern_rng.choices(patterns, k=chunk // 4)))
+v2("format", online, 2 * 1024 * 1024,
+   "a63f8a02d7064f179b20f4454bf8ec08", "sample", "z-level")
+v2("write", online, "z-level", 0, strong_source)
+v2("recompress", online, "z-level", 0, 10)

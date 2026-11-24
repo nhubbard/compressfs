@@ -112,9 +112,26 @@ and sync of existing files. Writes finish synchronously and may return a short
 count at a chunk boundary. A commit writes raw copy-on-write data, the new
 snapshot, and a checkpoint with flushes on both sides of checkpoint
 publication. In-place metadata changes, file creation, directory operations
-that change the namespace, writable-mount mmap, and online recompression
-remain outside this baseline. The batch scheduler, page-cache dirty writeback,
-and adaptive compression policy are planned separately.
+that change the namespace, and writable-mount mmap remain outside this baseline. The kernel still
+commits foreground writes synchronously.
+
+## Online recompression
+
+Pass `recompress=60` when mounting v2 read-write to enable the worker on
+kernels built with Zstd compression support. Omit the option or use zero
+to disable it. Positive values specify the cold interval in seconds, up to
+86400. Active buffered reads, writes, and truncate operations reset the
+file's idle timer. The first Zstd level-10 pass waits for the shorter of five
+seconds and the configured interval. Level 19 is eligible after the full
+interval. Configuration is fixed for the lifetime of the superblock.
+
+The worker stages one candidate per tick, releases the mount mutex while
+encoding it, and checks the current extent identity, visible length, file
+size, and cold eligibility before committing. It keeps a replacement only
+if it saves allocated blocks and leaves space for at least one raw chunk.
+An encoding-only commit preserves file bytes, size, and modification time.
+The worker drains before unmount. The cold policy uses one timer per file
+and in-memory attempt history.
 
 ## Test coverage
 
@@ -129,7 +146,9 @@ format versions. For v2 it checks raw and Zstd reads, sparse and
 truncate-generated zeros, checkpoint fallback, checksum and UUID errors,
 and conflicting physical allocations across checkpoints. The writable VM case
 covers cache invalidation, short boundary writes, concurrent append, truncate,
-sync, remount, and ENOSPC. The separate power-cut test kills QEMU after guest
+sync, remount, and ENOSPC. The online case verifies that hot reads postpone
+compression, both Zstd passes save blocks, and decoded bytes and modification
+times survive remount. The separate power-cut test kills QEMU after guest
 `fsync` without unmounting and retrieves the expected bytes through the host
 image tool. That test exercises abrupt guest termination. The fault model
 covers intermediate commit boundaries independently.
