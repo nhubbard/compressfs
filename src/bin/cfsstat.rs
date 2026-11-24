@@ -156,6 +156,34 @@ fn report_json(report: &[u8]) -> io::Result<String> {
     Ok(object)
 }
 
+fn sequence(report: &[u8]) -> Option<&[u8]> {
+    report.split(|&byte| byte == b'\n')
+        .find_map(|line| line.strip_prefix(b"sequence="))
+}
+
+fn sample_reports(file: &File, file_sample: bool) -> io::Result<(Vec<u8>, Option<Vec<u8>>)> {
+    for _ in 0..8 {
+        let space = report(file, SPACE)?;
+        if file_sample {
+            return Ok((space, None));
+        }
+        let counters = report(file, IO)?;
+        // Older modules omit the sequence in the counter report. Bracket
+        // their counter read with committed accounting reads instead.
+        let matches = match sequence(&counters) {
+            Some(current) => sequence(&space) == Some(current),
+            None => sequence(&space) == sequence(&report(file, SPACE)?),
+        };
+        if matches {
+            return Ok((space, Some(counters)));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "checkpoint changed during each accounting sample",
+    ))
+}
+
 fn sql_blob(bytes: &[u8]) -> String {
     let mut literal = String::from("X'");
     for byte in bytes {
@@ -284,12 +312,7 @@ fn run() -> io::Result<()> {
                     "expected a regular file",
                 ));
             }
-            let space = report(&file, SPACE)?;
-            let io_stats = if file_sample {
-                None
-            } else {
-                Some(report(&file, IO)?)
-            };
+            let (space, io_stats) = sample_reports(&file, file_sample)?;
             let captured = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(io::Error::other)?;

@@ -2490,18 +2490,22 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_SNAPSHOT_READ_WAIT_NS] = "snapshot_read_wait_ns",
 	};
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
-	char header[128];
+	char header[160];
 	size_t len;
+	int ret = -ERANGE;
 
 	if (inode->i_ino != CFS_ROOT_INO)
 		return -ENODATA;
+	down_read(&s->snapshot_lock);
 	len = scnprintf(header, sizeof(header),
 			"version=1\nmount_id_hi=%llu\nmount_id_lo=%llu\n"
+			"sequence=%llu\n"
 			"read_workspaces=%u\nmax_folio_order=%u\n",
-			s->mount_id[0], s->mount_id[1], s->read_workspaces, s->max_folio_order);
+			s->mount_id[0], s->mount_id[1], s->commit.sequence,
+			s->read_workspaces, s->max_folio_order);
 	if (buffer) {
 		if (size < len)
-			return -ERANGE;
+			goto out;
 		memcpy(buffer, header, len);
 	}
 	for (unsigned int i = 0; i < ARRAY_SIZE(keys); i++) {
@@ -2511,12 +2515,15 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 
 		if (buffer) {
 			if (written > size - len)
-				return -ERANGE;
+				goto out;
 			memcpy((char *)buffer + len, line, written);
 		}
 		len += written;
 	}
-	return len;
+	ret = len;
+out:
+	up_read(&s->snapshot_lock);
+	return ret;
 }
 
 static const struct xattr_handler cfs_io_stats_xattr = {

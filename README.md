@@ -274,6 +274,10 @@ reports in SQLite. Use `cfsstat --record-file history.sqlite PATH` to
 save a regular file’s compression accounting. File samples carry
 `file_path_hex` and an empty `io` object in the history export.
 The userspace build of `cfsstat` links against SQLite.
+Volume recording checks that the allocation and I/O reports refer to
+the same committed checkpoint. It retries up to eight times when
+publication races collection. I/O counters continue to change within
+a checkpoint as requests complete.
 Collectors sharing a database wait up to five seconds for SQLite locks
 before returning an error.
 Run `cfsstat --history history.sqlite` after unmount to export samples as

@@ -2421,6 +2421,11 @@ static void verify_paged(void)
 		      strstr(line, "\"zstd_extents\":\"84\"") &&
 		      strstr(line, "\"retained_only_bytes\":\"4096\""),
 		      "SQLite history preserves paged compression counters after unmount");
+		char *io = strstr(line, "\"io\":{");
+		char *sequence = strstr(line, "\"sequence\":\"1\"");
+
+		check(io && sequence && sequence < io && strstr(io, "\"sequence\":\"1\""),
+		      "exported I/O and allocation samples share the paged checkpoint");
 		free(line);
 		fclose(history);
 	}

@@ -284,6 +284,10 @@ superblock gets a new identifier and fresh counters. Values in the
 performance counters are unsigned counts or cumulative nanoseconds. Each
 field is sampled independently, so a report taken during concurrent
 operations can contain values from slightly different instants.
+The `sequence` field identifies the committed checkpoint during the
+counter read. It is zero on the original read-only format. The SQLite
+collector matches it against the allocation report before recording
+a volume sample.
 
 - `read_windows` and `write_windows` count backing buffer-cache windows
   attempted, including failures. `read_bytes` and `write_bytes` sum
