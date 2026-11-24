@@ -1152,6 +1152,22 @@ fn paged_recovery_selects_one_checkpoint_before_writing_a_range() {
     let mut page = [0; 4096];
     image.read_exact_at(&mut page, 4096).unwrap();
     let checkpoint = compressfs::paged_checkpoint::Checkpoint::decode(&page, 1, 524288).unwrap();
+    let extent = compressfs::extent_tree::lookup(
+        checkpoint.extent_root, 8192, checkpoint.capacity, checkpoint.sequence, (1, 83),
+        |offset, page| image.read_exact_at(page, offset),
+    ).unwrap().unwrap();
+    let mut byte = [0];
+    image.read_exact_at(&mut byte, extent.offset).unwrap();
+    image.write_all_at(&[byte[0] ^ 1], extent.offset).unwrap();
+    let recovered = run(&["read-chunk", "image", "1", "83"]);
+    assert!(recovered.status.success(), "{:?}", recovered.stderr);
+    assert!(String::from_utf8_lossy(&recovered.stderr).contains("surviving checkpoint 0"));
+    assert_eq!(recovered.stdout, vec![b'A'; CHUNK]);
+    let range = run(&["read", "image", "input", &boundary, "2", "--output", "damaged"]);
+    assert!(!range.status.success());
+    assert!(!scratch.0.join("damaged").exists());
+    image.write_all_at(&byte, extent.offset).unwrap();
+
     image.read_exact_at(&mut page, checkpoint.extent_root).unwrap();
     assert_eq!(page[16], 1);
     let child = u64::from_le_bytes(page[104..112].try_into().unwrap());

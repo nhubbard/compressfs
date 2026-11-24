@@ -538,9 +538,10 @@ Paged volumes support the same sparse output with
 On paged volumes, both `read` and `read-chunk` accept `--previous`.
 If a paged checkpoint slot or the requested range's extent metadata is
 unreadable or invalid, the default offline read can use the surviving
-checkpoint and reports its sequence on stderr. The tool checks metadata
-before streaming any data. Payload errors fail the selected read, so a
-range never mixes data from two checkpoints.
+checkpoint and reports its sequence on stderr. Range reads check metadata
+before streaming any data and fail on payload errors. `read-chunk` can
+also recover from a damaged payload by verifying that chunk in the
+older checkpoint before writing it to standard output.
 `--previous` requires a separately readable older checkpoint.
 
 `make tools` builds `target/release/fsck-compressfs`. The

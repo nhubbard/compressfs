@@ -394,18 +394,21 @@ fn read_chunk(image: &Path, key: extent_tree::Key, previous: bool) -> io::Result
     let (file, capacity) = crate::check::open_source(image, false)?;
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
     let checkpoints = open_recovery_checkpoints(capacity, read)?;
-    let (_, extent) = recovery_checkpoint(&checkpoints, previous, |checkpoint| {
-        checkpoint.lookup(key, read)
-    })?;
-    let extent = extent.ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, "no mapped extent for this chunk")
-    })?;
     let mut packed = vec![0; MAX_STORED];
     let mut output = vec![0; CHUNK];
-    crate::check::read_paged_payload(&file, extent, &mut packed, &mut output)?;
-    io::stdout()
-        .lock()
-        .write_all(&output[..extent.visible as usize])
+    let mut decoder = codec::Decoder::default();
+    let (_, visible) = recovery_checkpoint(&checkpoints, previous, |checkpoint| {
+        let extent = checkpoint.lookup(key, read)?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "no mapped extent for this chunk")
+        })?;
+        crate::check::read_paged_payload_with_decoder(
+            &file, extent, &mut packed, &mut output, &mut decoder,
+        )?;
+        Ok(extent.visible as usize)
+    })?;
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(&output[..visible])?;
+    stdout.flush()
 }
 
 fn open_recovery_checkpoints(
@@ -438,7 +441,7 @@ fn recovery_checkpoint<T>(
                 return Err(error);
             };
             let result = probe(older)?;
-            eprintln!("paged checkpoint {} extent metadata failed verification: {error}", current.sequence);
+            eprintln!("paged checkpoint {} failed read verification: {error}", current.sequence);
             eprintln!("reading paged data from surviving checkpoint {}", older.sequence);
             return Ok((older, result));
         }
