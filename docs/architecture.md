@@ -197,7 +197,9 @@ reservations in a batch. A shorter final allocation can backfill an
 earlier gap, so it uses a fresh first-fit scan that includes reservations
 already staged in the batch. The write path avoids sorting retained
 checkpoints and copying their extent tables into batch scratch. The
-format still builds a full metadata snapshot per commit. V4 can skip
+format still builds a full metadata snapshot per commit. File writes
+and recompression locate changed extent rows by key and copy unchanged
+rows in contiguous spans. V4 can skip
 unchanged blocks when publishing to a bank with known contents.
 
 ## Mount-lifetime performance counters

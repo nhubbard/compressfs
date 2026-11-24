@@ -864,38 +864,30 @@ fn build_snapshot(
         );
     }
 
-    let mut staged = payloads.iter().peekable();
-    let mut count = 0;
-    let mut append = |record: &Range| -> Result {
-        let at = table + count * disk_v2::EXTENT;
-        let row = out.get_mut(at..at + disk_v2::EXTENT).ok_or(EUCLEAN)?;
-        record.encode(row);
-        count += 1;
-        Ok(())
-    };
-    for old_index in 0..view.extents {
-        let old = view.extent(old_index).map_err(|_| EUCLEAN)?;
-        while staged
-            .peek()
-            .is_some_and(|payload| payload.record.key < old.key)
-        {
-            append(&staged.next().ok_or(EUCLEAN)?.record)?;
-        }
-        if staged
-            .peek()
-            .is_some_and(|payload| payload.record.key == old.key)
-        {
-            append(&staged.next().ok_or(EUCLEAN)?.record)?;
-        } else {
-            append(&old)?;
-        }
+    let mut old_at = table;
+    let mut out_at = table;
+    for payload in payloads {
+        let record = &payload.record;
+        let slot = find_index(view.extents, record.key, |i| Ok(view.extent(i)?.key))
+            .map_err(|_| EUCLEAN)?;
+        let next = table + slot * disk_v2::EXTENT;
+        let unchanged = bytes.get(old_at..next).ok_or(EUCLEAN)?;
+        let row_at = out_at + unchanged.len();
+        out.get_mut(out_at..row_at)
+            .ok_or(EUCLEAN)?
+            .copy_from_slice(unchanged);
+        out_at = row_at + disk_v2::EXTENT;
+        record.encode(out.get_mut(row_at..out_at).ok_or(EUCLEAN)?);
+        let replaces = slot < view.extents
+            && view.extent(slot).map_err(|_| EUCLEAN)?.key == record.key;
+        old_at = next + usize::from(replaces) * disk_v2::EXTENT;
     }
-    for remaining in staged {
-        append(&remaining.record)?;
-    }
-    if count != view.extents + new_extents {
+    let remaining = bytes.get(old_at..).ok_or(EUCLEAN)?;
+    let tail = out.get_mut(out_at..len).ok_or(EUCLEAN)?;
+    if tail.len() != remaining.len() {
         return Err(EUCLEAN);
     }
+    tail.copy_from_slice(remaining);
     Ok((snapshot, len))
 }
 
