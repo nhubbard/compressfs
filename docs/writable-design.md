@@ -278,7 +278,9 @@ capacity, sequence, and extent root fields at bytes 24, 32, and 40.
 The optional inline inode records its 64-bit size at byte 48, name
 length at byte 56, and raw name at byte 57. At byte 128, an optional
 64-bit value records payload allocation bytes plus one. Zero means
-the allocation total is unavailable. Unused bytes through 4091
+the allocation total is unavailable. At byte 136, sequence zero can
+record the extent metadata page count plus one. Zero means that summary
+is unavailable. Unused bytes through 4091
 are zero. The last four bytes hold the IEEE
 CRC-32 of the preceding bytes. The sequence modulo two selects
 the slot, and zero denotes an empty extent tree. Allocations start
@@ -317,8 +319,11 @@ expose its inline inode at the root. It reads tree pages on demand
 through the block cache and uses the regular folio and Zstd paths.
 It reports the recorded file size and payload allocation in VFS stat.
 Offline fsck reconciles that total with each retained extent tree.
-Volume space accounting still requires additional metadata. Mount validates
-checkpoint headers. Use offline fsck to validate the entire extent tree.
+With a blank alternate slot, `statfs` reports free blocks from the
+sequence-zero summary while reporting zero blocks available for writes.
+Later or degraded checkpoint sets need offline inspection for free
+space. Mount validates checkpoint headers. Offline fsck validates the
+entire extent tree and checks the recorded metadata page count.
 
 `mkcompressfs --paged inspect IMAGE` walks the retained extent trees
 and reports unique metadata and payload allocations. It reports free

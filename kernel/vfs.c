@@ -1954,6 +1954,10 @@ static int cfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	buf->f_namelen = s->info.name_max;
 	down_read(&s->snapshot_lock);
 	buf->f_files = s->info.entries + 1;
+	if (s->commit.version == CFS_PAGED_VERSION) {
+		buf->f_bfree = s->info.free_blocks;
+		buf->f_bavail = 0;
+	}
 	if (!sb_rdonly(dentry->d_sb)) {
 		if (s->commit.version >= 3) {
 			int retired = cfs_retired_slots(s->commit.version, s->metadata, s->length, NULL);

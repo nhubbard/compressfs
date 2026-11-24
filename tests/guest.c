@@ -2089,6 +2089,7 @@ static void verify_paged(void)
 	int loop = attach("paged", 1);
 	unsigned char cross[16];
 	struct stat st;
+	struct statfs space;
 
 	check(mount(LOOP, ROOT, "compressfs", 0, NULL) < 0 && errno == EROFS,
 	      "paged images refuse writable mounts");
@@ -2097,6 +2098,8 @@ static void verify_paged(void)
 	int fd = open_file(ROOT "/sample");
 	check(fstat(fd, &st) == 0 && st.st_size == 84 * CHUNK + 7, "paged file size");
 	check(st.st_blocks == 85 * (4096 / 512), "paged inode reports allocated payload blocks");
+	check(fstatfs(fd, &space) == 0 && space.f_bfree == 38 && !space.f_bavail,
+	      "paged statfs reports formatted free blocks on a read-only mount");
 	check(pread(fd, cross, sizeof(cross), 83 * CHUNK - 8) == sizeof(cross),
 	      "read across paged extent leaves");
 	for (size_t i = 0; i < sizeof(cross); i++)

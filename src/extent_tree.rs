@@ -172,6 +172,7 @@ pub(crate) struct AllocationUsage {
     pub nodes: u64,
     pub payloads: u64,
     pub payload_bytes: u64,
+    pub nodes_per_root: [u64; 2],
 }
 
 pub(crate) fn verify_root_allocations(
@@ -190,7 +191,10 @@ pub(crate) fn verify_root_allocations(
             &mut read,
             |item| {
                 let (offset, length, payload) = match item {
-                    Item::Node(offset) => (offset, PAGE_SIZE as u64, None),
+                    Item::Node(offset) => {
+                        usage.nodes_per_root[root_index] += 1;
+                        (offset, PAGE_SIZE as u64, None)
+                    }
                     Item::Payload(key, extent) => {
                         verify_record(root_index, key, extent)?;
                         (

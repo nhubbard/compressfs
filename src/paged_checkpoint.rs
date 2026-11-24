@@ -10,7 +10,7 @@ use std::io;
 
 pub(crate) use crate::paged_wire::MAGIC;
 pub use crate::paged_wire::{Checkpoint, Inode, DATA_START};
-use crate::paged_wire::{ALLOCATION_OFFSET, CRC_OFFSET};
+use crate::paged_wire::{ALLOCATION_OFFSET, CRC_OFFSET, PAGES_OFFSET};
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -39,6 +39,9 @@ impl Checkpoint {
                 page[ALLOCATION_OFFSET..ALLOCATION_OFFSET + 8]
                     .copy_from_slice(&(bytes + 1).to_le_bytes());
             }
+        }
+        if let Some(pages) = self.extent_pages {
+            page[PAGES_OFFSET..PAGES_OFFSET + 8].copy_from_slice(&(pages + 1).to_le_bytes());
         }
         let checksum = crc32(&page[..CRC_OFFSET]);
         page[CRC_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
@@ -188,6 +191,15 @@ impl CheckpointSet {
                 ));
             }
         }
+        let formatted = self.previous.unwrap_or(self.current);
+        if formatted
+            .extent_pages
+            .is_some_and(|pages| pages != result.nodes_per_root[0])
+        {
+            return Err(invalid(
+                "paged metadata page total does not match extent tree",
+            ));
+        }
         Ok(result)
     }
 }
@@ -204,6 +216,7 @@ mod tests {
             sequence: 0,
             extent_root: 0,
             inode: None,
+            extent_pages: None,
         };
         let new = Checkpoint {
             sequence: 1,
@@ -253,6 +266,7 @@ mod tests {
             sequence: 0,
             extent_root: DATA_START,
             inode: None,
+            extent_pages: None,
         };
         let new = Checkpoint {
             capacity: 20480,
@@ -305,6 +319,7 @@ mod tests {
             sequence: 5,
             extent_root: DATA_START,
             inode: None,
+            extent_pages: None,
         };
         let mut page = checkpoint.encode().unwrap();
         assert_eq!(Checkpoint::decode(&page, 1, 16384).unwrap(), checkpoint);
@@ -354,6 +369,7 @@ mod tests {
             sequence: 1,
             extent_root,
             inode: None,
+            extent_pages: None,
         };
         image[PAGE_SIZE..2 * PAGE_SIZE].copy_from_slice(&checkpoint.encode().unwrap());
         let reopened = Checkpoint::decode(

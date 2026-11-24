@@ -67,15 +67,17 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         sequence: 0,
         extent_root: 0,
         inode: None,
+        extent_pages: Some(0),
     };
     checkpoint.encode()?;
     publish(Path::new(image), |file| {
         let mut checkpoint = checkpoint;
         file.set_len(checkpoint.capacity)?;
         if let Some(source) = source.first() {
-            let (root, inode) = write_source(file, Path::new(source), checkpoint.capacity)?;
+            let (root, inode, pages) = write_source(file, Path::new(source), checkpoint.capacity)?;
             checkpoint.extent_root = root;
             checkpoint.inode = Some(inode);
+            checkpoint.extent_pages = Some(pages);
         }
         file.sync_all()?;
         file.write_all_at(&checkpoint.encode()?, 0)?;
@@ -162,7 +164,7 @@ fn read_file(image: &Path, name: &[u8], mut offset: u64, length: u64) -> io::Res
     Ok(())
 }
 
-fn write_source(image: &File, path: &Path, capacity: u64) -> io::Result<(u64, Inode)> {
+fn write_source(image: &File, path: &Path, capacity: u64) -> io::Result<(u64, Inode, u64)> {
     let expected = path.metadata()?;
     let name = path
         .file_name()
@@ -179,7 +181,8 @@ fn write_source(image: &File, path: &Path, capacity: u64) -> io::Result<(u64, In
     if chunks > u64::from(u32::MAX) + 1 {
         return Err(invalid("input exceeds the paged chunk number range"));
     }
-    let metadata_end = DATA_START + extent_tree::pages_for_records(chunks) * PAGE_SIZE as u64;
+    let pages = extent_tree::pages_for_records(chunks);
+    let metadata_end = DATA_START + pages * PAGE_SIZE as u64;
     if metadata_end > capacity {
         return Err(io::ErrorKind::StorageFull.into());
     }
@@ -228,5 +231,5 @@ fn write_source(image: &File, path: &Path, capacity: u64) -> io::Result<(u64, In
         return Err(invalid("input changed while reading"));
     }
     inode.allocated_bytes = Some(offset - metadata_end);
-    Ok((root, inode))
+    Ok((root, inode, pages))
 }

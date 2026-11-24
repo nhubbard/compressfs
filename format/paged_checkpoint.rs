@@ -13,6 +13,8 @@ pub const DATA_START: u64 = 2 * PAGE_SIZE as u64;
 const NAME_MAX: usize = crate::format::NAME_MAX;
 pub(crate) const ALLOCATION_OFFSET: usize = 128;
 const INODE_END: usize = ALLOCATION_OFFSET + 8;
+pub(crate) const PAGES_OFFSET: usize = INODE_END;
+const SUMMARY_END: usize = PAGES_OFFSET + 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Inode {
@@ -49,6 +51,7 @@ pub struct Checkpoint {
     pub sequence: u64,
     pub extent_root: u64,
     pub inode: Option<Inode>,
+    pub extent_pages: Option<u64>,
 }
 
 impl Checkpoint {
@@ -75,7 +78,26 @@ impl Checkpoint {
         {
             return Err(Invalid("invalid paged checkpoint geometry"));
         }
+        if let Some(pages) = self.extent_pages {
+            if self.sequence != 0
+                || (pages == 0) != (self.extent_root == 0)
+                || self.fresh_free_blocks().is_none()
+            {
+                return Err(Invalid("invalid paged checkpoint space summary"));
+            }
+        }
         Ok(())
+    }
+
+    pub(crate) fn fresh_free_blocks(&self) -> Option<u64> {
+        let pages = self.extent_pages?;
+        let payload = match self.inode {
+            Some(inode) => inode.allocated_bytes?,
+            None if self.extent_root == 0 => 0,
+            None => return None,
+        };
+        let bytes = pages.checked_mul(PAGE_SIZE as u64)?.checked_add(payload)?;
+        Some(self.capacity.checked_sub(DATA_START)?.checked_sub(bytes)? / PAGE_SIZE as u64)
     }
 
     pub(crate) fn decode_wire(
@@ -84,7 +106,7 @@ impl Checkpoint {
         device_capacity: u64,
     ) -> Result<Self, Invalid> {
         if &page[..8] != MAGIC
-            || page[INODE_END..CRC_OFFSET].iter().any(|&byte| byte != 0)
+            || page[SUMMARY_END..CRC_OFFSET].iter().any(|&byte| byte != 0)
             || crc32(&page[..CRC_OFFSET])
                 != u32::from_le_bytes(page[CRC_OFFSET..].try_into().unwrap())
         {
@@ -113,6 +135,8 @@ impl Checkpoint {
             sequence: u64::from_le_bytes(page[32..40].try_into().unwrap()),
             extent_root: u64::from_le_bytes(page[40..48].try_into().unwrap()),
             inode,
+            extent_pages: u64::from_le_bytes(page[PAGES_OFFSET..SUMMARY_END].try_into().unwrap())
+                .checked_sub(1),
         };
         if checkpoint.slot() != slot {
             return Err(Invalid("paged checkpoint in wrong slot"));

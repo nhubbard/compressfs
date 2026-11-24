@@ -401,6 +401,7 @@ unsafe extern "C" fn cfs_load_paged(
         let mut right = Buffer::new(extent_wire::PAGE_SIZE)?;
         left.read(sb, 0)?;
         right.read(sb, extent_wire::PAGE_SIZE as u64)?;
+        let alternate_blank = right.bytes().iter().all(|&byte| byte == 0);
         let decode = |buffer: &Buffer, slot| {
             paged_wire::Checkpoint::decode_wire(buffer.bytes().try_into().map_err(|_| EUCLEAN)?,
                                                 slot, capacity).map_err(kernel::error::Error::from)
@@ -426,11 +427,16 @@ unsafe extern "C" fn cfs_load_paged(
             return Err(EUCLEAN);
         }
         let entries = u32::from(checkpoint.inode.is_some());
+        let free_blocks = if alternate_blank && checkpoint.sequence == 0 {
+            checkpoint.fresh_free_blocks().unwrap_or(0)
+        } else {
+            0
+        };
         let page = core::mem::ManuallyDrop::new(page);
         // SAFETY: C owns the output slots and takes ownership of this buffer.
         unsafe {
             info.write(MountInfo {
-                image_len: checkpoint.capacity, free_blocks: 0,
+                image_len: checkpoint.capacity, free_blocks,
                 max_file_size: disk_v2::MAX_SIZE, max_extents: 0, entries,
                 file_slots: entries, subdirs: 0, max_stored: format::MAX_STORED,
                 chunk_size: CHUNK, write_batch: 0, name_max: format::NAME_MAX,

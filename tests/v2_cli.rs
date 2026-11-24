@@ -786,6 +786,7 @@ fn fsck_checks_paged_checkpoints_and_payloads() {
         capacity,
         extent_root: root,
         inode: None,
+        extent_pages: None,
     };
     for slot in 0..2 {
         checkpoint.sequence = slot;
@@ -843,6 +844,19 @@ fn paged_formatter_produces_deterministic_images_checked_by_fsck() {
     assert_eq!(inode.name(), b"input");
     assert_eq!(inode.size, 84 * 131072 + 7);
     assert_eq!(inode.allocated_bytes, Some(85 * 4096));
+    assert_eq!(checkpoint.extent_pages, Some(3));
+    let mut wrong_pages = image.clone();
+    let wrong_checkpoint = compressfs::paged_checkpoint::Checkpoint {
+        extent_pages: Some(2),
+        ..checkpoint
+    };
+    wrong_pages[..4096].copy_from_slice(&wrong_checkpoint.encode().unwrap());
+    fs::write(scratch.0.join("wrong-pages"), wrong_pages).unwrap();
+    let rejected = scratch.fsck(&["-n", "wrong-pages"]);
+    assert_eq!(rejected.status.code(), Some(4));
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("metadata page total does not match")
+    );
     let mut wrong_allocation = image.clone();
     let mut wrong_inode = inode;
     wrong_inode.allocated_bytes = Some(84 * 4096);
@@ -858,6 +872,7 @@ fn paged_formatter_produces_deterministic_images_checked_by_fsck() {
     let mut short = image;
     let invalid_checkpoint = compressfs::paged_checkpoint::Checkpoint {
         inode: Some(compressfs::paged_checkpoint::Inode::new(b"input", 1).unwrap()),
+        extent_pages: None,
         ..checkpoint
     };
     short[..4096].copy_from_slice(&invalid_checkpoint.encode().unwrap());
@@ -921,6 +936,7 @@ fn paged_formatter_produces_deterministic_images_checked_by_fsck() {
     let mut sparse = fs::read(scratch.0.join("first")).unwrap();
     let extended = compressfs::paged_checkpoint::Checkpoint {
         inode: Some(compressfs::paged_checkpoint::Inode::new(b"input", 86 * 131072).unwrap()),
+        extent_pages: None,
         ..checkpoint
     };
     sparse[..4096].copy_from_slice(&extended.encode().unwrap());
