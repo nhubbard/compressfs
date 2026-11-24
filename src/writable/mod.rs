@@ -260,6 +260,28 @@ pub(super) fn check_image(file: &File, capacity: u64, repair: Repair<'_>) -> io:
         println!("Published a repaired copy with two checkpoints from sequence {sequence}");
         return Ok(1);
     }
+    if let Repair::Salvage(output) = repair {
+        let mut damaged = Vec::new();
+        publish(output, |destination| {
+            destination.set_len(capacity)?;
+            damaged = volume.salvage_copy(ImageFile(destination))?;
+            Ok(())
+        })?;
+        for range in &damaged {
+            let (inode, chunk) = range.key;
+            let offset = u64::from(chunk) * crate::format::CHUNK as u64;
+            eprintln!(
+                "fsck.compressfs: replaced inode slot {inode} logical byte range {offset}..{} with a hole (payload at image offset {})",
+                offset + u64::from(range.extent.visible),
+                range.extent.offset
+            );
+        }
+        println!(
+            "Published a salvage copy with {} damaged extent(s) omitted",
+            damaged.len()
+        );
+        return Ok(1);
+    }
     let verification = volume.verify();
     let needs_repair = match &verification {
         Ok((0, 1, _)) => {

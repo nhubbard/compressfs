@@ -148,6 +148,8 @@ image or an unmounted block device. Use `-n` for a read-only check, or
 to restore redundancy from a verified surviving v2 through v4 checkpoint.
 `--repair-in-place SOURCE` rebuilds redundancy directly on an unmounted
 block device or detached image.
+`--salvage-copy OUTPUT SOURCE` can preserve readable data and replace
+damaged extents with holes in a new image.
 [Recovery behavior and exit statuses](docs/format-v2.md#offline-checking-and-checkpoint-recovery)
 
 `make vm-fsck-block` exercises formatting, mounting, writing, offline

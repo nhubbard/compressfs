@@ -8,11 +8,12 @@ use std::{
     path::Path,
 };
 
-const USAGE: &str = "Usage: fsck.compressfs [-n | --repair-copy OUTPUT | --repair-in-place] SOURCE";
+const USAGE: &str = "Usage: fsck.compressfs [-n | --repair-copy OUTPUT | --salvage-copy OUTPUT | --repair-in-place] SOURCE";
 
 pub(super) enum Repair<'a> {
     Check,
     Copy(&'a Path),
+    Salvage(&'a Path),
     InPlace,
 }
 
@@ -27,6 +28,9 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         [flag, path] if flag == "-n" => (path, Repair::Check),
         [flag, path] if flag == "--repair-in-place" => (path, Repair::InPlace),
         [flag, output, path] if flag == "--repair-copy" => (path, Repair::Copy(Path::new(output))),
+        [flag, output, path] if flag == "--salvage-copy" => {
+            (path, Repair::Salvage(Path::new(output)))
+        }
         _ => return Err(invalid(USAGE)),
     };
     let (file, capacity) = open_source(Path::new(path), matches!(repair, Repair::InPlace))?;

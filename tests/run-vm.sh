@@ -134,6 +134,11 @@ else
     [[ "$result" == 1 ]]
     "$fsck" -n "$work/root/fixtures/v2-repaired-$damage" >> "$log"
   done
+  result=0
+  "$fsck" --salvage-copy "$work/root/fixtures/v2-salvaged" \
+    "$work/root/fixtures/v2-bad-payload" >> "$log" 2>&1 || result=$?
+  [[ "$result" == 1 ]]
+  "$fsck" -n "$work/root/fixtures/v2-salvaged" >> "$log"
 fi
 (
   cd "$work/root"

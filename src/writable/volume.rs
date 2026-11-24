@@ -518,7 +518,7 @@ impl<D: Device> Volume<D> {
 
     // Preserve only the verified root and its live payloads in the new image.
     // Then publish a second root through the normal checkpoint commit path.
-    pub fn repair_copy(&self, mut device: D, sequence: u64) -> io::Result<()> {
+    pub fn repair_copy(&self, device: D, sequence: u64) -> io::Result<()> {
         let snapshot = if sequence == self.current.sequence {
             &self.snapshot
         } else {
@@ -527,6 +527,37 @@ impl<D: Device> Volume<D> {
                 .filter(|_| self.current.sequence.checked_sub(1) == Some(sequence))
                 .ok_or_else(|| bad_input("invalid repair checkpoint sequence"))?
         };
+        self.copy_verified_snapshot(device, snapshot, sequence)
+    }
+
+    pub fn salvage_copy(&self, device: D) -> io::Result<Vec<Range>> {
+        let mut snapshot = self.snapshot.clone();
+        let mut damaged = Vec::new();
+        let mut packed = vec![0; MAX_STORED as usize];
+        let mut decoded = vec![0; CHUNK];
+        for (&key, &extent) in &self.snapshot.extents {
+            match self.decode_extent(&extent, &mut packed, &mut decoded) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    snapshot.extents.remove(&key);
+                    damaged.push(Range { key, extent });
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if damaged.is_empty() {
+            return Err(bad_input("the selected checkpoint has no damaged payloads"));
+        }
+        self.copy_verified_snapshot(device, &snapshot, self.current.sequence)?;
+        Ok(damaged)
+    }
+
+    fn copy_verified_snapshot(
+        &self,
+        mut device: D,
+        snapshot: &Snapshot,
+        sequence: u64,
+    ) -> io::Result<()> {
         self.copy_payloads(&mut device, snapshot.extents.values(), 0)?;
         let current = self.write_root(
             &mut device,

@@ -399,3 +399,45 @@ fn offline_growth_publishes_capacity_and_preserves_the_previous_root() {
     assert_eq!(scratch.fsck(&["-n", "grow.img"]).status.code(), Some(0));
     assert_eq!(scratch.expect(&["read", "grow.img", "sample"]), b"keep me");
 }
+
+#[test]
+fn salvage_copy_omits_only_damaged_payloads() {
+    let scratch = Scratch::create();
+    scratch.expect(&[
+        "format",
+        "source.img",
+        "2097152",
+        "82a67fe781144c36aa19f4817be3dd3b",
+        "sample",
+    ]);
+    fs::write(scratch.0.join("bad"), b"damaged").unwrap();
+    fs::write(scratch.0.join("good"), b"survives").unwrap();
+    scratch.expect(&["write", "source.img", "sample", "0", "bad"]);
+    scratch.expect(&["write", "source.img", "sample", "131072", "good"]);
+    let path = scratch.0.join("source.img");
+    let image = OpenOptions::new().write(true).open(&path).unwrap();
+    image.write_all_at(b"X", 794624).unwrap();
+    let before = fs::read(&path).unwrap();
+
+    assert_eq!(
+        scratch
+            .fsck(&["--repair-copy", "repair.img", "source.img"])
+            .status
+            .code(),
+        Some(4)
+    );
+    let salvage = ["--salvage-copy", "salvage.img", "source.img"];
+    let result = scratch.fsck(&salvage);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("inode slot 0 logical byte range 0..7")
+    );
+    assert_eq!(scratch.fsck(&salvage).status.code(), Some(8));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(scratch.fsck(&["-n", "salvage.img"]).status.code(), Some(0));
+
+    let actual = scratch.expect(&["read", "salvage.img", "sample"]);
+    let mut expected = vec![0; 131072];
+    expected.extend_from_slice(b"survives");
+    assert_eq!(actual, expected);
+}

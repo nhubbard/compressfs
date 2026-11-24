@@ -144,8 +144,17 @@ damage is confined to the newest checkpoint, the tool copies the older
 checkpoint and reports its sequence. Changes exclusive to the damaged
 checkpoint are lost from the repaired copy. Both output roots initially
 describe the selected state. A verified repair returns 1. The source stays
-intact, including after a failed repair. Conflicting roots or a source
-without a fully readable checkpoint require manual recovery.
+intact, including after a failed repair.
+
+If neither checkpoint has a complete set of readable payloads,
+`fsck.compressfs --salvage-copy OUTPUT SOURCE` can use the newest
+structurally valid checkpoint. It preserves the namespace and logical
+file sizes and replaces damaged extents with sparse holes. The command
+reports each lost logical byte range by its zero-based inode slot and
+publishes a verified copy under an unused name. A successful salvage
+returns 1. Conflicting checkpoint metadata and operational read errors
+still require separate recovery. `--repair-copy` preserves complete
+payloads when a fully readable checkpoint is available.
 
 `fsck.compressfs --repair-in-place SOURCE` restores checkpoint
 redundancy directly on a detached regular image or unmounted block

@@ -445,6 +445,17 @@ static void verify_v2_faults(void)
 	close(fd);
 	check(umount(ROOT) == 0, "v2 corrupt payload unmount");
 	detach(loop);
+	loop = attach("v2-salvaged", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "mount salvage copy");
+	fd = open_file(ROOT "/sample");
+	check(space_stats(fd).logical == 2 * CHUNK + 100 &&
+	      lseek(fd, 0, SEEK_DATA) == 2 * CHUNK &&
+	      pread(fd, &byte, 1, 0) == 1 && byte == 0,
+	      "salvage preserves size and exposes missing payload as a hole");
+	check(pread(fd, &byte, 1, 2 * CHUNK + 17) == 1 && byte == 't', "salvage retains readable data");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount salvage copy");
+	detach(loop);
 	reject_mount("v2-no-valid-root", MS_RDONLY, EUCLEAN);
 	reject_mount("v2-conflicting-uuid", MS_RDONLY, EUCLEAN);
 	reject_mount("v2-overlapping-roots", MS_RDONLY, EUCLEAN);
