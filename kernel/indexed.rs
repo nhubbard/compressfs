@@ -590,10 +590,14 @@ fn load_namespace(
             })?;
             sort_paged_claims(&mut claims.sorted);
         }
-        if claims
-            .sorted
-            .windows(2)
-            .any(|claims| claims[0].end > claims[1].offset)
+        // A namespace transaction with a verified predecessor checks every
+        // overlap while merging both checkpoints to rebuild free ranges.
+        // Standalone loads still need to validate their own allocations.
+        if (verified_mount.is_none()
+            && claims
+                .sorted
+                .windows(2)
+                .any(|pair| pair[0].end > pair[1].offset))
             || mount
                 .inodes
                 .iter()
