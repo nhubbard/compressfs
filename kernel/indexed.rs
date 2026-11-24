@@ -718,7 +718,7 @@ fn load_namespace(
     mount.verify_namespace()?;
     // One-block extents never enter the recompression scan.
     let candidate_unchanged = extent_edit.is_none_or(|edit| {
-        let one_block = |claim: PagedClaim| claim.end - claim.offset <= PAGE as u64;
+        let one_block = |claim: PagedClaim| claim.allocated() <= PAGE as u64;
         one_block(edit.payload) && edit.replaced.is_none_or(one_block)
     });
     let reuse_candidates = candidate_unchanged && verified_mount.is_some_and(|previous| {
@@ -771,11 +771,11 @@ fn load_namespace(
             claims.payload = verified_extents.ok_or(EUCLEAN)?.payload;
         }
         if let Some(edit) = extent_edit {
-            let (key, extent) = edit.payload.payload.ok_or(EUCLEAN)?;
+            let (key, extent) = edit.payload.as_payload().ok_or(EUCLEAN)?;
             let index = mount.inode_index(key.0)?;
             let inode = &mut mount.inodes[index];
             if let Some(replaced) = edit.replaced {
-                let (old_key, old) = replaced.payload.ok_or(EUCLEAN)?;
+                let (old_key, old) = replaced.as_payload().ok_or(EUCLEAN)?;
                 // The last visible offset can be reused only for non-shrinking
                 // path edits. Truncate and punch use the full validation path.
                 if old_key != key || extent.visible < old.visible {
@@ -793,7 +793,7 @@ fn load_namespace(
                 return Ok(());
             }
             for claim in batch {
-                let Some((key, extent)) = claim.payload else { continue };
+                let Some((key, extent)) = claim.as_payload() else { continue };
                 let candidate = mount.recompressible_offsets.is_some()
                     && extent.stored as usize > PAGE;
                 if verified_mount.is_none() || candidate {
@@ -852,7 +852,7 @@ fn load_namespace(
             && claims
                 .sorted
                 .windows(2)
-                .any(|pair| pair[0].end > pair[1].offset))
+                .any(|pair| pair[0].end() > pair[1].offset))
             || mount
                 .inodes
                 .iter()
@@ -3149,7 +3149,7 @@ unsafe extern "C" fn cfs_recompress_pick_indexed(
             let index = claims
                 .binary_search_by_key(&candidates[position], |claim| claim.offset)
                 .map_err(|_| EUCLEAN)?;
-            let ((number, chunk), extent) = claims[index].payload.ok_or(EUCLEAN)?;
+            let ((number, chunk), extent) = claims[index].as_payload().ok_or(EUCLEAN)?;
             let inode = mount.inode(number)?;
             let index = number.checked_sub(2).ok_or(EUCLEAN)?;
             let (slot, levels) = recompress_attempt_slot(attempts, extent.generation, index, chunk);

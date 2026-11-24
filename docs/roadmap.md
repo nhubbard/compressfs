@@ -151,6 +151,18 @@ validation. Reserving the staged claim map took 1.17 s, filling it took
 122 ms, and reconciling the retained allocations took 176 ms. The cost
 in this QEMU run points first to reducing the map's allocation size or
 sharing unchanged storage across commits.
+The in-memory claim now stores its physical offset once and derives
+the end from the stored length. Flattening the extent key and fields
+also removes the optional record's padding and tag. On x86-64 this
+reduces a claim from 88 to 56 bytes, or about 163 MiB for 5.34 million
+records. The on-disk extent encoding is unchanged. In a follow-up run
+at the same extent count, reservation took 438 ms, staging took 82 ms,
+and the retained merge took 215 ms. The synced append took 839 ms in
+total. These are individual QEMU measurements. A 1 GiB guest mounted
+the fixture and synced the append, but the guest killed its test process
+under memory pressure later in the probe. The 1.5 and 2 GiB guests
+completed all mutations and the remount, and both images passed offline
+verification.
 Single-extent edits also carry forward verified per-inode totals and
 apply the replacement's accounting delta. Edits confined to one-block
 extents can retain the recompression candidate list when the orphan

@@ -454,39 +454,74 @@ fn paged_entry(
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PagedClaim {
     offset: u64,
-    end: u64,
-    payload: Option<(extent_wire::Key, extent_wire::Extent)>,
+    generation: u64,
+    inode: u64,
+    chunk: u32,
+    stored: u32,
+    logical: u32,
+    visible: u32,
+    codec: u32,
+    crc: u32,
     kind: u8,
 }
 
+const _: () = assert!(size_of::<PagedClaim>() <= 56);
+
 impl PagedClaim {
     fn node(offset: u64) -> Self {
-        Self { offset, end: offset + extent_wire::PAGE_SIZE as u64, payload: None, kind: 0 }
+        Self {
+            offset, generation: 0, inode: 0, chunk: 0, stored: 0,
+            logical: 0, visible: 0, codec: 0, crc: 0, kind: 0,
+        }
     }
 
-    fn payload(key: extent_wire::Key, extent: extent_wire::Extent) -> Self {
+    fn payload((inode, chunk): extent_wire::Key, extent: extent_wire::Extent) -> Self {
         Self {
             offset: extent.offset,
-            end: extent.offset + disk_v2::blocks(u64::from(extent.stored)),
-            payload: Some((key, extent)),
+            generation: extent.generation,
+            inode,
+            chunk,
+            stored: extent.stored,
+            logical: extent.logical,
+            visible: extent.visible,
+            codec: extent.codec,
+            crc: extent.crc,
             kind: 0,
         }
     }
 
+    // Only metadata claims have zero stored length. Every payload was
+    // validated by the decoder or constructed by the writer.
+    fn is_payload(&self) -> bool {
+        self.stored != 0
+    }
+
+    fn as_payload(&self) -> Option<(extent_wire::Key, extent_wire::Extent)> {
+        self.is_payload().then(|| ((self.inode, self.chunk), extent_wire::Extent {
+            offset: self.offset,
+            generation: self.generation,
+            stored: self.stored,
+            logical: self.logical,
+            visible: self.visible,
+            codec: self.codec,
+            crc: self.crc,
+        }))
+    }
+
+    fn allocated(&self) -> u64 {
+        disk_v2::blocks(u64::from(self.stored)).max(extent_wire::PAGE_SIZE as u64)
+    }
+
+    fn end(&self) -> u64 {
+        self.offset + self.allocated()
+    }
+
     fn same_allocation(&self, other: &Self) -> bool {
-        if self.offset != other.offset || self.end != other.end || self.kind != other.kind {
-            return false;
-        }
-        match (&self.payload, &other.payload) {
-            (None, None) => true,
-            (Some((a_key, a)), Some((b_key, b))) => {
-                // Truncate can clip visibility without changing the stored frame.
-                a_key == b_key && a.offset == b.offset && a.generation == b.generation
-                    && a.stored == b.stored && a.logical == b.logical
-                    && a.codec == b.codec && a.crc == b.crc
-            }
-            _ => false,
-        }
+        // Truncate can clip visibility without changing the stored frame.
+        self.offset == other.offset && self.kind == other.kind && self.inode == other.inode
+            && self.chunk == other.chunk && self.generation == other.generation
+            && self.stored == other.stored && self.logical == other.logical
+            && self.codec == other.codec && self.crc == other.crc
     }
 }
 
@@ -565,7 +600,7 @@ fn paged_claims(sb: *mut c_void, checkpoint: &paged_wire::Checkpoint) -> Result<
             };
             // Every allocation must fit within its own checkpoint even
             // before exact ownership and cross-root sharing are checked.
-            unclaimed = unclaimed.checked_sub(claim.end - claim.offset).ok_or(EUCLEAN)?;
+            unclaimed = unclaimed.checked_sub(claim.allocated()).ok_or(EUCLEAN)?;
             claims.sorted.push(claim, GFP_KERNEL).map_err(|_| ENOMEM)?;
             Ok(())
         },
@@ -577,7 +612,7 @@ fn paged_claims(sb: *mut c_void, checkpoint: &paged_wire::Checkpoint) -> Result<
         return Err(EUCLEAN);
     }
     sort_paged_claims(&mut claims.sorted);
-    if claims.sorted.windows(2).any(|pair| pair[0].end > pair[1].offset) {
+    if claims.sorted.windows(2).any(|pair| pair[0].end() > pair[1].offset) {
         return Err(EUCLEAN);
     }
     Ok(claims)
@@ -634,15 +669,15 @@ fn replace_paged_claims(
     sort_paged_claims(added);
 
     let mut updated = PagedClaims { payload: previous.payload, ..PagedClaims::default() };
-    if let Some((_, extent)) = replaced.and_then(|claim| claim.payload) {
+    if let Some((_, extent)) = replaced.and_then(|claim| claim.as_payload()) {
         updated.payload.remove(extent_wire::PayloadTotals::from_extent(extent))?;
     }
-    let (_, extent) = payload.payload.ok_or(EUCLEAN)?;
+    let (_, extent) = payload.as_payload().ok_or(EUCLEAN)?;
     updated.payload.add(extent_wire::PayloadTotals::from_extent(extent))?;
     let mut added = added.iter().copied().peekable();
     let mut removed = 0;
     for &claim in previous.sorted.iter() {
-        if replaced == Some(claim) || (claim.payload.is_none() && obsolete.contains(&claim.offset)) {
+        if replaced == Some(claim) || (!claim.is_payload() && obsolete.contains(&claim.offset)) {
             removed += 1;
             continue;
         }
@@ -656,7 +691,7 @@ fn replace_paged_claims(
     }
 
     if removed != obsolete.len() + usize::from(replaced.is_some())
-        || updated.sorted.windows(2).any(|pair| pair[0].end > pair[1].offset)
+        || updated.sorted.windows(2).any(|pair| pair[0].end() > pair[1].offset)
     {
         return Err(EUCLEAN);
     }
@@ -684,10 +719,10 @@ fn merge_paged_claims(
             }
             (Some(a), Some(b)) if a.offset < b.offset => left.next(),
             (_, Some(prior)) => {
-                if prior.payload.is_some() {
-                    space.retained_payload_bytes += prior.end - prior.offset;
+                if prior.is_payload() {
+                    space.retained_payload_bytes += prior.allocated();
                 } else {
-                    space.retained_metadata_bytes += prior.end - prior.offset;
+                    space.retained_metadata_bytes += prior.allocated();
                 }
                 right.next()
             }
@@ -702,7 +737,7 @@ fn merge_paged_claims(
             gap(cursor..claim.offset)?;
             space.add_gap(claim.offset - cursor);
         }
-        cursor = claim.end;
+        cursor = claim.end();
     }
     if cursor < capacity {
         gap(cursor..capacity)?;
@@ -3486,7 +3521,7 @@ unsafe extern "C" fn cfs_recompress_pick_paged(
         for _ in 0..claims.len().min(256) {
             let position = *cursor % claims.len();
             *cursor = position + 1;
-            let Some(((1, chunk), extent)) = claims[position].payload else { continue; };
+            let Some(((1, chunk), extent)) = claims[position].as_payload() else { continue; };
             if disk_v2::blocks(u64::from(extent.stored)) <= disk_v2::BLOCK {
                 continue;
             }
