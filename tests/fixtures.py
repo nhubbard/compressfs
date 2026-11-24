@@ -232,6 +232,28 @@ source.unlink()
 
 v3("format", out / "v3-orphans", 2 * 1024 * 1024,
    "ee2146de93ac45a182c35f184d6fe9cc")
+v3("format", out / "v3-orphan-full", 794624 + 4096,
+   "31fe41a124bd47acbfe95f38802f06ba", "sample", "next")
+# Simulate an interruption between retirement and the follow-up checkpoint.
+interrupted = out / "v3-orphan-rotation"
+v3("format", interrupted, 794624 + 4096,
+   "f24586ac4e504b62b287e5219990f52b", "next", "sample")
+source.write_bytes(b"old")
+v3("write", interrupted, "sample", 0, source)
+v3("remove", interrupted, "sample")
+source.unlink()
+rotation = bytearray(interrupted.read_bytes())
+slot = 4096
+bank, length = struct.unpack_from("<QI", rotation, slot + 48)
+row = bank + 8 + 100  # sample is the second file.
+rotation[row + 16] = 0
+rotation[row + 17] = 2
+rotation[row + 24:row + 88] = bytes(64)
+set32(rotation, slot + 60, zlib.crc32(rotation[bank:bank + length]))
+set32(rotation, slot + 4092, 0)
+set32(rotation, slot + 4092, zlib.crc32(rotation[slot:slot + 4096]))
+interrupted.write_bytes(rotation)
+
 v3("format", out / "v3-full", 2 * 1024 * 1024,
    "6cc2f6e3dce24f6186623a9b6f71242e", *(f"file-{i}" for i in range(256)))
 

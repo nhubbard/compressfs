@@ -1183,7 +1183,78 @@ unsafe extern "C" fn cfs_reap_orphans(
         }
         Ok(())
     })();
-    result.map_or_else(|e| e.to_errno(), |()| 0)
+    result
+        .and_then(|()| {
+            // SAFETY: The call still owns the mount state and metadata slots.
+            unsafe {
+                release_retired_orphan_blocks(
+                    state,
+                    commit,
+                    capacity,
+                    metadata,
+                    length,
+                    free_blocks,
+                )
+            }
+        })
+        .map_or_else(|e| e.to_errno(), |()| 0)
+}
+
+// SAFETY: The caller serializes all access to the mount and checkpoint slots.
+unsafe fn release_retired_orphan_blocks(
+    state: &mut ReadState,
+    commit: &mut CommitState,
+    capacity: u64,
+    metadata: *mut *mut u8,
+    length: *mut usize,
+    free_blocks: *mut u64,
+) -> Result {
+    if commit.previous.is_null() {
+        return Ok(());
+    }
+    // SAFETY: Both snapshots belong to the locked mount and stay live until
+    // publish_prepared. The candidate contains its own copy.
+    let (bytes, previous) = unsafe {
+        (
+            slice::from_raw_parts(*metadata, *length),
+            slice::from_raw_parts(commit.previous, commit.previous_len),
+        )
+    };
+    let current = View::tables(bytes, capacity, commit.sequence).map_err(|_| EUCLEAN)?;
+    let previous = View::tables(previous, capacity, commit.sequence - 1).map_err(|_| EUCLEAN)?;
+    let mut pinned = false;
+    for slot in 0..previous.extents {
+        let key = previous.extent(slot).map_err(|_| EUCLEAN)?.key.0 as usize;
+        if previous.inode_state(key) == disk_v2::ORPHAN
+            && current.inode_state(key) == disk_v2::RETIRED
+        {
+            pinned = true;
+            break;
+        }
+    }
+    if !pinned {
+        return Ok(());
+    }
+
+    // Republish the current namespace in a new bank. Until that commit
+    // succeeds, the older root still owns the retired orphan's blocks.
+    let len = bytes.len();
+    let mut snapshot = Buffer::new(disk_v2::blocks(len as u64) as usize)?;
+    snapshot.bytes_mut()[..len].copy_from_slice(bytes);
+    let change = Change {
+        snapshot,
+        len,
+        size: 0,
+        accepted: 0,
+        payloads: Payloads::new(),
+    };
+    let mut prepared = prepare_snapshot(commit, capacity, &current, usize::MAX, change)?;
+    // SAFETY: The mount lock protects the slots and free-space result.
+    unsafe {
+        publish_prepared(state, commit, metadata, length, &mut prepared)?;
+        free_blocks.write(prepared.written.free_blocks);
+    }
+    Ok(())
 }
 
 #[no_mangle]

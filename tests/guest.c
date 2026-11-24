@@ -1094,6 +1094,51 @@ static void verify_live_unlink(void)
 	puts("VM: last-close orphan cleanup, surviving descriptors and durable replacement verified");
 }
 
+static void verify_orphan_space_reuse(void)
+{
+	int loop = attach("v3-orphan-full", 1);
+	int fd, next;
+	struct statfs space;
+
+	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "mount one-block v3");
+	fd = open(ROOT "/sample", O_RDWR);
+	next = open(ROOT "/next", O_RDWR);
+	check(fd >= 0 && next >= 0 && write(fd, "old", 3) == 3, "fill only data block");
+	check(unlink(ROOT "/sample") == 0, "unlink on full filesystem");
+	check(write(next, "new", 3) < 0 && errno == ENOSPC, "open orphan pins last block");
+	close(fd);
+
+	for (unsigned int i = 0; i < 100; i++) {
+		check(fstatfs(next, &space) == 0, "poll orphan free space");
+		if (space.f_bavail)
+			break;
+		usleep(20000);
+	}
+	check(space.f_bavail == 1, "retire and rotate last orphan block");
+	check(write(next, "new", 3) == 3 && fsync(next) == 0, "reuse orphan block");
+	check_window(next, (const unsigned char *)"new", 3, 0, 3);
+	close(next);
+	check(umount(ROOT) == 0, "unmount reused orphan block image");
+	detach(loop);
+	loop = attach("v3-orphan-rotation", 1);
+	check(checkpoint_sequence(loop) == 2, "start at interrupted orphan rotation");
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+	      "read-only mount of interrupted rotation");
+	check(open(ROOT "/sample", O_RDONLY) < 0 && errno == ENOENT,
+	      "retired name stays absent");
+	check(umount(ROOT) == 0 && checkpoint_sequence(loop) == 2,
+	      "read-only recovery leaves disk untouched");
+	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0 &&
+	      checkpoint_sequence(loop) == 3, "writable mount finishes orphan rotation");
+	next = open(ROOT "/next", O_RDWR);
+	check(next >= 0 && fstatfs(next, &space) == 0 && space.f_bavail == 1 &&
+	      write(next, "new", 3) == 3, "reuse block after interrupted rotation");
+	close(next);
+	check(umount(ROOT) == 0, "unmount recovered rotation image");
+	detach(loop);
+	puts("VM: orphan cleanup releases pinned space even on a full device");
+}
+
 static void run(void)
 {
 	struct stat st;
@@ -1181,6 +1226,7 @@ static void run(void)
 	verify_v3();
 	verify_retired_inode();
 	verify_live_unlink();
+	verify_orphan_space_reuse();
 	puts("VM: compression accounting verified across v1, sparse v2, repair and online recompression");
 	puts("VM: v2 native writes, append, truncate, fsync, remount and ENOSPC verified");
 	puts("VM: v2 raw, Zstd, sparse and clipped reads, checkpoint fallback, fsck repair and errors verified");

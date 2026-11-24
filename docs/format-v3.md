@@ -84,8 +84,11 @@ destination in the same checkpoint that moves the source name.
 
 Final inode eviction queues retirement on a background worker. Open
 orphans retain their payloads and count toward volume storage accounting.
-The next writable mount retires any orphans left by interrupted cleanup.
-Extents reachable from the older checkpoint stay pinned until it rotates
-out. The snapshot is limited to 256 inode keys, including retired keys,
+If the older checkpoint still references retired orphan data, cleanup
+publishes the retired state again before making those data blocks
+reusable. This also works when there is no free data space. A writable
+mount resumes interrupted retirement or checkpoint rotation. A
+read-only mount leaves both checkpoints untouched. The snapshot is
+limited to 256 inode keys, including retired keys,
 and 4096 extents. Nested directories remain pending. Earlier development
 builds must be upgraded before using images with orphan or retired records.
