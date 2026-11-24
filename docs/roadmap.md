@@ -89,6 +89,13 @@ snapshot-lock wait with synchronous writes and 89 ms with deferred
 writes followed by `fsync`. These samples use a different workload
 from the earlier single-writer measurements.
 
+The regular VM suite also prints preparation and checkpoint I/O times
+for an append and a short overwrite on a 4,098-extent v4 table. The
+append uses a bank with unknown contents. The overwrite follows bank
+rotation and can use dirty-block publication. This fixture checks the
+work done by each phase under emulation. The two operations have
+different allocation and metadata costs.
+
 - The current VFS readahead groups locked folios by logical chunk and
   decodes each requested span once with a synchronous demand fallback.
   Measure cold-cache misses and contention before adding asynchronous

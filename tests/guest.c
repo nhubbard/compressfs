@@ -1840,7 +1840,7 @@ static void verify_large_extent_table(void)
 	struct statfs space;
 	unsigned char byte;
 	int fd, root;
-	unsigned long long first_write, before, delta;
+	unsigned long long first_write, before, delta, prepare, publish, count;
 
 	check(mount(LOOP, ROOT, "compressfs", 0, "recompress=60") == 0, "mount v4 image");
 	fd = open(ROOT "/sample", O_RDWR);
@@ -1857,6 +1857,10 @@ static void verify_large_extent_table(void)
 	      "commit another v4 extent");
 	check(io_metric(root, "write_bytes") - before > 128 * 1024,
 	      "first v4 publication writes unknown bank");
+	check(io_metric(root, "file_prepare_calls") == 1 &&
+	      io_metric(root, "checkpoint_io_calls") == 1, "account for the wide v4 append");
+	printf("VM: v4 4098-extent append preparation %llu ns, checkpoint I/O %llu ns\n",
+	       io_metric(root, "file_prepare_ns"), io_metric(root, "checkpoint_io_ns"));
 	before = io_metric(root, "write_bytes");
 	check(fchmod(fd, 0600) == 0, "write a full metadata snapshot into a short bank");
 	first_write = io_metric(root, "write_bytes") - before;
@@ -1870,14 +1874,26 @@ static void verify_large_extent_table(void)
 	       first_write, delta);
 	check(delta <= 3 * 4096 && delta >= 2 * 4096,
 	      "v4 writes only changed and trailing metadata blocks plus checkpoint");
+	prepare = io_metric(root, "file_prepare_ns");
+	publish = io_metric(root, "checkpoint_io_ns");
+	count = io_metric(root, "checkpoint_io_calls");
+	check(pwrite(fd, "W", 1, last + CHUNK) == 1 && fsync(fd) == 0,
+	      "overwrite on a rotated v4 metadata bank");
+	check(io_metric(root, "file_prepare_calls") == 2 &&
+	      io_metric(root, "checkpoint_io_calls") == count + 1 &&
+	      io_metric(root, "file_prepare_ns") > prepare &&
+	      io_metric(root, "checkpoint_io_ns") > publish, "account for the wide v4 overwrite");
+	printf("VM: v4 4098-extent overwrite preparation %llu ns, checkpoint I/O %llu ns\n",
+	       io_metric(root, "file_prepare_ns") - prepare,
+	       io_metric(root, "checkpoint_io_ns") - publish);
 	close(root);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount v4");
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "reopen v4 image");
 	fd = open_file(ROOT "/sample");
 	stats = space_stats(fd);
-	check(stats.sequence == 6 && stats.raw == 4098 &&
-	      pread(fd, &byte, 1, last + CHUNK) == 1 && byte == 'N',
+	check(stats.sequence == 7 && stats.raw == 4098 &&
+	      pread(fd, &byte, 1, last + CHUNK) == 1 && byte == 'W',
 	      "read newly committed extent after v4 remount");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount reopened v4");
