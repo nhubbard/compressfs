@@ -112,7 +112,20 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
 fn check_paged(file: &File, capacity: u64) -> io::Result<u8> {
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
     let checkpoints = paged_checkpoint::CheckpointSet::open(capacity, read)?;
-    let (nodes, payloads) = verify_paged(file, &checkpoints)?;
+    let (nodes, payloads) = match verify_paged(file, &checkpoints) {
+        Ok(counts) => counts,
+        Err(error) => {
+            if checkpoints.previous().is_some() && is_paged_damage(&error) {
+                if let Ok(usable) = newest_verified_paged(file, &checkpoints) {
+                    eprintln!(
+                        "fsck.compressfs: paged sequence {} verified independently",
+                        usable.sequence
+                    );
+                }
+            }
+            return Err(error);
+        }
+    };
     let sequence = checkpoints.current().sequence;
     if checkpoints.degraded() {
         eprintln!(
@@ -206,29 +219,14 @@ fn repair_paged_copy(file: &File, capacity: u64, output: &Path) -> io::Result<u8
     if let Some(slot) = unreadable {
         eprintln!("fsck.compressfs: paged checkpoint slot {slot} could not be read");
     }
-    let recoverable = |error: &io::Error| {
-        matches!(
-            error.kind(),
-            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
-        ) || error.raw_os_error() == Some(libc::EIO)
-    };
     if !checkpoints.degraded() {
         match verify_paged(file, &checkpoints) {
             Ok(_) => return Err(invalid("paged checkpoints and payloads are healthy")),
-            Err(error) if recoverable(&error) => {}
+            Err(error) if is_paged_damage(&error) => {}
             Err(error) => return Err(error),
         }
     }
-    let current = *checkpoints.current();
-    let selected = match verify_paged(file, &CheckpointSet::single(current)) {
-        Ok(_) => current,
-        Err(error) if recoverable(&error) => {
-            let previous = *checkpoints.previous().ok_or(error)?;
-            verify_paged(file, &CheckpointSet::single(previous))?;
-            previous
-        }
-        Err(error) => return Err(error),
-    };
+    let selected = newest_verified_paged(file, &checkpoints)?;
     let latest = Checkpoint {
         sequence: selected
             .sequence
@@ -249,6 +247,31 @@ fn repair_paged_copy(file: &File, capacity: u64, output: &Path) -> io::Result<u8
         selected.sequence
     );
     Ok(1)
+}
+
+fn is_paged_damage(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+    ) || error.raw_os_error() == Some(libc::EIO)
+}
+
+fn newest_verified_paged(
+    file: &File,
+    checkpoints: &paged_checkpoint::CheckpointSet,
+) -> io::Result<paged_checkpoint::Checkpoint> {
+    use paged_checkpoint::CheckpointSet;
+
+    let current = *checkpoints.current();
+    match verify_paged(file, &CheckpointSet::single(current)) {
+        Ok(_) => Ok(current),
+        Err(error) if is_paged_damage(&error) => {
+            let previous = *checkpoints.previous().ok_or(error)?;
+            verify_paged(file, &CheckpointSet::single(previous))?;
+            Ok(previous)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) fn read_paged_payload(

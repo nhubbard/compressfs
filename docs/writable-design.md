@@ -301,7 +301,9 @@ root's own recorded capacity.
 It checks both retained extent roots and verifies each unique payload's
 CRC and Zstd frame where applicable. It exits with status 4 for a
 degraded checkpoint set or invalid data. This check covers the extent
-index and its payloads.
+index and its payloads. If both headers are readable and the retained
+pair fails validation, the checker reports the newest checkpoint that
+passes an independent check, including payload verification.
 
 `fsck.compressfs --repair-copy OUTPUT SOURCE` selects the newest
 checkpoint whose tree and payloads verify. It copies the reachable

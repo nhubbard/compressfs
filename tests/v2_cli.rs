@@ -810,6 +810,10 @@ fn fsck_checks_paged_checkpoints_and_payloads() {
     file.write_all_at(&broken_newest.encode().unwrap(), PAGE_SIZE as u64)
         .unwrap();
     let bytes_before = fs::read(scratch.0.join("paged")).unwrap();
+    let fallback = scratch.fsck(&["-n", "paged"]);
+    assert_eq!(fallback.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&fallback.stderr)
+        .contains("paged sequence 0 verified independently"));
     let recovered = scratch.fsck(&["--repair-copy", "recovered", "paged"]);
     assert_eq!(recovered.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&recovered.stdout).contains("from sequence 0"));
@@ -821,6 +825,15 @@ fn fsck_checks_paged_checkpoints_and_payloads() {
         scratch.fsck(&["--repair-in-place", "paged"]).status.code(),
         Some(16)
     );
+    let broken_older = Checkpoint {
+        sequence: 0,
+        ..broken_newest
+    };
+    file.write_all_at(&broken_older.encode().unwrap(), 0).unwrap();
+    let newest_survives = scratch.fsck(&["-n", "paged"]);
+    assert_eq!(newest_survives.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&newest_survives.stderr)
+        .contains("paged sequence 1 verified independently"));
     file.write_all_at(b"!", 0).unwrap();
     let degraded = scratch.fsck(&["-n", "paged"]);
     assert_eq!(degraded.status.code(), Some(4));
