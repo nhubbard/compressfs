@@ -2509,7 +2509,7 @@ static void verify_indexed(void)
 	      "unchanged indexed mode needs no new checkpoint");
 	check(pread(fd, bytes, sizeof(bytes), CHUNK - 4) == sizeof(bytes) &&
 	      !memcmp(bytes, "WWWWlast", sizeof(bytes)), "indexed chmod preserves open file data");
-	check(pwrite(fd, "XXXX", 4, CHUNK - 2) == 2 &&
+	check(pwrite(fd, "XXla", 4, CHUNK - 2) == 4 &&
 	      pread(fd, bytes, sizeof(bytes), CHUNK - 4) == sizeof(bytes) &&
 	      !memcmp(bytes, "WWXXlast", sizeof(bytes)),
 	      "indexed partial overwrite preserves neighboring bytes across the chunk boundary");
@@ -4114,8 +4114,7 @@ static void partition_range_copy(void)
 	int target = open(ROOT "/work/range-copy", O_CREAT | O_EXCL | O_RDWR, 0644);
 
 	check(target >= 0, "open the indexed range-copy destination");
-	check(pwrite(target, "oldb", 4, start) == 4 &&
-	      pwrite(target, "ytes", 4, start + 4) == 4 &&
+	check(pwrite(target, "oldbytes", sizeof(bytes), start) == sizeof(bytes) &&
 	      pread(target, bytes, sizeof(bytes), start) == sizeof(bytes) &&
 	      !memcmp(bytes, "oldbytes", sizeof(bytes)),
 	      "cache the indexed range-copy destination before replacement");
@@ -4145,6 +4144,17 @@ static void partition_range_copy(void)
 	      pread(output, bytes, sizeof(bytes), 0) == sizeof(bytes) &&
 	      !memcmp(bytes, "IIIItail", sizeof(bytes)) && close(output) == 0,
 	      "sendfile streams the copied range to a different filesystem");
+	void *inaccessible = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	struct iovec partial[] = {
+		{ .iov_base = "done", .iov_len = 4 },
+		{ .iov_base = inaccessible, .iov_len = 4 },
+	};
+	const off_t fault_at = 4 * CHUNK - 4;
+
+	check(inaccessible != MAP_FAILED && pwritev(target, partial, 2, fault_at) == 4 &&
+	      fsync(target) == 0 && pread(target, bytes, sizeof(bytes), fault_at) == 4 &&
+	      !memcmp(bytes, "done", 4) && munmap(inaccessible, 4096) == 0,
+	      "indexed pwritev returns the committed prefix after a later user-memory fault");
 	check(close(target) == 0 && close(source) == 0 &&
 	      unlink(ROOT "/work/range-copy") == 0, "remove the range copy fixture");
 }

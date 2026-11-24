@@ -1864,7 +1864,8 @@ static ssize_t cfs_rw_write(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
-	size_t limit, copied;
+	bool indexed = s->commit.version == CFS_INDEXED_VERSION;
+	size_t buffer_size, remaining, written = 0;
 	ssize_t ret;
 	u8 *input;
 
@@ -1874,33 +1875,48 @@ static ssize_t cfs_rw_write(struct kiocb *iocb, struct iov_iter *from)
 	ret = generic_write_checks(iocb, from);
 	if (ret <= 0)
 		goto unlock;
-	limit = min_t(size_t, ret, s->info.write_batch - (iocb->ki_pos % s->info.chunk_size));
-	input = kvmalloc(limit, GFP_NOFS);
+	remaining = ret;
+	buffer_size = min_t(size_t, remaining, indexed ? s->info.chunk_size :
+			    s->info.write_batch - (iocb->ki_pos % s->info.chunk_size));
+	input = kvmalloc(buffer_size, GFP_NOFS);
 	if (!input) {
 		ret = -ENOMEM;
 		goto unlock;
 	}
-	copied = copy_from_iter(input, limit, from);
-	if (!copied) {
-		ret = -EFAULT;
-		goto free;
-	}
+	do {
+		size_t limit = min(remaining, buffer_size);
+		size_t copied;
 
-	ret = file_remove_privs(iocb->ki_filp);
-	if (!ret) {
-		if (s->commit.version == CFS_PAGED_VERSION || s->commit.version == CFS_INDEXED_VERSION)
-			ret = cfs_paged_update(inode, iocb->ki_pos, input, copied, 0);
-		else
-			ret = cfs_update_inode(inode, iocb->ki_pos, input, copied, 0,
-					       !(iocb->ki_flags & IOCB_DSYNC));
-	}
-	if (ret < 0) {
-		iov_iter_revert(from, copied);
-	} else {
+		if (indexed)
+			limit = min(limit, s->info.chunk_size - (iocb->ki_pos % s->info.chunk_size));
+		copied = copy_from_iter(input, limit, from);
+		if (!copied) {
+			ret = -EFAULT;
+			break;
+		}
+
+		ret = written ? 0 : file_remove_privs(iocb->ki_filp);
+		if (!ret) {
+			if (s->commit.version == CFS_PAGED_VERSION || indexed)
+				ret = cfs_paged_update(inode, iocb->ki_pos, input, copied, 0);
+			else
+				ret = cfs_update_inode(inode, iocb->ki_pos, input, copied, 0,
+						       !(iocb->ki_flags & IOCB_DSYNC));
+		}
+		if (ret < 0) {
+			iov_iter_revert(from, copied);
+			break;
+		}
 		iov_iter_revert(from, copied - ret);
 		iocb->ki_pos += ret;
-	}
-free:
+		written += ret;
+		remaining -= ret;
+		/* A later fault returns the bytes from the preceding committed chunks. */
+		if (ret != limit)
+			break;
+	} while (indexed && remaining);
+	if (written)
+		ret = written;
 	kvfree(input);
 unlock:
 	inode_unlock(inode);

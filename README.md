@@ -82,8 +82,9 @@ written with timestamps require an updated module
 and offline tools.
 The suite also checks `copy_file_range` over a compression chunk
 boundary, including a cached destination, and `sendfile` to another
-filesystem. Raw `pwrite` calls can return a short count at a chunk
-boundary. Callers must handle the returned byte count.
+filesystem. Indexed writes continue across chunk boundaries within one
+syscall. Each chunk has its own checkpoint, so a later error can return
+the already committed prefix as a short write.
 
 The partition test requires guest tracefs block events to verify that
 readahead merges the adjacent payload reads. It stages the file tools
