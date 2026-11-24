@@ -4789,6 +4789,8 @@ static void indexed_punch_powercut(bool fault, bool final)
 	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
 	      "mount indexed punch power-cut fixture");
 	int fd = open(ROOT "/sample", O_RDWR);
+	int root = open_file(ROOT);
+	unsigned long long windows = io_metric(root, "write_windows");
 	char edges[8];
 
 	check(fd >= 0, "open indexed punch power-cut file");
@@ -4797,8 +4799,6 @@ static void indexed_punch_powercut(bool fault, bool final)
 	int error = errno;
 
 	if (fault) {
-		int root = open_file(ROOT);
-
 		check(punch < 0 && (error == EIO || error == ENODATA),
 		      "indexed punch returns the injected I/O error");
 		check(report_metric(root, STATS_XATTR, "sequence") == 0 &&
@@ -4814,16 +4814,21 @@ static void indexed_punch_powercut(bool fault, bool final)
 		      pread(fd, edges, sizeof(edges), 2 * CHUNK) == sizeof(edges) &&
 		      !memcmp(edges, "CCCCCCCC", sizeof(edges)),
 		      "failed indexed punch leaves original data visible in all affected chunks");
-		close(root);
 	} else {
 		check(punch == 0 && fsync(fd) == 0,
 		      "sync indexed punch across both partial edges before abrupt stop");
+		/* One edge payload, copied extent leaf and branch, inode, slot. */
+		unsigned long long submitted = io_metric(root, "write_windows") - windows;
+
+		check(submitted <= 4, "indexed punch batches copied extent metadata");
+		printf("VM: branched indexed hole punch used %llu write windows\n", submitted);
 		check(pread(fd, edges, sizeof(edges), CHUNK - 8) == sizeof(edges) &&
 		      !memcmp(edges, "AAAA\0\0\0\0", sizeof(edges)) &&
 		      pread(fd, edges, sizeof(edges), 2 * CHUNK) == sizeof(edges) &&
 		      !memcmp(edges, "\0\0\0\0CCCC", sizeof(edges)),
 		      "indexed punch preserves bytes on both sides");
 	}
+	close(root);
 	puts("COMPRESSFS_INDEXED_PUNCH_CUT");
 	for (;;)
 		pause();

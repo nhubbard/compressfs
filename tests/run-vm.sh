@@ -248,9 +248,13 @@ import pathlib
 import sys
 
 chunk = 131072
-pathlib.Path(sys.argv[1]).write_bytes(b"A" * chunk + b"B" * chunk + b"C" * chunk)
+sample = pathlib.Path(sys.argv[1])
+sample.write_bytes(b"A" * chunk + b"B" * chunk + b"C" * chunk)
+with sample.with_name("tail").open("wb") as tail:
+    for _ in range(86):
+        tail.write(b"D" * chunk)
 PYTHON
-  "$mkfs" --indexed format "$work/powercut.cfs" 524288 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/tree"
+  "$mkfs" --indexed format "$work/powercut.cfs" 1048576 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/tree"
 elif [[ "$mode" == --paged-power-cut || "$mode" == --indexed-power-cut ]]; then
   stage_tool "$mkfs" /mkcompressfs
   if [[ "$mode" == --indexed-power-cut ]]; then
