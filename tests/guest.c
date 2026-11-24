@@ -2930,13 +2930,21 @@ static void verify_contended_nvme_readahead(int root, int stride)
 static void compare_sequential_nvme_folios(const char *device)
 {
 	const size_t size = 128 * CHUNK;
-	const unsigned int orders[] = { 0, 2, 2, 2, 2, 0 };
+	const struct {
+		unsigned int order;
+		bool paired;
+	} passes[] = {
+		{ 0, true },
+		{ 2, true }, { 2, false }, { 2, false }, { 2, true },
+		{ 2, false }, { 2, true }, { 2, true }, { 2, false },
+		{ 0, true },
+	};
 	unsigned char *data = malloc(size);
 
 	check(data != NULL, "allocate sequential NVMe output");
-	for (size_t pass = 0; pass < sizeof(orders) / sizeof(orders[0]); pass++) {
-		unsigned int order = orders[pass];
-		bool paired = pass != 2 && pass != 3;
+	for (size_t pass = 0; pass < sizeof(passes) / sizeof(passes[0]); pass++) {
+		unsigned int order = passes[pass].order;
+		bool paired = passes[pass].paired;
 		char options[64];
 		unsigned long long sectors, large_folios;
 		uint64_t start, elapsed;

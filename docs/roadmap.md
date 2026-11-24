@@ -179,6 +179,11 @@ different allocation and metadata costs.
   134–140 ms. All passes fetched the same guest device bytes.
   The result supports keeping pairing configurable for different
   backing latency. Physical NVMe performance remains unmeasured.
+  The probe now runs both paired-first and unpaired-first order-two
+  sequences. A balanced run with `cache=none` took 140–157 ms paired
+  and 139–160 ms unpaired, with identical device traffic. That run
+  did not reproduce the earlier separation. With writeback caching,
+  the paired range was 214–280 ms and the unpaired range was 223–565 ms.
 - Evaluate direct multi-page bios and bounded in-flight chunks against the
   existing plugged read batches. Preserve buffer-cache coherence and use
   multiple bios for parallelism when the underlying queue can use them. Keep sleeping decode
