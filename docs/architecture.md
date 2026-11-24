@@ -92,13 +92,14 @@ container-image filesystem with a different metadata and storage model.
 
 The 128 KiB logical chunk decodes up to 32 4 KiB pages with a single frame
 decode and keeps the scratch allocation and random-read amplification bounded.
-Each workspace caches one decoded chunk to amortize nearby page misses.
-Initially read-only mounts allocate four workspaces and select one by
-inode number and logical chunk index. Metadata is immutable for these
-mounts. Distinct workspaces can read and decode simultaneously, while
-the same chunk always uses the same lock and cache entry. Mounts opened
-writable share one workspace under the mount mutex to keep reads coherent
-with staged and published snapshots, including after a read-only remount.
+Each mount allocates four read workspaces and selects one by inode number
+and logical chunk index. Each workspace has a mutex and caches one decoded
+chunk. Different workspaces can decode at the same time. Initially read-only
+mounts have immutable metadata. Mounts opened writable take a shared snapshot
+lock before the workspace mutex and hold both through the folio copy. That
+pins the metadata, referenced blocks and any pending write payload. A new
+checkpoint sequence invalidates each workspace's cached chunk on next use.
+Writers take the snapshot lock exclusively and use separate scratch buffers.
 Readahead holds the selected lock for one logical chunk at a time, resolves
 the span once, and copies into each requested folio in order. It uses the
 pending write overlay when applicable. A failed prefetch leaves its folio
@@ -195,9 +196,10 @@ operations can contain values from slightly different instants.
 - `read_ns`, `write_ns`, and `flush_ns` sum elapsed operation time.
   `flush_calls` counts filesystem block flush attempts. The three
   `*_errors` counters count failed windows or flushes.
-- `read_lock_contentions` counts demand and readahead callbacks that find
-  their workspace lock held. `read_lock_wait_ns` sums the time those callbacks
-  spend acquiring it. Warm page-cache reads bypass these callbacks.
+- `read_lock_contentions` counts contended acquisitions of the workspace
+  mutex and, on mounts opened writable, the shared snapshot lock.
+  `read_lock_wait_ns` sums the wait time for those acquisitions. Warm
+  page-cache reads bypass these callbacks.
 - `chunk_cache_hits` and `chunk_cache_misses` count lookups in the
   mount's decoded-chunk workspaces. They include reads, writes that
   preserve old bytes, and recompression. Page-cache hits and sparse

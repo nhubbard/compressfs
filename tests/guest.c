@@ -503,6 +503,7 @@ static void verify_v2_writes(const char *image, const char *options)
 	check(ftruncate(fd, capacity - 2) == 0, "native sparse extension");
 	check(fchmod(fd, 0600) < 0 && errno == EOPNOTSUPP, "unsupported mode change");
 	check(fsync(fd) == 0 && fdatasync(fd) == 0, "native sync");
+	concurrent_reads(expected, capacity - 2, NULL);
 	close(fd);
 
 	pid_t writers[2];

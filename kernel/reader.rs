@@ -113,7 +113,7 @@ fn status(_: format::Invalid) -> i32 {
 
 // SAFETY for callbacks: vfs.c supplies live buffers of the stated sizes and
 // exclusive out-parameters. Each metadata allocation is immutable while it
-// is published. The mount mutex serializes callbacks with snapshot replacement.
+// is published. The snapshot lock serializes callbacks with snapshot replacement.
 #[no_mangle]
 unsafe extern "C" fn cfs_header(
     bytes: *const u8,
@@ -915,7 +915,7 @@ unsafe extern "C" fn cfs_update_file(
     output: *mut WriteResult,
     pending: *mut *mut Prepared,
 ) -> i32 {
-    // SAFETY: C holds its mount mutex and supplies the live metadata, input,
+    // SAFETY: C holds its snapshot lock and supplies the live metadata, input,
     // scratch, and exclusive result slots for the full operation.
     let (state, commit, bytes) = unsafe {
         (
@@ -974,7 +974,7 @@ unsafe extern "C" fn cfs_update_file(
         } else {
             // SAFETY: C supplies a live initialized input buffer of len bytes.
             let input = unsafe { slice::from_raw_parts(input, len) };
-            // SAFETY: The caller holds the mount mutex and the scratch is live.
+            // SAFETY: The caller holds the snapshot lock and the scratch is live.
             unsafe {
                 build_write(
                     state, commit, bytes, &view, index, offset, input, mtime_ns, old_size,
@@ -1073,7 +1073,7 @@ fn prepare_snapshot(
     })
 }
 
-// SAFETY: The mount mutex protects live state and metadata slots.
+// SAFETY: The snapshot lock protects live state and metadata slots.
 unsafe fn publish_prepared(
     state: &mut ReadState,
     commit: &mut CommitState,
@@ -1300,7 +1300,7 @@ unsafe extern "C" fn cfs_retired_slots(
     length: usize,
     first: *mut usize,
 ) -> i32 {
-    // SAFETY: The mount mutex pins the validated metadata buffer and C
+    // SAFETY: The snapshot lock pins the validated metadata buffer and C
     // lends the optional result slot exclusively.
     let bytes = unsafe { slice::from_raw_parts(metadata, length) };
     let Ok(view) = View::tables(bytes, u64::MAX, u64::MAX, version) else {
@@ -1331,7 +1331,7 @@ unsafe extern "C" fn cfs_commit_name(
     exchange: bool,
     free_blocks: *mut u64,
 ) -> i32 {
-    // SAFETY: The mount mutex pins the existing snapshot and protects the
+    // SAFETY: The snapshot lock pins the existing snapshot and protects the
     // mutable slots. The VFS lends the new name and inode attributes.
     let (state, commit, bytes, entry) = unsafe {
         (
@@ -1386,7 +1386,7 @@ unsafe extern "C" fn cfs_commit_name(
             )?
         };
         let mut prepared = prepare_snapshot(commit, capacity, entry.index, change)?;
-        // SAFETY: The mount mutex protects all slots and the result counter.
+        // SAFETY: The snapshot lock protects all slots and the result counter.
         unsafe {
             publish_prepared(state, commit, metadata, length, &mut prepared)?;
             free_blocks.write(prepared.written.free_blocks);
@@ -1557,7 +1557,7 @@ unsafe extern "C" fn cfs_commit_attrs(
     entry: *const Entry,
     free_blocks: *mut u64,
 ) -> i32 {
-    // SAFETY: The mount mutex pins the snapshot and protects the mutable slots.
+    // SAFETY: The snapshot lock pins the snapshot and protects the mutable slots.
     let (state, commit, bytes, entry) = unsafe {
         (
             &mut *state,
@@ -1616,7 +1616,7 @@ unsafe extern "C" fn cfs_commit_attrs(
             payloads: Payloads::new(),
         };
         let mut prepared = prepare_snapshot(commit, capacity, entry.index, change)?;
-        // SAFETY: The mount mutex protects the output and both checkpoint slots.
+        // SAFETY: The snapshot lock protects the output and both checkpoint slots.
         unsafe {
             publish_prepared(state, commit, metadata, length, &mut prepared)?;
             free_blocks.write(prepared.written.free_blocks);
@@ -1635,7 +1635,7 @@ unsafe extern "C" fn cfs_apply_pending(
     pending: *mut Prepared,
     free_blocks: *mut u64,
 ) -> i32 {
-    // SAFETY: C holds the mount mutex and owns a live, exclusive pending box.
+    // SAFETY: C holds the snapshot lock and owns a live, exclusive pending box.
     let result =
         unsafe { publish_prepared(&mut *state, &mut *commit, metadata, length, &mut *pending) };
     match result {
@@ -1692,7 +1692,7 @@ unsafe extern "C" fn cfs_pending_span(
     len as isize
 }
 
-// SAFETY: The mount mutex protects all live scratch and retained metadata.
+// SAFETY: The snapshot lock protects all live scratch and retained metadata.
 unsafe fn build_write(
     state: &mut ReadState,
     commit: &CommitState,
@@ -1926,7 +1926,7 @@ fn build_punch(
                 crc: old.crc,
                 raw: old.codec == disk_v2::RAW,
             };
-            // SAFETY: The caller holds the mount mutex. The validated old extent
+            // SAFETY: The caller holds the snapshot lock. The validated old extent
             // and the uniquely borrowed decode workspace remain live.
             unsafe { fill_chunk(state, chunk)? };
             let visible_usize = visible as usize;
@@ -2047,7 +2047,7 @@ unsafe extern "C" fn cfs_recompress_pick(
                 crc: extent.crc,
                 raw: extent.codec == disk_v2::RAW,
             };
-            // SAFETY: The mount mutex and validated extent protect scratch.
+            // SAFETY: The snapshot lock and validated extent protect scratch.
             unsafe { fill_chunk(state, decode)? };
             let (_, size, _) = view.file(index as usize).map_err(|_| EUCLEAN)?;
             // SAFETY: The decoded prefix is initialized and the worker buffer is a
@@ -2099,7 +2099,7 @@ unsafe extern "C" fn cfs_recompress_commit(
     free_blocks: *mut u64,
     attempts: *mut RecompressAttempt,
 ) -> i32 {
-    // SAFETY: The mount mutex protects the metadata and state. The caller
+    // SAFETY: The snapshot lock protects the metadata and state. The caller
     // lends initialized encoded bytes, candidate, and a result slot.
     let (state, commit, bytes, candidate, encoded) = unsafe {
         (
@@ -2183,7 +2183,7 @@ unsafe extern "C" fn cfs_recompress_commit(
         // replacement. Resident page-cache bytes remain valid.
         unsafe { publish_prepared(state, commit, metadata, length, &mut prepared)? };
         let written = prepared.written;
-        // SAFETY: C lends the counter exclusively under the mount mutex.
+        // SAFETY: C lends the counter exclusively under the snapshot lock.
         unsafe {
             free_blocks.write(written.free_blocks);
             // The destination slot is validated by the current snapshot.
@@ -2277,7 +2277,7 @@ unsafe extern "C" fn cfs_space_stats(
     index: usize,
     out: *mut SpaceStats,
 ) -> i32 {
-    // SAFETY: The mount mutex pins the validated metadata buffer. The C
+    // SAFETY: The snapshot lock pins the validated metadata buffer. The C
     // caller lends a distinct result slot and a live inode index or SIZE_MAX.
     let bytes = unsafe { slice::from_raw_parts(metadata, length) };
     let index = (index != usize::MAX).then_some(index);

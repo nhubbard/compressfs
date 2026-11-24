@@ -14,6 +14,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pagemap.h>
+#include <linux/rwsem.h>
 #include <linux/slab.h>
 #include <linux/sched/mm.h>
 #include <linux/seq_file.h>
@@ -67,13 +68,14 @@ enum cfs_metric {
 struct cfs_read_workspace {
 	struct mutex lock;
 	struct cfs_read_state state;
+	u64 sequence;
 };
 
 struct cfs_sb {
 	atomic64_t metrics[CFS_METRICS];
 	struct cfs_read_state read;
 	struct cfs_read_workspace *parallel_reads;
-	struct mutex lock;
+	struct rw_semaphore snapshot_lock;
 	u8 *metadata;
 	size_t length;
 	struct cfs_mount_info info;
@@ -138,18 +140,18 @@ static void cfs_recompress_work(struct work_struct *work)
 	u64 start;
 	int picked;
 
-	/* Foreground operations win both mutex acquisitions. */
+	/* Foreground operations win both snapshot lock acquisitions. */
 	if (!(READ_ONCE(sb->s_flags) & SB_ACTIVE) || !sb_start_write_trylock(sb))
 		goto reschedule;
 	nofs = memalloc_nofs_save();
-	if (!mutex_trylock(&s->lock))
+	if (!down_write_trylock(&s->snapshot_lock))
 		goto release;
 	picked = 0;
 	if (!s->commit.frozen && s->info.free_blocks > s->info.chunk_size / CFS_BLOCK)
 		picked = cfs_recompress_pick(&s->read, &s->commit, s->info.image_len,
 					     s->metadata, s->length, s->attempts,
 					     &s->scan_cursor, s->compress_input, &candidate);
-	mutex_unlock(&s->lock);
+	up_write(&s->snapshot_lock);
 	memalloc_nofs_restore(nofs);
 	sb_end_write(sb);
 	if (picked <= 0)
@@ -170,7 +172,7 @@ static void cfs_recompress_work(struct work_struct *work)
 	}
 	nofs = memalloc_nofs_save();
 	picked = -EAGAIN;
-	if (mutex_trylock(&s->lock)) {
+	if (down_write_trylock(&s->snapshot_lock)) {
 		u64 blocks = DIV_ROUND_UP(stored, CFS_BLOCK);
 
 		if (s->info.free_blocks >= s->info.chunk_size / CFS_BLOCK + blocks)
@@ -180,7 +182,7 @@ static void cfs_recompress_work(struct work_struct *work)
 		if (picked > 0)
 			atomic64_inc(&s->metrics[candidate.level == 10 ?
 						 CFS_LEVEL10_COMMITS : CFS_LEVEL19_COMMITS]);
-		mutex_unlock(&s->lock);
+		up_write(&s->snapshot_lock);
 	}
 	if (picked == -EAGAIN || picked == -ENOSPC)
 		cfs_recompress_retry(s->info.max_extents, s->attempts, &candidate);
@@ -463,7 +465,7 @@ static void cfs_writeback_work(struct work_struct *work)
 	/* Freeze drains sync_fs before blocking internal writers. */
 	sb_start_intwrite(sb);
 	nofs = memalloc_nofs_save();
-	mutex_lock(&s->lock);
+	down_write(&s->snapshot_lock);
 	if (s->pending && !s->commit.frozen) {
 		ret = cfs_apply_pending(&s->read, &s->commit, &s->metadata, &s->length,
 					s->pending, &s->info.free_blocks);
@@ -477,7 +479,7 @@ static void cfs_writeback_work(struct work_struct *work)
 			s->pending_inode = NULL;
 		}
 	}
-	mutex_unlock(&s->lock);
+	up_write(&s->snapshot_lock);
 	if (finished)
 		cfs_drop_pending(finished);
 	if (inode)
@@ -505,7 +507,7 @@ static void cfs_orphan_work(struct work_struct *work)
 	if (!sb_start_write_trylock(sb))
 		goto retry;
 	nofs = memalloc_nofs_save();
-	mutex_lock(&s->lock);
+	down_write(&s->snapshot_lock);
 	ret = 0;
 	if (s->remounting_ro || s->commit.frozen)
 		goto unlock;
@@ -529,7 +531,7 @@ static void cfs_orphan_work(struct work_struct *work)
 		ret = -EAGAIN;
 	}
 unlock:
-	mutex_unlock(&s->lock);
+	up_write(&s->snapshot_lock);
 	memalloc_nofs_restore(nofs);
 	sb_end_write(sb);
 	if (ret != -EAGAIN)
@@ -549,7 +551,7 @@ static void cfs_evict_inode(struct inode *inode)
 	if (!s->orphan_initialized || inode->i_nlink || index >= ARRAY_SIZE(s->orphan_ready))
 		return;
 
-	/* Eviction can run in reclaim. Only queue work, without taking s->lock. */
+	/* Eviction can run in reclaim. Only queue work, without taking the snapshot lock. */
 	spin_lock(&s->orphan_lock);
 	s->orphan_ready[index] = 1;
 	spin_unlock(&s->orphan_lock);
@@ -565,9 +567,9 @@ static int cfs_sync_fs(struct super_block *sb, int wait)
 	if (!wait || sb_rdonly(sb))
 		return 0;
 	cfs_drain_writeback(s);
-	mutex_lock(&s->lock);
+	down_write(&s->snapshot_lock);
 	ret = s->commit.frozen ? -EIO : 0;
-	mutex_unlock(&s->lock);
+	up_write(&s->snapshot_lock);
 	return ret;
 }
 
@@ -579,7 +581,7 @@ static ssize_t cfs_read_span_locked(struct cfs_sb *s, struct cfs_read_state *sta
 	size_t index = inode->i_ino - CFS_FIRST_INO;
 	ssize_t len = -1;
 
-	if (!s->parallel_reads && s->pending && s->pending_inode == inode)
+	if (s->pending && s->pending_inode == inode)
 		len = cfs_pending_span(s->pending, index, offset, length, data);
 	if (len == -1)
 		len = cfs_read_span(s->v2, state, s->metadata, s->length,
@@ -609,24 +611,37 @@ static void cfs_lock_read_span(struct cfs_sb *s, struct mutex *lock)
 }
 
 /*
- * An initially read-only mount cannot become writable. Its metadata remains
- * immutable, and the selected workspace owns the decoded span until unlock.
+ * Pin both the committed snapshot and pending writes until the folio copy
+ * completes. Initially read-only mounts have immutable metadata.
  */
-static struct cfs_read_state *cfs_begin_read(struct cfs_sb *s, struct inode *inode,
-					     loff_t offset, struct mutex **lock)
+static struct cfs_read_workspace *cfs_begin_read(struct cfs_sb *s, struct inode *inode,
+						  loff_t offset)
 {
-	if (s->parallel_reads) {
-		struct cfs_read_workspace *workspace;
-		u64 chunk = div_u64(offset, s->info.chunk_size);
+	u64 chunk = div_u64(offset, s->info.chunk_size);
+	struct cfs_read_workspace *workspace =
+		&s->parallel_reads[(inode->i_ino + chunk) % CFS_READ_WORKSPACES];
 
-		workspace = &s->parallel_reads[(inode->i_ino + chunk) % CFS_READ_WORKSPACES];
-		*lock = &workspace->lock;
-		cfs_lock_read_span(s, *lock);
-		return &workspace->state;
+	if (s->mounted_writable && !down_read_trylock(&s->snapshot_lock)) {
+		u64 start = ktime_get_ns();
+
+		down_read(&s->snapshot_lock);
+		atomic64_inc(&s->metrics[CFS_READ_LOCK_CONTENTIONS]);
+		atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_READ_LOCK_WAIT_NS]);
 	}
-	*lock = &s->lock;
-	cfs_lock_read_span(s, *lock);
-	return &s->read;
+	cfs_lock_read_span(s, &workspace->lock);
+	if (s->mounted_writable && workspace->sequence != s->commit.sequence) {
+		/* The same extent table index can identify different data after a commit. */
+		workspace->state.cached = 0;
+		workspace->sequence = s->commit.sequence;
+	}
+	return workspace;
+}
+
+static void cfs_end_read(struct cfs_sb *s, struct cfs_read_workspace *workspace)
+{
+	mutex_unlock(&workspace->lock);
+	if (s->mounted_writable)
+		up_read(&s->snapshot_lock);
 }
 
 static int cfs_read_folio(struct file *file, struct folio *folio)
@@ -634,15 +649,14 @@ static int cfs_read_folio(struct file *file, struct folio *folio)
 	struct inode *inode = folio->mapping->host;
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	const u8 *data = NULL;
-	struct cfs_read_state *state;
-	struct mutex *lock;
+	struct cfs_read_workspace *workspace;
 	ssize_t len;
 
-	state = cfs_begin_read(s, inode, folio_pos(folio), &lock);
-	len = cfs_read_span_locked(s, state, inode, folio_pos(folio), folio_size(folio), &data);
+	workspace = cfs_begin_read(s, inode, folio_pos(folio));
+	len = cfs_read_span_locked(s, &workspace->state, inode, folio_pos(folio), folio_size(folio), &data);
 	if (len >= 0)
 		cfs_fill_folio(folio, data, len);
-	mutex_unlock(lock);
+	cfs_end_read(s, workspace);
 	folio_unlock(folio);
 	return len < 0 ? len : 0;
 }
@@ -659,14 +673,13 @@ static void cfs_readahead(struct readahead_control *ractl)
 		loff_t start = folio_pos(folio);
 		size_t span = s->info.chunk_size - (start % s->info.chunk_size);
 		const u8 *data = NULL;
-		struct cfs_read_state *state;
-		struct mutex *lock;
+		struct cfs_read_workspace *workspace;
 		ssize_t len;
 
-		state = cfs_begin_read(s, inode, start, &lock);
-		len = cfs_read_span_locked(s, state, inode, start, span, &data);
+		workspace = cfs_begin_read(s, inode, start);
+		len = cfs_read_span_locked(s, &workspace->state, inode, start, span, &data);
 		if (len < 0) {
-			mutex_unlock(lock);
+			cfs_end_read(s, workspace);
 			/* Leave this folio non-uptodate for the demand-read retry. */
 			folio_unlock(folio);
 			return;
@@ -680,7 +693,7 @@ static void cfs_readahead(struct readahead_control *ractl)
 			folio_unlock(folio);
 			folio = readahead_folio(ractl);
 		} while (folio && folio_pos(folio) - start < span);
-		mutex_unlock(lock);
+		cfs_end_read(s, workspace);
 	}
 }
 
@@ -728,11 +741,11 @@ static ssize_t cfs_update_inode(struct inode *inode, u64 offset, const u8 *input
 
 	stamp = current_time(inode);
 	nofs = memalloc_nofs_save();
-	mutex_lock(&s->lock);
+	down_write(&s->snapshot_lock);
 	while (s->pending && !s->commit.frozen) {
-		mutex_unlock(&s->lock);
+		up_write(&s->snapshot_lock);
 		cfs_drain_writeback(s);
-		mutex_lock(&s->lock);
+		down_write(&s->snapshot_lock);
 	}
 	if (s->remounting_ro && !s->commit.frozen) {
 		ret = -EROFS;
@@ -761,7 +774,7 @@ static ssize_t cfs_update_inode(struct inode *inode, u64 offset, const u8 *input
 		mapping_set_error(inode->i_mapping, ret);
 	}
 unlock_commit:
-	mutex_unlock(&s->lock);
+	up_write(&s->snapshot_lock);
 	memalloc_nofs_restore(nofs);
 unlock_mapping:
 	filemap_invalidate_unlock(inode->i_mapping);
@@ -772,11 +785,11 @@ unlock_mapping:
 /* Return with the mount lock held after any earlier staged write finishes. */
 static void cfs_lock_namespace(struct cfs_sb *s)
 {
-	mutex_lock(&s->lock);
+	down_write(&s->snapshot_lock);
 	while (s->pending && !s->commit.frozen) {
-		mutex_unlock(&s->lock);
+		up_write(&s->snapshot_lock);
 		cfs_drain_writeback(s);
-		mutex_lock(&s->lock);
+		down_write(&s->snapshot_lock);
 	}
 }
 
@@ -843,7 +856,7 @@ static int cfs_set_file_attrs(struct mnt_idmap *idmap, struct dentry *dentry,
 			inode_set_atime_to_ts(inode, atime);
 		inode_set_ctime_to_ts(inode, now);
 	}
-	mutex_unlock(&s->lock);
+	up_write(&s->snapshot_lock);
 	memalloc_nofs_restore(nofs);
 	return ret;
 }
@@ -874,7 +887,7 @@ static int cfs_rw_getattr(struct mnt_idmap *idmap, const struct path *path, stru
 	struct cfs_entry entry;
 	int ret = 1;
 
-	mutex_lock(&s->lock);
+	down_write(&s->snapshot_lock);
 	generic_fillattr(idmap, request_mask, inode, stat);
 	if (s->cold_seconds && s->pending_inode != inode) {
 		ret = cfs_entry(s->commit.version, s->metadata, s->length, inode->i_ino - CFS_FIRST_INO,
@@ -882,7 +895,7 @@ static int cfs_rw_getattr(struct mnt_idmap *idmap, const struct path *path, stru
 		if (ret > 0)
 			stat->blocks = entry.blocks;
 	}
-	mutex_unlock(&s->lock);
+	up_write(&s->snapshot_lock);
 	if (ret < 0)
 		return ret;
 	return ret ? 0 : -EUCLEAN;
@@ -962,11 +975,11 @@ static int cfs_rw_fsync(struct file *file, loff_t start, loff_t end, int datasyn
 
 	inode_lock_shared(inode);
 	cfs_drain_writeback(s);
-	mutex_lock(&s->lock);
+	down_write(&s->snapshot_lock);
 	ret = file_check_and_advance_wb_err(file);
 	if (!ret && s->commit.frozen)
 		ret = -EIO;
-	mutex_unlock(&s->lock);
+	up_write(&s->snapshot_lock);
 	inode_unlock_shared(inode);
 	return ret;
 }
@@ -982,13 +995,13 @@ static loff_t cfs_file_llseek(struct file *file, loff_t offset, int whence)
 	if (offset < 0)
 		return -EINVAL;
 
-	mutex_lock(&s->lock);
+	down_write(&s->snapshot_lock);
 	ret = cfs_seek_extent(s->commit.version, s->metadata, s->length,
 			      s->pending_inode == inode ? s->pending : NULL,
 			      inode->i_ino - CFS_FIRST_INO, offset, whence == SEEK_DATA);
 	if (ret >= 0)
 		ret = vfs_setpos(file, ret, inode->i_sb->s_maxbytes);
-	mutex_unlock(&s->lock);
+	up_write(&s->snapshot_lock);
 	return ret;
 }
 
@@ -1067,12 +1080,12 @@ static struct dentry *cfs_lookup(struct inode *dir, struct dentry *dentry,
 	struct cfs_entry entry;
 	int ret;
 
-	mutex_lock(&s->lock);
+	down_write(&s->snapshot_lock);
 	ret = cfs_entry(s->commit.version, s->metadata, s->length, dentry->d_name.len,
 			cfs_parent_key(dir), dentry->d_name.name, &entry);
 	if (ret > 0)
 		inode = cfs_iget(dir->i_sb, entry.index + CFS_FIRST_INO, &entry);
-	mutex_unlock(&s->lock);
+	up_write(&s->snapshot_lock);
 	if (ret < 0)
 		return ERR_PTR(ret);
 	if (ret && !inode)
@@ -1092,7 +1105,7 @@ static int cfs_iterate(struct file *file, struct dir_context *ctx)
 	if (!dir_emit_dots(file, ctx))
 		return 0;
 	while (true) {
-		mutex_lock(&s->lock);
+		down_write(&s->snapshot_lock);
 		ret = cfs_entry(s->commit.version, s->metadata, s->length, ctx->pos - 2, parent, NULL, &entry);
 		if (ret > 0) {
 			if (entry.len > sizeof(name))
@@ -1103,10 +1116,10 @@ static int cfs_iterate(struct file *file, struct dir_context *ctx)
 		if ((ret == 0 || (ret > 0 && (!entry.len || entry.parent != parent))) && ctx->pos - 2 < s->info.entries) {
 			/* A retired v3 key still occupies its directory cookie. */
 			ctx->pos++;
-			mutex_unlock(&s->lock);
+			up_write(&s->snapshot_lock);
 			continue;
 		}
-		mutex_unlock(&s->lock);
+		up_write(&s->snapshot_lock);
 		if (ret <= 0)
 			return ret;
 		if (!dir_emit(ctx, name, entry.len, entry.index + CFS_FIRST_INO,
@@ -1183,7 +1196,7 @@ static int cfs_create_node(struct mnt_idmap *idmap, struct inode *dir,
 			inc_nlink(dir);
 	}
 out:
-	mutex_unlock(&s->lock);
+	up_write(&s->snapshot_lock);
 	if (!ret)
 		d_instantiate(dentry, inode);
 	else if (inode) {
@@ -1269,7 +1282,7 @@ static int cfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 			}
 		}
 	}
-	mutex_unlock(&s->lock);
+	up_write(&s->snapshot_lock);
 	memalloc_nofs_restore(nofs);
 	/* VFS moves the dentry after this callback succeeds. */
 	return ret;
@@ -1301,7 +1314,7 @@ static int cfs_remove_name(struct inode *dir, struct dentry *dentry)
 			drop_nlink(inode);
 		}
 	}
-	mutex_unlock(&s->lock);
+	up_write(&s->snapshot_lock);
 	memalloc_nofs_restore(nofs);
 	return ret;
 }
@@ -1331,7 +1344,7 @@ static int cfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	buf->f_bsize = CFS_BLOCK;
 	buf->f_blocks = s->info.image_len / CFS_BLOCK;
 	buf->f_namelen = s->info.name_max;
-	mutex_lock(&s->lock);
+	down_write(&s->snapshot_lock);
 	buf->f_files = s->info.entries + 1;
 	if (!sb_rdonly(dentry->d_sb)) {
 		if (s->commit.version >= 3) {
@@ -1346,7 +1359,7 @@ static int cfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 		buf->f_bfree = s->info.free_blocks;
 		buf->f_bavail = s->commit.frozen ? 0 : buf->f_bfree;
 	}
-	mutex_unlock(&s->lock);
+	up_write(&s->snapshot_lock);
 	return ret;
 }
 
@@ -1367,9 +1380,9 @@ static int cfs_freeze_fs(struct super_block *sb)
 	int ret;
 
 	/* sync_fs has already drained accepted work before this freeze level. */
-	mutex_lock(&s->lock);
+	down_write(&s->snapshot_lock);
 	ret = s->pending || s->commit.frozen ? -EIO : 0;
-	mutex_unlock(&s->lock);
+	up_write(&s->snapshot_lock);
 	return ret;
 }
 
@@ -1387,7 +1400,7 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 
 	if (!root && !S_ISREG(inode->i_mode))
 		return -ENODATA;
-	mutex_lock(&s->lock);
+	down_write(&s->snapshot_lock);
 	ret = cfs_space_stats(s->commit.version, s->metadata, s->length, s->info.image_len,
 			      s->commit.sequence, index, &stats);
 	if (!ret)
@@ -1401,7 +1414,7 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 				stats.logical, stats.mapped, stats.stored, stats.allocated,
 				stats.raw_extents, stats.zstd_extents,
 				s->pending && (root || inode == s->pending_inode), s->commit.frozen);
-	mutex_unlock(&s->lock);
+	up_write(&s->snapshot_lock);
 	if (ret < 0 || !buffer)
 		return ret;
 	if (size < ret)
@@ -1555,7 +1568,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (s->info.chunk_size < PAGE_SIZE || s->info.chunk_size % PAGE_SIZE)
 		return -EINVAL;
 
-	mutex_init(&s->lock);
+	init_rwsem(&s->snapshot_lock);
 	s->mounted_writable = !sb_rdonly(sb);
 	atomic_set(&s->foreground, 0);
 	s->read.sb = sb;
@@ -1567,19 +1580,17 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		ret = cfs_init_read_state(s, &s->read);
 		if (ret)
 			return ret;
-	} else {
-		s->parallel_reads = kcalloc(CFS_READ_WORKSPACES, sizeof(*s->parallel_reads),
-					    GFP_KERNEL);
-		if (!s->parallel_reads)
-			return -ENOMEM;
-		for (unsigned int i = 0; i < CFS_READ_WORKSPACES; i++) {
-			struct cfs_read_workspace *workspace = &s->parallel_reads[i];
+	}
+	s->parallel_reads = kcalloc(CFS_READ_WORKSPACES, sizeof(*s->parallel_reads), GFP_KERNEL);
+	if (!s->parallel_reads)
+		return -ENOMEM;
+	for (unsigned int i = 0; i < CFS_READ_WORKSPACES; i++) {
+		struct cfs_read_workspace *workspace = &s->parallel_reads[i];
 
-			mutex_init(&workspace->lock);
-			ret = cfs_init_read_state(s, &workspace->state);
-			if (ret)
-				return ret;
-		}
+		mutex_init(&workspace->lock);
+		ret = cfs_init_read_state(s, &workspace->state);
+		if (ret)
+			return ret;
 	}
 
 	if (s->mounted_writable && s->commit.version >= 3) {
@@ -1732,9 +1743,9 @@ static int cfs_reconfigure(struct fs_context *fc)
 		return -EROFS;
 
 	/* Also gate existing writers during an emergency forced remount. */
-	mutex_lock(&s->lock);
+	down_write(&s->snapshot_lock);
 	s->remounting_ro = true;
-	mutex_unlock(&s->lock);
+	up_write(&s->snapshot_lock);
 	cfs_stop_recompress(s);
 	cfs_stop_orphans(s);
 	/* An EIO here means the commit path is frozen until unmount. */

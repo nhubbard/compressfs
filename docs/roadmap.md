@@ -48,8 +48,8 @@ cumulative wait.
   multiple bios for parallelism when the underlying queue can use them. Keep sleeping decode
   work out of bio completion context. Measure physical read amplification,
   decode cycles, queue occupancy, and tail latency.
-- Replace the writable mount’s shared scratch lock with bounded worker-local contexts
-  plus a small shared in-flight map when measurements warrant it. Evaluate
+- Measure snapshot-lock contention on writable mounts. Evaluate pinning
+  individual extents or immutable snapshots if commits stall cold reads. Evaluate
   CPU affinity, NUMA locality, workqueue scheduling, and memory pressure
   before choosing per-CPU workspace counts. Track chunk-cache eviction,
   reader contention, and redundant decompressions.
