@@ -370,6 +370,9 @@ that neither pass submits backing reads.
 checkpointed image, then repeats the four-reader pass with two writers on
 separate files. It tests synchronous writes and deferred writes with `fsync`,
 then remounts the image to verify both files.
+Set `VM_CONCURRENT_RW_FORMAT=indexed` to run the mixed synchronous pass
+on the indexed format. The runner also verifies both retained checkpoints
+offline after the guest exits.
 Set `VM_READ_WORKSPACES=1` (or another supported count) on either
 concurrency target to measure a specific workspace count. Each pass
 reports the count observed on the mount.

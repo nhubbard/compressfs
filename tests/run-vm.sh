@@ -61,6 +61,11 @@ if [[ -n "${VM_READ_WORKSPACES:-}" ]]; then
   esac
 fi
 nvme_payload=${VM_NVME_PAYLOAD:-packed}
+concurrent_format=${VM_CONCURRENT_RW_FORMAT:-v2}
+case "$concurrent_format:$mode" in
+  v2:*|indexed:--concurrent-rw) ;;
+  *) printf 'VM_CONCURRENT_RW_FORMAT must be v2 or indexed for the writable concurrency probe\n' >&2; exit 2 ;;
+esac
 nvme_sector=${VM_NVME_LOGICAL_SECTOR:-512}
 case "$nvme_sector:$mode" in
   512:*|4096:--indexed-format|4096:--indexed-power-cut|4096:--paged-power-cut) ;;
@@ -178,7 +183,13 @@ with open(sys.argv[1], "rb") as source:
         crc = zlib.crc32(chunk, crc)
 print(f"{crc:08x}")' "$work/file0" > "$work/root/fixtures/nvme-file0.crc"
   fi
-  if [[ "$mode" == --concurrent-rw ]]; then
+  if [[ "$mode" == --concurrent-rw && "$concurrent_format" == indexed ]]; then
+    mkdir "$work/tree"
+    mv "$work/"file{0..3} "$work/tree/"
+    touch "$work/tree/"writer{,2}
+    "$mkfs" --indexed format "$work/powercut.cfs" $((72 * 1024 * 1024)) \
+      1f43bf7fc46843c0a82cfca781a438cc "$work/tree"
+  elif [[ "$mode" == --concurrent-rw ]]; then
     "$mkfs" --v2 format "$work/powercut.cfs" $((72 * 1024 * 1024)) \
       1f43bf7fc46843c0a82cfca781a438cc file{0..3} writer writer2
     for i in {0..3}; do
@@ -1193,6 +1204,9 @@ elif [[ "$mode" == --concurrent ]]; then
   probe_marker=COMPRESSFS_CONCURRENT_NVME_PASS
 elif [[ "$mode" == --concurrent-rw ]]; then
   cmdline+=" compressfs_io_probe=concurrent-rw"
+  if [[ "$concurrent_format" == indexed ]]; then
+    cmdline+=" compressfs_concurrent_indexed=1"
+  fi
   probe_marker=COMPRESSFS_CONCURRENT_NVME_PASS
 elif [[ "$mode" == --trim || "$mode" == --fitrim || "$mode" == --paged-fitrim ]]; then
   cmdline+=" compressfs_io_probe=${mode#--}"
@@ -1254,7 +1268,7 @@ if [[ "$mode" == --write-io-trace ]]; then
   "$mkfs" --v2 verify "$work/powercut.cfs" | tee -a "$log"
 fi
 
-if [[ "$mode" == --v4-limit || "$mode" == --indexed-wide || "$mode" == --indexed-salvage || "$mode" == --indexed-mkfs || "$mode" == --indexed-write-enospc ]]; then
+if [[ "$mode" == --v4-limit || "$mode" == --indexed-wide || "$mode" == --indexed-salvage || "$mode" == --indexed-mkfs || "$mode" == --indexed-write-enospc || ( "$mode" == --concurrent-rw && "$concurrent_format" == indexed ) ]]; then
   "$fsck" -n "$work/powercut.cfs" | tee -a "$log"
 fi
 

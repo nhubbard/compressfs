@@ -6522,6 +6522,7 @@ static void concurrent_nvme_probe(int writable)
 	const char *device;
 	const char *workspace_option = getenv("compressfs_read_workspaces");
 	bool wide_payload = getenv("compressfs_nvme_wide") != NULL;
+	bool indexed = getenv("compressfs_concurrent_indexed") != NULL;
 	struct stat device_stat;
 	const size_t samples = NVME_FILES * NVME_SAMPLES_PER_FILE;
 	const size_t bytes = (samples + 1) * sizeof(uint64_t);
@@ -6547,7 +6548,7 @@ static void concurrent_nvme_probe(int writable)
 		compare_sequential_nvme_folios(device, device_stat.st_rdev);
 	}
 
-	for (int pass = 0; pass < (writable ? 4 : 2); pass++) {
+	for (int pass = 0; pass < (indexed ? 3 : writable ? 4 : 2); pass++) {
 		int concurrent = pass != 0;
 		int mixed = pass >= 2;
 		int deferred = pass == 3;
@@ -6561,7 +6562,7 @@ static void concurrent_nvme_probe(int writable)
 		unsigned long long snapshot_contentions, snapshot_wait;
 		unsigned long long buffer_hits, buffer_misses;
 		unsigned long long workspaces;
-		const char *options = deferred ? "writeback" : NULL;
+		const char *options = indexed ? "verify_allocations" : deferred ? "writeback" : NULL;
 		char option_buffer[64];
 
 		int block = open_file(device);
@@ -6569,8 +6570,8 @@ static void concurrent_nvme_probe(int writable)
 		check(ioctl(block, BLKFLSBUF, 0) == 0, "drop detached NVMe device cache");
 		close(block);
 		if (workspace_option) {
-			int length = snprintf(option_buffer, sizeof(option_buffer), "%sread_workspaces=%s",
-					      deferred ? "writeback," : "", workspace_option);
+			int length = snprintf(option_buffer, sizeof(option_buffer), "%s%sread_workspaces=%s",
+					      options ? options : "", options ? "," : "", workspace_option);
 
 			check(length > 0 && (size_t)length < sizeof(option_buffer), "format workspace mount option");
 			options = option_buffer;
@@ -6581,7 +6582,7 @@ static void concurrent_nvme_probe(int writable)
 		workspaces = io_metric(root, "read_workspaces");
 		if (workspace_option)
 			check(workspaces == strtoull(workspace_option, NULL, 10), "report requested workspace count");
-		sequence = space_stats(root).sequence;
+		sequence = report_metric(root, STATS_XATTR, "sequence");
 		buffer_hits = io_metric(root, "read_buffer_hits");
 		buffer_misses = io_metric(root, "read_buffer_misses");
 		sectors = nvme_sectors_read();
@@ -6706,7 +6707,7 @@ static void concurrent_nvme_probe(int writable)
 				      WIFEXITED(status) && !WEXITSTATUS(status), "join checkpoint writer");
 			check(latencies[samples] >= start && latencies[samples] <= start + elapsed,
 			      "first checkpoint completed during the read workload");
-			check(space_stats(root).sequence == sequence + 64,
+			check(report_metric(root, STATS_XATTR, "sequence") == sequence + 64,
 			      "mixed workload published 64 checkpoints");
 			unsigned long long starts = io_metric(root, "writeback_starts");
 			unsigned long long queue_ns = io_metric(root, "writeback_queue_ns");
