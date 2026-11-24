@@ -190,6 +190,10 @@ different allocation and metadata costs.
   Both order-zero paired passes still issued 128 requests despite
   recording 64 pair attempts. The trace reconciles commands and sectors
   with the device counters for each pass.
+  A follow-up added paired and unpaired controls at order zero. Both
+  order-zero settings and unpaired order two issued 128 requests per
+  pass. Paired order two repeatedly issued 66 requests. The pairing
+  effect on request count depended on the folio setting in this fixture.
 - Evaluate direct multi-page bios and bounded in-flight chunks against the
   existing plugged read batches. Preserve buffer-cache coherence and use
   multiple bios for parallelism when the underlying queue can use them. Keep sleeping decode

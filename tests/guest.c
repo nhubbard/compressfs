@@ -2937,10 +2937,10 @@ static void compare_sequential_nvme_folios(const char *device, dev_t dev)
 		unsigned int order;
 		bool paired;
 	} passes[] = {
-		{ 0, true },
+		{ 0, false }, { 0, true },
 		{ 2, true }, { 2, false }, { 2, false }, { 2, true },
 		{ 2, false }, { 2, true }, { 2, true }, { 2, false },
-		{ 0, true },
+		{ 0, true }, { 0, false },
 	};
 	unsigned char *data = malloc(size);
 
