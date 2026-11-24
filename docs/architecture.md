@@ -372,7 +372,9 @@ read entry points during cache invalidation and publication. The mapping
 invalidation lock also excludes explicit prefetch requests issued outside
 the read path. An overwrite invalidates the affected pages only. A write that replaces
 an entire visible extent skips the old payload read. Partial overwrites
-copy only the old bytes that remain visible after the write. The snapshot
+copy only the old bytes that remain visible after the write. Hole punching
+copies only retained edge bytes into zeroed replacement buffers. A
+metadata-only punch allocates no payload vector storage. The snapshot
 lock protects metadata and commit ordering. The C shim submits
 whole blocks and asks the block layer to flush before and after the
 checkpoint write. Writes return after durable completion, so `fsync`

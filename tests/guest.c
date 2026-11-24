@@ -1907,7 +1907,11 @@ static void verify_punch_hole(void)
 	      "edge replacement fails atomically without free blocks");
 	check_window(fd, payload, 3 * CHUNK, CHUNK - 16, 32);
 	check_window(fd, payload, 3 * CHUNK, 2 * CHUNK - 16, 32);
+	unsigned long long windows = io_metric(root, "read_windows");
+
 	check(fallocate(fd, mode, CHUNK, CHUNK) == 0, "punch a complete chunk on a full device");
+	check(io_metric(root, "read_windows") == windows,
+	      "whole-chunk punch avoids reading the discarded payload");
 	memset(payload + CHUNK, 0, CHUNK);
 	check_window(fd, payload, 3 * CHUNK, CHUNK - 16, 32);
 	check_window(fd, payload, 3 * CHUNK, 2 * CHUNK - 16, 32);

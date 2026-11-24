@@ -1913,7 +1913,7 @@ fn build_punch(
     sequence: u64,
     capacity: u64,
 ) -> Result<Change> {
-    let mut payloads = Payloads::with_capacity(1, GFP_KERNEL)?;
+    let mut payloads = Payloads::new();
     let (snapshot, len) =
         build_pruned_snapshot(bytes, view, index, size, stamp, |mut record, base| {
             let old = record.extent;
@@ -1961,8 +1961,10 @@ fn build_punch(
             // SAFETY: fill_chunk initialized at least the validated visible prefix.
             let decoded = unsafe { slice::from_raw_parts(state.decoded, visible_usize) };
             let out = &mut payload.bytes_mut()[..visible_usize];
-            out.copy_from_slice(decoded);
-            out[start as usize..end as usize].fill(0);
+            // The new buffer is already zeroed. Copy only the retained edges.
+            let (start, end) = (start as usize, end as usize);
+            out[..start].copy_from_slice(&decoded[..start]);
+            out[end..].copy_from_slice(&decoded[end..]);
             record.extent = disk_v2::Extent {
                 offset: physical,
                 id: sequence,
@@ -1973,10 +1975,13 @@ fn build_punch(
                 crc: format::crc32(out),
             };
             payloads
-                .push_within_capacity(Payload {
-                    record,
-                    data: payload,
-                })
+                .push(
+                    Payload {
+                        record,
+                        data: payload,
+                    },
+                    GFP_KERNEL,
+                )
                 .map_err(|_| ENOMEM)?;
             Ok(Some(record))
         })?;
