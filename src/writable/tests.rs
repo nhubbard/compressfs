@@ -598,7 +598,9 @@ fn consecutive_reservations_match_first_fit_and_short_tail_backfills() {
 #[test]
 fn v4_extent_limits_and_metadata_boundaries_follow_geometry() {
     let start = data_start(4);
-    let capacity = start + (MAX_EXTENTS as u64 + 2) * BLOCK;
+    let max = max_extents(4) as u32;
+    assert_eq!(max, 131_072);
+    let capacity = start + (u64::from(max) + 1) * BLOCK;
     let vol = Volume::format(
         Disk::new(start + BLOCK),
         start + BLOCK,
@@ -608,8 +610,8 @@ fn v4_extent_limits_and_metadata_boundaries_follow_geometry() {
     )
     .unwrap();
     let mut snapshot = vol.snapshot.clone();
-    snapshot.files[0].size = MAX_EXTENTS as u64 * CHUNK as u64 + 1;
-    for index in 0..=MAX_EXTENTS as u32 {
+    snapshot.files[0].size = u64::from(max) * CHUNK as u64 + 1;
+    for index in 0..max {
         snapshot.extents.insert(
             (0, index),
             Extent {
@@ -631,7 +633,7 @@ fn v4_extent_limits_and_metadata_boundaries_follow_geometry() {
         snapshot_crc: crc32(&bytes),
         ..vol.current
     };
-    assert!(Snapshot::decode(&bytes, &cp).is_ok());
+    assert_eq!(Snapshot::decode(&bytes, &cp).unwrap(), snapshot);
     assert_eq!(
         Checkpoint::decode(&cp.encode(), 1, capacity)
             .unwrap()
@@ -641,6 +643,23 @@ fn v4_extent_limits_and_metadata_boundaries_follow_geometry() {
     cp.version = 3;
     assert!(Snapshot::decode(&bytes, &cp).is_err());
     cp.version = 4;
+    let mut extra = snapshot.extents[&(0, max - 1)];
+    extra.offset += BLOCK;
+    snapshot.extents.insert((0, max), extra);
+    let oversized = snapshot.encode();
+    let oversized_cp = Checkpoint {
+        length: oversized.len(),
+        snapshot_crc: crc32(&oversized),
+        ..cp.clone()
+    };
+    assert!(Checkpoint::decode(&oversized_cp.encode(), 1, capacity).is_ok());
+    assert_eq!(
+        Snapshot::decode(&oversized, &oversized_cp)
+            .unwrap_err()
+            .to_string(),
+        "invalid metadata table size"
+    );
+    snapshot.extents.remove(&(0, max));
     snapshot.extents.get_mut(&(0, 0)).unwrap().offset = start - BLOCK;
     let bytes = snapshot.encode();
     cp.snapshot_crc = crc32(&bytes);
