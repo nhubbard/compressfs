@@ -1435,13 +1435,13 @@ unsafe extern "C" fn cfs_resize_indexed(
         let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
         let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
 
-        let mut scratch = Buffer::new(PAGE * WALK_PAGES)?;
-        let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
+        let mut scratch = Buffer::new(PAGE * (WALK_PAGES + INDEXED_METADATA_BATCH_PAGES))?;
+        let (pages, staging) = scratch.bytes_mut().as_chunks_mut::<PAGE>().0.split_at_mut(WALK_PAGES);
         let read = |offset, page: &mut extent_wire::Page| {
             // SAFETY: C pins sb and the walker lends one writable page at a time.
             kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
         };
-        let mut batch = IndexedWriteBatch::new(INDEXED_METADATA_BATCH_PAGES, None)?;
+        let mut batch = IndexedWriteBatch::from_storage(IndexedBatchStorage::Borrowed(staging), None)?;
         let punch_end = punch_end.min(inode.size);
         let mut replacements = [None; 2];
         if edit_extents && punch_end != 0 {
