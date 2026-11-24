@@ -792,6 +792,10 @@ fn interrupted_repair_preserves_the_verified_root() {
             let mut volume = Volume::open(disk, capacity).unwrap();
             assert_eq!(volume.repair_sequence(false).unwrap(), 1);
             assert!(volume.repair_in_place(1).is_err(), "{at} {mode:?}");
+            let operations = volume.device.operation;
+            assert!(volume.write(0, 0, b"unsafe retry", 3).is_err());
+            assert!(volume.repair_in_place(1).is_err());
+            assert_eq!(volume.device.operation, operations);
 
             let mut recovered = Volume::open(volume.device.crash(), capacity).unwrap();
             if !matches!(recovered.verify(), Ok((_, 2, _))) {
@@ -803,6 +807,14 @@ fn interrupted_repair_preserves_the_verified_root() {
             assert_eq!(bytes(&recovered, 0), b"verified data");
         }
     }
+
+    let mut disk = seed.device.crash();
+    disk.dropped_write = Some(seed.current.slot() * BLOCK);
+    let mut volume = Volume::open(disk, capacity).unwrap();
+    assert!(volume.repair_in_place(1).is_err());
+    let operations = volume.device.operation;
+    assert!(volume.write(0, 0, b"unsafe retry", 3).is_err());
+    assert_eq!(volume.device.operation, operations);
 }
 
 #[test]

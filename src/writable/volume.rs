@@ -689,6 +689,11 @@ impl<D: Device> Volume<D> {
     }
 
     pub fn repair_in_place(&mut self, sequence: u64) -> io::Result<()> {
+        if self.frozen {
+            return Err(io::Error::other(
+                "checkpoint outcome unknown; reopen the device",
+            ));
+        }
         if sequence != self.current.sequence {
             if self.current.sequence.checked_sub(1) != Some(sequence) {
                 return Err(bad_input("invalid repair checkpoint sequence"));
@@ -704,13 +709,19 @@ impl<D: Device> Volume<D> {
         // than the selected root's. The verified root and its payloads stay intact.
         self.previous = None;
         self.retained_ranges.take();
-        let transaction = self.transaction()?;
-        self.commit(transaction)?;
+        let result = self
+            .transaction()
+            .and_then(|transaction| self.commit(transaction));
+        // The selected root may differ from the root the next open will see,
+        // even if publication failed before writing the checkpoint slot.
+        self.frozen = true;
+        result?;
         let (published, roots, _) =
             Volume::open(&mut self.device, self.current.capacity)?.verify()?;
         if published != self.current.sequence || roots != 2 {
             return Err(corrupt("repair did not restore both checkpoints"));
         }
+        self.frozen = false;
         Ok(())
     }
 
