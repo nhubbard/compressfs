@@ -457,8 +457,10 @@ while reserving space and publishing. Each writable mount lazily
 allocates and reuses its encoder workspace and packed output buffer.
 The I/O report counts workspace bytes across the foreground encoder
 and the cold-data worker, and counts allocations when either workspace
-grows. The writer keeps Zstd level 10 when compression saves a block and
-skips encoding one-block chunks. It updates the in-memory checkpoint after
+grows. With the worker active, foreground writes store chunks raw when
+a contiguous reservation fits and leaves enough free blocks to cover
+a raw chunk and one metadata page. Otherwise they try level 10 inline and keep it
+when it saves a block. One-block chunks skip encoding. It updates the in-memory checkpoint after
 the final flush, and freezes further writes if slot durability is
 uncertain. Writable mounts cache free ranges from the verified
 checkpoint pair and retain the current tree's sorted allocation claims.

@@ -2089,6 +2089,60 @@ static void verify_grown_image(void)
 	puts("VM: grown image preserves retained checkpoints and uses added space");
 }
 
+static void verify_paged_hot_writes(void)
+{
+	unsigned char *expected = malloc(CHUNK);
+	int fd, root, loop;
+
+	check(expected != NULL, "allocate paged hot-write fixture");
+	memset(expected, 'H', CHUNK);
+	loop = attach("paged-hot-write", 1);
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations,recompress=1") == 0,
+	      "mount paged image for deferred compression");
+	fd = open(ROOT "/sample", O_RDWR);
+	root = open_file(ROOT);
+	check(fd >= 0 && pwrite(fd, expected, CHUNK, 0) == CHUNK && fsync(fd) == 0 &&
+	      report_metric(fd, STATS_XATTR, "raw_extents") == 1 &&
+	      !io_metric(root, "encode_attempts"), "hot paged write skips foreground Zstd");
+	for (int i = 0; i < 15; i++) {
+		check_window(fd, expected, CHUNK, i, 1);
+		check(!io_metric(root, "level10_commits"), "hot paged extent stays raw");
+		usleep(100000);
+	}
+	for (int i = 0; i < 100 && !io_metric(root, "level10_commits"); i++)
+		usleep(100000);
+	check(io_metric(root, "level10_commits") == 1 &&
+	      report_metric(fd, STATS_XATTR, "zstd_extents") == 1 &&
+	      report_metric(fd, STATS_XATTR, "sequence") == 2,
+	      "paged worker compresses the newly written extent after it becomes cold");
+	for (size_t offset = 0; offset < CHUNK; offset += 4096)
+		check_window(fd, expected, CHUNK, offset, 4096);
+	close(root);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount deferred compression fixture");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 0);
+	detach(loop);
+
+	loop = attach("paged-write-pressure", 1);
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations,recompress=1") == 0,
+	      "mount paged image without room for a raw chunk");
+	fd = open(ROOT "/sample", O_RDWR);
+	root = open_file(ROOT);
+	check(fd >= 0 && pwrite(fd, expected, CHUNK, 0) == CHUNK && fsync(fd) == 0 &&
+	      report_metric(fd, STATS_XATTR, "zstd_extents") == 1 &&
+	      io_metric(root, "encode_attempts") == 1 && !io_metric(root, "level10_commits"),
+	      "paged write compresses synchronously under space pressure");
+	close(root);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount paged write-pressure fixture");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 0);
+	detach(loop);
+	free(expected);
+	puts("VM: paged hot writes defer compression and low-space writes compress inline");
+}
+
 static void verify_paged_level19(void)
 {
 	const char *path = ROOT "/v2-level19";
@@ -2420,6 +2474,7 @@ static void verify_paged(void)
 		expect_fsck_status("-n", 0);
 	detach(loop);
 	puts("VM: paged cold recompression releases retained blocks under space pressure");
+	verify_paged_hot_writes();
 	verify_paged_level19();
 
 	loop = attach("paged-reclaimed", 1);

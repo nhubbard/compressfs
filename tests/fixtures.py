@@ -433,6 +433,10 @@ subprocess.run([mkfs, "--paged", "format", out / "paged-empty", "65536",
 paged_source.touch()
 subprocess.run([mkfs, "--paged", "format", out / "paged-empty-file", "65536",
                 paged_uuid, paged_source], check=True)
+subprocess.run([mkfs, "--paged", "format", out / "paged-hot-write", "524288",
+                paged_uuid, paged_source], check=True)
+subprocess.run([mkfs, "--paged", "format", out / "paged-write-pressure", "65536",
+                paged_uuid, paged_source], check=True)
 paged_source.unlink()
 # Seed a raw extent with a nonzero suffix hidden by its visible length.
 # The paged formatter would compress this data during image creation.

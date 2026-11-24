@@ -1464,10 +1464,14 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 		ret = -EROFS;
 	else if (s->commit.frozen)
 		ret = -EIO;
-	else if (input)
+	else if (input) {
+		u64 reserve = s->info.chunk_size / CFS_BLOCK + 1;
+		u64 raw_budget = s->cold_seconds && s->info.free_blocks > reserve ?
+				 s->info.free_blocks - reserve : 0;
+
 		ret = cfs_overwrite_paged(&s->read, s->metadata, offset, input, len,
-					  &s->paged_space, &failure_stage);
-	else
+					  raw_budget, &s->paged_space, &failure_stage);
+	} else
 		ret = cfs_truncate_paged(inode->i_sb, s->metadata, offset,
 					 &s->paged_space, &failure_stage);
 	cfs_paged_commit_result(inode, ret, failure_stage);

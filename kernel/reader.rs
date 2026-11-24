@@ -671,6 +671,7 @@ unsafe extern "C" fn cfs_overwrite_paged(
     offset: u64,
     input: *const u8,
     length: usize,
+    raw_budget: u64,
     verified_space: *mut PagedSpace,
     failure_stage: *mut u32,
 ) -> i32 {
@@ -743,7 +744,11 @@ unsafe extern "C" fn cfs_overwrite_paged(
         }
         let packed = mount.packed.as_mut().ok_or(EUCLEAN)?;
         let raw_bytes = disk_v2::blocks(new_visible as u64);
-        let stored = if raw_bytes > disk_v2::BLOCK {
+        let defer = raw_bytes / disk_v2::BLOCK + path.required() as u64 <= raw_budget
+            && extent_wire::Reservation::plan(
+                mount.index.gaps.iter().cloned(), raw_bytes, path.required(),
+            ).is_some();
+        let stored = if raw_bytes > disk_v2::BLOCK && !defer {
             // SAFETY: The caller pins sb, and the timing helper takes no pointers.
             let start = unsafe { cfs_measure_start() };
             let old_workspace = mount.encoder.workspace_bytes();

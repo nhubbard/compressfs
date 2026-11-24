@@ -200,7 +200,7 @@ int cfs_recompress_publish_paged(struct super_block *sb, u8 *metadata,
 u64 cfs_find_paged_trim_range(const u8 *state, u64 start, u64 length, u64 minlen,
 			     u64 resume, u64 *offset);
 int cfs_overwrite_paged(struct cfs_read_state *read, u8 *state, u64 offset,
-			const u8 *input, size_t length,
+			const u8 *input, size_t length, u64 raw_budget,
 			struct cfs_paged_space *verified_space, u32 *failure_stage);
 int cfs_reclaim_paged(struct super_block *sb, u8 *metadata,
 		      struct cfs_paged_space *space, u32 *failure_stage);
