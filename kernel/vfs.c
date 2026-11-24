@@ -1601,17 +1601,23 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 				 "growable_bytes=%llu\n",
 				 s->info.image_len, device_bytes, growable);
 	}
+	if (ret > 0 && !root)
+		ret += scnprintf(value + ret, sizeof(value) - ret,
+				 "inode_number=%llu\nmount_id_hi=%llu\nmount_id_lo=%llu\n",
+				 (u64)inode->i_ino, s->mount_id[0], s->mount_id[1]);
+	if (ret > 0 && s->v2)
+		ret += scnprintf(value + ret, sizeof(value) - ret,
+				 "volume_uuid_hi=%llu\nvolume_uuid_lo=%llu\n",
+				 get_unaligned_be64(s->commit.uuid),
+				 get_unaligned_be64(s->commit.uuid + 8));
 	if (ret > 0 && root && s->v2) {
 		u64 available = s->info.free_blocks * CFS_BLOCK;
 
 		ret += scnprintf(value + ret, sizeof(value) - ret,
 				 "retained_only_bytes=%llu\npending_reserved_bytes=%llu\n"
-				 "free_data_bytes=%llu\ncheckpoint_roots=%u\ncheckpoint_degraded=%u\n"
-				 "volume_uuid_hi=%llu\nvolume_uuid_lo=%llu\n",
+				 "free_data_bytes=%llu\ncheckpoint_roots=%u\ncheckpoint_degraded=%u\n",
 				 stats.retained, stats.committed_free - min(stats.committed_free, available),
-				 available, s->commit.previous ? 2 : 1, s->commit.degraded,
-				 get_unaligned_be64(s->commit.uuid),
-				 get_unaligned_be64(s->commit.uuid + 8));
+				 available, s->commit.previous ? 2 : 1, s->commit.degraded);
 	}
 	up_read(&s->snapshot_lock);
 	if (ret < 0 || !buffer)

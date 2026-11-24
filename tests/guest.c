@@ -1066,11 +1066,12 @@ static void verify_stats_recorder(void)
 	int status, fd;
 	pid_t child;
 
-	for (int sample = 0; sample < 2; sample++) {
+	for (int sample = 0; sample < 3; sample++) {
 		child = fork();
 		check(child >= 0, "fork accounting recorder");
 		if (!child) {
-			execl("/cfsstat", "cfsstat", "--record", "/samples.sqlite", ROOT, NULL);
+			execl("/cfsstat", "cfsstat", sample == 2 ? "--record-file" : "--record",
+			      "/samples.sqlite", sample == 2 ? ROOT "/sample" : ROOT, NULL);
 			perror("exec cfsstat");
 			_exit(127);
 		}
@@ -1113,7 +1114,12 @@ static void verify_stats_history(void)
 		      strstr(line, "\"volume_uuid_hi\"") && strstr(line, "\"mount_id_hi\""),
 		      "exported sample includes mounted volume identity");
 	}
-	check(getline(&line, &size, output) < 0 && feof(output), "exactly two history samples");
+	check(getline(&line, &size, output) > 0 &&
+	      strstr(line, "\"file_path_hex\":\"2f6d6e742f73616d706c65\"") &&
+	      strstr(line, "\"inode_number\"") && strstr(line, "\"mount_id_hi\"") &&
+	      strstr(line, "\"volume_uuid_hi\"") && strstr(line, "\"io\":{}"),
+	      "exported regular file has its own accounting and volume identity");
+	check(getline(&line, &size, output) < 0 && feof(output), "exactly three history samples");
 	free(line);
 	fclose(output);
 }

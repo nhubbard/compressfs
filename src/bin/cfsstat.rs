@@ -14,7 +14,8 @@ use std::{
 };
 
 const USAGE: &str = "Usage: cfsstat PATH | cfsstat --io MOUNT-ROOT | \
-                     cfsstat --record DATABASE MOUNT-ROOT | cfsstat --history DATABASE";
+                     cfsstat --record DATABASE MOUNT-ROOT | \
+                     cfsstat --record-file DATABASE FILE | cfsstat --history DATABASE";
 const SQLITE_READONLY: c_int = 0x01;
 const SQLITE_READWRITE_CREATE: c_int = 0x02 | 0x04;
 const SPACE: &CStr = c"system.compressfs.stats";
@@ -165,16 +166,17 @@ fn sql_blob(bytes: &[u8]) -> String {
 
 fn save_sample(
     database: &Path,
-    mount: &Path,
+    path: &Path,
     captured_ns: u128,
     space: &[u8],
-    io_stats: &[u8],
+    io_stats: Option<&[u8]>,
 ) -> io::Result<()> {
     let captured_ns = i64::try_from(captured_ns)
         .map_err(|_| io::Error::other("sample timestamp exceeds SQLite integer range"))?;
-    let mount = sql_blob(mount.as_os_str().as_bytes());
+    let path = sql_blob(path.as_os_str().as_bytes());
     let space = sql_blob(report_json(space)?.as_bytes());
-    let counters = sql_blob(report_json(io_stats)?.as_bytes());
+    let io_json = io_stats.map(report_json).transpose()?;
+    let counters = sql_blob(io_json.as_deref().unwrap_or("{}").as_bytes());
     let sql = format!(
         "PRAGMA busy_timeout=5000;
          BEGIN IMMEDIATE;
@@ -186,7 +188,7 @@ fn save_sample(
              io_json TEXT NOT NULL
          );
          INSERT INTO compressfs_samples_v1 (captured_ns, mount_path, space_json, io_json)
-         VALUES ({captured_ns}, {mount}, CAST({space} AS TEXT), CAST({counters} AS TEXT));
+         VALUES ({captured_ns}, {path}, CAST({space} AS TEXT), CAST({counters} AS TEXT));
          COMMIT;"
     );
     Database::open(&std::path::absolute(database)?, SQLITE_READWRITE_CREATE)?.exec(&sql)
@@ -236,7 +238,8 @@ fn write_history(database: &Path, output: &mut dyn Write) -> io::Result<()> {
     // outer fields. Hex retains mount paths that are not valid UTF-8.
     let sql =
         c"SELECT json_object('id', CAST(id AS TEXT), 'captured_ns', CAST(captured_ns AS TEXT),
-                           'mount_path_hex', lower(hex(mount_path)),
+                           CASE WHEN io_json='{}' THEN 'file_path_hex' ELSE 'mount_path_hex' END,
+                           lower(hex(mount_path)),
                            'space', json(space_json), 'io', json(io_json))
         FROM compressfs_samples_v1 ORDER BY id";
     // SAFETY: SQLite calls write_sample synchronously and borrows the live handle,
@@ -264,28 +267,46 @@ fn run() -> io::Result<()> {
             println!("{USAGE}");
             Ok(())
         }
-        [flag, db, mount] if flag == "--record" => {
-            let file = open_target(mount)?;
+        [flag, db, path] if flag == "--record" || flag == "--record-file" => {
+            let file = open_target(path)?;
+            let file_sample = flag == "--record-file";
+            if file_sample && !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected a regular file",
+                ));
+            }
             let space = report(&file, SPACE)?;
-            let io_stats = report(&file, IO)?;
+            let io_stats = if file_sample {
+                None
+            } else {
+                Some(report(&file, IO)?)
+            };
             let captured = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(io::Error::other)?;
             save_sample(
                 Path::new(db),
-                Path::new(mount),
+                Path::new(path),
                 captured.as_nanos(),
                 &space,
-                &io_stats,
+                io_stats.as_deref(),
             )
         }
         [flag, db] if flag == "--history" => write_history(Path::new(db), &mut io::stdout().lock()),
         [flag, mount] if flag == "--io" => io::stdout()
             .lock()
             .write_all(&report(&open_target(mount)?, IO)?),
-        [path] if path != "--io" && path != "--record" && path != "--history" => io::stdout()
-            .lock()
-            .write_all(&report(&open_target(path)?, SPACE)?),
+        [path]
+            if path != "--io"
+                && path != "--record"
+                && path != "--record-file"
+                && path != "--history" =>
+        {
+            io::stdout()
+                .lock()
+                .write_all(&report(&open_target(path)?, SPACE)?)
+        }
         _ => Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
     }
 }
@@ -332,9 +353,16 @@ mod tests {
                       volume_uuid_hi=1\nvolume_uuid_lo=18446744073709551615\n";
         let io = b"version=1\nmount_id_hi=18446744073709551614\nmount_id_lo=2\n\
                    read_bytes=18446744073709551615\n";
-        save_sample(&db, label, 123, space, io).unwrap();
-        save_sample(&db, label, 456, space, io).unwrap();
-        assert!(save_sample(&db, label, 789, space, b"read_bytes=12\nread_bytes=34\n").is_err());
+        save_sample(&db, label, 123, space, Some(io)).unwrap();
+        save_sample(&db, label, 456, space, Some(io)).unwrap();
+        assert!(save_sample(
+            &db,
+            label,
+            789,
+            space,
+            Some(b"read_bytes=12\nread_bytes=34\n")
+        )
+        .is_err());
 
         let verify = format!(
             "CREATE TEMP TABLE valid (value INTEGER CHECK(value=2));
@@ -354,17 +382,20 @@ mod tests {
             .exec(&verify)
             .unwrap();
 
+        save_sample(&db, Path::new("/file"), 789, space, None).unwrap();
         let mut exported = Vec::new();
         write_history(&db, &mut exported).unwrap();
         let exported = std::str::from_utf8(&exported).unwrap();
         let rows: Vec<_> = exported.lines().collect();
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         for (row, captured_ns) in rows.iter().zip([123, 456]) {
             assert!(row.contains(&format!(r#""captured_ns":"{captured_ns}""#)));
             assert!(row.contains(r#""mount_path_hex":"2f6d6f756e742f71756f746527ff""#));
             assert!(row.contains(r#""read_bytes":"18446744073709551615""#));
             assert!(row.contains(r#""space":{"version":"1""#));
         }
+        assert!(rows[2].contains(r#""file_path_hex":"2f66696c65""#));
+        assert!(rows[2].ends_with(r#","io":{}}"#));
         let missing = scratch.0.join("missing.sqlite");
         assert!(write_history(&missing, &mut Vec::new()).is_err());
         assert!(!missing.exists());
