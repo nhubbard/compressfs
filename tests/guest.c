@@ -2564,8 +2564,7 @@ static void verify_indexed(void)
 
 	check(ftruncate(fd, 4 * CHUNK) == 0 &&
 	      mincore(tail, 4096, &resident) == 0 && (resident & 1) &&
-	      tail[1] == 'a' && tail[2] == 0 && tail[4095] == 0 &&
-	      munmap(tail, 4096) == 0,
+	      tail[1] == 'a' && tail[2] == 0 && tail[4095] == 0,
 	      "sparse growth preserves the resident partial page and its zero tail");
 	uint64_t before_shrink = io_metric(root, "read_windows");
 
@@ -2573,6 +2572,9 @@ static void verify_indexed(void)
 	      io_metric(root, "read_windows") - before_shrink <= before_shrink - sparse_reads &&
 	      fstat(fd, &left) == 0 && left.st_size == 3 * CHUNK + 1 && left.st_blocks == 16,
 	      "shrinking a sparse tail avoids extra extent reads");
+	check(mincore(tail, 4096, &resident) == 0 && (resident & 1) &&
+	      tail[0] == 'l' && tail[2] == 0 && munmap(tail, 4096) == 0,
+	      "indexed truncate preserves cached data before the new EOF");
 	close(root);
 	close(fd);
 	close(other_fd);
