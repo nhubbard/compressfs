@@ -44,6 +44,22 @@ recorded 103 contended acquisitions and 36.6 ms of cumulative wait.
 This probe runs without concurrent writes. The v2 fixture uses aligned
 allocations, while the v1 fixture packs compressed payloads.
 
+The probes now time individual `pread` calls and sample device sectors
+read between workload start and finish. Each pass returns 1 MiB to
+applications. The counters exclude mount-time reads. One run produced
+the following measurements with two emulated NVMe hardware queues.
+
+| Mount | Readers | Elapsed (ms) | p50 (µs) | p99 (µs) | Device bytes read |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| v1 read-only | 1 | 28.2 | 49.7 | 653 | 12,288 |
+| v1 read-only | 4 | 23.0 | 47.1 | 2,935 | 12,288 |
+| v2 writable | 1 | 95.0 | 257 | 1,530 | 1,048,576 |
+| v2 writable | 4 | 54.0 | 581 | 2,446 | 1,048,576 |
+
+Four readers finished sooner in this sample, while p99 latency rose on
+both fixtures. The v1 numbers reflect packed frames and block-cache
+reuse. The v2 fixture fetched one aligned 4 KiB block per 4 KiB read.
+
 - The current VFS readahead groups locked folios by logical chunk and
   decodes each requested span once with a synchronous demand fallback.
   Measure cold-cache misses and contention before adding asynchronous

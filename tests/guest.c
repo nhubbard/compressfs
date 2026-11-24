@@ -2240,7 +2240,9 @@ static uint64_t monotonic_ns(void)
 	return (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
 }
 
-static void sample_nvme_file(int file, int first_chunk)
+enum { NVME_FILES = 4, NVME_SAMPLES_PER_FILE = 64 };
+
+static void sample_nvme_file(int file, int first_chunk, uint64_t *latencies)
 {
 	char path[64];
 	unsigned char bytes[4096];
@@ -2249,38 +2251,69 @@ static void sample_nvme_file(int file, int first_chunk)
 	snprintf(path, sizeof(path), ROOT "/file%d", file);
 	fd = open_file(path);
 	check(posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM) == 0, "disable speculative NVMe reads");
-	for (int i = 0; i < 64; i++) {
-		int chunk = first_chunk + (i * 17) % 64;
+	for (int i = 0; i < NVME_SAMPLES_PER_FILE; i++) {
+		int chunk = first_chunk + (i * 17) % NVME_SAMPLES_PER_FILE;
 
-		check(pread(fd, bytes, sizeof(bytes), (off_t)chunk * CHUNK) == sizeof(bytes),
-		      "read one cold page per NVMe chunk");
+		uint64_t start = monotonic_ns();
+		ssize_t copied = pread(fd, bytes, sizeof(bytes), (off_t)chunk * CHUNK);
+
+		latencies[i] = monotonic_ns() - start;
+		check(copied == sizeof(bytes), "read one cold page per NVMe chunk");
 		for (size_t j = 0; j < sizeof(bytes); j++)
 			check(bytes[j] == file * 32 + chunk, "verify NVMe page");
 	}
 	close(fd);
 }
 
+static int compare_latency(const void *left, const void *right)
+{
+	uint64_t a = *(const uint64_t *)left;
+	uint64_t b = *(const uint64_t *)right;
+
+	return (a > b) - (a < b);
+}
+
+static unsigned long long nvme_sectors_read(void)
+{
+	unsigned long long reads, merged, sectors;
+	FILE *stats = fopen("/sys/block/nvme0n1/stat", "r");
+
+	check(stats != NULL, "open NVMe block statistics");
+	check(fscanf(stats, "%llu %llu %llu", &reads, &merged, &sectors) == 3,
+	      "read NVMe block statistics");
+	fclose(stats);
+	return sectors;
+}
+
 static void concurrent_nvme_probe(int writable)
 {
 	const char *device;
+	const size_t samples = NVME_FILES * NVME_SAMPLES_PER_FILE;
+	const size_t bytes = samples * sizeof(uint64_t);
+	uint64_t *latencies = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+				  MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+
+	check(latencies != MAP_FAILED, "allocate shared latency samples");
 
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "NVMe probe devtmpfs");
 	load("/compressfs.ko", "");
 	device = probe_device();
+	check(mount("sysfs", "/sys", "sysfs", 0, NULL) == 0, "mount sysfs for NVMe stats");
 
 	for (int concurrent = 0; concurrent <= 1; concurrent++) {
-		pid_t readers[4];
+		pid_t readers[NVME_FILES];
 		int gate[2], root;
 		uint64_t start, elapsed;
-		unsigned long long contentions, wait, decode;
+		unsigned long long contentions, wait, decode, sectors;
 
 		check(mount(device, ROOT, "compressfs", writable ? 0 : MS_RDONLY, NULL) == 0,
 		      "mount NVMe image");
 		root = open_file(ROOT);
+		sectors = nvme_sectors_read();
 		start = monotonic_ns();
 		if (concurrent) {
 			check(pipe(gate) == 0, "create NVMe start gate");
-			for (int i = 0; i < 4; i++) {
+			for (int i = 0; i < NVME_FILES; i++) {
 				readers[i] = fork();
 				check(readers[i] >= 0, "fork NVMe reader");
 				if (!readers[i]) {
@@ -2289,37 +2322,46 @@ static void concurrent_nvme_probe(int writable)
 					close(gate[1]);
 					check(read(gate[0], &token, 1) == 0, "wait for NVMe start");
 					close(gate[0]);
-					sample_nvme_file(i, 64);
+					sample_nvme_file(i, NVME_SAMPLES_PER_FILE,
+							 latencies + i * NVME_SAMPLES_PER_FILE);
 					_exit(0);
 				}
 			}
 			close(gate[0]);
 			start = monotonic_ns();
 			close(gate[1]);
-			for (int i = 0; i < 4; i++) {
+			for (int i = 0; i < NVME_FILES; i++) {
 				int status;
 
 				check(waitpid(readers[i], &status, 0) == readers[i] &&
 				      WIFEXITED(status) && !WEXITSTATUS(status), "join NVMe reader");
 			}
 		} else {
-			for (int i = 0; i < 4; i++)
-				sample_nvme_file(i, 0);
+			for (int i = 0; i < NVME_FILES; i++)
+				sample_nvme_file(i, 0, latencies + i * NVME_SAMPLES_PER_FILE);
 		}
 		elapsed = monotonic_ns() - start;
+		sectors = nvme_sectors_read() - sectors;
+		qsort(latencies, samples, sizeof(*latencies), compare_latency);
 		contentions = io_metric(root, "read_lock_contentions");
 		wait = io_metric(root, "read_lock_wait_ns");
 		decode = io_metric(root, "decode_ns");
-		check(io_metric(root, "decode_attempts") == 256 &&
+		check(io_metric(root, "decode_attempts") == samples &&
 		      !io_metric(root, "decode_errors"), "one decode per sampled chunk");
 		check(concurrent || (!contentions && !wait), "serial reads have uncontended mount lock");
-		printf("VM: %s mount, %d NVMe reader(s), 256 cold pages, %llu ns elapsed, "
+		printf("VM: %s mount, %d NVMe reader(s), %zu cold pages, %llu ns elapsed, "
+		       "p50 %llu ns, p99 %llu ns, %llu device bytes read, "
 		       "%llu lock contentions, %llu ns waiting, %llu ns decoding\n",
-		       writable ? "writable" : "read-only", concurrent ? 4 : 1,
-		       (unsigned long long)elapsed, contentions, wait, decode);
+		       writable ? "writable" : "read-only", concurrent ? NVME_FILES : 1, samples,
+		       (unsigned long long)elapsed,
+		       (unsigned long long)latencies[(samples + 1) / 2 - 1],
+		       (unsigned long long)latencies[(99 * samples + 99) / 100 - 1],
+		       sectors * 512, contentions, wait, decode);
 		close(root);
 		check(umount(ROOT) == 0, "unmount NVMe image");
 	}
+	check(umount("/sys") == 0, "unmount NVMe stats sysfs");
+	check(munmap(latencies, bytes) == 0, "unmap latency samples");
 	puts("COMPRESSFS_CONCURRENT_NVME_PASS");
 }
 
