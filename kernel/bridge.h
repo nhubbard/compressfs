@@ -1,0 +1,45 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef COMPRESSFS_BRIDGE_H
+#define COMPRESSFS_BRIDGE_H
+
+#include <linux/types.h>
+
+struct super_block;
+
+struct cfs_entry {
+	const u8 *name;
+	size_t len;
+	u64 size;
+	u64 blocks;
+	size_t index;
+	bool directory;
+};
+
+struct cfs_mount_info {
+	u64 image_len;
+	u32 entries;
+	u32 subdirs;
+};
+
+struct cfs_read_state {
+	struct super_block *sb;
+	void *workspace;
+	u8 *stored;
+	u8 *decoded;
+	size_t cached;
+};
+
+int cfs_register(void);
+void cfs_unregister(void);
+int cfs_read_bytes(struct super_block *sb, u64 offset, u8 *dst, size_t len);
+int cfs_decode(void *workspace, const u8 *src, size_t src_len, u8 *dst, size_t dst_len);
+int cfs_header(const u8 *bytes, size_t length, u64 device, size_t *metadata_len);
+int cfs_validate(const u8 *bytes, size_t length, u64 device,
+		 struct cfs_mount_info *info);
+int cfs_entry(const u8 *bytes, size_t length, size_t selector,
+	      const u8 *name, struct cfs_entry *out);
+ssize_t cfs_read_page(struct cfs_read_state *state, const u8 *bytes,
+		      size_t length, size_t index, u64 offset, size_t page_len,
+		      const u8 **out);
+
+#endif

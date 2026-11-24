@@ -1,0 +1,55 @@
+# CompressFS
+
+CompressFS is a native, read-only Linux filesystem prototype. It registers the
+`compressfs` VFS type and reads independent Zstandard frames from a block
+device. Normal file reads, positioned reads, and read-only mappings see the
+uncompressed bytes through the Linux page cache.
+
+The module has been built and tested against CachyOS `7.3.5-2-cachyos` on
+x86-64. Format v1 supports a single root directory containing regular files and
+empty directories. Its 8 GiB logical image limit is for the prototype.
+
+## Build an image
+
+Install a userspace Rust toolchain, Cargo, and the libzstd development files.
+Inputs must be regular files and should stay stable while the image is built.
+
+```sh
+make tools
+mkdir -p build
+printf 'hello from CompressFS\n' > build/example.txt
+target/release/mkcompressfs build/example.cfs \
+  --file example.txt build/example.txt --dir empty-dir
+make test
+```
+
+The tool sorts entries by raw name bytes and uses Zstd level 10. Run it with the
+same libzstd version and inputs for byte-identical output. The destination must
+be new. An interrupted build or I/O error can leave a partial destination file.
+
+## Build the module and run the VM tests
+
+Point Kbuild at the prepared build tree for the guest kernel. Use the same
+`rustc` build that produced its Rust metadata and the LLVM toolchain appropriate
+for that kernel. The guest also needs initramfs support, a serial console,
+devtmpfs, loop support as a module, in-kernel Zstd decompression, and permission
+to load the test module. The runner uses QEMU, a C compiler with a static
+x86-64 userspace runtime compatible with the guest CPU, Python 3.9+, cpio, gzip,
+ripgrep, and the decompressor for the supplied loop module.
+
+```sh
+make module KDIR=/path/to/matching/build KERNEL_RUSTC=/path/to/rustc
+
+KERNEL_IMAGE=/path/to/vmlinuz \
+LOOP_MODULE=/path/to/loop.ko.zst \
+make vm-test KDIR=/path/to/matching/build KERNEL_RUSTC=/path/to/rustc
+```
+
+`make vm-test` generates disposable images, boots QEMU with only a temporary
+initramfs, and loads and mounts inside that guest. It defaults to software
+emulation and removes its staging directory under `build/` when it exits.
+`build/vm.log` records the result. Override `QEMU` or `GUEST_CC` with an
+executable path if your environment needs a wrapper. Use `VM_LOG` to choose a log
+path. A successful run reports `COMPRESSFS_VM_PASS`.
+
+[On-disk format](docs/format-v1.md) · [Architecture and verified environment](docs/architecture.md) · [Writable operation and I/O roadmap](docs/roadmap.md) · [GPL-2.0-only](LICENSE)

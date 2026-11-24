@@ -1,0 +1,154 @@
+# CompressFS architecture
+
+## Exact build environment
+
+The running kernel reported `7.3.5-2-cachyos` (x86-64). Its installed
+`/lib/modules/$(uname -r)/build` was absent. Installed build trees for
+`7.3.6-1-cachyos` and `6.18.65-1-cachyos-lts` were available. The package
+cache held both signed `7.3.5-2` archives, so the matching kernel image,
+headers, and loop module were extracted into the workspace. The headers
+include `Module.symvers`, a BTF-bearing `vmlinux`, and generated Rust
+metadata and proc macros. The packages omit the C and Rust implementation
+sources used to generate that metadata. Relevant source files were checked
+against the matching CachyOS tag. [CachyOS kernel source](https://github.com/CachyOS/linux/tree/cachyos-7.3.5-2)
+
+| Item | Observed |
+|---|---|
+| Kernel config | `CONFIG_MODULES=y`, `CONFIG_MODULE_UNLOAD=y`, `CONFIG_RUST=y`, `CONFIG_BLOCK=y`, `CONFIG_BLK_DEV_LOOP=m`, `CONFIG_ZSTD_DECOMPRESS=y` |
+| Module ABI | `CONFIG_MODVERSIONS` disabled, signature enforcement disabled for the guest, Clang ThinLTO enabled |
+| Compiler | Kernel metadata requires Arch Rust 1.100.0 (`0ef1bc386`), LLVM and Clang 23.1.5, bindgen 0.73.2 |
+| Local default Rust | 1.97.0-nightly, LLVM 22.1.4. Used for the userspace tool and tests |
+| Guest | Matching CachyOS image, QEMU 11.1.3 under TCG, two virtual CPUs, 768 MiB, portable static musl init |
+| Host privileges | No host module loading, loop setup, mounting, system installs, or boot changes |
+
+The matching signed Arch compiler and signed QEMU packages were unpacked
+locally. `/dev/kvm` was absent, so the VM used TCG. The host's static C
+runtime emitted AVX-512 instructions in guest userspace and faulted at boot
+under TCG. The standalone init linked against the generic Arch musl package
+worked. Compiler, guest kernel, and VM dependencies used here are under
+ignored `build/deps/`. [Rust for Linux build guidance](https://docs.kernel.org/rust/quick-start.html)
+
+For this machine, the local workspace command is:
+
+```sh
+deps="$PWD/build/deps"
+release="$deps/kernel/usr/lib/modules/7.3.5-2-cachyos"
+KERNEL_IMAGE="$release/vmlinuz" LOOP_MODULE="$deps/kernel/loop.ko" \
+QEMU="$deps/qemu/qemu" GUEST_CC="$deps/guest/cc" \
+make test vm-test KDIR="$release/build" KERNEL_RUSTC="$deps/tools/rustc"
+```
+
+To recover the kernel files from the local cache, extract the
+`linux-cachyos-headers-7.3.5-2-x86_64_v4.pkg.tar.zst` archive and the
+`usr/lib/modules/7.3.5-2-cachyos/vmlinuz` and
+`usr/lib/modules/7.3.5-2-cachyos/kernel/drivers/block/loop.ko.zst` members
+of the same-release kernel package. `tests/run-vm.sh` accepts the compressed
+loop module directly. For an extracted Arch compiler, wrap `usr/bin/rustc`
+with its extracted `usr/lib` on `LD_LIBRARY_PATH`. A baseline static compiler
+such as a generic `musl-gcc` can serve as `GUEST_CC` on other hosts.
+
+## Available interfaces
+
+The source and generated metadata for this kernel establish the boundary
+between Rust filesystem policy and C integration.
+
+| Area | Exact build evidence | Integration used |
+|---|---|---|
+| Module lifetime | Kbuild `.rs` rule and Rust `kernel::Module` | Rust `module!` owns registration and unload |
+| Mount and inode | `kernel::fs` exposes `File`, `LocalFile`, and `Kiocb`. Generated metadata has raw `file_system_type` and registration symbols. C headers and exports provide `get_tree_bdev`, `kill_block_super`, `iget_locked`, and VFS operation tables | C provides typed callbacks, constructs VFS objects, and calls Rust for metadata |
+| Page cache | C `include/linux/fs.h`, `pagemap.h`, and `highmem.h` provide `address_space_operations::read_folio`, folio operations, and page copy helpers. Available Rust APIs have no filesystem-facing locked-folio callback contract | C completes folios, Rust resolves and decodes their backing chunk |
+| Block I/O | `kernel::block::mq` exposes driver-side requests, tag sets, and disk registration. Generated metadata includes raw `submit_bio`. `sb_bread` is an inline buffer-head helper over exported functions | C uses the mounted device and buffer heads for 4 KiB reads |
+| Zstd | `include/linux/zstd.h` and `Module.symvers` provide frame inspection and bounded workspace/decompression helpers. There is no Rust Zstd wrapper in this tree | A C adapter owns the context call and checks frame attributes |
+
+The May 2024 VFS RFC demonstrated Rust ext2, tarfs, and PuzzleFS drivers,
+including an interface for block-device-backed filesystems. Those examples
+show where mount, inode, and cache wrappers could live. The exact CachyOS
+Rust filesystem module exposes the interfaces listed above. PuzzleFS is a
+container-image filesystem with a different metadata and storage model.
+[The VFS RFC and prototypes](https://lkml.iu.edu/2405.1/06041.html) · [PuzzleFS source](https://github.com/project-machine/puzzlefs)
+
+## Mount and read path
+
+1. The Rust module registers the filesystem via C. VFS opens the source block
+   device through `get_tree_bdev`. The mount callback checks read-only flags
+   before opening it and rejects read-write remounts.
+2. The shim reads a fixed header, Rust verifies it and bounds the metadata
+   allocation, and the complete immutable metadata is read and validated
+   before root creation. The maximum allocation for metadata is 1,933,376
+   bytes. Rust provides byte-ordered lookup, inode numbers, compressed block
+   counts, and the index-based directory iterator.
+3. Generic file reads and mappings use the normal Linux page cache. A cache
+   miss enters `read_folio` with a locked folio. Rust maps its byte position
+   to one extent and verifies the stored frame's CRC. The block adapter reads
+   from the mounted device even when the device is a file-backed loop.
+4. Rust invokes the bounded Zstd adapter on a miss in the per-mount decoded
+   chunk cache. A mutex protects the reusable scratch buffers and cache until
+   C has copied the requested bytes into the folio. C zeroes the EOF tail,
+   marks successful folios uptodate, and unlocks on either outcome.
+5. Unmount shuts down VFS inodes and mappings through `kill_block_super`
+   before freeing metadata, workspace, and scratch. The exact C implementation
+   also runs the kill callback after a failed superblock fill.
+
+The 128 KiB logical chunk decodes up to 32 4 KiB pages with a single frame
+decode and keeps the scratch allocation and random-read amplification bounded.
+A one-entry decoded cache amortizes nearby page misses. Cold reads at
+unrelated offsets can each decode an entire chunk, and crossing files or
+chunks can evict that cache entry. A mount-wide mutex serializes this work.
+Explicit readahead and async submission are future work. [VFS folio contracts](https://docs.kernel.org/filesystems/vfs.html)
+
+## Unsafe boundaries
+
+- FFI callbacks get live kernel-owned pointers with explicit lengths. Only
+  initialized, immutable bytes become Rust shared slices. The mount snapshot
+  and directory name pointers live until the VFS operations that use them
+  return. Header, mount info, and entry result slots have exclusive writers.
+- `repr(C)` bridge structures use fixed-width fields and native `size_t`
+  where indicated. The C and Rust sides must agree on the sizes in
+  `bridge.h`, the scratch capacities, and the 128 KiB chunk boundary.
+  `PAGE_SIZE` must divide the chunk size. The mapping uses base-size folios.
+- The scratch buffers are disjoint and owned by the mounted filesystem. A
+  successful block read initializes the stored slice. A verified frame and a
+  successful decode initialize the requested output range. Rust returns a
+  bounded pointer for immediate copy while the mount mutex is held. Failed
+  reads clear the decoded-cache tag before doing I/O.
+- The C shim relies on VFS inode and folio lifetimes, releases every buffer
+  head, and invokes `folio_unlock` exactly once per callback. VFS pins the
+  module while mounted. The image generator passes disjoint live buffers to
+  libzstd and checks the result before consuming the output.
+- Backing images must stay immutable during the mount. Block and folio caches
+  can retain previously checked bytes. CRC32 is for integrity against
+  accidental corruption.
+
+## Upstream Rust API candidates
+
+1. Filesystem type registration and typed mount-context, superblock and
+   teardown callbacks that encode module and metadata lifetimes.
+2. An inode construction guard for `I_NEW`, dentry lookup and directory
+   emission adapters, generic read-only file ops, and statfs integration.
+3. A locked folio guard that encodes initialized ranges, uptodate state,
+   unlock-on-error, and the ownership transfer needed for async readahead.
+4. Filesystem-facing block-device references, bounded block/sector I/O, and
+   owned bio construction, submission, and completion. Driver-side blk-mq
+   request types serve a different part of the stack.
+5. Workspace-backed Zstd frame inspection and decoding with lifetime-bounded
+   slices and checked kernel error conversion.
+6. Writable filesystem building blocks for dirty/writeback folios, mapping
+   invalidation, errseq reporting, and durable block commits.
+
+## Verified scope
+
+Kbuild compiled, ran modpost, linked, and generated module BTF for the matching
+CachyOS kernel. The guest loaded and unloaded both modules. Tests verified
+deterministic images, directory entries and metadata, empty files and roots,
+five valid mount cycles, CRC32 and byte equality, repeated concurrent and
+chunk-boundary reads, and private read-only mmap. Bad magic, bad metadata
+CRC, invalid offsets and sizes with repaired checksums, and truncated devices
+failed mount. Corrupt payload CRCs and invalid or truncated Zstd frames with
+repaired metadata checksums failed reads with `EIO`. Mount and remount
+write access was rejected. `make test` also exercises the shared Rust parser
+and image writer in userspace.
+
+The current image format is limited to 8 GiB of logical chunks, a flat
+namespace, and one algorithm. The exact kernel build above is the compatibility
+target. Writable behavior, workload-scale performance, crash recovery, and
+real-device performance are pending.

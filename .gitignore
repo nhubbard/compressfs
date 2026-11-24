@@ -1,0 +1,25 @@
+# Cargo output, local toolchains, VM logs, and disposable images.
+/target/
+/build/
+
+# Test fixture tooling.
+/tests/**/__pycache__/
+
+# External Kbuild output (including Rust and LLVM intermediates).
+/kernel/**/*.o
+/kernel/**/*.ko
+/kernel/**/*.ko.*
+/kernel/**/*.mod
+/kernel/**/*.mod.c
+/kernel/**/*.bc
+/kernel/**/*.ll
+/kernel/**/*.rsi
+/kernel/**/*.rmeta
+/kernel/**/*.rlib
+/kernel/**/*.symtypes
+/kernel/**/*.dwo
+/kernel/**/.*.cmd
+/kernel/**/.*.d
+/kernel/**/.tmp_versions/
+/kernel/**/Module.symvers
+/kernel/**/modules.order

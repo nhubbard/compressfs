@@ -1,0 +1,2 @@
+obj-m := compressfs.o
+compressfs-y := reader.o vfs.o
