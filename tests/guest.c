@@ -879,13 +879,15 @@ static void verify_low_space_recompression(void)
 
 	check(data != NULL, "allocate low-space compression data");
 	memset(data, 'L', 2 * CHUNK);
-	check(mount(LOOP, ROOT, "compressfs", 0, "recompress=1") == 0,
+	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0,
 	      "mount low-space compression fixture");
 	root = open_file(ROOT);
 	fd = open(ROOT "/sample", O_RDWR);
 	check(fd >= 0 && write(fd, data, 2 * CHUNK) == 2 * CHUNK &&
 	      fstatfs(fd, &space) == 0 && space.f_bavail == 3,
 	      "leave less than one raw chunk free");
+	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT, "recompress=60") == 0,
+	      "enable recompression after writing to a mount without a worker");
 	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT, "recompress=0") == 0,
 	      "pause recompression with candidates pending");
 	sleep(3);

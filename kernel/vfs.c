@@ -138,9 +138,10 @@ struct cfs_mount_options {
 static void cfs_note_access(struct inode *inode)
 {
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
+	atomic64_t *touch = smp_load_acquire(&s->last_touch);
 
-	if (s->last_touch)
-		atomic64_set(&s->last_touch[inode->i_ino - CFS_FIRST_INO], get_jiffies_64());
+	if (touch)
+		atomic64_set(&touch[inode->i_ino - CFS_FIRST_INO], get_jiffies_64());
 }
 
 bool cfs_recompress_cold(struct super_block *sb, u32 index, u32 level)
@@ -191,6 +192,7 @@ static int cfs_publish_checkpoint(struct cfs_sb *s, struct cfs_prepared *prepare
 
 #if IS_REACHABLE(CONFIG_ZSTD_COMPRESS)
 static int cfs_init_read_state(struct cfs_sb *s, struct cfs_read_state *state);
+static void cfs_free_read_state(struct cfs_read_state *state);
 
 static bool cfs_recompress_can_reclaim(struct cfs_sb *s)
 {
@@ -364,29 +366,60 @@ static void cfs_recompress_work(struct work_struct *work)
 
 static int cfs_start_recompress(struct cfs_sb *s, u32 delay)
 {
-	unsigned int i;
-	int ret;
+	struct cfs_read_state read = {};
+	struct cfs_recompress_attempt *attempts;
+	struct workqueue_struct *queue;
+	struct cfs_encoder *encoder;
+	atomic64_t *touch;
+	unsigned int nofs;
+	u8 *output;
+	u64 now;
+	int ret = -ENOMEM;
 
 	if (!delay)
 		return 0;
-	s->last_touch = kvcalloc(max_t(u32, 1, s->info.file_slots), sizeof(*s->last_touch), GFP_KERNEL);
-	s->attempts = kvcalloc(s->info.max_extents, sizeof(*s->attempts), GFP_KERNEL);
-	ret = cfs_init_read_state(s, &s->recompress_read);
-	if (ret)
-		return ret;
-	s->compress_output = vmalloc(s->info.max_stored);
-	s->encoder = cfs_encoder_create();
-	if (!s->last_touch || !s->attempts || !s->compress_output || !s->encoder)
-		return -ENOMEM;
-	for (i = 0; i < s->info.entries; i++)
-		atomic64_set(&s->last_touch[i], get_jiffies_64());
-	s->recompress_wq = alloc_workqueue("cfs-recompress", WQ_UNBOUND | WQ_FREEZABLE, 1);
-	if (!s->recompress_wq)
-		return -ENOMEM;
+	nofs = memalloc_nofs_save();
+	touch = kvcalloc(max_t(u32, 1, s->info.file_slots), sizeof(*touch), GFP_KERNEL);
+	attempts = kvcalloc(s->info.max_extents, sizeof(*attempts), GFP_KERNEL);
+	output = vmalloc(s->info.max_stored);
+	encoder = cfs_encoder_create();
+	if (!touch || !attempts || !output || !encoder || cfs_init_read_state(s, &read))
+		goto free_resources;
+	queue = alloc_workqueue("cfs-recompress", WQ_UNBOUND | WQ_FREEZABLE, 1);
+	if (!queue)
+		goto free_resources;
+
+	down_write(&s->snapshot_lock);
+	if (s->commit.frozen || s->remounting_ro) {
+		ret = s->commit.frozen ? -EIO : -EROFS;
+		up_write(&s->snapshot_lock);
+		destroy_workqueue(queue);
+		goto free_resources;
+	}
+	now = get_jiffies_64();
+	for (unsigned int i = 0; i < s->info.file_slots; i++)
+		atomic64_set(&touch[i], now);
+	s->attempts = attempts;
+	s->recompress_read = read;
+	s->compress_output = output;
+	s->encoder = encoder;
+	s->recompress_wq = queue;
 	INIT_DELAYED_WORK(&s->recompress, cfs_recompress_work);
-	s->cold_seconds = delay;
-	queue_delayed_work(s->recompress_wq, &s->recompress, HZ);
+	WRITE_ONCE(s->cold_seconds, delay);
+	smp_store_release(&s->last_touch, touch);
+	up_write(&s->snapshot_lock);
+	queue_delayed_work(queue, &s->recompress, HZ);
+	memalloc_nofs_restore(nofs);
 	return 0;
+
+free_resources:
+	cfs_free_read_state(&read);
+	cfs_encoder_destroy(encoder);
+	vfree(output);
+	kvfree(attempts);
+	kvfree(touch);
+	memalloc_nofs_restore(nofs);
+	return ret;
 }
 #else
 static int cfs_start_recompress(struct cfs_sb *s, u32 delay)
@@ -923,7 +956,7 @@ static ssize_t cfs_rw_read(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
-	bool track = s->last_touch != NULL;
+	bool track = READ_ONCE(s->last_touch) != NULL;
 	ssize_t ret;
 
 	if (iocb->ki_flags & (IOCB_NOWAIT | IOCB_DIRECT))
@@ -1606,7 +1639,7 @@ static int cfs_show_options(struct seq_file *seq, struct dentry *root)
 
 	if (s->writeback)
 		seq_puts(seq, ",writeback");
-	if (s->last_touch)
+	if (READ_ONCE(s->last_touch))
 		seq_printf(seq, ",recompress=%u", seconds);
 	return 0;
 }
@@ -2058,8 +2091,10 @@ static int cfs_reconfigure(struct fs_context *fc)
 	if (opts && opts->writeback && !s->writeback)
 		return -EOPNOTSUPP;
 	if (opts && opts->recompress_set && opts->cold_seconds != s->cold_seconds) {
-		if (change_ro || sb_rdonly(sb) || !s->recompress_wq)
+		if (change_ro || sb_rdonly(sb))
 			return -EOPNOTSUPP;
+		if (!s->recompress_wq)
+			return cfs_start_recompress(s, opts->cold_seconds);
 		cfs_retune_recompress(s, opts->cold_seconds);
 	}
 	if (!change_ro)
