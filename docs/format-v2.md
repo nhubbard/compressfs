@@ -277,9 +277,11 @@ A v2 read-write mount can transition to read-only with a filesystem
 remount. The VFS rejects the transition while a file is open for
 writing. The filesystem stops recompression and drains staged writes
 before allowing the transition. A failed commit returns `EIO`.
-To resume writing, unmount and mount again. The mount reports its
-configured `writeback` and `recompress` options in mountinfo. An
-idempotent remount can replay those options.
+An originally writable mount can resume with a read-write remount if
+the device still permits writes and no commit failure has halted the
+mount. An initially read-only mount requires a fresh writable mount.
+Mountinfo reports the configured `writeback`, `recompress`, and
+`read_workspaces` options. An idempotent remount can replay them.
 
 A read-write v2 mount supports overwrite, append, sparse extension, shrink,
 and sync of existing files. A write can stage up to eight adjacent 128 KiB
