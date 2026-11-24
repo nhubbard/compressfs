@@ -6,7 +6,7 @@ checkpoints must have the same version. Format v3 explicitly when
 creating an image. There is no in-place conversion from v2.
 
 File records are in inode-key order. A new record is appended, and
-its zero-based record index is its permanent extent key. VFS inode
+its zero-based record index is its extent key for that inode's lifetime. VFS inode
 numbers are this index plus two. Names are unique byte strings and
 may appear in any lexical order. Readdir follows inode-key order.
 Recovery requires the newer checkpoint to retain at least as many
@@ -73,8 +73,11 @@ retired inode record with byte 17 set to one and every other byte zero,
 and drops that inode's extents from the new checkpoint. Recovery
 continues to validate and pin payloads reachable from the older root
 until it rotates out. Readdir skips retired records while keeping their
-directory cookies. Recreating a name allocates a fresh key. A retired
-key cannot become live in a later root.
+directory cookies. Creation appends a fresh key while the table has
+room. When the table is full, creation can reuse a retired key after
+the previous inode has been evicted. Recovery accepts a retired key
+becoming live only as a new empty file. An orphan with an open descriptor
+cannot be reused.
 
 Live unlink and replacement rename commit an orphan record. Byte 17 is
 two, the name length and name bytes are zero, and the record keeps its
@@ -89,6 +92,7 @@ publishes the retired state again before making those data blocks
 reusable. This also works when there is no free data space. A writable
 mount resumes interrupted retirement or checkpoint rotation. A
 read-only mount leaves both checkpoints untouched. The snapshot is
-limited to 256 inode keys, including retired keys,
-and 4096 extents. Nested directories remain pending. Earlier development
-builds must be upgraded before using images with orphan or retired records.
+limited to 256 inode slots and 4096 extents. Writable `statfs` counts
+retired slots as available. Nested directories remain pending. Earlier
+development builds must be upgraded before using images with orphan or
+reused records.

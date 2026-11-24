@@ -168,7 +168,8 @@ impl<D: Device> Volume<D> {
                             .iter()
                             .map(|file| &file.name)))
                     || old.1.files.iter().zip(&latest.1.files).any(|(old, new)| {
-                        old.name.is_empty() && (!new.name.is_empty() || (!old.orphan && new.orphan))
+                        (old.orphan && !new.name.is_empty())
+                            || (old.name.is_empty() && !old.orphan && (new.orphan || new.size != 0))
                     })
                 {
                     return Err(corrupt("conflicting checkpoints"));
@@ -204,12 +205,18 @@ impl<D: Device> Volume<D> {
         if self.inode(name).is_ok() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        if self.snapshot.files.len() == MAX_FILES {
-            return Err(full());
-        }
+        let slot = if self.snapshot.files.len() < MAX_FILES {
+            self.snapshot.files.len()
+        } else {
+            self.snapshot
+                .files
+                .iter()
+                .position(|file| file.name.is_empty() && !file.orphan)
+                .ok_or_else(full)?
+        };
         let mut transaction = self.transaction()?;
         transaction.snapshot.file_width = transaction.snapshot.file_width.max(OWNED_FILE);
-        transaction.snapshot.files.push(FileRecord {
+        let record = FileRecord {
             name: name.to_vec(),
             orphan: false,
             size: 0,
@@ -218,7 +225,12 @@ impl<D: Device> Volume<D> {
                 ctime_ns: mtime_ns,
                 ..FileAttrs::default()
             },
-        });
+        };
+        if slot == transaction.snapshot.files.len() {
+            transaction.snapshot.files.push(record);
+        } else {
+            transaction.snapshot.files[slot] = record;
+        }
         self.commit(transaction)
     }
 

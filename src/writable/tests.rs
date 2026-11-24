@@ -440,3 +440,28 @@ fn v3_remove_preserves_the_older_payload_until_checkpoint_rotation() {
     assert_eq!(recovered.size(2).unwrap(), 0);
     assert_eq!(recovered.verify().unwrap().2, 0);
 }
+
+#[test]
+fn v3_reuses_retired_inode_only_when_the_table_is_full() {
+    let capacity = DATA + 8 * BLOCK;
+    let mut volume = Volume::format(
+        Disk::new(capacity),
+        capacity,
+        3,
+        [1; 16],
+        (0..MAX_FILES)
+            .map(|i| format!("file-{i:03}").into_bytes())
+            .collect(),
+    )
+    .unwrap();
+    volume.write(0, 0, b"old", 1).unwrap();
+    volume.remove(0).unwrap();
+    volume.create(b"new", 2).unwrap();
+    let mut recovered = Volume::open(volume.device.crash(), capacity).unwrap();
+    assert_eq!(recovered.inode(b"new").unwrap(), 0);
+    assert!(bytes(&recovered, 0).is_empty());
+    assert_eq!(recovered.verify().unwrap().2, 0);
+    recovered.write(0, 0, b"replacement", 3).unwrap();
+    let recovered = Volume::open(recovered.device.crash(), capacity).unwrap();
+    assert_eq!(bytes(&recovered, 0), b"replacement");
+}

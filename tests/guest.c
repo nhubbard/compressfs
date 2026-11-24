@@ -981,7 +981,34 @@ static void verify_v3(void)
 	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "mount full v3 namespace");
 	check(open(ROOT "/overflow", O_CREAT | O_EXCL | O_RDWR, 0600) < 0 && errno == ENOSPC,
 	      "full v3 namespace reports ENOSPC");
+	old = open_file(ROOT "/file-0");
+	check(fstat(old, &original) == 0 && unlink(ROOT "/file-0") == 0,
+	      "unlink a slot in the full namespace");
+	check(open(ROOT "/overflow", O_CREAT | O_EXCL | O_RDWR, 0600) < 0 && errno == ENOSPC,
+	      "open orphan slot cannot be reused");
+	close(old);
+	for (unsigned int i = 0; i < 100; i++) {
+		check(statfs(ROOT, &capacity) == 0, "poll retired inode slots");
+		if (capacity.f_ffree)
+			break;
+		usleep(20000);
+	}
+	check(capacity.f_ffree == 1, "retired slot is visible to statfs");
+	fd = open(ROOT "/overflow", O_CREAT | O_EXCL | O_RDWR, 0600);
+	check(fd >= 0 && fstat(fd, &appended) == 0 &&
+	      appended.st_ino == original.st_ino && appended.st_size == 0 &&
+	      (appended.st_mode & 0777) == 0600, "reused slot has fresh metadata");
+	close(fd);
 	check(umount(ROOT) == 0, "unmount full v3 namespace");
+	detach(loop);
+	loop = attach("v3-full", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+	      "mount roots straddling an inode reuse");
+	fd = open_file(ROOT "/overflow");
+	check(fstat(fd, &appended) == 0 && appended.st_ino == original.st_ino &&
+	      appended.st_size == 0, "recovery accepts an empty reused inode");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount reused v3 namespace");
 	detach(loop);
 	puts("VM: v3 live create and rename, stable inode keys, permissions, directory fsync and ENOSPC verified");
 }

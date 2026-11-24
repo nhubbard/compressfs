@@ -926,19 +926,20 @@ unsafe fn publish_prepared(
 }
 
 fn append_file(bytes: &[u8], view: &View<'_>, name: &[u8], entry: &Entry) -> Result<Change> {
-    if !format::valid_name(name) || entry.index != view.files {
+    if !format::valid_name(name) || entry.index > view.files {
         return Err(EINVAL);
     }
-    if view.files == disk_v2::MAX_FILES {
+    let files = view.files + usize::from(entry.index == view.files);
+    if files > disk_v2::MAX_FILES {
         return Err(ENOSPC);
     }
     let old_table = view.file_offset(view.files);
     let width = view.file_width.max(disk_v2::OWNED_FILE);
-    let new_table = 8 + (view.files + 1) * width;
+    let new_table = 8 + files * width;
     let len = new_table + bytes.len() - old_table;
     let mut snapshot = Buffer::new(disk_v2::blocks(len as u64) as usize)?;
     let out = snapshot.bytes_mut();
-    disk_v2::put(out, 0, ((view.files + 1) as u32).to_le_bytes());
+    disk_v2::put(out, 0, (files as u32).to_le_bytes());
     disk_v2::put(
         out,
         4,
@@ -957,8 +958,9 @@ fn append_file(bytes: &[u8], view: &View<'_>, name: &[u8], entry: &Entry) -> Res
                 .encode(&mut out[at..at + width]);
         }
     }
-    let at = new_table - width;
-    let row = &mut out[at..new_table];
+    let at = 8 + entry.index * width;
+    let row = &mut out[at..at + width];
+    row.fill(0);
     disk_v2::put(row, 8, entry.mtime_ns.to_le_bytes());
     row[16] = name.len() as u8;
     row[24..24 + name.len()].copy_from_slice(name);
@@ -1038,6 +1040,31 @@ fn rename_file(
 }
 
 #[no_mangle]
+unsafe extern "C" fn cfs_retired_slots(
+    metadata: *const u8,
+    length: usize,
+    first: *mut usize,
+) -> i32 {
+    // SAFETY: The mount mutex pins the validated metadata buffer and C
+    // lends the optional result slot exclusively.
+    let bytes = unsafe { slice::from_raw_parts(metadata, length) };
+    let Ok(view) = View::tables(bytes, u64::MAX, u64::MAX) else {
+        return EUCLEAN.to_errno();
+    };
+    let mut count = 0;
+    for index in 0..view.files {
+        if view.inode_state(index) == disk_v2::RETIRED {
+            if count == 0 && !first.is_null() {
+                // SAFETY: The non-null result slot is exclusively borrowed.
+                unsafe { first.write(index) };
+            }
+            count += 1;
+        }
+    }
+    count
+}
+
+#[no_mangle]
 unsafe extern "C" fn cfs_commit_name(
     state: *mut ReadState,
     commit: *mut CommitState,
@@ -1086,7 +1113,9 @@ unsafe extern "C" fn cfs_commit_name(
                 accepted: 0,
                 payloads: Payloads::new(),
             }
-        } else if entry.index == view.files {
+        } else if entry.index == view.files
+            || (entry.index < view.files && view.inode_state(entry.index) == disk_v2::RETIRED)
+        {
             append_file(bytes, &view, name, entry)?
         } else {
             rename_file(

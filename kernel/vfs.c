@@ -955,8 +955,11 @@ static int cfs_create(struct mnt_idmap *idmap, struct inode *dir,
 	}
 	entry.index = s->info.entries;
 	if (entry.index >= s->info.file_slots) {
-		ret = -ENOSPC;
-		goto out;
+		ret = cfs_retired_slots(s->metadata, s->length, &entry.index);
+		if (ret <= 0) {
+			ret = ret ?: -ENOSPC;
+			goto out;
+		}
 	}
 
 	/* Allocate the inode before publication so allocation cannot fail after commit. */
@@ -972,15 +975,22 @@ static int cfs_create(struct mnt_idmap *idmap, struct inode *dir,
 	ret = cfs_commit_name(&s->read, &s->commit, s->info.image_len,
 			      &s->metadata, &s->length, &entry, SIZE_MAX, false, &s->info.free_blocks);
 	if (!ret) {
-		s->info.entries++;
+		if (entry.index == s->info.entries)
+			s->info.entries++;
+		/* A retry of the retired key's final rotation must not reap a new inode. */
+		spin_lock(&s->orphan_lock);
+		s->orphan_ready[entry.index] = 0;
+		spin_unlock(&s->orphan_lock);
 		cfs_note_access(inode);
 	}
 out:
 	mutex_unlock(&s->lock);
 	if (!ret)
 		d_instantiate(dentry, inode);
-	else
+	else if (inode) {
+		remove_inode_hash(inode);
 		iput(inode);
+	}
 	memalloc_nofs_restore(nofs);
 	return ret;
 }
@@ -1082,8 +1092,13 @@ static int cfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	buf->f_files = s->info.entries + 1;
 	if (!sb_rdonly(dentry->d_sb)) {
 		if (s->commit.version == 3) {
+			int retired = cfs_retired_slots(s->metadata, s->length, NULL);
+
 			buf->f_files = s->info.file_slots + 1;
-			buf->f_ffree = s->info.file_slots - s->info.entries;
+			if (retired < 0)
+				ret = retired;
+			else
+				buf->f_ffree = s->info.file_slots - s->info.entries + retired;
 		}
 		buf->f_bfree = s->info.free_blocks;
 		buf->f_bavail = s->commit.frozen ? 0 : buf->f_bfree;

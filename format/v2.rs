@@ -443,10 +443,12 @@ pub(crate) fn validate_retained(
     }
     for i in 0..older.files {
         let old = older.file(i)?.0;
-        let new = newer.file(i)?.0;
+        let (new, new_size, _) = newer.file(i)?;
+        let old_state = older.inode_state(i);
+        let new_state = newer.inode_state(i);
         if (version == 2 && old != new)
-            || (old.is_empty() && !new.is_empty())
-            || (older.inode_state(i) == RETIRED && newer.inode_state(i) != RETIRED)
+            || (old_state == ORPHAN && !new.is_empty())
+            || (old_state == RETIRED && (new_state == ORPHAN || new_size != 0))
         {
             return Err(Invalid("conflicting namespaces"));
         }
