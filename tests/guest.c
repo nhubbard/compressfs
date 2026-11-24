@@ -3317,7 +3317,7 @@ static void paged_raw_powercut(bool recovered)
 	puts("VM: raw paged NVMe write survives abrupt stop and compresses after restart");
 }
 
-static void paged_flush_fault(bool final, bool slot, bool batch)
+static void paged_flush_fault(bool final, bool slot, bool batch, bool truncate)
 {
 	char data[4];
 	struct stat st;
@@ -3330,8 +3330,8 @@ static void paged_flush_fault(bool final, bool slot, bool batch)
 	      "mount paged image with injected flush fault");
 	fd = open(ROOT "/sample", O_RDWR);
 	root = open_file(ROOT);
-	check(fd >= 0 && pwrite(fd, "new!", 4, 0) < 0,
-	      "paged write returns its flush error");
+	check(fd >= 0 && (truncate ? ftruncate(fd, 2) : pwrite(fd, "new!", 4, 0)) < 0,
+	      "paged transaction returns its I/O error");
 	flush_error = errno;
 	check(flush_error == EIO || (getenv("compressfs_nvme") && flush_error == ENODATA),
 	      "paged flush failure reports the expected transport error");
@@ -4793,10 +4793,13 @@ int main(void)
 		if (mode && (!strcmp(mode, "paged-preflush-fault") ||
 			     !strcmp(mode, "paged-final-flush-fault") ||
 			     !strcmp(mode, "paged-slot-fault") ||
-			     !strcmp(mode, "paged-batch-fault")))
+			     !strcmp(mode, "paged-batch-fault") ||
+			     !strcmp(mode, "paged-truncate-batch-fault")))
 			paged_flush_fault(!strcmp(mode, "paged-final-flush-fault"),
 					  !strcmp(mode, "paged-slot-fault"),
-					  !strcmp(mode, "paged-batch-fault"));
+					  !strcmp(mode, "paged-batch-fault") ||
+					  !strcmp(mode, "paged-truncate-batch-fault"),
+					  !strcmp(mode, "paged-truncate-batch-fault"));
 		if (mode && (!strcmp(mode, "create-error") || !strcmp(mode, "rename-error")))
 			namespace_fault(!strcmp(mode, "rename-error"));
 		if (mode && !strcmp(mode, "orphan-recovery-error"))

@@ -51,6 +51,10 @@ vm-paged-flush-fault: tools module
 vm-paged-batch-fault: tools module
 	VM_LOG="$${VM_LOG:-build/vm-paged-batch-fault.log}" ./tests/run-vm.sh --paged-batch-fault
 
+.PHONY: vm-paged-truncate-batch-fault
+vm-paged-truncate-batch-fault: tools module
+	VM_LOG="$${VM_LOG:-build/vm-paged-truncate-batch-fault.log}" ./tests/run-vm.sh --paged-truncate-batch-fault
+
 .PHONY: vm-paged-slot-fault
 vm-paged-slot-fault: tools module
 	VM_LOG="$${VM_LOG:-build/vm-paged-slot-fault.log}" ./tests/run-vm.sh --paged-slot-fault

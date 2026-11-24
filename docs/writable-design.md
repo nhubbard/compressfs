@@ -529,6 +529,10 @@ compresses it when cold, and leaves a verified compressed successor.
 `vm-paged-batch-fault` fails the initial payload and metadata batch.
 It verifies that publication stops before either flush, leaving the
 previous checkpoint mountable and writable after restart.
+`vm-paged-truncate-batch-fault` fails the relocated extent leaf write
+during a shrinking truncate and checks that the old file size and
+bytes survive, that fsck accepts the image, and that writes resume
+after a fresh mount.
 
 `vm-paged-slot-fault` injects an error writing the alternate slot
 and checks that the mount reports stage 5. A failed final flush reports
