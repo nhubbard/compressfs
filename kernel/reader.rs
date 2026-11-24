@@ -376,7 +376,7 @@ unsafe extern "C" fn cfs_seek_paged(
     data: bool,
 ) -> i64 {
     // SAFETY: The file pins the mount and the caller holds the snapshot lock.
-    let checkpoint = unsafe { &(*state.cast::<PagedMount>()).retained.current };
+    let checkpoint = unsafe { &(*state.cast::<PagedMount>()).index.retained.current };
     let result = (|| -> Result<u64> {
         let inode = checkpoint.inode.ok_or(ENXIO)?;
         let mut scratch = Buffer::new(extent_wire::PAGE_SIZE)?;
@@ -502,12 +502,17 @@ struct PagedClaims {
     payload: PagedPayloadStats,
 }
 
-struct PagedMount {
+struct PagedIndex {
     retained: paged_wire::Retained,
     current_claims: PagedClaims,
     gaps: PagedGaps,
+}
+
+struct PagedMount {
+    index: PagedIndex,
     encoder: zstd::Encoder,
     packed: Option<Buffer>,
+    write_scratch: Option<Buffer>,
 }
 
 #[repr(C)]
@@ -719,16 +724,20 @@ unsafe extern "C" fn cfs_overwrite_paged(
              &mut *read_state)
         };
         let sb = read_state.sb;
-        let current = mount.retained.current;
+        let current = mount.index.retained.current;
         let mut inode = current.inode.ok_or(ENXIO)?;
         let end = offset.checked_add(length as u64).ok_or(EFBIG)?;
         if end > disk_v2::MAX_SIZE {
             return Err(EFBIG);
         }
         let key = (1, (offset / CHUNK as u64) as u32);
-        let mut scratch = Buffer::new(2 * extent_wire::PAGE_SIZE)?;
+        const SCRATCH_PAGES: usize = 2 + extent_wire::MAX_LEVEL as usize;
+        if mount.write_scratch.is_none() {
+            mount.write_scratch = Some(Buffer::new(SCRATCH_PAGES * extent_wire::PAGE_SIZE)?);
+        }
+        let scratch = mount.write_scratch.as_mut().ok_or(EUCLEAN)?;
         let (pages, _) = scratch.bytes_mut().as_chunks_mut::<{ extent_wire::PAGE_SIZE }>();
-        let [page, sibling] = pages else { return Err(EUCLEAN); };
+        let [page, sibling, ancestors @ ..] = pages else { return Err(EUCLEAN); };
         let read = |offset, page: &mut extent_wire::Page| {
             // SAFETY: The caller pins the mount and the page is writable.
             kernel::error::to_result(unsafe {
@@ -744,7 +753,7 @@ unsafe extern "C" fn cfs_overwrite_paged(
             paged_wire::DATA_START, current.capacity, current.sequence,
         )?;
         let path = extent_wire::update_path(
-            current.extent_root, geometry, key, true, page, read,
+            current.extent_root, geometry, key, true, page, ancestors, read,
         )?;
         let old = path.old();
         if let Some(extent) = old {
@@ -795,7 +804,7 @@ unsafe extern "C" fn cfs_overwrite_paged(
             (new_visible, raw_bytes, disk_v2::RAW)
         };
         packed.bytes_mut()[stored..payload_bytes as usize].fill(0);
-        let plan = extent_wire::Reservation::plan(mount.gaps.iter().cloned(), payload_bytes, path.required())
+        let plan = extent_wire::Reservation::plan(mount.index.gaps.iter().cloned(), payload_bytes, path.required())
             .ok_or(ENOSPC)?;
         let payload = &packed.bytes()[..payload_bytes as usize];
         let replacement = extent_wire::Extent {
@@ -820,12 +829,12 @@ unsafe extern "C" fn cfs_overwrite_paged(
         inode.size = inode.size.max(end);
         updated.inode = Some(inode);
         let claims = replace_paged_claims(
-            &mount.current_claims, &obsolete[..obsolete_count], plan.metadata(),
+            &mount.index.current_claims, &obsolete[..obsolete_count], plan.metadata(),
             old.map(|extent| PagedClaim::payload(key, extent)), PagedClaim::payload(key, replacement),
         )?;
         // SAFETY: C pins the device and serializes publication, and the
         // uncertainty output is exclusively borrowed.
-        let space = unsafe { finish_paged(sb, mount, updated, Some(claims), page, uncertain)? };
+        let space = unsafe { finish_paged(sb, &mut mount.index, updated, Some(claims), page, uncertain)? };
         // SAFETY: The caller lends the accounting output exclusively.
         unsafe { verified_space.write(space) };
         Ok(())
@@ -836,28 +845,28 @@ unsafe extern "C" fn cfs_overwrite_paged(
 // SAFETY: The caller pins the block device and serializes publication.
 unsafe fn finish_paged(
     sb: *mut c_void,
-    mount: &mut PagedMount,
+    index: &mut PagedIndex,
     mut updated: paged_wire::Checkpoint,
     claims: Option<PagedClaims>,
     page: &mut extent_wire::Page,
     uncertain: *mut bool,
 ) -> Result<PagedSpace> {
     let mut next = paged_wire::Retained {
-        current: updated, previous: Some(mount.retained.current), degraded: false,
+        current: updated, previous: Some(index.retained.current), degraded: false,
     };
     let mut gaps = PagedGaps::new();
     // A metadata-only change that keeps the root has the same claims.
     // Truncate already checked and pruned the right edge when shrinking.
     let fresh_claims = if claims.is_some() {
         claims
-    } else if updated.extent_root == mount.retained.current.extent_root {
+    } else if updated.extent_root == index.retained.current.extent_root {
         None
     } else {
         Some(paged_claims(sb, &updated)?)
     };
     let space = merge_paged_claims(
-        fresh_claims.as_ref().unwrap_or(&mount.current_claims),
-        &mount.current_claims.sorted, updated.capacity,
+        fresh_claims.as_ref().unwrap_or(&index.current_claims),
+        &index.current_claims.sorted, updated.capacity,
         |gap| gaps.push(gap, GFP_KERNEL).map_err(|_| ENOMEM),
     )?;
     if let Some(inode) = updated.inode.as_mut() {
@@ -878,10 +887,10 @@ unsafe fn finish_paged(
         unsafe { uncertain.write(matches!(failure, paged_wire::PublishFailure::SlotUncertain(_))) };
         return Err(failure.into_error());
     }
-    mount.retained = next;
-    mount.gaps = gaps;
+    index.retained = next;
+    index.gaps = gaps;
     if let Some(claims) = fresh_claims {
-        mount.current_claims = claims;
+        index.current_claims = claims;
     }
     Ok(space)
 }
@@ -901,7 +910,7 @@ unsafe extern "C" fn cfs_name_paged(
         let (mount, name) = unsafe {
             (&mut *state.cast::<PagedMount>(), slice::from_raw_parts(name, length))
         };
-        let mut updated = mount.retained.current;
+        let mut updated = mount.index.retained.current;
         let old = match (create, updated.inode) {
             (true, None) if updated.extent_root == 0 => None,
             (true, None) => return Err(EUCLEAN),
@@ -918,7 +927,7 @@ unsafe extern "C" fn cfs_name_paged(
         let mut scratch = Buffer::new(extent_wire::PAGE_SIZE)?;
         let page: &mut extent_wire::Page = scratch.bytes_mut().try_into().map_err(|_| EUCLEAN)?;
         // SAFETY: VFS pins the device and serializes the transaction.
-        let space = unsafe { finish_paged(sb, mount, updated, None, page, uncertain)? };
+        let space = unsafe { finish_paged(sb, &mut mount.index, updated, None, page, uncertain)? };
         // SAFETY: The caller lends the accounting output exclusively.
         unsafe { verified_space.write(space) };
         Ok(())
@@ -940,7 +949,7 @@ unsafe extern "C" fn cfs_truncate_paged(
         }
         // SAFETY: The caller holds the snapshot lock exclusively.
         let mount = unsafe { &mut *state.cast::<PagedMount>() };
-        let current = mount.retained.current;
+        let current = mount.index.retained.current;
         let mut inode = current.inode.ok_or(ENXIO)?;
         let mut updated = current;
         updated.sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
@@ -967,7 +976,7 @@ unsafe extern "C" fn cfs_truncate_paged(
                 updated.extent_root = planned_root;
             } else {
                 let mut reserved = 0;
-                let free_pages = mount.gaps.iter()
+                let free_pages = mount.index.gaps.iter()
                     .flat_map(|gap| gap.clone().step_by(extent_wire::PAGE_SIZE));
                 for address in free_pages.take(needed) {
                     reservations[reserved] = address;
@@ -994,7 +1003,7 @@ unsafe extern "C" fn cfs_truncate_paged(
         inode.size = size;
         updated.inode = Some(inode);
         // SAFETY: C pins the device and serializes the transaction.
-        let space = unsafe { finish_paged(sb, mount, updated, None, page, uncertain)? };
+        let space = unsafe { finish_paged(sb, &mut mount.index, updated, None, page, uncertain)? };
         // SAFETY: The caller lends the accounting output exclusively.
         unsafe { verified_space.write(space) };
         Ok(())
@@ -1121,9 +1130,10 @@ unsafe extern "C" fn cfs_load_paged(
             0
         };
         let state = KBox::new(PagedMount {
-            retained, current_claims, gaps,
+            index: PagedIndex { retained, current_claims, gaps },
             encoder: zstd::Encoder::default(),
             packed: None,
+            write_scratch: None,
         }, GFP_KERNEL)?;
         // SAFETY: C lends distinct aligned result slots and takes ownership of
         // the mount state through the pointer returned here.
@@ -1167,7 +1177,7 @@ unsafe extern "C" fn cfs_paged_totals(state: *const u8, logical: *mut u64, alloc
     // SAFETY: The caller pins the decoded checkpoint under the snapshot lock and
     // supplies distinct writable result slots.
     unsafe {
-        let checkpoint = &(*state.cast::<PagedMount>()).retained.current;
+        let checkpoint = &(*state.cast::<PagedMount>()).index.retained.current;
         logical.write(checkpoint.inode.map_or(0, |inode| inode.size));
         allocated.write(checkpoint.inode.map_or(0, |inode| {
             inode.allocated_bytes.unwrap_or(u64::MAX)
@@ -1194,7 +1204,7 @@ unsafe extern "C" fn cfs_entry(
     };
     let result = if version == PAGED_VERSION {
         // SAFETY: The paged mount published an aligned paged mount state protected by the snapshot lock.
-        let checkpoint = unsafe { &(*bytes.cast::<PagedMount>()).retained.current };
+        let checkpoint = unsafe { &(*bytes.cast::<PagedMount>()).index.retained.current };
         Ok(paged_entry(checkpoint, selector, query))
     } else {
         // SAFETY: For the flat formats, C supplies length live wire bytes.
@@ -1242,7 +1252,7 @@ unsafe extern "C" fn cfs_read_span(
     // SAFETY: The mount allocated both disjoint scratch buffers using MountInfo.
     let result = unsafe {
         if state.version == PAGED_VERSION {
-            let checkpoint = &(*bytes.cast::<PagedMount>()).retained.current;
+            let checkpoint = &(*bytes.cast::<PagedMount>()).index.retained.current;
             paged_read_span(state, checkpoint, index, offset, span_len)
         } else {
             let bytes = slice::from_raw_parts(bytes, length);
@@ -3492,10 +3502,10 @@ unsafe extern "C" fn cfs_find_paged_trim_range(
     let Some(start_aligned) = start.checked_next_multiple_of(block) else {
         return 0;
     };
-    let end = start.saturating_add(length).min(mount.retained.current.capacity) / block * block;
+    let end = start.saturating_add(length).min(mount.index.retained.current.capacity) / block * block;
     let cursor = start_aligned.max(resume);
-    let first = mount.gaps.partition_point(|gap| gap.end <= cursor);
-    for gap in &mount.gaps[first..] {
+    let first = mount.index.gaps.partition_point(|gap| gap.end <= cursor);
+    for gap in &mount.index.gaps[first..] {
         let last = gap.end.min(end);
         let next = gap.start.max(cursor);
         if next >= end {

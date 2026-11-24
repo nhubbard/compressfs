@@ -383,8 +383,8 @@ check payload CRCs.
 
 The shared Rust extent update primitive inserts or replaces a key by
 writing a new leaf and its ancestors, while both versions share
-unchanged branches. It uses two caller-provided scratch pages and a bounded
-stack of ancestor references without heap allocation. The offline writer
+unchanged branches. It uses two caller-provided scratch pages, optional
+ancestor pages, and a bounded stack of references without heap allocation. The offline writer
 currently calls this primitive. It verifies the replacement generation and
 requires reserved metadata pages disjoint from the new payload.
 The caller must reserve those blocks against both retained roots,
@@ -433,8 +433,9 @@ checkpoint pair and retain the current tree's sorted allocation claims.
 An overwrite or insertion updates those claims from the replaced path,
 the new metadata pages, and the payload change, without walking the
 proposed tree. The initial descent supplies both the old extent and
-the required page count. It keeps the leaf in scratch and rereads each
-ancestor once when writing the replacement path. Shrinking truncate still scans the proposed tree when
+the required page count. Native writes cache the leaf and its ancestors
+in a lazily allocated per-mount scratch buffer, so each path page is
+read once. Offline updates can use less scratch and reread ancestors. Shrinking truncate still scans the proposed tree when
 it changes the root. Sparse growth reuses the claims without reading
 tree pages. The cache changes only after the final flush. Truncate prunes mappings past EOF and clips the
 boundary extent's visible length. Growing by truncate changes the inode

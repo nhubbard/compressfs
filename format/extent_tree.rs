@@ -385,6 +385,7 @@ pub(crate) const MAX_UPDATE_PAGES: usize = 2 * (MAX_LEVEL as usize + 1);
 
 pub(crate) struct UpdatePath<'a> {
     page: &'a mut Page,
+    ancestor_pages: &'a mut [Page],
     geometry: Geometry,
     target: Key,
     root: u64,
@@ -402,10 +403,12 @@ pub(crate) fn update_path<'a, E: From<Invalid> + From<ReplaceError>>(
     target: Key,
     insert: bool,
     page: &'a mut Page,
+    ancestor_pages: &'a mut [Page],
     mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
 ) -> Result<UpdatePath<'a>, E> {
     let mut path = UpdatePath {
         page,
+        ancestor_pages,
         geometry,
         target,
         root,
@@ -472,6 +475,9 @@ pub(crate) fn update_path<'a, E: From<Invalid> + From<ReplaceError>>(
             .parents
             .get_mut(path.depth)
             .ok_or(Invalid("extent path too deep"))? = (path.leaf, slot);
+        if let Some(cached) = path.ancestor_pages.get_mut(path.depth) {
+            cached.copy_from_slice(path.page);
+        }
         path.depth += 1;
         path.leaf = child;
     }
@@ -501,6 +507,7 @@ impl UpdatePath<'_> {
     ) -> Result<u64, E> {
         let Self {
             page,
+            ancestor_pages,
             geometry,
             target,
             root,
@@ -567,16 +574,18 @@ impl UpdatePath<'_> {
         };
         let mut left = write_children(page, sibling, &mut right, addresses, &mut write)?;
         let mut child = leaf;
-        for &(parent, slot) in parents[..depth].iter().rev() {
-            let node = read_node(page, parent, geometry, &mut read)?;
-            if !node
-                .children(parent.upper)
-                .nth(slot)
-                .is_some_and(|entry| entry.offset == child.offset)
+        for (index, &(parent, slot)) in parents[..depth].iter().enumerate().rev() {
+            if let Some(cached) = ancestor_pages.get(index) {
+                page.copy_from_slice(cached);
+            } else {
+                read_node(page, parent, geometry, &mut read)?;
+            }
+            let start = HEADER + slot * BRANCH_ROW;
+            if start + BRANCH_ROW > HEADER + u32_at(page, 20) as usize * BRANCH_ROW
+                || u64_at(page, start + 16) != child.offset
             {
                 return Err(Invalid("extent parent changed during replacement").into());
             }
-            let start = HEADER + slot * BRANCH_ROW;
             put_child(&mut page[start..], left);
             right = if let Some(entry) = right {
                 let mut row = [0; BRANCH_ROW];

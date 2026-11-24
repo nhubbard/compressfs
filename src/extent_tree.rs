@@ -470,6 +470,7 @@ pub fn replace_extent(
         target,
         false,
         &mut page,
+        &mut [],
         &mut read,
     )?
     .replace(
@@ -832,9 +833,17 @@ mod tests {
         };
         let mut scratch = [0; PAGE_SIZE];
         let mut sibling = [0; PAGE_SIZE];
-        let path =
-            crate::extent_wire::update_path(root, geometry, target, true, &mut scratch, read)
-                .unwrap();
+        let mut ancestors = [[0; PAGE_SIZE]; 1];
+        let path = crate::extent_wire::update_path(
+            root,
+            geometry,
+            target,
+            true,
+            &mut scratch,
+            &mut ancestors,
+            read,
+        )
+        .unwrap();
         assert_eq!(path.required(), 5);
         let metadata = [490, 492, 494, 496, 498].map(|index| index * block);
         let replacement = Extent {
@@ -852,7 +861,7 @@ mod tests {
                 replacement,
                 &metadata,
                 &mut sibling,
-                read,
+                |_, _| -> io::Result<()> { panic!("prepared split reread its cached parent") },
                 |offset, bytes| {
                     output.insert(offset, *bytes);
                     Ok(())
