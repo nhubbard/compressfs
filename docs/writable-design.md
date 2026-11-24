@@ -358,6 +358,10 @@ the resulting pair. The older generation retains its original capacity.
 verified free ranges within the committed capacity. Both retain every
 namespace, extent, and payload allocation reachable from either
 checkpoint. Device trim holds an exclusive block-device claim.
+`mkcompressfs --indexed chmod SOURCE INODE MODE` updates octal
+permissions on a detached volume. It copies only the inode leaf and
+its ancestors into blocks free under both checkpoints, verifies the
+proposed roots, and publishes the new inode root with ordered flushes.
 
 Header selection accepts an older readable slot when its alternate
 has invalid metadata. An I/O error is returned to the caller because

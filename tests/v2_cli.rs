@@ -1614,6 +1614,25 @@ fn indexed_formatter_builds_branches_beyond_both_leaf_limits() {
         assert_eq!(&bytes[offset..offset + 8], b"CFSIDX01");
         assert_eq!(bytes[offset + 16], level);
     }
+    let missing = scratch.run_version("--indexed", &["chmod", "branched", "999", "600"]);
+    assert!(!missing.status.success());
+    assert_eq!(fs::read(scratch.0.join("branched")).unwrap(), bytes);
+    let updated = scratch.run_version("--indexed", &["chmod", "branched", "251", "600"]);
+    assert!(
+        updated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&updated.stderr)
+    );
+    let after = fs::read(scratch.0.join("branched")).unwrap();
+    let old_root = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
+    assert_eq!(&after[..4096], &bytes[..4096]);
+    assert_eq!(
+        &after[old_root..old_root + 4096],
+        &bytes[old_root..old_root + 4096]
+    );
+    assert_ne!(&after[4096 + 40..4096 + 48], &bytes[40..48]);
+    assert_eq!(&after[4096 + 48..4096 + 64], &bytes[48..64]);
+    assert_eq!(scratch.fsck(&["-n", "branched"]).status.code(), Some(0));
     let failed = scratch.run_version(
         "--indexed",
         &[

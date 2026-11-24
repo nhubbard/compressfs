@@ -152,6 +152,30 @@ impl<'a> InodeLeaf<'a> {
     }
 }
 
+pub(crate) fn update_mode(
+    page: &mut [u8; PAGE_SIZE],
+    address: u64,
+    start: u64,
+    capacity: u64,
+    number: u64,
+    permissions: u16,
+) -> Result<bool, InvalidInodePage> {
+    if permissions & !0o777 != 0 {
+        return Err(InvalidInodePage);
+    }
+    let leaf = InodeLeaf::decode(page, address, start, capacity)?;
+    let Ok(index) = leaf
+        .rows
+        .binary_search_by_key(&number, |row| u64_at(row, 0))
+    else {
+        return Ok(false);
+    };
+    let offset = HEADER + index * ROW + 36;
+    let mode = u16::from_le_bytes([page[offset], page[offset + 1]]);
+    page[offset..offset + 2].copy_from_slice(&((mode & !0o777) | permissions).to_le_bytes());
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

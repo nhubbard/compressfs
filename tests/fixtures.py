@@ -614,3 +614,5 @@ with TemporaryDirectory(dir=out) as directory:
 with (out / "indexed-branched").open("r+b") as image:
     image.truncate(2 * 1048576)
 subprocess.run([mkfs, "--indexed", "grow", out / "indexed-branched"], check=True)
+subprocess.run([mkfs, "--indexed", "chmod", out / "indexed-branched", "251", "600"],
+               check=True)

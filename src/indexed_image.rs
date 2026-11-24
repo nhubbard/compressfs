@@ -9,7 +9,7 @@ use crate::{
     indexed_checkpoint::{IndexedCheckpoint, IndexedCheckpoints},
     inode_page::{InodeLeaf, InodeRecord, MAX_RECORDS},
     invalid,
-    namespace_tree::{Branch, Child, Index, Key, MAX_LEVEL},
+    namespace_tree::{self, Branch, Child, Index, Key, MAX_LEVEL},
     paged_image::{encode_payload, mapped_chunks},
     paged_wire::{publish_slot, PublishFailure, DATA_START},
     publish, same_source,
@@ -28,7 +28,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
 
 struct Input {
     inode: InodeRecord,
@@ -223,6 +223,23 @@ fn grow(path: &Path) -> io::Result<()> {
             .ok_or_else(|| invalid("indexed checkpoint sequence exhausted"))?,
         ..current
     };
+    publish_update(&file, capacity, current, next)?;
+    println!("Grew indexed filesystem to {capacity} bytes");
+    Ok(())
+}
+
+fn publish_update(
+    file: &File,
+    capacity: u64,
+    current: IndexedCheckpoint,
+    next: IndexedCheckpoint,
+) -> io::Result<()> {
+    let expected = IndexedCheckpoints {
+        current: next,
+        previous: Some(current),
+        degraded: false,
+    };
+    indexed_check::verify(file, &expected)?;
     next.publish_successor(
         current,
         &mut [0; PAGE_SIZE],
@@ -232,19 +249,57 @@ fn grow(path: &Path) -> io::Result<()> {
     .map_err(|failure| match failure {
         PublishFailure::BeforeSlot(error) => error,
         PublishFailure::SlotUncertain(error) => io::Error::other(format!(
-            "indexed growth checkpoint may have been published: {error}"
+            "indexed successor checkpoint may have been published: {error}"
         )),
     })?;
-    let reopened = indexed_check::load(&file, capacity)?;
-    if reopened.degraded || reopened.current != next || reopened.previous != Some(current) {
+    if indexed_check::load(file, capacity)? != expected {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "indexed growth readback mismatch",
+            "indexed successor readback mismatch",
         ));
     }
-    indexed_check::verify(&file, &reopened)?;
-    println!("Grew indexed filesystem to {capacity} bytes");
     Ok(())
+}
+
+fn chmod(path: &Path, number: u64, mode: u16) -> io::Result<()> {
+    let (file, capacity) = crate::check::open_source(path, true)?;
+    let retained = indexed_check::load(&file, capacity)?;
+    if retained.degraded {
+        return Err(invalid(
+            "repair indexed checkpoints before changing permissions",
+        ));
+    }
+    let (_, usage) = indexed_check::verify(&file, &retained)?;
+    let current = retained.current;
+    let sequence = current
+        .sequence
+        .checked_add(1)
+        .ok_or_else(|| invalid("indexed checkpoint sequence exhausted"))?;
+    let mut free = usage
+        .free_ranges(DATA_START, current.capacity)
+        .flat_map(|range| range.step_by(PAGE_SIZE));
+    let mut scratch = vec![[0; PAGE_SIZE]; usize::from(MAX_LEVEL) + 1];
+    let inode_root = namespace_tree::update_inode_mode(
+        current.inode_root,
+        Geometry::new(DATA_START, current.capacity, current.sequence)?,
+        number,
+        mode,
+        &mut scratch,
+        |offset, page| file.read_exact_at(page, offset),
+        || free.next().ok_or(io::ErrorKind::StorageFull.into()),
+        |offset, page| file.write_all_at(page, offset),
+    )?
+    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "indexed inode not found"))?;
+    publish_update(
+        &file,
+        capacity,
+        current,
+        IndexedCheckpoint {
+            inode_root,
+            sequence,
+            ..current
+        },
+    )
 }
 
 fn trim(path: &Path, device: bool) -> io::Result<()> {
@@ -290,6 +345,16 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     if let [command, target, force] = args.as_slice() {
         if command == "trim-device" && force == "--force" {
             return trim(Path::new(target), true);
+        }
+    }
+    if let [command, target, inode, mode] = args.as_slice() {
+        if command == "chmod" {
+            let mode = mode
+                .to_str()
+                .and_then(|value| u16::from_str_radix(value, 8).ok())
+                .filter(|&value| value <= 0o777)
+                .ok_or_else(|| invalid("invalid octal mode"))?;
+            return chmod(Path::new(target), number(inode)?, mode);
         }
     }
     let [command, target, capacity_or_force, id, source] = args.as_slice() else {

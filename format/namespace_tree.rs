@@ -307,6 +307,133 @@ pub(crate) fn walk<E: From<Invalid>>(
     Ok(())
 }
 
+/// Copy the inode leaf and its ancestors. Each write supplies an unused,
+/// aligned block outside both retained checkpoints and returns its address.
+pub(crate) fn update_inode_mode<E: From<Invalid>>(
+    root: u64,
+    geometry: Geometry,
+    number: u64,
+    mode: u16,
+    scratch: &mut [Page],
+    mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+    mut reserve: impl FnMut() -> Result<u64, E>,
+    mut write: impl FnMut(u64, &Page) -> Result<(), E>,
+) -> Result<Option<u64>, E> {
+    struct Update {
+        geometry: Geometry,
+        number: u64,
+        mode: u16,
+    }
+
+    fn descend<E: From<Invalid>>(
+        reference: Reference<'_>,
+        update: &Update,
+        scratch: &mut [Page],
+        read: &mut impl FnMut(u64, &mut Page) -> Result<(), E>,
+        reserve: &mut impl FnMut() -> Result<u64, E>,
+        write: &mut impl FnMut(u64, &Page) -> Result<(), E>,
+    ) -> Result<Option<u64>, E> {
+        let geometry = update.geometry;
+        let (page, remaining) = scratch
+            .split_first_mut()
+            .ok_or(Invalid("inode update scratch exhausted"))?;
+        read(reference.address, page)?;
+        if page.starts_with(MAGIC) {
+            let branch = Branch::decode(page, Index::Inode, geometry, reference.address)?;
+            if reference.level.is_some_and(|level| level != branch.level) {
+                return Err(Invalid("inode branch level mismatch").into());
+            }
+            reference.validate(branch.children().map(|child| child.lower))?;
+            let mut children = branch.children().enumerate().peekable();
+            let mut selected = None;
+            while children
+                .peek()
+                .is_some_and(|(_, child)| child.lower.number <= update.number)
+            {
+                selected = children.next();
+            }
+            let Some((index, child)) = selected else {
+                return Ok(None);
+            };
+            let Some(updated) = descend(
+                Reference {
+                    address: child.address,
+                    level: Some(branch.level - 1),
+                    lower: Some(child.lower),
+                    upper: children
+                        .peek()
+                        .map(|(_, next)| next.lower)
+                        .or(reference.upper),
+                },
+                update,
+                remaining,
+                read,
+                reserve,
+                write,
+            )?
+            else {
+                return Ok(None);
+            };
+            drop(children);
+            let pointer = HEADER + index * PREFIX + 8;
+            page[pointer..pointer + 8].copy_from_slice(&updated.to_le_bytes());
+        } else {
+            if reference.level.is_some_and(|level| level != 0) {
+                return Err(Invalid("inode leaf level mismatch").into());
+            }
+            let leaf =
+                InodeLeaf::decode(page, reference.address, geometry.start, geometry.capacity)
+                    .map_err(|_| Invalid("invalid inode leaf"))?;
+            reference.validate(leaf.records().map(|inode| Key {
+                number: inode.number,
+                name: &[],
+            }))?;
+            if !super::inode_page::update_mode(
+                page,
+                reference.address,
+                geometry.start,
+                geometry.capacity,
+                update.number,
+                update.mode,
+            )
+            .map_err(|_| Invalid("invalid inode mode update"))?
+            {
+                return Ok(None);
+            }
+        }
+        let address = reserve()?;
+        if !geometry.contains_page(address) || address == reference.address {
+            return Err(Invalid("invalid inode page reservation").into());
+        }
+        page[8..16].copy_from_slice(&address.to_le_bytes());
+        let checksum = crc32(&page[..CRC]);
+        page[CRC..].copy_from_slice(&checksum.to_le_bytes());
+        write(address, page)?;
+        Ok(Some(address))
+    }
+
+    if !geometry.contains_page(root) {
+        return Err(Invalid("inode root outside volume").into());
+    }
+    descend(
+        Reference {
+            address: root,
+            level: None,
+            lower: None,
+            upper: None,
+        },
+        &Update {
+            geometry,
+            number,
+            mode,
+        },
+        scratch,
+        &mut read,
+        &mut reserve,
+        &mut write,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2336,7 +2336,7 @@ static void verify_indexed(void)
 	memset(path + sizeof(ROOT "/0249-") - 1, 'x', 250);
 	path[sizeof(path) - 1] = '\0';
 	fd = open_file(path);
-	check(fstat(fd, &left) == 0 && left.st_ino == 251 &&
+	check(fstat(fd, &left) == 0 && left.st_ino == 251 && (left.st_mode & 0777) == 0600 &&
 	      pread(fd, bytes, sizeof(bytes), CHUNK - 4) == sizeof(bytes) &&
 	      !memcmp(bytes, "WWWWlast", sizeof(bytes)),
 	      "lookup a 255-byte name in the final namespace leaf and decompress its file");
