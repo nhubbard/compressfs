@@ -4851,6 +4851,9 @@ static void unlink_powercut(bool recovered, bool indexed)
 	      report_metric(root, STATS_XATTR, "retained_only_bytes") > 0 &&
 	      access(ROOT "/sample", F_OK) < 0 && errno == ENOENT,
 	      "retirement preserves the unlink and protects the prior checkpoint");
+	if (indexed)
+		check(io_metric(root, "write_windows") == 2,
+		      "indexed orphan retirement batches extent and inode pages before publishing");
 	fd = open(ROOT "/replacement", O_RDWR | O_CREAT | O_EXCL, 0644);
 	check(fd >= 0 && write(fd, "new!", 4) == 4 && fsync(fd) == 0,
 	      "create a replacement after orphan recovery");

@@ -2350,7 +2350,8 @@ unsafe extern "C" fn cfs_reap_indexed(
     let result = (|| -> Result {
         // SAFETY: C pins the state, excludes publication, and checked VFS references.
         let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
-        if mount.inode(number)?.links != 0 {
+        let orphan = &mount.inodes[mount.inode_index(number)?];
+        if orphan.record.links != 0 {
             return Err(EUCLEAN);
         }
         let current = mount.checkpoint;
@@ -2359,32 +2360,37 @@ unsafe extern "C" fn cfs_reap_indexed(
         let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
         let mut offsets = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
         let mut reserve = || offsets.next().ok_or(ENOSPC);
-        let mut scratch = Buffer::new(PAGE * WALK_PAGES)?;
-        let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
-        let put = |offset, page: &extent_wire::Page| {
+        let mut scratch = Buffer::new(PAGE * (WALK_PAGES + INDEXED_METADATA_BATCH_PAGES))?;
+        let (pages, staging) = scratch.bytes_mut().as_chunks_mut::<PAGE>().0.split_at_mut(WALK_PAGES);
+        let mut batch = IndexedWriteBatch::from_storage(IndexedBatchStorage::Borrowed(staging), None)?;
+        let mut put = |offset, page: &extent_wire::Page| {
             // SAFETY: Reservations are exclusive to this transaction.
-            unsafe { super::write_blocks(sb, offset, page) }
+            unsafe { batch.queue_metadata(sb, offset, page) }
         };
-        let extent_root = extent_wire::prune_inode(
-            current.extent_root,
-            geometry,
-            number,
-            0,
-            pages,
-            |offset, page| {
-                // SAFETY: The live device and exclusive page cover the read.
-                kernel::error::to_result(unsafe {
-                    cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE)
-                })
-            },
-            |page| {
-                let address = reserve()?;
-                extent_wire::write_relocated_page(page, address, &mut |offset, page| {
-                    put(offset, page)
-                })?;
-                Ok::<_, kernel::error::Error>(address)
-            },
-        )?;
+        let extent_root = if orphan.payload_end == 0 {
+            current.extent_root
+        } else {
+            extent_wire::prune_inode(
+                current.extent_root,
+                geometry,
+                number,
+                0,
+                pages,
+                |offset, page| {
+                    // SAFETY: The live device and exclusive page cover the read.
+                    kernel::error::to_result(unsafe {
+                        cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE)
+                    })
+                },
+                |page| {
+                    let address = reserve()?;
+                    extent_wire::write_relocated_page(page, address, &mut |offset, page| {
+                        put(offset, page)
+                    })?;
+                    Ok::<_, kernel::error::Error>(address)
+                },
+            )?
+        };
         let mut inodes = KVVec::new();
         for inode in mount
             .inodes
@@ -2401,6 +2407,8 @@ unsafe extern "C" fn cfs_reap_indexed(
             &mut reserve,
             put,
         )?;
+        // SAFETY: All staged pages remain reserved and the device is pinned.
+        unsafe { batch.submit(sb)? };
         let next = IndexedCheckpoint {
             sequence,
             inode_root,
