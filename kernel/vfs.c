@@ -3258,7 +3258,7 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 				       space->largest_free_range, space->retained_payload_bytes +
 				       (s->commit.version == CFS_INDEXED_VERSION ?
 					space->retained_metadata_bytes : 0));
-			if (s->commit.version == CFS_INDEXED_VERSION) {
+			{
 				const unsigned int slots = 2 * CFS_BLOCK;
 				u64 metadata = s->info.image_len - slots - space->free_bytes -
 					space->payload.allocated - space->retained_metadata_bytes -

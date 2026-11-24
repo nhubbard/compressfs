@@ -236,6 +236,10 @@ also report `recompress_candidates`, the number of linked extents that
 occupy more than one block. The count includes warm extents and is
 independent of whether the worker is enabled. The offline indexed
 inspector reports the same count for the selected checkpoint.
+Verified paged mounts expose the same metadata and checkpoint-slot
+fields. Their historical `retained_only_bytes` field counts payloads
+only. Use `retained_metadata_bytes` and `retained_payload_bytes` to
+reconcile capacity on either format.
 
 The root directory exposes a volume report through
 `system.compressfs.stats`. A regular file exposes its own extent counts and byte totals. One query

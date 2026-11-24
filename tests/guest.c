@@ -3207,6 +3207,15 @@ static void verify_paged(void)
 	      report_metric(root, STATS_XATTR, "retained_only_bytes") == 4096 &&
 	      report_metric(root, STATS_XATTR, "stored_bytes") < 85 * 4096,
 	      "verified paged accounting reports compression and retained payloads");
+	uint64_t retained_metadata = report_metric(root, STATS_XATTR, "retained_metadata_bytes");
+	check(retained_metadata > 0 && report_metric(root, STATS_XATTR, "retained_payload_bytes") == 4096 &&
+	      report_metric(root, STATS_XATTR, "filesystem_bytes") ==
+	      report_metric(root, STATS_XATTR, "free_data_bytes") +
+	      report_metric(root, STATS_XATTR, "allocated_bytes") +
+	      report_metric(root, STATS_XATTR, "retained_payload_bytes") + retained_metadata +
+	      report_metric(root, STATS_XATTR, "metadata_allocated_bytes") +
+	      report_metric(root, STATS_XATTR, "checkpoint_slot_bytes"),
+	      "paged accounting reconciles current and retained payload and metadata blocks");
 	if (getenv("compressfs_fsck")) {
 		int status;
 		pid_t child = fork();
