@@ -474,6 +474,7 @@ pub fn replace_extent(
         &mut [0; PAGE_SIZE],
         read,
         write,
+        |_| {},
     )
 }
 
@@ -857,6 +858,7 @@ mod tests {
                 output.insert(offset, *bytes);
                 Ok(())
             },
+            |_| {},
         )
         .unwrap();
         assert_eq!(new, metadata[4]);

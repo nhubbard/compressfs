@@ -381,7 +381,7 @@ pub(crate) enum ReplaceError {
     NoSpace,
 }
 
-const MAX_UPDATE_PAGES: usize = 2 * (MAX_LEVEL as usize + 1);
+pub(crate) const MAX_UPDATE_PAGES: usize = 2 * (MAX_LEVEL as usize + 1);
 
 struct UpdatePath {
     parents: [(NodeRef, usize); MAX_LEVEL as usize],
@@ -494,6 +494,7 @@ pub(crate) fn replace<E: From<Invalid> + From<ReplaceError>>(
     sibling: &mut Page,
     mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
     mut write: impl FnMut(u64, &Page) -> Result<(), E>,
+    mut obsolete: impl FnMut(u64),
 ) -> Result<u64, E> {
     if metadata.len() > MAX_UPDATE_PAGES {
         return Err(Invalid("too many replacement metadata pages").into());
@@ -531,6 +532,12 @@ pub(crate) fn replace<E: From<Invalid> + From<ReplaceError>>(
         return Err(Invalid("replacement reservation overlaps the old path").into());
     }
 
+    if root != 0 {
+        obsolete(path.leaf.offset);
+        for (node, _) in &path.parents[..path.depth] {
+            obsolete(node.offset);
+        }
+    }
     let addresses = &mut metadata[..path.required].iter().copied();
     if root == 0 {
         init_node(page, 0);

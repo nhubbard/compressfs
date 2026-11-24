@@ -424,10 +424,11 @@ compression saves a block, updates the in-memory checkpoint after
 the final flush, and freezes further writes if slot durability is
 uncertain. Writable mounts cache free ranges from the verified
 checkpoint pair and retain the current tree's sorted allocation claims.
-A transaction scans the proposed tree when its root changes and merges
-its claims with the cached current claims. Sparse growth keeps the root
-and reuses the claims without reading tree pages. The cache changes
-only after the final flush. Truncate prunes mappings past EOF and clips the
+An overwrite or insertion updates those claims from the replaced path,
+the new metadata pages, and the payload change, without walking the
+proposed tree. Shrinking truncate still scans the proposed tree when
+it changes the root. Sparse growth reuses the claims without reading
+tree pages. The cache changes only after the final flush. Truncate prunes mappings past EOF and clips the
 boundary extent's visible length. Growing by truncate changes the inode
 size and leaves the added space sparse. Both operations publish through
 the same checkpoint protocol as writes. Namespace changes, background

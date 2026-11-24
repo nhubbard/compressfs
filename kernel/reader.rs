@@ -429,6 +429,20 @@ struct PagedClaim {
     payload: Option<(extent_wire::Key, extent_wire::Extent)>,
 }
 
+impl PagedClaim {
+    fn node(offset: u64) -> Self {
+        Self { offset, end: offset + extent_wire::PAGE_SIZE as u64, payload: None }
+    }
+
+    fn payload(key: extent_wire::Key, extent: extent_wire::Extent) -> Self {
+        Self {
+            offset: extent.offset,
+            end: extent.offset + disk_v2::blocks(u64::from(extent.stored)),
+            payload: Some((key, extent_wire::Extent { visible: extent.logical, ..extent })),
+        }
+    }
+}
+
 type PagedGaps = KVVec<core::ops::Range<u64>>;
 
 #[derive(Default)]
@@ -481,26 +495,22 @@ fn paged_claims(sb: *mut c_void, checkpoint: &paged_wire::Checkpoint) -> Result<
             })
         },
         |item| -> Result {
-            let (offset, length, payload) = match item {
+            let claim = match item {
                 extent_wire::Item::Node(offset) => {
                     nodes += 1;
-                    (offset, extent_wire::PAGE_SIZE as u64, None)
+                    PagedClaim::node(offset)
                 }
                 extent_wire::Item::Payload(key, extent) => {
                     checkpoint.validate_extent(key, extent)?;
-                    let length = disk_v2::blocks(u64::from(extent.stored));
-                    claims.payload_bytes += length;
-                    (extent.offset, length, Some((key, extent_wire::Extent {
-                        visible: extent.logical, ..extent
-                    })))
+                    let claim = PagedClaim::payload(key, extent);
+                    claims.payload_bytes += claim.end - claim.offset;
+                    claim
                 }
             };
             // Every allocation must fit within its own checkpoint even
             // before exact ownership and cross-root sharing are checked.
-            unclaimed = unclaimed.checked_sub(length).ok_or(EUCLEAN)?;
-            claims.sorted.push(PagedClaim {
-                offset, end: offset + length, payload,
-            }, GFP_KERNEL).map_err(|_| ENOMEM)?;
+            unclaimed = unclaimed.checked_sub(claim.end - claim.offset).ok_or(EUCLEAN)?;
+            claims.sorted.push(claim, GFP_KERNEL).map_err(|_| ENOMEM)?;
             Ok(())
         },
     )?;
@@ -541,6 +551,48 @@ fn sort_paged_claims(claims: &mut [PagedClaim]) {
         claims.swap(0, end);
         sift(&mut claims[..end], 0);
     }
+}
+
+fn replace_paged_claims(
+    previous: &PagedClaims,
+    obsolete: &[u64],
+    new_pages: &[u64],
+    replaced: Option<PagedClaim>,
+    payload: PagedClaim,
+) -> Result<PagedClaims> {
+    let mut added = [payload; extent_wire::MAX_UPDATE_PAGES + 1];
+    for (claim, &offset) in added[1..].iter_mut().zip(new_pages) {
+        *claim = PagedClaim::node(offset);
+    }
+    let added = &mut added[..=new_pages.len()];
+    sort_paged_claims(added);
+
+    let replaced_bytes = replaced.map_or(0, |claim| claim.end - claim.offset);
+    let payload_bytes = previous.payload_bytes.checked_sub(replaced_bytes).ok_or(EUCLEAN)?
+        + (payload.end - payload.offset);
+    let mut updated = PagedClaims { payload_bytes, ..PagedClaims::default() };
+    let mut added = added.iter().copied().peekable();
+    let mut removed = 0;
+    for &claim in previous.sorted.iter() {
+        if replaced == Some(claim) || (claim.payload.is_none() && obsolete.contains(&claim.offset)) {
+            removed += 1;
+            continue;
+        }
+        while added.peek().is_some_and(|next| next.offset < claim.offset) {
+            updated.sorted.push(added.next().ok_or(EUCLEAN)?, GFP_KERNEL).map_err(|_| ENOMEM)?;
+        }
+        updated.sorted.push(claim, GFP_KERNEL).map_err(|_| ENOMEM)?;
+    }
+    for claim in added {
+        updated.sorted.push(claim, GFP_KERNEL).map_err(|_| ENOMEM)?;
+    }
+
+    if removed != obsolete.len() + usize::from(replaced.is_some())
+        || updated.sorted.windows(2).any(|pair| pair[0].end > pair[1].offset)
+    {
+        return Err(EUCLEAN);
+    }
+    Ok(updated)
 }
 
 fn merge_paged_claims(
@@ -675,9 +727,15 @@ unsafe extern "C" fn cfs_overwrite_paged(
             stored: stored as u32, logical: new_visible as u32, visible: new_visible as u32,
             codec, crc: kernel_crc32(&payload[..stored]),
         };
+        let mut obsolete = [0; extent_wire::MAX_LEVEL as usize + 1];
+        let mut obsolete_count = 0;
         let extent_root = extent_wire::replace(
             current.extent_root, geometry, key, replacement, old.is_none(),
             plan.metadata(), page, sibling, read, |offset, page| write(offset, page),
+            |offset| {
+                obsolete[obsolete_count] = offset;
+                obsolete_count += 1;
+            },
         )?;
         write(plan.payload, payload)?;
         let mut updated = current;
@@ -685,14 +743,14 @@ unsafe extern "C" fn cfs_overwrite_paged(
         updated.sequence = sequence;
         updated.extent_pages = None;
         inode.size = inode.size.max(end);
-        if let Some(bytes) = &mut inode.allocated_bytes {
-            *bytes = *bytes - old.map_or(0, |extent| disk_v2::blocks(u64::from(extent.stored)))
-                + payload_bytes;
-        }
         updated.inode = Some(inode);
+        let claims = replace_paged_claims(
+            &mount.current_claims, &obsolete[..obsolete_count], plan.metadata(),
+            old.map(|extent| PagedClaim::payload(key, extent)), PagedClaim::payload(key, replacement),
+        )?;
         // SAFETY: C pins the device and serializes publication, and the
         // uncertainty output is exclusively borrowed.
-        let space = unsafe { finish_paged(sb, mount, updated, page, uncertain)? };
+        let space = unsafe { finish_paged(sb, mount, updated, Some(claims), page, uncertain)? };
         // SAFETY: The caller lends the accounting output exclusively.
         unsafe { verified_space.write(space) };
         Ok(())
@@ -705,6 +763,7 @@ unsafe fn finish_paged(
     sb: *mut c_void,
     mount: &mut PagedMount,
     mut updated: paged_wire::Checkpoint,
+    claims: Option<PagedClaims>,
     page: &mut extent_wire::Page,
     uncertain: *mut bool,
 ) -> Result<PagedSpace> {
@@ -714,7 +773,9 @@ unsafe fn finish_paged(
     let mut gaps = PagedGaps::new();
     // A metadata-only change that keeps the root has the same claims.
     // Truncate already checked and pruned the right edge when shrinking.
-    let fresh_claims = if updated.extent_root == mount.retained.current.extent_root {
+    let fresh_claims = if claims.is_some() {
+        claims
+    } else if updated.extent_root == mount.retained.current.extent_root {
         None
     } else {
         Some(paged_claims(sb, &updated)?)
@@ -818,7 +879,7 @@ unsafe extern "C" fn cfs_truncate_paged(
         inode.size = size;
         updated.inode = Some(inode);
         // SAFETY: C pins the device and serializes the transaction.
-        let space = unsafe { finish_paged(sb, mount, updated, page, uncertain)? };
+        let space = unsafe { finish_paged(sb, mount, updated, None, page, uncertain)? };
         // SAFETY: The caller lends the accounting output exclusively.
         unsafe { verified_space.write(space) };
         Ok(())

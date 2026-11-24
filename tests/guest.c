@@ -2258,8 +2258,14 @@ static void verify_paged(void)
 	unsigned char *chunk = malloc(CHUNK);
 	check(chunk != NULL, "allocate paged test chunk");
 	memset(chunk, 'Z', CHUNK);
+	root = open_file(ROOT);
+	uint64_t path_reads = io_metric(root, "read_windows");
+
 	check(pwrite(fd, chunk, CHUNK, 0) == CHUNK && fsync(fd) == 0,
 	      "durably overwrite a paged chunk with compressible bytes");
+	check(io_metric(root, "read_windows") - path_reads <= 7,
+	      "paged overwrite reads only its two-level path and does not scan the new tree");
+	close(root);
 	free(chunk);
 	check(pwrite(fd, "XY", 2, CHUNK - 3) == 2 && fsync(fd) == 0,
 	      "patch bytes near the end of a paged compressed chunk");
