@@ -67,8 +67,9 @@ ownership, file bounds, accounting, and overlaps against the staged namespace. T
 unmount, offline verification, and checkpoint recovery
 on the same partition.
 
-The indexed recompression scan keeps one in-memory physical offset per
-linked extent that occupies more than a block. Its bounded scan advances
+On a writable indexed mount, the recompression scan keeps one in-memory
+physical offset per linked extent that occupies more than a block.
+Read-only mounts and validation of older checkpoints skip that allocation. Its bounded scan advances
 through those candidates, skipping metadata, one-block extents, and
 orphans. Publication still checks that the candidate's generation and
 size match the live checkpoint.

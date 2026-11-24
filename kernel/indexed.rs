@@ -371,6 +371,7 @@ fn load_namespace(
     sb: *mut c_void,
     checkpoint: IndexedCheckpoint,
     verify: bool,
+    track_recompression: bool,
     verified_extents: Option<&PagedClaims>,
 ) -> Result<(IndexedMount, PagedClaims)> {
     let mut claims = PagedClaims::default();
@@ -495,7 +496,7 @@ fn load_namespace(
                     return Err(EUCLEAN);
                 }
                 let totals = extent_wire::PayloadTotals::from_extent(extent);
-                if inode.links != 0 && totals.allocated > PAGE as u64 {
+                if track_recompression && inode.links != 0 && totals.allocated > PAGE as u64 {
                     mount.recompressible_offsets.push(claim.offset, GFP_KERNEL)?;
                 }
                 inode.payload.add(totals)?;
@@ -576,11 +577,11 @@ unsafe extern "C" fn cfs_load_indexed(
             return Err(EUCLEAN);
         }
         let recoverable = |error| !writable && (error == EUCLEAN || error == EIO);
-        let (mut mount, claims) = match load_namespace(sb, retained.current, verify, None) {
+        let (mut mount, claims) = match load_namespace(sb, retained.current, verify, writable, None) {
             Ok(loaded) => loaded,
             Err(error) if recoverable(error) => {
                 let previous = retained.previous.take().ok_or(error)?;
-                let loaded = load_namespace(sb, previous, verify, None)?;
+                let loaded = load_namespace(sb, previous, verify, false, None)?;
                 retained.current = previous;
                 retained.degraded = true;
                 loaded
@@ -591,7 +592,7 @@ unsafe extern "C" fn cfs_load_indexed(
         let previous = if verify {
             match retained
                 .previous
-                .map(|previous| load_namespace(sb, previous, true, None))
+                .map(|previous| load_namespace(sb, previous, true, false, None))
                 .transpose()
             {
                 Ok(previous) => previous,
@@ -878,7 +879,7 @@ unsafe fn finish_indexed(
         let verified_extents = (next.extent_root == current.extent_root
             && next.capacity == current.capacity)
             .then_some(current_claims);
-        let (mut updated, claims) = load_namespace(sb, next, true, verified_extents)?;
+        let (mut updated, claims) = load_namespace(sb, next, true, true, verified_extents)?;
         let mut gaps = PagedGaps::new();
         updated.space =
             merge_paged_claims(&claims, &current_claims.sorted, next.capacity, |gap| {
