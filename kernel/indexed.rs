@@ -527,36 +527,62 @@ fn sort_payload_claims(sb: *mut c_void, payload: &mut [PagedClaim]) -> Result {
         sort_paged_claims(payload);
         return Ok(());
     }
-    let order = KVVec::with_capacity(payload.len(), GFP_NOWAIT);
+    // Verified offsets are page aligned. A packed record sorts by block
+    // number and then by source index. Larger values use full-width pairs.
+    let packed = u32::try_from(payload.len() - 1).is_ok()
+        && payload.iter().all(|claim| u32::try_from(claim.offset / PAGE as u64).is_ok());
+    let compact = if packed {
+        sort_claim_order(payload, |offset, index| {
+            (offset / PAGE as u64) << 32 | index as u64
+        }, |entry| *entry, |entry, index| {
+            let source = *entry as u32 as usize;
+            *entry = index as u64;
+            source
+        })?
+    } else {
+        sort_claim_order(
+            payload, |offset, index| (offset, index), |entry| entry.0,
+            |entry, index| core::mem::replace(&mut entry.1, index),
+        )?
+    };
     // SAFETY: The mount owns the live superblock during claim verification.
-    unsafe { super::cfs_account_indexed_sort(sb, order.is_ok()) };
-    let Ok(mut order) = order else {
+    unsafe { super::cfs_account_indexed_sort(sb, compact, packed) };
+    if !compact {
         sort_paged_claims(payload);
-        return Ok(());
+    }
+    Ok(())
+}
+
+fn sort_claim_order<T: Copy>(
+    payload: &mut [PagedClaim],
+    encode: impl Fn(u64, usize) -> T,
+    key: impl Fn(&T) -> u64,
+    settle: impl Fn(&mut T, usize) -> usize,
+) -> Result<bool> {
+    let Ok(mut order) = KVVec::with_capacity(payload.len(), GFP_NOWAIT) else {
+        return Ok(false);
     };
     for (index, claim) in payload.iter().enumerate() {
-        order.push((claim.offset, index), GFP_KERNEL)?;
+        order.push(encode(claim.offset, index), GFP_KERNEL)?;
     }
-    super::sort_physical_offsets(&mut order, |entry| entry.0);
-    // Each source index occurs once. Resolve nontrivial cycles in place,
-    // marking each destination as settled by replacing its source index.
+    super::sort_physical_offsets(&mut order, key);
+    // Each source index occurs once. Resolve cycles in place, marking each
+    // destination as settled by replacing its source index.
     for start in 0..order.len() {
-        if order[start].1 == start {
+        let mut source = settle(&mut order[start], start);
+        if source == start {
             continue;
         }
         let held = payload[start];
         let mut dest = start;
-        loop {
-            let source = core::mem::replace(&mut order[dest].1, dest);
-            if source == start {
-                payload[dest] = held;
-                break;
-            }
+        while source != start {
             payload[dest] = payload[source];
             dest = source;
+            source = settle(&mut order[dest], dest);
         }
+        payload[dest] = held;
     }
-    Ok(())
+    Ok(true)
 }
 
 fn sort_indexed_claims(

@@ -370,7 +370,9 @@ a volume sample.
   single-extent edit, including any recompression candidate scan. Both
   counters are separate parts of `indexed_validation_ns`.
 - `indexed_sort_compact` counts large disordered claim maps sorted using
-  compact scratch records. `indexed_sort_fallback` counts maps that used
+  compact scratch records. `indexed_sort_packed` counts the subset that
+  fit both their block number and source index in a single 64-bit record.
+  `indexed_sort_fallback` counts maps that used
   the constant-space sort when that scratch allocation failed.
 - `read_workspace_inits` counts reader slots initialized since mount.
 - `decode_workspace_inits` counts Zstd workspace allocations, including

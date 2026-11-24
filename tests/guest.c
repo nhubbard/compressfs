@@ -7209,6 +7209,8 @@ static void verify_indexed_wide(void)
 	unsigned long long compact = io_metric(root, "indexed_sort_compact");
 	unsigned long long fallback = io_metric(root, "indexed_sort_fallback");
 	check(compact + fallback == (unsigned int)permuted, "record indexed sort path at first mount");
+	check(io_metric(root, "indexed_sort_packed") == compact,
+	      "compact scratch uses packed records for the wide fixture");
 	printf("VM: indexed mount sorts %llu compact, %llu fallback\n", compact, fallback);
 
 	check(fd >= 0 && fstat(fd, &info) == 0 && info.st_blocks == count * 8 &&
@@ -7293,6 +7295,8 @@ static void verify_indexed_wide(void)
 	compact = io_metric(root, "indexed_sort_compact");
 	fallback = io_metric(root, "indexed_sort_fallback");
 	check(!permuted || compact + fallback == 2, "record indexed sorts for both permuted roots");
+	check(io_metric(root, "indexed_sort_packed") == compact,
+	      "compact scratch uses packed records for both retained roots");
 	printf("VM: indexed remount sorts %llu compact, %llu fallback\n", compact, fallback);
 	close(root);
 	fd = open_file(compressed ? ROOT "/converted-link" : ROOT "/sample");

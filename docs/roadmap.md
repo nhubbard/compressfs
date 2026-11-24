@@ -119,6 +119,10 @@ Large out-of-order payload sets sort compact offset and source-index
 pairs and then permute the claims in place. The optional pairs use a
 nonblocking allocation. If it fails, the sort operates directly on
 the claims with constant extra space.
+When each block number and source index fits in 32 bits, one 64-bit
+record holds both. This halves sort scratch on x86-64, saving about
+41 MiB for the 5.34-million-extent fixture. Larger block numbers or
+indexes still use full-width pairs.
 One 1 GiB run was killed during remount with the blocking reservation.
 The repeat with the nonblocking reservation completed the probe and
 offline check. The probe now reports the compact and fallback counts on
@@ -189,7 +193,8 @@ its first append. After exact sizing was extended to the initial
 single-checkpoint mount, the same guest completed the probe and offline
 verification. It used compact sorting on all three maps.
 At 768 MiB, the guest synced its mutations but ran out of memory during
-remount. That run did not establish whether the optional sort fell back.
+remount. The packed scratch version also hit that limit. Those runs
+did not establish whether the optional sort fell back.
 Single-extent edits also carry forward verified per-inode totals and
 apply the replacement's accounting delta. Edits confined to one-block
 extents can retain the recompression candidate list when the orphan
