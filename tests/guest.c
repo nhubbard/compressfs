@@ -4234,6 +4234,27 @@ static void consume_partition_lean(void)
 	run_partition_lean(consume);
 }
 
+static void compare_lean_output(const char *path, const char *reference)
+{
+	int compiled = open_file(path);
+	int baseline = open_file(reference);
+	struct stat actual, expected;
+	unsigned char bytes[4096], want[4096];
+
+	check(fstat(compiled, &actual) == 0 && fstat(baseline, &expected) == 0 &&
+	      actual.st_size == expected.st_size, "Lean output size matches the guest RAM reference");
+	for (off_t offset = 0; offset < expected.st_size; offset += sizeof(bytes)) {
+		size_t length = expected.st_size - offset < (off_t)sizeof(bytes) ?
+			(size_t)(expected.st_size - offset) : sizeof(bytes);
+
+		check(pread(compiled, bytes, length, offset) == (ssize_t)length &&
+		      pread(baseline, want, length, offset) == (ssize_t)length &&
+		      !memcmp(bytes, want, length), "Lean output matches the guest RAM reference byte for byte");
+	}
+	close(baseline);
+	close(compiled);
+}
+
 static void verify_partition_lean(void)
 {
 	char *compile[] = {"/opt/lean/bin/lean", "--root=/fixtures", "-o",
@@ -4291,6 +4312,16 @@ static void verify_partition_lean(void)
 	printf("VM: Lean compile took %llu ms, %llu logical output bytes, %llu allocated output bytes, "
 	       "%llu backing write bytes\n", (unsigned long long)(compile_ns / 1000000),
 	       (unsigned long long)logical, (unsigned long long)allocated, written);
+	char *reference[] = {"/opt/lean/bin/lean", "--root=/fixtures", "-o",
+		"/lean-reference/Fixture.olean", "-i", "/lean-reference/Fixture.ilean",
+		"-c", "/lean-reference/Fixture.c", "/fixtures/Fixture.lean", NULL};
+
+	check(mkdir("/lean-reference", 0755) == 0, "create the RAM-backed Lean reference directory");
+	run_partition_lean(reference);
+	compare_lean_output(outputs[0], "/lean-reference/Fixture.olean");
+	compare_lean_output(outputs[1], "/lean-reference/Fixture.ilean");
+	compare_lean_output(outputs[2], "/lean-reference/Fixture.c");
+	puts("VM: all three Lean outputs match the guest RAM reference");
 	consume_partition_lean();
 	puts("COMPRESSFS_LEAN_BUILD_PASS");
 }
