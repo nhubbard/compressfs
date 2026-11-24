@@ -2383,6 +2383,38 @@ fn fsck_repairs_indexed_from_either_surviving_checkpoint() {
 }
 
 #[test]
+fn indexed_formatter_preserves_sparse_input_beyond_700_gb() {
+    use std::os::unix::fs::FileExt;
+
+    let scratch = Scratch::create();
+    let tree = scratch.0.join("tree");
+    fs::create_dir(&tree).unwrap();
+    let file = fs::File::create(tree.join("sample")).unwrap();
+    let far = 700_000_000_000_u64.next_multiple_of(131072);
+    file.write_all_at(b"head", 0).unwrap();
+    file.write_all_at(b"tail", far).unwrap();
+
+    let run = |args: &[&str]| scratch.run_version("--indexed", args);
+    let formatted = run(&[
+        "format",
+        "sparse",
+        "65536",
+        "1bfb0449885b9ae2ce530fa87a304326",
+        "tree",
+    ]);
+    assert!(formatted.status.success(), "{:?}", formatted.stderr);
+    let checked = scratch.fsck(&["-n", "sparse"]);
+    assert!(checked.status.success(), "{:?}", checked.stderr);
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("2 unique payload(s)"));
+    let head = run(&["read", "sparse", "2", "0", "6"]);
+    assert!(head.status.success());
+    assert_eq!(head.stdout, b"head\0\0");
+    let tail = run(&["read", "sparse", "2", &(far - 2).to_string(), "20"]);
+    assert!(tail.status.success());
+    assert_eq!(tail.stdout, b"\0\0tail");
+}
+
+#[test]
 fn indexed_offline_range_read_crosses_sparse_chunks_and_stops_at_eof() {
     use std::os::unix::fs::FileExt;
 

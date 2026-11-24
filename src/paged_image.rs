@@ -626,6 +626,10 @@ pub(super) fn encode_payload<'a>(
     packed: &'a mut [u8],
 ) -> io::Result<(&'a [u8], u32)> {
     use crate::disk_v2::{blocks, RAW, ZSTD};
+    // The raw payload already occupies the minimum allocation.
+    if raw.len() <= PAGE_SIZE {
+        return Ok((raw, RAW));
+    }
     let stored = codec::encode_into(raw, packed, LEVEL)?;
     if blocks(stored as u64) < blocks(raw.len() as u64) {
         Ok((&packed[..stored], ZSTD))

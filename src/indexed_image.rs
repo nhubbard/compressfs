@@ -16,7 +16,7 @@ use crate::{
     writable::{number, uuid},
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs::{self, File, Metadata, OpenOptions},
@@ -1135,6 +1135,7 @@ fn write_image(
     checkpoint.encode(&mut page)?;
     let offset = Cell::new(metadata_end);
     if chunk_count != 0 {
+        let buffers = RefCell::new((vec![0; CHUNK], vec![0; MAX_STORED]));
         let records = tree
             .inputs
             .iter_mut()
@@ -1144,11 +1145,12 @@ fn write_image(
                 let inode = &mut input.inode;
                 let target = input.target.as_deref();
                 let offset = &offset;
-                let mut raw = vec![0; CHUNK];
-                let mut packed = vec![0; MAX_STORED];
+                let buffers = &buffers;
                 Some(runs.iter().cloned().flatten().map(move |index| {
                     let base = index * CHUNK as u64;
                     let logical = (inode.size - base).min(CHUNK as u64) as usize;
+                    let mut buffers = buffers.borrow_mut();
+                    let (raw, packed) = &mut *buffers;
                     let (bytes, codec) = if let Some(target) = target {
                         (target, crate::disk_v2::RAW)
                     } else {
@@ -1159,7 +1161,7 @@ fn write_image(
                             .as_ref()
                             .unwrap()
                             .read_exact_at(&mut raw[..logical], base)?;
-                        encode_payload(&raw[..logical], &mut packed)?
+                        encode_payload(&raw[..logical], packed)?
                     };
                     let start = offset.get();
                     let end = start
