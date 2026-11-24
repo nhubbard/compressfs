@@ -1,0 +1,6 @@
+prelude
+import Fixture
+
+def compiledResult : Nat := stages (Nat.succ (Nat.succ 0))
+
+theorem compiledResultIsFour : Eq compiledResult 4 := rfl

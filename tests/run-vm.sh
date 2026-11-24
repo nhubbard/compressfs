@@ -230,6 +230,14 @@ elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
   done
   before_trim=$(stat -c %b "$work/powercut.cfs")
 elif [[ "$mode" == --indexed-format ]]; then
+  if [[ -n "${VM_LEAN_TOOLCHAIN:-}" ]]; then
+    stage_tool "$VM_LEAN_TOOLCHAIN/bin/lean" /opt/lean/bin/lean
+    for file in "$VM_LEAN_TOOLCHAIN"/lib/lean/Init/Prelude.*; do
+      install -Dm644 "$file" "$work/root/opt/lean/lib/lean/Init/${file##*/}"
+    done
+    install -Dm644 tests/lean/Fixture.lean "$work/root/fixtures/Fixture.lean"
+    install -Dm644 tests/lean/Consumer.lean "$work/root/fixtures/Consumer.lean"
+  fi
   stage_tool "$mkfs" /mkcompressfs
   stage_tool "$fsck" /sbin/fsck.compressfs
   ln -s /sbin/fsck.compressfs "$work/root/fsck.compressfs"
@@ -519,6 +527,9 @@ if [[ "$mode" == --indexed-format ]]; then
   timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
     -append "$cmdline compressfs_io_probe=indexed-format" 2>&1 | tee "$log"
   rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"
+  if [[ -n "${VM_LEAN_TOOLCHAIN:-}" ]]; then
+    rg -q '^COMPRESSFS_LEAN_BUILD_PASS[[:space:]]*$' "$log"
+  fi
   if rg -n "$faults" "$log"; then exit 1; fi
   cmp -n 512 "$work/mbr" "$drive"
   cmp <(printf 'guard') <(dd if="$drive" bs=4096 skip=512 count=1 status=none | head -c 5)

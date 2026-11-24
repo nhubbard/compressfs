@@ -138,6 +138,16 @@ tools' shared libraries there too. For example, GNU `install -m` calls
 into libacl, which can use unsupported instructions when copied from a
 host built for a newer CPU.
 
+To exercise a real Lean compiler on the disposable partition, set
+`VM_LEAN_TOOLCHAIN` to a Lean 4.33.1 toolchain directory and run
+`make vm-nvme-indexed-format` with `VM_MEMORY_MIB=1536`. Use a
+guest-compatible `GUEST_FSCK_RUNTIME` containing Lean's shared libraries
+and their dependencies alongside the partition tools' runtime. The guest
+compiles `tests/lean/Fixture.lean` into `.olean`, `.ilean`, and C files on
+CompressFS, then imports the object to check a theorem. It repeats the
+import after remount and both offline repair modes. The probe uses the
+two checked-in modules and the disposable VM image.
+
 To format and mount a disposable partition, set
 `DEVICE` to an unmounted, dedicated test partition with zeroed checkpoint
 slots, `SOURCE` to an existing input directory (empty is fine), and

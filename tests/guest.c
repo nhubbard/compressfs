@@ -4214,6 +4214,48 @@ static void run_partition_command(char *const argv[])
 	expect_partition_command(argv, 0);
 }
 
+static void run_partition_lean(char *const argv[])
+{
+	check((mkdir("/proc", 0755) == 0 || errno == EEXIST) &&
+	      mount("proc", "/proc", "proc", 0, NULL) == 0,
+	      "mount procfs so Lean can locate its executable");
+	run_partition_command(argv);
+	check(umount("/proc") == 0, "unmount Lean procfs");
+}
+
+static void consume_partition_lean(void)
+{
+	char *consume[] = {"/opt/lean/bin/lean", "--root=/fixtures",
+		"/fixtures/Consumer.lean", NULL};
+
+	check(setenv("LEAN_PATH", ROOT "/work/lean", 1) == 0, "set the isolated Lean import path");
+	run_partition_lean(consume);
+}
+
+static void verify_partition_lean(void)
+{
+	char *compile[] = {"/opt/lean/bin/lean", "--root=/fixtures", "-o",
+		ROOT "/work/lean/Fixture.olean", "-i", ROOT "/work/lean/Fixture.ilean",
+		"-c", ROOT "/work/lean/Fixture.c", "/fixtures/Fixture.lean", NULL};
+
+	check(mkdir(ROOT "/work/lean", 0755) == 0, "prepare the isolated Lean build directory");
+	run_partition_lean(compile);
+	const char *outputs[] = {
+		ROOT "/work/lean/Fixture.olean", ROOT "/work/lean/Fixture.ilean", ROOT "/work/lean/Fixture.c",
+	};
+	for (size_t i = 0; i < sizeof(outputs) / sizeof(outputs[0]); i++) {
+		struct stat st;
+		int fd = open_file(outputs[i]);
+
+		check(fstat(fd, &st) == 0 && st.st_size > 0 && fsync(fd) == 0 && close(fd) == 0,
+		      "sync a nonempty Lean output on CompressFS");
+	}
+	int directory = open_file(ROOT "/work/lean");
+	check(fsync(directory) == 0 && close(directory) == 0, "sync the Lean output directory");
+	consume_partition_lean();
+	puts("COMPRESSFS_LEAN_BUILD_PASS");
+}
+
 static void partition_namespace_churn(const char *device)
 {
 	enum { FILES = 240, NAME_BYTES = 255 };
@@ -5220,6 +5262,8 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 		      "recovery restores the earlier root permissions");
 		verify_partition_archive_file();
 		verify_final_partition_artifact();
+		if (access("/opt/lean/bin/lean", X_OK) == 0)
+			consume_partition_lean();
 		verify_partition_sparse_file();
 		verify_partition_boundary_times();
 		verify_partition_shared_directory(false);
@@ -5465,6 +5509,8 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	create_live_indexed_symlink();
 	if (getenv("compressfs_indexed_write_latency"))
 		indexed_foreground_latency(device);
+	if (access("/opt/lean/bin/lean", X_OK) == 0)
+		verify_partition_lean();
 	root_fd = open_file(ROOT);
 	struct fstrim_range all = { .len = UINT64_MAX };
 
@@ -5486,6 +5532,8 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	      reopened.st_ctim.tv_nsec == after_attrs.st_ctim.tv_nsec,
 	      "remount preserved ctime from chmod with the existing mode");
 	verify_final_partition_artifact();
+	if (access("/opt/lean/bin/lean", X_OK) == 0)
+		consume_partition_lean();
 	verify_indexed_partition_file(0600);
 	verify_live_indexed_symlink();
 	verify_published_tmpfile();
