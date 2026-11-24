@@ -3965,6 +3965,23 @@ static void verify_partition_sparse_file(void)
 	check(close(fd) == 0, "close the sparse partition file");
 }
 
+static const struct timespec indexed_boundary_times[] = {
+	{-9223372037LL, 145224192},
+	{9223372036LL, 854775807},
+};
+
+static void verify_partition_boundary_times(void)
+{
+	struct stat info;
+
+	check(stat(ROOT "/work/sparse-copy", &info) == 0 &&
+	      info.st_atim.tv_sec == indexed_boundary_times[0].tv_sec &&
+	      info.st_atim.tv_nsec == indexed_boundary_times[0].tv_nsec &&
+	      info.st_mtim.tv_sec == indexed_boundary_times[1].tv_sec &&
+	      info.st_mtim.tv_nsec == indexed_boundary_times[1].tv_nsec,
+	      "reopened sparse file preserves both timestamp endpoints");
+}
+
 static void partition_sparse_copy(void)
 {
 	const off_t tail = 16 * CHUNK;
@@ -4345,6 +4362,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 		      "recovery restores the earlier root permissions");
 		verify_partition_archive_file();
 		verify_partition_sparse_file();
+		verify_partition_boundary_times();
 		verify_partition_shared_directory(false);
 		check(stat(ROOT "/inside", &tree) == 0 && (tree.st_mode & 07777) == 03777,
 		      "recovery preserves the imported sticky directory");
@@ -4483,6 +4501,8 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 
 	partition_namespace_churn(device);
 	partition_sparse_copy();
+	check(utimensat(AT_FDCWD, ROOT "/work/sparse-copy", indexed_boundary_times, 0) == 0,
+	      "commit both timestamp endpoints on the sparse partition file");
 	check(mkdir(ROOT "/work/sticky", 01777) == 0 &&
 	      stat(ROOT "/work/sticky", &dir) == 0 && (dir.st_mode & S_ISVTX) &&
 	      chmod(ROOT "/work/sticky", 0777) == 0 &&
@@ -4558,6 +4578,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	verify_indexed_partition_file(0600);
 	verify_partition_archive_file();
 	verify_partition_sparse_file();
+	verify_partition_boundary_times();
 	verify_partition_shared_directory(false);
 	verify_indexed_punched_file();
 	check(umount(ROOT) == 0, "unmount the checked NVMe partition");
