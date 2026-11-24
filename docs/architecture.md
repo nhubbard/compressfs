@@ -513,7 +513,9 @@ device flushes complete and the new snapshot is installed. An I/O failure
 freezes further commits and leaves the current in-memory snapshot intact.
 Cold recompression and its follow-up reclamation use the same gate.
 They replace physical allocations while preserving logical bytes, so
-resident folios stay valid. Create, rename, unlink, and inode attribute
+resident folios stay valid. Publication updates a cached inode's block
+count under the snapshot lock. Inodes instantiated later take their
+block count from the newly committed table. Create, rename, unlink, and inode attribute
 updates also use the gate. VFS directory and inode locks protect the
 affected objects until the durable snapshot and in-memory state agree.
 Last-close orphan cleanup and writable mount recovery use the same gate.

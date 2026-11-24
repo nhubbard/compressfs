@@ -297,11 +297,17 @@ static void cfs_recompress_reclaim(struct cfs_sb *s)
 	up_write(&s->snapshot_lock);
 }
 
+static int cfs_match_ino(struct inode *inode, void *key)
+{
+	return inode->i_ino == *(u64 *)key;
+}
+
 static bool cfs_recompress_one(struct cfs_sb *s)
 {
 	struct super_block *sb = s->read.sb;
 	struct cfs_recompress_candidate candidate;
 	struct cfs_prepared *prepared;
+	struct inode *inode = NULL;
 	unsigned int nofs;
 	ssize_t stored;
 	size_t workspace_bytes;
@@ -368,6 +374,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	nofs = memalloc_nofs_save();
 	picked = -EAGAIN;
 	if (down_write_trylock(&s->snapshot_lock)) {
+		u64 inode_blocks;
 		u64 blocks = DIV_ROUND_UP(stored, CFS_BLOCK);
 		u64 chunk_blocks = s->info.chunk_size / CFS_BLOCK;
 		u64 reserve = s->info.free_blocks > chunk_blocks ? chunk_blocks : 1;
@@ -380,7 +387,8 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		else
 			picked = cfs_prepare_recompress(sb, &s->commit, s->info.image_len,
 							s->metadata, s->length, &candidate,
-							s->compress_output, stored, &prepared, s->attempts);
+							s->compress_output, stored, &prepared, &inode_blocks,
+							s->attempts);
 		if (picked > 0) {
 			start = ktime_get_ns();
 			picked = cfs_publish_checkpoint(s, prepared) ?: picked;
@@ -388,7 +396,13 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		}
 		if (picked > 0) {
 			u64 saved = (DIV_ROUND_UP(candidate.stored, CFS_BLOCK) - blocks) * CFS_BLOCK;
+			u64 ino = candidate.index + CFS_FIRST_INO;
+			bool isnew;
 
+			/* A later iget reads the new checkpoint if no inode is cached. */
+			inode = ilookup5_nowait(sb, ino, cfs_match_ino, &ino, &isnew);
+			if (inode && !isnew)
+				inode->i_blocks = inode_blocks;
 			s->recompress_sequence = s->commit.sequence;
 			atomic64_add(saved, &s->metrics[CFS_RECOMPRESS_SAVED_BYTES]);
 			atomic64_inc(&s->metrics[candidate.level == 10 ?
@@ -396,6 +410,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		}
 		up_write(&s->snapshot_lock);
 	}
+	iput(inode);
 	if (picked == -EAGAIN)
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
 	else if (picked == -ENOSPC)
@@ -1337,21 +1352,11 @@ static int cfs_rw_getattr(struct mnt_idmap *idmap, const struct path *path, stru
 {
 	struct inode *inode = d_inode(path->dentry);
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
-	struct cfs_entry entry;
-	int ret = 1;
 
 	down_read(&s->snapshot_lock);
 	generic_fillattr(idmap, request_mask, inode, stat);
-	if (s->last_touch && s->pending_inode != inode) {
-		ret = cfs_entry(s->commit.version, s->metadata, s->length, inode->i_ino - CFS_FIRST_INO,
-				0, NULL, true, &entry);
-		if (ret > 0)
-			stat->blocks = entry.blocks;
-	}
 	up_read(&s->snapshot_lock);
-	if (ret < 0)
-		return ret;
-	return ret ? 0 : -EUCLEAN;
+	return 0;
 }
 
 static const struct inode_operations cfs_rw_iops = {

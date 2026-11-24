@@ -2288,6 +2288,7 @@ unsafe extern "C" fn cfs_prepare_recompress(
     encoded: *const u8,
     stored: usize,
     output: *mut *mut Prepared,
+    inode_blocks: *mut u64,
     attempts: *mut RecompressAttempt,
 ) -> i32 {
     // SAFETY: The snapshot lock protects the metadata and state. The caller
@@ -2369,11 +2370,13 @@ unsafe extern "C" fn cfs_prepare_recompress(
             payloads,
         };
         let prepared = prepare_snapshot(commit, capacity, bytes, index, change)?;
+        let blocks = prepared.written.blocks;
         let boxed = KBox::new(prepared, GFP_KERNEL)?;
         // SAFETY: C owns the result slot and attempt table. A failed device
         // commit freezes the mount, so no later scan can use that attempt.
         unsafe {
             output.write(KBox::into_raw(boxed));
+            inode_blocks.write(blocks);
             // The destination slot is validated by the current snapshot.
             attempts.add(slot).write(RecompressAttempt {
                 id: sequence,

@@ -130,6 +130,7 @@ int cfs_prepare_recompress(struct super_block *sb, const struct cfs_commit_state
 			   u64 capacity, const u8 *metadata, size_t length,
 			   const struct cfs_recompress_candidate *candidate,
 			   const u8 *encoded, size_t stored, struct cfs_prepared **output,
+			   u64 *inode_blocks,
 			   struct cfs_recompress_attempt *attempts);
 int cfs_register(void);
 void cfs_unregister(void);
