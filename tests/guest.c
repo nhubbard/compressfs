@@ -693,6 +693,11 @@ static void verify_online_recompression(void)
 	      io_metric(root, "encode_ns") > 0 &&
 	      io_metric(root, "level10_commits") >= 8 &&
 	      io_metric(root, "level19_commits") >= 1, "background compression counters");
+	check(io_metric(root, "encode_workspace_bytes") > 0 &&
+	      io_metric(root, "encode_workspace_bytes") <= 32 * 1024 * 1024 &&
+	      io_metric(root, "encode_workspace_allocs") > 0 &&
+	      io_metric(root, "encode_workspace_allocs") <= 2 &&
+	      io_metric(root, "encode_attempts") >= 9, "encoder workspace reused across cold chunks");
 	close(root);
 	close(stronger);
 	check(umount(ROOT) == 0, "drain worker at unmount");

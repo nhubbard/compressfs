@@ -55,6 +55,8 @@ enum cfs_metric {
 	CFS_ENCODE_ATTEMPTS,
 	CFS_ENCODE_INPUT_BYTES,
 	CFS_ENCODE_NS,
+	CFS_ENCODE_WORKSPACE_BYTES,
+	CFS_ENCODE_WORKSPACE_ALLOCS,
 	CFS_LEVEL10_COMMITS,
 	CFS_LEVEL19_COMMITS,
 	CFS_CHUNK_CACHE_HITS,
@@ -141,6 +143,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	struct cfs_recompress_candidate candidate;
 	unsigned int nofs;
 	ssize_t stored;
+	size_t workspace_bytes;
 	u64 start;
 	int picked;
 
@@ -174,7 +177,11 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	/* No device extent or filesystem lock is pinned during CPU work. */
 	start = ktime_get_ns();
 	stored = cfs_encode_frame(s->encoder, s->compress_input, candidate.visible, s->compress_output,
-				  s->info.max_stored, candidate.level);
+				  s->info.max_stored, candidate.level, &workspace_bytes);
+	if (atomic64_read(&s->metrics[CFS_ENCODE_WORKSPACE_BYTES]) != workspace_bytes) {
+		atomic64_set(&s->metrics[CFS_ENCODE_WORKSPACE_BYTES], workspace_bytes);
+		atomic64_inc(&s->metrics[CFS_ENCODE_WORKSPACE_ALLOCS]);
+	}
 	atomic64_inc(&s->metrics[CFS_ENCODE_ATTEMPTS]);
 	atomic64_add(candidate.visible, &s->metrics[CFS_ENCODE_INPUT_BYTES]);
 	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_ENCODE_NS]);
@@ -1507,6 +1514,8 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_ENCODE_ATTEMPTS] = "encode_attempts",
 		[CFS_ENCODE_INPUT_BYTES] = "encode_input_bytes",
 		[CFS_ENCODE_NS] = "encode_ns",
+		[CFS_ENCODE_WORKSPACE_BYTES] = "encode_workspace_bytes",
+		[CFS_ENCODE_WORKSPACE_ALLOCS] = "encode_workspace_allocs",
 		[CFS_LEVEL10_COMMITS] = "level10_commits",
 		[CFS_LEVEL19_COMMITS] = "level19_commits",
 		[CFS_RECOMPRESS_RECLAIMS] = "recompress_reclaims",

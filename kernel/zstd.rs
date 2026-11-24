@@ -154,6 +154,7 @@ unsafe extern "C" fn cfs_encode_frame(
     dst: *mut u8,
     dst_len: usize,
     level: u32,
+    workspace_bytes: *mut usize,
 ) -> isize {
     // SAFETY: The single worker lends initialized input and exclusive output
     // scratch buffers for the duration of the call.
@@ -164,7 +165,8 @@ unsafe extern "C" fn cfs_encode_frame(
             slice::from_raw_parts_mut(dst.cast::<MaybeUninit<u8>>(), dst_len),
         )
     };
-    encoder
-        .encode(src, dst, level)
-        .map_or_else(|e| e.to_errno() as isize, |n| n as isize)
+    let result = encoder.encode(src, dst, level);
+    // SAFETY: The worker lends a distinct output slot for the current capacity.
+    unsafe { workspace_bytes.write(encoder.workspace.as_ref().map_or(0, |buffer| buffer.len)) };
+    result.map_or_else(|e| e.to_errno() as isize, |n| n as isize)
 }

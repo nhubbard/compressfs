@@ -142,7 +142,7 @@ struct cfs_encoder;
 struct cfs_encoder *cfs_encoder_create(void);
 void cfs_encoder_destroy(struct cfs_encoder *encoder);
 ssize_t cfs_encode_frame(struct cfs_encoder *encoder, const u8 *src, size_t src_len,
-			 u8 *dst, size_t dst_len, u32 level);
+			 u8 *dst, size_t dst_len, u32 level, size_t *workspace_bytes);
 size_t cfs_zstd_decoder_capacity(void);
 int cfs_zstd_decode(void *workspace, size_t workspace_len, const u8 *src,
 		    size_t src_len, u8 *dst, size_t dst_len);
