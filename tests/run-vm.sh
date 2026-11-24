@@ -426,6 +426,7 @@ import sys
 
 with open(sys.argv[1], "r+b") as image:
     slots = [image.read(4096), image.read(4096)]
+    assert all(slot[:8] == b"CFSPG003" for slot in slots)
     latest = max(slots, key=lambda slot: struct.unpack_from("<Q", slot, 32)[0])
     previous = slots[1 - slots.index(latest)]
     inode_root = struct.unpack_from("<Q", latest, 40)[0]

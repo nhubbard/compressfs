@@ -312,7 +312,12 @@ for each record, followed by packed records ordered by parent inode
 number and raw filename bytes. Each record carries a parent, target
 inode, and name of up to 255 bytes. The codec validates the contiguous
 slot layout, unique keys, legal name components, and page CRC.
-The indexed layout uses a separate checkpoint magic, `CFSPG002`.
+The indexed layout uses checkpoint magic `CFSPG002` by default.
+Formatting with `--extended-format` selects `CFSPG003`. Its current
+layout and supported inode types match the default. The new magic
+reserves a compatibility boundary for future inode types. Both
+retained checkpoints must use the same magic, and checkpoint
+publication and repair preserve it.
 Each checkpoint stores the UUID and capacity and sequence at the
 same offsets as the inline format. Bytes 40, 48, and 56 hold the
 inode, directory, and extent root addresses. Byte 64 starts the

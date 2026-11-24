@@ -6,7 +6,7 @@ use crate::{
     extent_wire::Geometry,
     format::{crc32, CHUNK, MAX_STORED},
     indexed_check,
-    indexed_checkpoint::{IndexedCheckpoint, IndexedCheckpoints},
+    indexed_checkpoint::{IndexedCheckpoint, IndexedCheckpoints, IndexedFormat},
     inode_page::{InodeLeaf, InodeRecord, MAX_RECORDS},
     invalid,
     namespace_tree::{self, Branch, Child, Index, Key, MAX_LEVEL},
@@ -29,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
 
 struct Input {
     inode: InodeRecord,
@@ -907,11 +907,17 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let [command, target, capacity_or_force, id, source, options @ ..] = args.as_slice() else {
         return Err(invalid(USAGE));
     };
-    let preserve_mtime = match options {
-        [] => false,
-        [option] if option == "--preserve-mtime" => true,
-        _ => return Err(invalid(USAGE)),
-    };
+    let mut preserve_mtime = false;
+    let mut disk_format = IndexedFormat::Classic;
+    for option in options {
+        match option.to_str() {
+            Some("--preserve-mtime") if !preserve_mtime => preserve_mtime = true,
+            Some("--extended-format") if disk_format == IndexedFormat::Classic => {
+                disk_format = IndexedFormat::Extended
+            }
+            _ => return Err(invalid(USAGE)),
+        }
+    }
     let target = Path::new(target);
     let source = Path::new(source);
     if !source.symlink_metadata()?.is_dir() {
@@ -932,12 +938,12 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             }
             publish(target, |image| {
                 image.set_len(capacity)?;
-                format(image, capacity, id, source, preserve_mtime)
+                format(image, capacity, id, source, preserve_mtime, disk_format)
             })
         }
         Some("format-device") if capacity_or_force == "--force" => {
             let (device, capacity) = crate::check::open_blank_paged_device(target)?;
-            format(&device, capacity, id, source, preserve_mtime)
+            format(&device, capacity, id, source, preserve_mtime, disk_format)
         }
         _ => Err(invalid(USAGE)),
     }
@@ -949,6 +955,7 @@ fn format(
     id: [u8; 16],
     source: &Path,
     preserve_mtime: bool,
+    disk_format: IndexedFormat,
 ) -> io::Result<()> {
     let mut tree = SourceTree {
         preserve_mtime,
@@ -967,6 +974,7 @@ fn format(
         return Err(io::ErrorKind::StorageFull.into());
     }
     let mut checkpoint = IndexedCheckpoint {
+        format: disk_format,
         uuid: id,
         capacity,
         sequence: 0,

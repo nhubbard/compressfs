@@ -44,6 +44,11 @@ tree. Keep the original data on a mature filesystem while evaluating
 CompressFS. Physical-drive qualification and validation at the scale of
 the Lean workload are still pending.
 
+The formatter accepts `--extended-format` for new indexed volumes.
+This selects checkpoint magic `CFSPG003` and requires updated kernel
+and offline tools. It currently supports the same file operations as
+the default indexed format.
+
 The QEMU `make vm-nvme-indexed-format` test formats an actual NVMe
 partition with `--preserve-mtime` and verifies imported file and
 directory modification times. It reads compressed data, writes and syncs

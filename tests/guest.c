@@ -1351,7 +1351,8 @@ static void expect_device_maintenance(const char *device, const char *operation,
 }
 
 static void expect_format_device_at(const char *device, const char *format,
-				    const char *source, const char *option, int expected)
+				    const char *source, const char *option, const char *second_option,
+				    int expected)
 {
 	int status;
 	pid_t child = fork();
@@ -1359,7 +1360,7 @@ static void expect_format_device_at(const char *device, const char *format,
 	check(child >= 0, "fork device formatter");
 	if (!child) {
 		execl("/mkcompressfs", "mkcompressfs", format, "format-device", device,
-		      "--force", "82a67fe781144c36aa19f4817be3dd3b", source, option, NULL);
+		      "--force", "82a67fe781144c36aa19f4817be3dd3b", source, option, second_option, NULL);
 		perror("exec guest device formatter");
 		_exit(127);
 	}
@@ -1369,7 +1370,7 @@ static void expect_format_device_at(const char *device, const char *format,
 
 static void expect_format_device(int expected)
 {
-	expect_format_device_at(LOOP, "--v3", "sample", NULL, expected);
+	expect_format_device_at(LOOP, "--v3", "sample", NULL, NULL, expected);
 }
 
 static void inspect_device(const char *format, const char *device, char *report, size_t capacity)
@@ -4592,8 +4593,8 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	check(utimensat(AT_FDCWD, "/tree/sample", imported_file_time, 0) == 0 &&
 	      utimensat(AT_FDCWD, "/tree/inside", imported_dir_time, 0) == 0,
 	      "set source modification times before NVMe format");
-	expect_format_device_at(device, "--indexed", "/tree", "--preserve-mtime", 0);
-	expect_format_device_at(device, "--indexed", "/tree", NULL, 1);
+	expect_format_device_at(device, "--indexed", "/tree", "--preserve-mtime", "--extended-format", 0);
+	expect_format_device_at(device, "--indexed", "/tree", NULL, NULL, 1);
 	check(mkdir("/trace", 0700) == 0 && mount("tracefs", "/trace", "tracefs", 0, NULL) == 0,
 	      "mount indexed NVMe tracefs");
 	trace_setting("/trace/tracing_on", "0");
@@ -4625,7 +4626,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	check(pread(fd, data, sizeof(data), 0) == 6 && !memcmp(data, "nested", 6),
 	      "read indexed nested source from NVMe");
 	close(fd);
-	expect_format_device_at(device, "--indexed", "/tree", NULL, 1);
+	expect_format_device_at(device, "--indexed", "/tree", NULL, NULL, 1);
 	expect_device_maintenance_format(device, "trim-device", "--indexed", "--force", 1);
 	expect_device_maintenance_format(device, "reclaim", "--indexed", NULL, 1);
 	check(umount(ROOT) == 0, "unmount indexed NVMe partition");
@@ -4946,8 +4947,8 @@ static void raw_powercut(bool recovered, bool indexed)
 		const char *format = indexed ? "--indexed" : "--paged";
 		const char *source = indexed ? "/tree" : "/sample";
 
-		expect_format_device_at(device, format, source, NULL, 0);
-		expect_format_device_at(device, format, source, NULL, 1);
+		expect_format_device_at(device, format, source, NULL, NULL, 0);
+		expect_format_device_at(device, format, source, NULL, NULL, 1);
 	}
 	check(mount(device, ROOT, "compressfs", 0,
 		    recovered ? "verify_allocations,recompress=1" : "verify_allocations,recompress=60") == 0,

@@ -1438,6 +1438,7 @@ fn fsck_checks_indexed_namespace_and_extents_together() {
     image.set_len(capacity).unwrap();
     let mut page = [0; PAGE_SIZE];
     let checkpoint = IndexedCheckpoint {
+        format: compressfs::indexed_checkpoint::IndexedFormat::Classic,
         uuid: [1; 16],
         capacity,
         sequence: 0,

@@ -8,12 +8,34 @@ use crate::{
     paged_wire::DATA_START,
 };
 
-pub const MAGIC: &[u8; 8] = b"CFSPG002";
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IndexedFormat {
+    Classic,
+    Extended,
+}
+
+impl IndexedFormat {
+    pub fn from_header(header: &[u8]) -> Option<Self> {
+        match header.get(..8)? {
+            b"CFSPG002" => Some(Self::Classic),
+            b"CFSPG003" => Some(Self::Extended),
+            _ => None,
+        }
+    }
+
+    fn magic(self) -> &'static [u8; 8] {
+        match self {
+            Self::Classic => b"CFSPG002",
+            Self::Extended => b"CFSPG003",
+        }
+    }
+}
 const CRC: usize = PAGE_SIZE - 4;
 const FIELDS_END: usize = 72;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IndexedCheckpoint {
+    pub format: IndexedFormat,
     pub uuid: [u8; 16],
     pub capacity: u64,
     pub sequence: u64,
@@ -36,7 +58,7 @@ fn checksum_valid(page: &[u8; PAGE_SIZE]) -> bool {
 }
 
 fn has_unknown_fields(page: &[u8; PAGE_SIZE]) -> bool {
-    &page[..8] == MAGIC
+    IndexedFormat::from_header(page).is_some()
         && page[FIELDS_END..CRC].iter().any(|&byte| byte != 0)
         && checksum_valid(page)
 }
@@ -47,7 +69,8 @@ impl IndexedCheckpoint {
     }
 
     fn follows(self, previous: Self) -> bool {
-        previous.uuid == self.uuid
+        previous.format == self.format
+            && previous.uuid == self.uuid
             && previous.sequence.checked_add(1) == Some(self.sequence)
             && previous.capacity <= self.capacity
             && previous.next_inode <= self.next_inode
@@ -95,7 +118,7 @@ impl IndexedCheckpoint {
     pub fn encode(self, page: &mut [u8; PAGE_SIZE]) -> Result<(), InvalidIndexedCheckpoint> {
         self.validate(self.capacity)?;
         page.fill(0);
-        page[..8].copy_from_slice(MAGIC);
+        page[..8].copy_from_slice(self.format.magic());
         page[8..24].copy_from_slice(&self.uuid);
         let fields = [
             self.capacity,
@@ -118,13 +141,12 @@ impl IndexedCheckpoint {
         offset: u64,
         device_capacity: u64,
     ) -> Result<Self, InvalidIndexedCheckpoint> {
-        if &page[..8] != MAGIC
-            || page[FIELDS_END..CRC].iter().any(|&byte| byte != 0)
-            || !checksum_valid(page)
-        {
+        let format = IndexedFormat::from_header(page).ok_or(InvalidIndexedCheckpoint)?;
+        if page[FIELDS_END..CRC].iter().any(|&byte| byte != 0) || !checksum_valid(page) {
             return Err(InvalidIndexedCheckpoint);
         }
         let checkpoint = Self {
+            format,
             uuid: page[8..24].try_into().unwrap(),
             capacity: u64_at(page, 24),
             sequence: u64_at(page, 32),
@@ -200,6 +222,7 @@ mod tests {
     use super::*;
 
     const FIRST: IndexedCheckpoint = IndexedCheckpoint {
+        format: IndexedFormat::Classic,
         uuid: [7; 16],
         capacity: 65536,
         sequence: 0,
@@ -214,6 +237,26 @@ mod tests {
             *page = pages[(offset / PAGE_SIZE as u64) as usize];
             Ok(())
         })
+    }
+
+    #[test]
+    fn retained_slots_and_published_successors_must_keep_the_same_format() {
+        let first = IndexedCheckpoint {
+            format: IndexedFormat::Extended,
+            ..FIRST
+        };
+        let next = IndexedCheckpoint {
+            sequence: 1,
+            ..first
+        };
+        let mut pages = [[0; PAGE_SIZE]; 2];
+        first.encode(&mut pages[0]).unwrap();
+        next.encode(&mut pages[1]).unwrap();
+        let selected = load(&pages).unwrap();
+        assert_eq!((selected.current, selected.previous), (next, Some(first)));
+        assert!(!next.follows(FIRST));
+        FIRST.encode(&mut pages[0]).unwrap();
+        assert!(load(&pages).is_err());
     }
 
     #[test]

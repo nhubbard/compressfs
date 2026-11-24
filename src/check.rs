@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
-use crate::{codec, extent_tree::PAGE_SIZE, format, invalid, paged_checkpoint, writable};
+use crate::{
+    codec, extent_tree::PAGE_SIZE, format, indexed_checkpoint::IndexedFormat, invalid,
+    paged_checkpoint, writable,
+};
 use std::{
     ffi::{OsStr, OsString},
     fs::{File, OpenOptions},
@@ -72,16 +75,16 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             let mut magic = [0; 8];
             if file.read_exact_at(&mut magic, PAGE_SIZE as u64).is_ok() {
                 match repair {
-                    Repair::Check if &magic == crate::indexed_checkpoint::MAGIC => {
+                    Repair::Check if IndexedFormat::from_header(&magic).is_some() => {
                         return crate::indexed_check::check(&file, capacity);
                     }
                     Repair::Copy(output) if &magic == paged_checkpoint::MAGIC => {
                         return repair_paged_copy(&file, capacity, output);
                     }
-                    Repair::Copy(output) if &magic == crate::indexed_checkpoint::MAGIC => {
+                    Repair::Copy(output) if IndexedFormat::from_header(&magic).is_some() => {
                         return crate::indexed_check::repair(&file, capacity, Some(output));
                     }
-                    Repair::InPlace if &magic == crate::indexed_checkpoint::MAGIC => {
+                    Repair::InPlace if IndexedFormat::from_header(&magic).is_some() => {
                         return crate::indexed_check::repair(&file, capacity, None);
                     }
                     _ => {}
@@ -110,12 +113,12 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     let mut alternate = [0; 8];
     if !header.starts_with(crate::disk_v2::MAGIC)
         && !header.starts_with(paged_checkpoint::MAGIC)
-        && !header.starts_with(crate::indexed_checkpoint::MAGIC)
+        && IndexedFormat::from_header(&header).is_none()
     {
         let _ = file.read_exact_at(&mut alternate, PAGE_SIZE as u64);
     }
-    if header.starts_with(crate::indexed_checkpoint::MAGIC)
-        || &alternate == crate::indexed_checkpoint::MAGIC
+    if IndexedFormat::from_header(&header).is_some()
+        || IndexedFormat::from_header(&alternate).is_some()
     {
         return match repair {
             Repair::Check => crate::indexed_check::check(&file, capacity),
