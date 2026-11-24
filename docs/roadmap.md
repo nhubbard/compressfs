@@ -174,6 +174,10 @@ on the same partition.
 
 On a writable indexed mount, the recompression scan keeps one in-memory
 physical offset per linked extent that occupies more than a block.
+An indexed write keeps its foreground activity registered across every
+chunk in the syscall. The worker sees a continuous foreground operation
+while the writer releases and reacquires the checkpoint lock. Short
+writes and failed writes release the activity count.
 Read-only mounts and validation of older checkpoints skip that allocation.
 Namespace commits reuse the candidate list when both the extent root and
 the set of orphan inode numbers stay the same. Its bounded scan advances

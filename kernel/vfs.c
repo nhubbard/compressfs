@@ -1774,6 +1774,7 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	loff_t old_size = i_size_read(inode);
 	bool indexed = s->commit.version == CFS_INDEXED_VERSION;
+	bool mark_foreground = !indexed || !input;
 	struct timespec64 now;
 	u64 logical, allocated;
 	u32 failure_stage = 0;
@@ -1781,7 +1782,9 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 	int ret;
 
 	cfs_note_access(inode);
-	atomic_inc(&s->foreground);
+	/* The indexed write iterator accounts for its entire write. */
+	if (mark_foreground)
+		atomic_inc(&s->foreground);
 	filemap_invalidate_lock(inode->i_mapping);
 	if (input)
 		ret = invalidate_inode_pages2_range(inode->i_mapping, offset >> PAGE_SHIFT,
@@ -1856,7 +1859,8 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 		truncate_pagecache(inode, offset);
 unlock_mapping:
 	filemap_invalidate_unlock(inode->i_mapping);
-	atomic_dec(&s->foreground);
+	if (mark_foreground)
+		atomic_dec(&s->foreground);
 	return ret ? ret : (ssize_t)len;
 }
 
@@ -1883,6 +1887,8 @@ static ssize_t cfs_rw_write(struct kiocb *iocb, struct iov_iter *from)
 		ret = -ENOMEM;
 		goto unlock;
 	}
+	if (indexed)
+		atomic_inc(&s->foreground);
 	do {
 		size_t limit = min(remaining, buffer_size);
 		size_t copied;
@@ -1915,6 +1921,8 @@ static ssize_t cfs_rw_write(struct kiocb *iocb, struct iov_iter *from)
 		if (ret != limit)
 			break;
 	} while (indexed && remaining);
+	if (indexed)
+		atomic_dec(&s->foreground);
 	if (written)
 		ret = written;
 	kvfree(input);
