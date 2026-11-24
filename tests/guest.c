@@ -302,6 +302,21 @@ static void verify_multiple_files(const unsigned char *sample, size_t size)
 
 #define STATS_XATTR "system.compressfs.stats"
 
+static void verify_accounting_xattr_names(void)
+{
+	static const char root_names[] = STATS_XATTR "\0system.compressfs.io_stats";
+	static const char file_names[] = STATS_XATTR;
+	char names[128];
+
+	check(listxattr(ROOT, NULL, 0) == sizeof(root_names), "query root accounting attribute names");
+	check(listxattr(ROOT, names, sizeof(root_names) - 1) < 0 && errno == ERANGE,
+	      "short accounting attribute list buffer is rejected");
+	check(listxattr(ROOT, names, sizeof(names)) == sizeof(root_names) &&
+	      !memcmp(names, root_names, sizeof(root_names)), "list both root accounting attributes");
+	check(listxattr(ROOT "/sample", names, sizeof(names)) == sizeof(file_names) &&
+	      !memcmp(names, file_names, sizeof(file_names)), "list regular file accounting attribute");
+}
+
 struct space_stats {
 	unsigned int format, pending, frozen;
 	unsigned long long sequence, logical, mapped, stored, allocated, raw, zstd, retained;
@@ -1295,6 +1310,7 @@ static void verify_block_format(void)
 	expect_format_device(0);
 	expect_fsck_status("-n", 0);
 	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "mount newly formatted device");
+	verify_accounting_xattr_names();
 	expect_format_device(1);
 	expect_device_maintenance(LOOP, "grow", 1);
 	expect_device_maintenance(LOOP, "reclaim", 1);
@@ -2254,6 +2270,8 @@ static void run(void)
 		prior_lo = mount_lo;
 		list(ROOT, 31);
 		verify_empty();
+		verify_accounting_xattr_names();
+		check(listxattr(ROOT "/empty-dir", NULL, 0) == 0, "child directory has no accounting attributes");
 		fd = open_file(ROOT "/sample");
 		struct space_stats stats = space_stats(fd);
 

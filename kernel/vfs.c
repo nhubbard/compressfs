@@ -1245,6 +1245,11 @@ static int cfs_rw_getattr(struct mnt_idmap *idmap, const struct path *path, stru
 static const struct inode_operations cfs_rw_iops = {
 	.getattr = cfs_rw_getattr,
 	.setattr = cfs_rw_setattr,
+	.listxattr = generic_listxattr,
+};
+
+static const struct inode_operations cfs_ro_iops = {
+	.listxattr = generic_listxattr,
 };
 
 static ssize_t cfs_rw_write(struct kiocb *iocb, struct iov_iter *from)
@@ -1415,8 +1420,7 @@ static struct inode *cfs_iget(struct super_block *sb, unsigned long ino,
 		i_size_write(inode, entry->size);
 		inode->i_blocks = entry->blocks;
 		inode->i_fop = s->mounted_writable ? &cfs_rw_fops : &cfs_ro_fops;
-		if (s->mounted_writable)
-			inode->i_op = &cfs_rw_iops;
+		inode->i_op = s->mounted_writable ? &cfs_rw_iops : &cfs_ro_iops;
 		inode->i_mapping->a_ops = &cfs_aops;
 	}
 	unlock_new_inode(inode);
@@ -1680,6 +1684,7 @@ static int cfs_remove_name(struct inode *dir, struct dentry *dentry)
 }
 
 static const struct inode_operations cfs_root_iops = {
+	.listxattr = generic_listxattr,
 	.create = cfs_create,
 	.mkdir = cfs_mkdir,
 	.rename = cfs_rename,
@@ -1854,6 +1859,18 @@ static int cfs_freeze_fs(struct super_block *sb)
 
 #define CFS_STATS_XATTR "system.compressfs.stats"
 
+static bool cfs_list_stats(struct dentry *dentry)
+{
+	struct inode *inode = d_inode(dentry);
+
+	return inode->i_ino == CFS_ROOT_INO || S_ISREG(inode->i_mode);
+}
+
+static bool cfs_list_io_stats(struct dentry *dentry)
+{
+	return d_inode(dentry)->i_ino == CFS_ROOT_INO;
+}
+
 static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *dentry,
 			 struct inode *inode, const char *name, void *buffer, size_t size)
 {
@@ -1932,6 +1949,7 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 
 static const struct xattr_handler cfs_stats_xattr = {
 	.name = CFS_STATS_XATTR,
+	.list = cfs_list_stats,
 	.get = cfs_get_stats,
 };
 
@@ -2021,6 +2039,7 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 
 static const struct xattr_handler cfs_io_stats_xattr = {
 	.name = "system.compressfs.io_stats",
+	.list = cfs_list_io_stats,
 	.get = cfs_get_io_stats,
 };
 

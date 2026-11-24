@@ -227,6 +227,8 @@ remain available after remount. [Accounting fields](docs/architecture.md#compres
 
 Run `cfsstat --io /path/to/mount` for mount-lifetime I/O and compression
 counters. [Counter definitions](docs/architecture.md#mount-lifetime-performance-counters)
+Both attributes are discoverable through `listxattr(2)` at the mount
+root. Regular files list their compression accounting attribute.
 
 Run `cfsstat --record history.sqlite /path/to/mount` to persist both
 reports in SQLite. Use `cfsstat --record-file history.sqlite PATH` to
