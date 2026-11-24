@@ -65,8 +65,11 @@ targets and references whose extent does not fit its inode.
 ## NVMe and multiqueue I/O
 
 The `vm-nvme-indexed-wide` probe mounts an indexed volume with 131,073
-extents by default, appends one more, remounts, and verifies the volume
-offline. Use `VM_INDEXED_WIDE_EXTENTS` to increase the number of mapped
+extents by default, appends one more, and grows an existing extent. In
+sparse mode it also overwrites an interior extent and checks that the
+mapped byte and extent counts stay constant. The probe verifies the
+updated data after remount and checks both checkpoints offline. Use
+`VM_INDEXED_WIDE_EXTENTS` to increase the number of mapped
 chunks. For example, 1048577 extents exercise writes beyond 128 GiB.
 To exercise the 700 GB logical address range, run
 `VM_INDEXED_WIDE_EXTENTS=5340577 VM_MEMORY_MIB=2048 VM_TIMEOUT=300 make vm-nvme-indexed-wide`.
@@ -109,6 +112,13 @@ pairs and then permute the claims in place. If allocation of the
 temporary pairs fails, the sort operates directly on the claims.
 A million-extent permuted run mounted in 3.48 s with the compact sort,
 compared with 5.29 s in an earlier run.
+With 5,340,577 permuted extents and a 2 GiB QEMU guest, one run mounted
+in 21.17 s. The synced append took 953 ms, including 922 ms of
+validation, and issued seven backing read windows. The remount and
+offline check passed. A repeat with the interior overwrite check
+passed at the same extent count. Its initial mount took 30.25 s and
+its synced append took 1.54 s. These timings cover sparse logical data
+over an emulated NVMe namespace.
 The sparse fixture has one visible byte in each mapped 128 KiB chunk.
 Set `VM_INDEXED_WIDE_PAYLOAD=compressed` to use full RLE chunks. In that
 mode, a 32 MiB sequential read reports successful Rust decodes and

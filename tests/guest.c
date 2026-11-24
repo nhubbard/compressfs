@@ -7188,6 +7188,7 @@ static void verify_indexed_wide(void)
 	check(count > 131072 && count < (1LL << 32), "validate the indexed wide extent count");
 	const off_t end = count * CHUNK;
 	bool compressed = getenv("compressfs_indexed_wide_compressed") != NULL;
+	const off_t midpoint = (count / 2) * CHUNK;
 	const off_t tail = compressed ? end - 2 : (count - 1) * CHUNK;
 	const uint64_t mapped = compressed ? (uint64_t)end : (uint64_t)count;
 	char marker, pair[2];
@@ -7210,11 +7211,11 @@ static void verify_indexed_wide(void)
 	      report_metric(root, STATS_XATTR, compressed ? "zstd_extents" : "raw_extents") ==
 	      (uint64_t)count,
 	      "verify allocation and logical size for the indexed wide fixture");
-	check(pread(fd, &marker, 1, (count / 2) * CHUNK) == 1 && marker == 'M' &&
+	check(pread(fd, &marker, 1, midpoint) == 1 && marker == 'M' &&
 	      pread(fd, &marker, 1, (count - 1) * CHUNK) == 1 && marker == 'T',
 	      "read markers from separate extent branches at the midpoint and end");
 	if (compressed) {
-		check(pread(fd, pair, sizeof(pair), (count / 2) * CHUNK - 1) == sizeof(pair) &&
+		check(pread(fd, pair, sizeof(pair), midpoint - 1) == sizeof(pair) &&
 		      !memcmp(pair, "AM", sizeof(pair)) &&
 		      !io_metric(root, "decode_workspace_inits"),
 		      "decode across the midpoint RLE chunk boundary without Zstd scratch");
@@ -7261,6 +7262,12 @@ static void verify_indexed_wide(void)
 	      report_metric(root, STATS_XATTR, "zstd_extents") == (compressed ? (uint64_t)count : 0) &&
 	      report_metric(root, STATS_XATTR, "mapped_bytes") == mapped + (compressed ? 1 : 2),
 	      "grow an existing extent and replace its cached accounting");
+	if (!compressed) {
+		check(pwrite(fd, "W", 1, midpoint) == 1 && fsync(fd) == 0 &&
+		      report_metric(root, STATS_XATTR, "raw_extents") == expected_raw &&
+		      report_metric(root, STATS_XATTR, "mapped_bytes") == mapped + 2,
+		      "replace an interior extent without changing allocation counts");
+	}
 	if (compressed)
 		check(symlink("sample", ROOT "/converted-link") == 0 && fsync(root) == 0,
 		      "create a symbolic link on the converted volume");
@@ -7271,10 +7278,11 @@ static void verify_indexed_wide(void)
 	fd = open_file(compressed ? ROOT "/converted-link" : ROOT "/sample");
 	check(fstat(fd, &info) == 0 && info.st_size == end + 1 &&
 	      info.st_blocks == (count + 1) * 8 &&
+	      pread(fd, &marker, 1, midpoint) == 1 && marker == (compressed ? 'M' : 'W') &&
 	      pread(fd, &marker, 1, end) == 1 && marker == 'N' &&
 	      pread(fd, pair, sizeof(pair), tail) == sizeof(pair) &&
 	      !memcmp(pair, "TU", sizeof(pair)),
-	      "verify the appended indexed extent after remount");
+	      "verify the midpoint, grown extent, and appended extent after remount");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount the wide indexed fixture");
 	puts("COMPRESSFS_INDEXED_WIDE_PASS");
