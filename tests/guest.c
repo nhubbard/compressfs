@@ -2309,6 +2309,7 @@ static void concurrent_nvme_probe(int writable)
 		int gate[2], root;
 		uint64_t start, elapsed;
 		unsigned long long contentions, wait, decode, sectors;
+		unsigned long long snapshot_contentions, snapshot_wait;
 
 		int block = open_file(device);
 
@@ -2377,19 +2378,26 @@ static void concurrent_nvme_probe(int writable)
 		qsort(latencies, samples, sizeof(*latencies), compare_latency);
 		contentions = io_metric(root, "read_lock_contentions");
 		wait = io_metric(root, "read_lock_wait_ns");
+		snapshot_contentions = io_metric(root, "snapshot_read_contentions");
+		snapshot_wait = io_metric(root, "snapshot_read_wait_ns");
+		check(snapshot_contentions <= contentions && snapshot_wait <= wait,
+		      "snapshot lock waits are included in read lock totals");
+		check(writable || (!snapshot_contentions && !snapshot_wait),
+		      "initially read-only mount bypasses snapshot lock");
 		decode = io_metric(root, "decode_ns");
 		check(io_metric(root, "decode_attempts") == samples &&
 		      !io_metric(root, "decode_errors"), "one decode per sampled chunk");
 		check(concurrent || (!contentions && !wait), "serial reads have uncontended mount lock");
 		printf("VM: %s mount, %d NVMe reader(s)%s, %zu cold pages, %llu ns elapsed, "
 		       "p50 %llu ns, p99 %llu ns, %llu device bytes read, "
-		       "%llu lock contentions, %llu ns waiting, %llu ns decoding\n",
+		       "%llu lock contentions, %llu ns waiting, %llu ns decoding, "
+		       "%llu snapshot contentions, %llu ns snapshot wait\n",
 		       writable ? "writable" : "read-only", concurrent ? NVME_FILES : 1,
 		       mixed ? " with checkpoint writer" : "", samples,
 		       (unsigned long long)elapsed,
 		       (unsigned long long)latencies[(samples + 1) / 2 - 1],
 		       (unsigned long long)latencies[(99 * samples + 99) / 100 - 1],
-		       sectors * 512, contentions, wait, decode);
+		       sectors * 512, contentions, wait, decode, snapshot_contentions, snapshot_wait);
 		if (mixed) {
 			int status;
 			unsigned char expected[4096];

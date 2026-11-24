@@ -210,6 +210,9 @@ operations can contain values from slightly different instants.
   mutex and, on mounts opened writable, the shared snapshot lock.
   `read_lock_wait_ns` sums the wait time for those acquisitions. Warm
   page-cache reads bypass these callbacks.
+  `snapshot_read_contentions` and `snapshot_read_wait_ns` count the subset
+  spent acquiring the shared snapshot lock. The remainder comes from
+  decode workspace contention.
 - `chunk_cache_hits` and `chunk_cache_misses` count lookups in the
   mount's decoded-chunk workspaces. They include reads, writes that
   preserve old bytes, and recompression. Page-cache hits and sparse

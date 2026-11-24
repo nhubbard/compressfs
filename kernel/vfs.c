@@ -67,6 +67,8 @@ enum cfs_metric {
 	CFS_DECODE_ERRORS,
 	CFS_READ_LOCK_CONTENTIONS,
 	CFS_READ_LOCK_WAIT_NS,
+	CFS_SNAPSHOT_READ_CONTENTIONS,
+	CFS_SNAPSHOT_READ_WAIT_NS,
 	CFS_RECOMPRESS_RECLAIMS,
 	CFS_RECOMPRESS_BUSY,
 	CFS_RECOMPRESS_NO_SPACE,
@@ -703,10 +705,14 @@ static struct cfs_read_workspace *cfs_begin_read(struct cfs_sb *s, struct inode 
 
 	if (s->mounted_writable && !down_read_trylock(&s->snapshot_lock)) {
 		u64 start = ktime_get_ns();
+		u64 wait;
 
 		down_read(&s->snapshot_lock);
+		wait = ktime_get_ns() - start;
 		atomic64_inc(&s->metrics[CFS_READ_LOCK_CONTENTIONS]);
-		atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_READ_LOCK_WAIT_NS]);
+		atomic64_add(wait, &s->metrics[CFS_READ_LOCK_WAIT_NS]);
+		atomic64_inc(&s->metrics[CFS_SNAPSHOT_READ_CONTENTIONS]);
+		atomic64_add(wait, &s->metrics[CFS_SNAPSHOT_READ_WAIT_NS]);
 	}
 	cfs_lock_read_span(s, &workspace->lock);
 	return workspace;
@@ -1574,6 +1580,8 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_DECODE_ERRORS] = "decode_errors",
 		[CFS_READ_LOCK_CONTENTIONS] = "read_lock_contentions",
 		[CFS_READ_LOCK_WAIT_NS] = "read_lock_wait_ns",
+		[CFS_SNAPSHOT_READ_CONTENTIONS] = "snapshot_read_contentions",
+		[CFS_SNAPSHOT_READ_WAIT_NS] = "snapshot_read_wait_ns",
 	};
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	static const char header[] = "version=1\n";

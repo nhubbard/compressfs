@@ -70,6 +70,12 @@ With the writer active, it took 94.6 ms with 3.45 ms p99. Cumulative
 read-lock wait rose from 25.9 ms to 263.3 ms, with the same device
 read volume and nearly the same time spent decoding.
 
+With separate snapshot-lock counters enabled, a subsequent mixed pass
+recorded 333 ms of snapshot-lock wait out of 363 ms of total read-lock
+wait (92%). The four-reader pass without a writer recorded no
+snapshot-lock wait. These results point to checkpoint serialization as
+the main contributor to lock wait in the mixed guest workload.
+
 - The current VFS readahead groups locked folios by logical chunk and
   decodes each requested span once with a synchronous demand fallback.
   Measure cold-cache misses and contention before adding asynchronous
