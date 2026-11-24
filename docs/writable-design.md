@@ -409,15 +409,17 @@ page per level so it can feed an ownership map without putting wire
 pages on the kernel stack. The visitor remains responsible for detecting
 repeated references and conflicting allocations.
 
-A paged mount with `-o rw,verify_allocations` accepts whole visible
-mapped chunks at chunk-aligned offsets, including short final chunks.
+A paged mount with `-o rw,verify_allocations` accepts writes within
+the visible part of an existing mapped chunk. Partial writes decode
+the old chunk and preserve the bytes outside the patched range. A
+write spanning chunks may return a short count at the first boundary.
 The writer holds the inode, mapping invalidation, and snapshot locks
 while reserving space and publishing. It keeps Zstd level 10 when
 compression saves a block, updates the in-memory checkpoint after
 the final flush, and freezes further writes if slot durability is
 uncertain. Free-space accounting comes from full tree scans before
 and after replacement. That cost makes this an initial paged writer
-for controlled use. Partial overwrites, insertion into holes, file
+for controlled use. Insertion into holes, file
 growth, namespace changes, background writeback and recompression,
 and a persistent allocation index remain pending for the paged
 format.

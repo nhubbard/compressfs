@@ -1394,7 +1394,7 @@ static ssize_t cfs_paged_write(struct inode *inode, u64 offset, const u8 *input,
 	else if (s->commit.frozen)
 		ret = -EIO;
 	else
-		ret = cfs_overwrite_paged(inode->i_sb, s->metadata, offset, input, len,
+		ret = cfs_overwrite_paged(&s->read, s->metadata, offset, input, len,
 					  &s->paged_space, &uncertain);
 	if (!ret) {
 		u64 logical, allocated;

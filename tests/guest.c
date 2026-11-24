@@ -2251,27 +2251,30 @@ static void verify_paged(void)
 	fd = open(ROOT "/sample", O_RDWR);
 	check(fd >= 0 && pread(fd, cross, sizeof(cross), 84 * CHUNK) == 7 &&
 	      !memcmp(cross, "new-end", 7), "prime paged cache before writing");
-	check(pwrite(fd, "x", 1, 84 * CHUNK) < 0 && errno == EINVAL,
-	      "paged overwrite requires the complete visible chunk");
-	check(pwrite(fd, "liveend", 7, 84 * CHUNK) == 7 && fsync(fd) == 0,
-	      "durably overwrite a paged tail through VFS");
+	check(pwrite(fd, "xx", 2, 84 * CHUNK + 6) < 0 && errno == EINVAL,
+	      "paged overwrite beyond the visible chunk is rejected");
+	check(pwrite(fd, "iv", 2, 84 * CHUNK + 1) == 2 && fsync(fd) == 0,
+	      "durably patch a paged raw tail through VFS");
 	check(pread(fd, cross, sizeof(cross), 84 * CHUNK) == 7 &&
-	      !memcmp(cross, "liveend", 7), "paged cache reflects the published bytes");
+	      !memcmp(cross, "niv-end", 7), "paged cache reflects the published bytes");
 	unsigned char *chunk = malloc(CHUNK);
 	check(chunk != NULL, "allocate paged test chunk");
 	memset(chunk, 'Z', CHUNK);
 	check(pwrite(fd, chunk, CHUNK, 0) == CHUNK && fsync(fd) == 0,
 	      "durably overwrite a paged chunk with compressible bytes");
 	free(chunk);
+	check(pwrite(fd, "XY", 2, CHUNK - 3) == 2 && fsync(fd) == 0,
+	      "patch bytes near the end of a paged compressed chunk");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount paged writer");
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "remount after native paged overwrites");
 	fd = open_file(ROOT "/sample");
-	check(report_metric(fd, STATS_XATTR, "sequence") == 3 &&
+	check(report_metric(fd, STATS_XATTR, "sequence") == 4 &&
 	      pread(fd, cross, 1, 0) == 1 && cross[0] == 'Z' &&
+	      pread(fd, cross, 5, CHUNK - 4) == 5 && !memcmp(cross, "ZXYZB", 5) &&
 	      pread(fd, cross, sizeof(cross), 84 * CHUNK) == 7 &&
-	      !memcmp(cross, "liveend", 7), "paged overwrites survive remount");
+	      !memcmp(cross, "niv-end", 7), "paged overwrites survive remount");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount paged overwrite readback");
 	if (getenv("compressfs_fsck"))

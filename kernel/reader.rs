@@ -549,7 +549,7 @@ fn paged_space(
 /// writes if the slot outcome is uncertain.
 #[no_mangle]
 unsafe extern "C" fn cfs_overwrite_paged(
-    sb: *mut c_void,
+    read_state: *mut ReadState,
     state: *mut u8,
     offset: u64,
     input: *const u8,
@@ -558,14 +558,16 @@ unsafe extern "C" fn cfs_overwrite_paged(
     uncertain: *mut bool,
 ) -> i32 {
     let result = (|| -> Result {
-        if !offset.is_multiple_of(CHUNK as u64) || !(1..=CHUNK).contains(&length) {
+        if !(1..=CHUNK).contains(&length) {
             return Err(EINVAL);
         }
         // SAFETY: The caller holds the snapshot lock exclusively, lends the
         // mounted Retained allocation and separate live input and outputs.
-        let (retained, input) = unsafe {
-            (&mut *state.cast::<paged_wire::Retained>(), slice::from_raw_parts(input, length))
+        let (retained, input, read_state) = unsafe {
+            (&mut *state.cast::<paged_wire::Retained>(), slice::from_raw_parts(input, length),
+             &mut *read_state)
         };
+        let sb = read_state.sb;
         let current = retained.current;
         if offset >= current.inode.ok_or(ENXIO)?.size {
             return Err(ENXIO);
@@ -585,9 +587,26 @@ unsafe extern "C" fn cfs_overwrite_paged(
             unsafe { write_blocks(sb, offset, bytes) }
         };
         let old = current.lookup_with_page(key, page, read)?.ok_or(ENXIO)?;
-        if length != old.visible as usize {
+        let visible = old.visible as usize;
+        let within = (offset % CHUNK as u64) as usize;
+        if within + length > visible {
             return Err(EINVAL);
         }
+        let mut merged;
+        let input = if within == 0 && length == visible {
+            input
+        } else {
+            merged = Buffer::new(visible)?;
+            // SAFETY: The write workspace is exclusive under the snapshot
+            // lock, and the validated extent fits its buffers.
+            unsafe { fill_paged_chunk(read_state, old)? };
+            // SAFETY: The successful read initialized at least the visible
+            // prefix, which is no longer than the decoded extent.
+            let decoded = unsafe { slice::from_raw_parts(read_state.decoded, visible) };
+            merged.bytes_mut().copy_from_slice(decoded);
+            merged.bytes_mut()[within..within + length].copy_from_slice(input);
+            merged.bytes()
+        };
         let geometry = extent_wire::Geometry::new(
             paged_wire::DATA_START, current.capacity, current.sequence,
         )?;
@@ -596,12 +615,12 @@ unsafe extern "C" fn cfs_overwrite_paged(
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
         let mut packed = Buffer::new(disk_v2::blocks(format::MAX_STORED as u64) as usize)?;
         let stored = zstd::Encoder::encode_chunk(input, packed.bytes_mut())?;
-        let raw_bytes = disk_v2::blocks(length as u64);
+        let raw_bytes = disk_v2::blocks(visible as u64);
         let (stored, payload_bytes, codec) = if stored != 0 && disk_v2::blocks(stored as u64) < raw_bytes {
             (stored, disk_v2::blocks(stored as u64), disk_v2::ZSTD)
         } else {
-            packed.bytes_mut()[..length].copy_from_slice(input);
-            (length, raw_bytes, disk_v2::RAW)
+            packed.bytes_mut()[..visible].copy_from_slice(input);
+            (visible, raw_bytes, disk_v2::RAW)
         };
         packed.bytes_mut()[stored..payload_bytes as usize].fill(0);
         let mut gaps = KVVec::new();
@@ -611,7 +630,7 @@ unsafe extern "C" fn cfs_overwrite_paged(
         let payload = &packed.bytes()[..payload_bytes as usize];
         let replacement = extent_wire::Extent {
             offset: plan.payload, generation: sequence,
-            stored: stored as u32, logical: length as u32, visible: length as u32,
+            stored: stored as u32, logical: old.visible, visible: old.visible,
             codec, crc: kernel_crc32(&payload[..stored]),
         };
         write(plan.payload, payload)?;
@@ -1049,12 +1068,18 @@ unsafe fn paged_read_span(
         return Ok((state.decoded, 0));
     }
     // SAFETY: The validated extent fits the workspace and the checkpoint is pinned.
+    unsafe { fill_paged_chunk(state, extent)? };
+    // SAFETY: A nonempty visible prefix includes the returned start.
+    Ok((unsafe { state.decoded.add(within) }, len))
+}
+
+// SAFETY: The caller exclusively owns the workspace and the extent is validated.
+unsafe fn fill_paged_chunk(state: &mut ReadState, extent: extent_wire::Extent) -> Result {
+    // SAFETY: The validated extent fits the exclusive read workspace.
     unsafe { fill_chunk(state, ChunkRead {
         id: extent.generation, offset: extent.offset, stored: extent.stored as usize,
         logical: extent.logical as usize, crc: extent.crc, raw: extent.codec == disk_v2::RAW,
-    })? };
-    // SAFETY: A nonempty visible prefix includes the returned start.
-    Ok((unsafe { state.decoded.add(within) }, len))
+    }) }
 }
 
 struct ChunkRead {
