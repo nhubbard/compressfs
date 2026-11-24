@@ -242,6 +242,7 @@ newline-delimited JSON in insertion order. The output preserves mount path
 bytes in `mount_path_hex`. To resume an export, pass
 `--after-id ID` after the database path, using the last exported row's
 `id` for that database.
+Add `--limit COUNT` to export at most that many rows per invocation.
 The export uses decimal strings for timestamps and
 counters to retain their full precision. New samples
 from checkpointed volumes include the persistent volume UUID as the two

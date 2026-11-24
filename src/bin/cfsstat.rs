@@ -15,7 +15,8 @@ use std::{
 
 const USAGE: &str = "Usage: cfsstat PATH | cfsstat --io MOUNT-ROOT | \
                      cfsstat --record DATABASE MOUNT-ROOT | \
-                     cfsstat --record-file DATABASE FILE | cfsstat --history DATABASE [--after-id ID]";
+                     cfsstat --record-file DATABASE FILE | \
+                     cfsstat --history DATABASE [--after-id ID] [--limit COUNT]";
 const SQLITE_READONLY: c_int = 0x01;
 const SQLITE_READWRITE_CREATE: c_int = 0x02 | 0x04;
 const SPACE: &CStr = c"system.compressfs.stats";
@@ -194,7 +195,12 @@ fn save_sample(
     Database::open(&std::path::absolute(database)?, SQLITE_READWRITE_CREATE)?.exec(&sql)
 }
 
-fn write_history(database: &Path, after_id: u64, output: &mut dyn Write) -> io::Result<()> {
+fn write_history(
+    database: &Path,
+    after_id: i64,
+    limit: Option<i64>,
+    output: &mut dyn Write,
+) -> io::Result<()> {
     struct History<'a> {
         output: &'a mut dyn Write,
         error: Option<io::Error>,
@@ -241,7 +247,8 @@ fn write_history(database: &Path, after_id: u64, output: &mut dyn Write) -> io::
                            CASE WHEN io_json='{{}}' THEN 'file_path_hex' ELSE 'mount_path_hex' END,
                            lower(hex(mount_path)),
                            'space', json(space_json), 'io', json(io_json))
-        FROM compressfs_samples_v1 WHERE id > {after_id} ORDER BY id"
+        FROM compressfs_samples_v1 WHERE id > {after_id} ORDER BY id LIMIT {}",
+        limit.unwrap_or(-1)
     ))?;
     // SAFETY: SQLite calls write_sample synchronously and borrows the live handle,
     // SQL string, and exclusive callback context for this call.
@@ -294,16 +301,31 @@ fn run() -> io::Result<()> {
                 io_stats.as_deref(),
             )
         }
-        [flag, db] if flag == "--history" => {
-            write_history(Path::new(db), 0, &mut io::stdout().lock())
-        }
-        [flag, db, option, id] if flag == "--history" && option == "--after-id" => {
-            let id = id
-                .to_str()
-                .and_then(|id| id.parse::<u64>().ok())
-                .filter(|&id| i64::try_from(id).is_ok())
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid history ID"))?;
-            write_history(Path::new(db), id, &mut io::stdout().lock())
+        [flag, db, options @ ..] if flag == "--history" => {
+            let mut after_id = None;
+            let mut limit = None;
+            let mut pairs = options.chunks_exact(2);
+            for pair in &mut pairs {
+                let value = pair[1].to_str().and_then(|value| value.parse::<i64>().ok());
+                match (pair[0].to_str(), value) {
+                    (Some("--after-id"), Some(id)) if id >= 0 && after_id.is_none() => {
+                        after_id = Some(id);
+                    }
+                    (Some("--limit"), Some(count)) if count > 0 && limit.is_none() => {
+                        limit = Some(count);
+                    }
+                    _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
+                }
+            }
+            if !pairs.remainder().is_empty() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE));
+            }
+            write_history(
+                Path::new(db),
+                after_id.unwrap_or(0),
+                limit,
+                &mut io::stdout().lock(),
+            )
         }
         [flag, mount] if flag == "--io" => io::stdout()
             .lock()
@@ -401,7 +423,7 @@ mod tests {
 
         save_sample(&db, Path::new("/file"), 789, space, None).unwrap();
         let mut exported = Vec::new();
-        write_history(&db, 0, &mut exported).unwrap();
+        write_history(&db, 0, None, &mut exported).unwrap();
         let exported = std::str::from_utf8(&exported).unwrap();
         let rows: Vec<_> = exported.lines().collect();
         assert_eq!(rows.len(), 3);
@@ -414,13 +436,15 @@ mod tests {
         assert!(rows[2].contains(r#""file_path_hex":"2f66696c65""#));
         assert!(rows[2].ends_with(r#","io":{}}"#));
         let mut incremental = Vec::new();
-        write_history(&db, 2, &mut incremental).unwrap();
+        write_history(&db, 2, None, &mut incremental).unwrap();
         assert_eq!(incremental, format!("{}\n", rows[2]).as_bytes());
         incremental.clear();
-        write_history(&db, 3, &mut incremental).unwrap();
+        write_history(&db, 3, None, &mut incremental).unwrap();
         assert!(incremental.is_empty());
+        write_history(&db, 1, Some(1), &mut incremental).unwrap();
+        assert_eq!(incremental, format!("{}\n", rows[1]).as_bytes());
         let missing = scratch.0.join("missing.sqlite");
-        assert!(write_history(&missing, 0, &mut Vec::new()).is_err());
+        assert!(write_history(&missing, 0, None, &mut Vec::new()).is_err());
         assert!(!missing.exists());
     }
 
@@ -453,7 +477,7 @@ mod tests {
         });
 
         let mut exported = Vec::new();
-        write_history(&db, 0, &mut exported).unwrap();
+        write_history(&db, 0, None, &mut exported).unwrap();
         let rows: Vec<_> = std::str::from_utf8(&exported).unwrap().lines().collect();
         assert_eq!(rows.len(), COLLECTORS);
         for (index, row) in rows.iter().enumerate() {
