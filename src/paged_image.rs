@@ -111,7 +111,9 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             let mut slots = [0; DATA_START as usize];
             file.read_exact_at(&mut slots, 0)?;
             if slots.iter().any(|&byte| byte != 0) {
-                return Err(invalid("paged format-device requires zeroed checkpoint slots"));
+                return Err(invalid(
+                    "paged format-device requires zeroed checkpoint slots",
+                ));
             }
             format(&file, capacity, id, source)
         }
@@ -157,7 +159,9 @@ fn format(file: &File, capacity: u64, uuid: [u8; 16], source: Option<&Path>) -> 
 fn grow(path: &Path) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(path, true)?;
     if !capacity.is_multiple_of(PAGE_SIZE as u64) {
-        return Err(invalid("backing storage size must be aligned to 4096 bytes"));
+        return Err(invalid(
+            "backing storage size must be aligned to 4096 bytes",
+        ));
     }
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
     let checkpoints = CheckpointSet::open(capacity, read)?;

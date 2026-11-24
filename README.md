@@ -241,6 +241,9 @@ and verifies reads, extent-table exhaustion, and an overwrite that
 persists across remount. It needs GNU Make 4.4 or later and guest support for loop,
 virtio block, NVMe, and block and NVMe tracepoints. It enables the guest fsck
 checks on the read-fault images and uses separate logs under `build/`.
+The paged NVMe tests cover direct formatting, recovery of a synced write
+after an abrupt stop, cold recompression, online and offline discard,
+offline reclaim, and growth followed by a verified remount.
 
 The mount option `read_workspaces=N` sets the decode workspace count.
 Use a power of two from 1 to 32. The default is 4 and a fresh mount is

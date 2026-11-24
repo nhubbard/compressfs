@@ -157,7 +157,8 @@ fn report_json(report: &[u8]) -> io::Result<String> {
 }
 
 fn sequence(report: &[u8]) -> Option<&[u8]> {
-    report.split(|&byte| byte == b'\n')
+    report
+        .split(|&byte| byte == b'\n')
         .find_map(|line| line.strip_prefix(b"sequence="))
 }
 

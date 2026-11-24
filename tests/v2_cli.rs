@@ -829,7 +829,8 @@ fn fsck_checks_paged_checkpoints_and_payloads() {
         sequence: 0,
         ..broken_newest
     };
-    file.write_all_at(&broken_older.encode().unwrap(), 0).unwrap();
+    file.write_all_at(&broken_older.encode().unwrap(), 0)
+        .unwrap();
     let newest_survives = scratch.fsck(&["-n", "paged"]);
     assert_eq!(newest_survives.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&newest_survives.stderr)
