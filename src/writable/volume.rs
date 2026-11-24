@@ -701,15 +701,30 @@ impl<D: Device> Volume<D> {
                 "checkpoint outcome unknown; reopen the device",
             ));
         }
-        if sequence != self.current.sequence {
-            if self.current.sequence.checked_sub(1) != Some(sequence) {
-                return Err(bad_input("invalid repair checkpoint sequence"));
-            }
-            let (checkpoint, _) = roots(&self.device, sequence % 2, self.current.capacity)?;
-            self.snapshot = self
-                .previous
-                .take()
-                .ok_or_else(|| bad_input("missing repair checkpoint"))?;
+        let older = sequence != self.current.sequence;
+        let expected = if older {
+            self.previous
+                .as_ref()
+                .filter(|_| self.current.sequence.checked_sub(1) == Some(sequence))
+                .ok_or_else(|| bad_input("invalid repair checkpoint sequence"))?
+        } else {
+            &self.snapshot
+        };
+        let (checkpoint, snapshot) = roots(&self.device, sequence % 2, self.current.capacity)
+            .inspect_err(|_| self.frozen = true)?;
+        if checkpoint.sequence != sequence
+            || checkpoint.uuid != self.current.uuid
+            || checkpoint.version != self.current.version
+            || (!older && checkpoint != self.current)
+            || &snapshot != expected
+        {
+            self.frozen = true;
+            return Err(corrupt(
+                "selected repair checkpoint changed before publication",
+            ));
+        }
+        if older {
+            self.snapshot = snapshot;
             self.current = checkpoint;
         }
         // A metadata-only commit selects the alternate slot and a bank other

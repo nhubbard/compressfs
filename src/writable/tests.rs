@@ -871,6 +871,34 @@ fn repair_rejects_a_different_valid_checkpoint_at_the_expected_sequence() {
 }
 
 #[test]
+fn repair_stops_if_the_selected_checkpoint_has_changed() {
+    let mut volume = volume(8);
+    volume.write(0, 0, b"verified", 1).unwrap();
+    let mut changed = volume.snapshot.clone();
+    changed.files[0].mtime_ns += 1;
+    let bytes = changed.encode();
+    let mut header = volume.current.clone();
+    header.snapshot_crc = crc32(&bytes);
+    volume.device.write(header.bank(), &bytes).unwrap();
+    volume
+        .device
+        .write(header.slot() * BLOCK, &header.encode())
+        .unwrap();
+    volume.device.flush().unwrap();
+    let operations = volume.device.operation;
+
+    assert_eq!(
+        volume
+            .repair_in_place(header.sequence)
+            .unwrap_err()
+            .to_string(),
+        "selected repair checkpoint changed before publication"
+    );
+    assert!(volume.write(0, 0, b"unsafe retry", 2).is_err());
+    assert_eq!(volume.device.operation, operations);
+}
+
+#[test]
 fn growth_detects_a_silently_lost_checkpoint_or_snapshot() {
     let mut seed = volume(260);
     seed.write(0, 0, b"before growth", 1).unwrap();
