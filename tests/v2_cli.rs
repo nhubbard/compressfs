@@ -1935,6 +1935,7 @@ fn indexed_formatter_imports_links_only_in_the_extended_format() {
     let source = scratch.0.join("tree");
     fs::create_dir(&source).unwrap();
     symlink(std::ffi::OsStr::from_bytes(target), source.join("link")).unwrap();
+    fs::hard_link(source.join("link"), source.join("link-alias")).unwrap();
     fs::write(source.join("sample"), b"salvage-payload").unwrap();
     let run = |args: &[&str]| scratch.run_version("--indexed", args);
     let args = [
@@ -1989,9 +1990,19 @@ fn indexed_formatter_imports_links_only_in_the_extended_format() {
     assert!(diagnostic.contains(&format!(
         "checkpoint sequence 0, inode 2, chunk 0, byte offset {offset}"
     )));
+    let before = fs::read(&path).unwrap();
     let salvage = scratch.fsck(&["--salvage-copy", "salvaged", "index"]);
-    assert_eq!(salvage.status.code(), Some(4));
-    assert!(!scratch.0.join("salvaged").exists());
+    assert_eq!(salvage.status.code(), Some(1), "{:?}", salvage.stderr);
+    assert!(String::from_utf8_lossy(&salvage.stderr)
+        .contains("symbolic link inode 2 and all its names omitted"));
+    assert_eq!(scratch.fsck(&["-n", "salvaged"]).status.code(), Some(0));
+    let names = run(&["ls", "salvaged"]);
+    assert!(names.status.success());
+    assert_eq!(names.stdout, b"3\tsample\n");
+    let sample = run(&["read", "salvaged", "3", "0", "15"]);
+    assert!(sample.status.success());
+    assert_eq!(sample.stdout, b"salvage-payload");
+    assert_eq!(fs::read(&path).unwrap(), before);
 }
 
 #[test]

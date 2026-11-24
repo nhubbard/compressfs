@@ -421,14 +421,16 @@ paged, or indexed volumes.
 block device or detached image. It supports v2 through v4 and indexed volumes.
 `--salvage-copy OUTPUT SOURCE` can preserve readable data and replace
 damaged regular-file extents with holes in a new image. On indexed
-volumes, it selects a structurally readable checkpoint, preserves file
-sizes and names, and verifies both checkpoints in the output before
-publishing it. The source is read-only. Damaged symbolic-link targets
-and unrecoverable namespace corruption still require separate recovery.
-`make vm-nvme-indexed-salvage` damages a regular-file chunk, verifies
-the salvage copy, and mounts it on an emulated NVMe device. It checks
-the preserved symlink and zero-filled hole, then writes through the
-symlink and verifies the bytes after remount and offline fsck.
+volumes, it selects a structurally readable checkpoint and preserves
+regular-file sizes and names. A damaged symbolic link is removed along
+with every name that refers to its inode. The checker verifies both
+output checkpoints before publishing the copy. The source is read-only.
+Unrecoverable namespace corruption still requires separate recovery.
+`make vm-nvme-indexed-salvage` damages a regular-file chunk and a
+symbolic link, verifies the copy, and mounts it on an emulated NVMe
+device. It checks the removed aliases, preserved symlink, and zero-filled
+hole, then writes through the preserved link and verifies the bytes
+after remount and offline fsck.
 [Recovery behavior and exit statuses](docs/format-v2.md#offline-checking-and-checkpoint-recovery)
 
 The system checker can dispatch through `fsck -t compressfs -a -f SOURCE`

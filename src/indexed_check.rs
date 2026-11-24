@@ -258,6 +258,15 @@ pub(crate) fn verify_layout(
     retained: &IndexedCheckpoints,
     verify_payload: impl FnMut(extent_tree::Extent) -> io::Result<()>,
 ) -> io::Result<(NamespaceTotals, extent_tree::AllocationUsage)> {
+    verify_layout_with_link_targets(file, retained, verify_payload, true)
+}
+
+fn verify_layout_with_link_targets(
+    file: &File,
+    retained: &IndexedCheckpoints,
+    verify_payload: impl FnMut(extent_tree::Extent) -> io::Result<()>,
+    verify_link_targets: bool,
+) -> io::Result<(NamespaceTotals, extent_tree::AllocationUsage)> {
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
     let checkpoints: Vec<_> = retained
         .previous
@@ -299,7 +308,12 @@ pub(crate) fn verify_layout(
                 return Err(malformed("extent lies outside its inode"));
             }
             if inode.record.is_symlink() {
-                read_link_target(file, inode.record, chunk, extent, &mut [0; PAGE_SIZE])?;
+                if !inode.record.symlink_extent_valid(chunk, extent) {
+                    return Err(malformed("invalid symbolic link extent"));
+                }
+                if verify_link_targets {
+                    read_link_target(file, inode.record, chunk, extent, &mut [0; PAGE_SIZE])?;
+                }
             }
             let allocated = u64::from(extent.stored).next_multiple_of(PAGE_SIZE as u64);
             if index == current_index && inode.record.links != 0 && allocated > PAGE_SIZE as u64 {
@@ -410,8 +424,22 @@ pub(crate) fn readable_layout(
     NamespaceTotals,
     extent_tree::AllocationUsage,
 )> {
+    select_readable_layout(file, capacity, true)
+}
+
+fn select_readable_layout(
+    file: &File,
+    capacity: u64,
+    verify_link_targets: bool,
+) -> io::Result<(
+    IndexedCheckpoints,
+    NamespaceTotals,
+    extent_tree::AllocationUsage,
+)> {
     let retained = load_readable(file, capacity)?;
-    let layout = |roots: &IndexedCheckpoints| verify_layout(file, roots, |_| Ok(()));
+    let layout = |roots: &IndexedCheckpoints| {
+        verify_layout_with_link_targets(file, roots, |_| Ok(()), verify_link_targets)
+    };
     let error = match layout(&retained) {
         Ok((totals, usage)) => return Ok((retained, totals, usage)),
         Err(error) if recoverable(&error) => error,
@@ -538,9 +566,9 @@ pub(crate) fn repair(
 }
 
 /// Recover readable payloads from the newest structurally readable generation.
-/// Only regular-file payload damage can be converted into a hole.
+/// Damaged regular-file extents become holes. Bad link targets lose all names.
 pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> io::Result<u8> {
-    let (retained, _, _) = readable_layout(file, capacity)?;
+    let (retained, _, _) = select_readable_layout(file, capacity, false)?;
     let selected = retained.current;
     let capacity = selected.capacity;
     let mut metadata = BTreeMap::new();
@@ -584,6 +612,7 @@ pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> i
         let mut records = Vec::new();
         let mut packed = vec![0; MAX_STORED];
         let mut decoded = vec![0; CHUNK];
+        let mut target = [0; PAGE_SIZE];
         extent_tree::walk(
             selected.extent_root,
             DATA_START,
@@ -595,19 +624,28 @@ pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> i
                     .get_mut(&number)
                     .ok_or_else(|| malformed("salvage extent has no inode"))?
                     .record;
-                if let Err(error) = read_paged_payload(file, extent, &mut packed, &mut decoded) {
-                    if !recoverable(&error) || inode.is_symlink() {
-                        return Err(error);
+                let symlink = inode.is_symlink();
+                let bytes = if symlink {
+                    read_link_target(file, *inode, chunk, extent, &mut target)
+                        .map(|length| &target[..length])
+                } else {
+                    read_paged_payload(file, extent, &mut packed, &mut decoded)
+                        .map(|()| &packed[..extent.stored as usize])
+                };
+                let bytes = match bytes {
+                    Ok(bytes) => bytes,
+                    Err(error) if recoverable(&error) => {
+                        damage.push((number, chunk, extent, symlink, error));
+                        return Ok(());
                     }
-                    damage.push((number, chunk, extent, error));
-                    return Ok(());
-                }
+                    Err(error) => return Err(error),
+                };
                 let blocks = crate::disk_v2::blocks(u64::from(extent.stored));
                 let end = offset
                     .checked_add(blocks)
                     .filter(|&end| end <= capacity)
                     .ok_or(io::ErrorKind::StorageFull)?;
-                destination.write_all_at(&packed[..extent.stored as usize], offset)?;
+                destination.write_all_at(bytes, offset)?;
                 records.push(Ok((
                     (number, chunk),
                     extent_tree::Extent {
@@ -625,7 +663,7 @@ pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> i
             },
         )?;
         if damage.is_empty() {
-            return Err(crate::invalid("no damaged regular-file extents to salvage"));
+            return Err(crate::invalid("no damaged indexed payloads to salvage"));
         }
         let extent_end = offset
             .checked_add(extent_tree::pages_for_records(records.len() as u64) * PAGE_SIZE as u64)
@@ -640,6 +678,12 @@ pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> i
             records,
             |offset, page| destination.write_all_at(page, offset),
         )?;
+        for (number, _, _, symlink, _) in &damage {
+            if *symlink {
+                inodes.remove(number);
+            }
+        }
+        entries.retain(|entry| inodes.contains_key(&entry.inode));
         let inodes: Vec<_> = inodes.values().map(|inode| inode.record).collect();
         let mut page = [0; PAGE_SIZE];
         let (inode_root, directory_root) = crate::indexed_image::write_namespace(
@@ -681,7 +725,14 @@ pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> i
         verify(destination, &published)?;
         Ok(())
     })?;
-    for (number, chunk, extent, error) in &damage {
+    for (number, chunk, extent, symlink, error) in &damage {
+        if *symlink {
+            eprintln!(
+                "fsck.compressfs: sequence {}, symbolic link inode {number} and all its names omitted (target at byte {}): {error}",
+                selected.sequence, extent.offset
+            );
+            continue;
+        }
         let start = u64::from(*chunk) * CHUNK as u64;
         eprintln!(
             "fsck.compressfs: sequence {}, inode {number}, logical bytes {start}..{} replaced with a hole (payload at byte {}): {error}",

@@ -248,6 +248,8 @@ payload = b"A" * chunk + random.Random(0xC0FFEE).randbytes(chunk) + b"C" * chunk
 pathlib.Path(sys.argv[1]).write_bytes(payload)
 PYTHON_PAYLOAD
   ln -s sample "$work/tree/link"
+  ln -s damaged-link-target "$work/tree/bad-link"
+  ln -P "$work/tree/bad-link" "$work/tree/bad-link-alias"
   "$mkfs" --indexed format "$work/damaged.cfs" 1048576 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/tree" --extended-format
   "$fsck" -n "$work/damaged.cfs"
   python3 - "$work/damaged.cfs" "$work/tree/sample" <<'PYTHON_DAMAGE'
@@ -261,6 +263,10 @@ middle = pathlib.Path(sys.argv[2]).read_bytes()[chunk:2 * chunk]
 offset = contents.index(middle)
 assert contents.find(middle, offset + 1) == -1
 contents[offset] ^= 1
+target = b"damaged-link-target"
+offset = contents.index(target)
+assert contents.find(target, offset + 1) == -1
+contents[offset] = 0
 image.write_bytes(contents)
 PYTHON_DAMAGE
   before=$(sha256sum "$work/damaged.cfs")

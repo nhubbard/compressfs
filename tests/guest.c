@@ -6488,6 +6488,9 @@ static void verify_indexed_salvage(void)
 	device = probe_device();
 	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
 	      "mount the salvaged indexed NVMe volume writable");
+	check(lstat(ROOT "/bad-link", &info) < 0 && errno == ENOENT &&
+	      lstat(ROOT "/bad-link-alias", &info) < 0 && errno == ENOENT,
+	      "salvage omits every name of the damaged symbolic link");
 	fd = open(ROOT "/link", O_RDWR);
 	check(fd >= 0 && fstat(fd, &info) == 0 && info.st_size == 3 * CHUNK &&
 	      info.st_blocks == 16 && lseek(fd, 0, SEEK_HOLE) == CHUNK &&
