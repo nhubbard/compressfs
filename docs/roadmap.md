@@ -66,8 +66,12 @@ four-reader run fetched 16,801,792 bytes from the emulated device.
 On four vCPUs, one run at four workspaces took 241.4 ms with a p99 of
 19.29 ms. A run at eight workspaces took 130.0 ms with a p99 of 6.49 ms.
 These single-run TCG results show how extent size can change the
-workspace tradeoff. They leave queue overlap and physical NVMe
-performance to be measured.
+workspace tradeoff. A separate traced run on the same fixture recorded
+zero overlapping issues in the serial passes. With four readers, 141
+of 256 requests at four workspaces and 153 of 256 at eight were issued
+before earlier reads drained. Peak bytes in flight were 256 KiB and
+272 KiB, respectively. The trace measures overlap across the namespace.
+Per-queue utilization and physical NVMe performance remain unmeasured.
 
 On a writable checkpointed v2 image, `vm-nvme-concurrent-rw` measured
 38.7 ms with one reader and 39.2 ms with four readers. The four readers

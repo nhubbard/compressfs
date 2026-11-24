@@ -2611,6 +2611,57 @@ static uint64_t monotonic_ns(void)
 	return (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
 }
 
+static void verify_read_overlap(dev_t device, unsigned long long sectors, bool concurrent)
+{
+	FILE *trace = fopen("/trace/trace", "r");
+	unsigned long long issued = 0, completed = 0, peak = 0;
+	unsigned int requests = 0, overlapping = 0;
+	size_t capacity = 0;
+	char *line = NULL;
+
+	check(trace != NULL, "open NVMe request trace");
+	while (getline(&line, &capacity, trace) > 0) {
+		const char *event = strstr(line, "block_rq_issue:");
+		bool issue = event != NULL;
+		unsigned int maj, min, count;
+		unsigned long long start;
+		char rw[16];
+		int parsed;
+
+		if (issue)
+			parsed = sscanf(event, "block_rq_issue: %u,%u %15s %*u () %llu + %u",
+					&maj, &min, rw, &start, &count);
+		else {
+			event = strstr(line, "block_rq_complete:");
+			if (!event)
+				continue;
+			parsed = sscanf(event, "block_rq_complete: %u,%u %15s () %llu + %u",
+					&maj, &min, rw, &start, &count);
+		}
+		if (parsed != 5 || makedev(maj, min) != device || rw[0] != 'R')
+			continue;
+		/* A completion event can cover only part of a request. */
+		if (issue) {
+			requests++;
+			overlapping += issued > completed;
+			issued += count;
+			if (issued - completed > peak)
+				peak = issued - completed;
+		} else {
+			completed += count;
+			check(completed <= issued, "NVMe completions follow request issue");
+		}
+	}
+	check(!ferror(trace), "read NVMe request trace");
+	free(line);
+	fclose(trace);
+	check(requests && issued == completed && completed == sectors,
+	      "NVMe trace covers all sectors reported by device");
+	check(!concurrent || overlapping, "concurrent cold NVMe requests overlap");
+	printf("VM: %u NVMe read requests, %u issued before earlier reads drained, %llu peak bytes in flight\n",
+	       requests, overlapping, peak * 512);
+}
+
 enum { NVME_FILES = 4, NVME_SAMPLES_PER_FILE = 64 };
 
 static void sample_nvme_file(int file, int first_chunk, uint64_t *latencies, bool nowait)
@@ -2736,6 +2787,7 @@ static void concurrent_nvme_probe(int writable)
 	const char *device;
 	const char *workspace_option = getenv("compressfs_read_workspaces");
 	bool wide_payload = getenv("compressfs_nvme_wide") != NULL;
+	struct stat device_stat;
 	const size_t samples = NVME_FILES * NVME_SAMPLES_PER_FILE;
 	const size_t bytes = (samples + 1) * sizeof(uint64_t);
 	uint64_t *latencies = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
@@ -2747,6 +2799,16 @@ static void concurrent_nvme_probe(int writable)
 	load("/compressfs.ko", "");
 	device = probe_device();
 	check(mount("sysfs", "/sys", "sysfs", 0, NULL) == 0, "mount sysfs for NVMe stats");
+	if (wide_payload) {
+		check(stat(device, &device_stat) == 0, "stat traced NVMe namespace");
+		check(mkdir("/trace", 0700) == 0, "create tracefs mount point");
+		check(mount("tracefs", "/trace", "tracefs", 0, NULL) == 0, "mount NVMe tracefs");
+		trace_setting("/trace/tracing_on", "0");
+		trace_setting("/trace/trace_clock", "global");
+		trace_setting("/trace/buffer_size_kb", "1024");
+		trace_setting("/trace/events/block/block_rq_issue/enable", "1");
+		trace_setting("/trace/events/block/block_rq_complete/enable", "1");
+	}
 
 	for (int pass = 0; pass < (writable ? 4 : 2); pass++) {
 		int concurrent = pass != 0;
@@ -2783,6 +2845,10 @@ static void concurrent_nvme_probe(int writable)
 			check(workspaces == strtoull(workspace_option, NULL, 10), "report requested workspace count");
 		sequence = space_stats(root).sequence;
 		sectors = nvme_sectors_read();
+		if (wide_payload) {
+			trace_setting("/trace/trace", "\n");
+			trace_setting("/trace/tracing_on", "1");
+		}
 		start = monotonic_ns();
 		if (concurrent) {
 			check(pipe(gate) == 0, "create NVMe start gate");
@@ -2839,10 +2905,14 @@ static void concurrent_nvme_probe(int writable)
 				sample_nvme_file(i, 0, latencies + i * NVME_SAMPLES_PER_FILE, false);
 		}
 		elapsed = monotonic_ns() - start;
-		sectors = nvme_sectors_read() - sectors;
 		if (wide_payload)
+			trace_setting("/trace/tracing_on", "0");
+		sectors = nvme_sectors_read() - sectors;
+		if (wide_payload) {
 			check(sectors * 512 >= samples * 65536,
 			      "wide NVMe probe fetches at least 64 KiB per sampled chunk on average");
+			verify_read_overlap(device_stat.st_rdev, sectors, concurrent);
+		}
 		qsort(latencies, samples, sizeof(*latencies), compare_latency);
 		contentions = io_metric(root, "read_lock_contentions");
 		wait = io_metric(root, "read_lock_wait_ns");
@@ -2903,6 +2973,11 @@ static void concurrent_nvme_probe(int writable)
 		check(umount(ROOT) == 0, "unmount NVMe image");
 	}
 	check(umount("/sys") == 0, "unmount NVMe stats sysfs");
+	if (wide_payload) {
+		trace_setting("/trace/events/block/block_rq_issue/enable", "0");
+		trace_setting("/trace/events/block/block_rq_complete/enable", "0");
+		check(umount("/trace") == 0, "unmount NVMe tracefs");
+	}
 	check(munmap(latencies, bytes) == 0, "unmap latency samples");
 	puts("COMPRESSFS_CONCURRENT_NVME_PASS");
 }

@@ -174,7 +174,9 @@ Set `VM_VCPUS=4` to run the four-reader probe on four guest CPUs. The
 runner defaults to two vCPUs and NVMe modes require at least two.
 Set `VM_NVME_PAYLOAD=wide` with `make vm-nvme-concurrent` to sample
 larger Zstd extents. Each cold pass verifies at least 16 MiB of
-backing reads for 1 MiB returned to the readers.
+backing reads for 1 MiB returned to the readers. The wide probe requires
+tracefs block request issue and completion events. It reconciles traced
+sectors with device statistics and verifies that concurrent reads overlap.
 
 `make vm-nvme-trim` runs offline discard on an emulated NVMe namespace.
 It verifies that mounted devices are refused, both checkpoints survive,
