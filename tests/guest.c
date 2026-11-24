@@ -2544,11 +2544,14 @@ static void verify_paged(void)
 	memset(chunk, 'Z', CHUNK);
 	root = open_file(ROOT);
 	uint64_t path_reads = io_metric(root, "read_windows");
+	uint64_t write_windows = io_metric(root, "write_windows");
 
 	check(pwrite(fd, chunk, CHUNK, 0) == CHUNK && fsync(fd) == 0,
 	      "durably overwrite a paged chunk with compressible bytes");
 	check(io_metric(root, "read_windows") - path_reads == 2,
 	      "paged overwrite reads its leaf and parent once each");
+	check(io_metric(root, "write_windows") - write_windows == 2,
+	      "paged overwrite batches payload and metadata before a separate slot write");
 	close(root);
 	free(chunk);
 	check(pwrite(fd, "XY", 2, CHUNK - 3) == 2 && fsync(fd) == 0,
@@ -3309,7 +3312,7 @@ static void paged_raw_powercut(bool recovered)
 	puts("VM: raw paged NVMe write survives abrupt stop and compresses after restart");
 }
 
-static void paged_flush_fault(bool final, bool slot)
+static void paged_flush_fault(bool final, bool slot, bool batch)
 {
 	char data[4];
 	struct stat st;
@@ -3331,8 +3334,9 @@ static void paged_flush_fault(bool final, bool slot)
 	      report_metric(fd, STATS_XATTR, "sequence") == 0 &&
 	      pread(fd, data, sizeof(data), 0) == 3 && !memcmp(data, "old", 3),
 	      "failed paged write leaves old size, generation, and bytes visible");
-	check(io_metric(root, "flush_calls") == (final ? 2 : 1) &&
-	      io_metric(root, "preflush_errors") == (!final && !slot) &&
+	check(io_metric(root, "flush_calls") == (final ? 2 : batch ? 0 : 1) &&
+	      io_metric(root, "preflush_errors") == (!final && !slot && !batch) &&
+	      io_metric(root, "write_errors") == (slot || batch) &&
 	      io_metric(root, "final_flush_errors") == final,
 	      "paged write failed at the requested flush stage");
 	check(report_metric(root, STATS_XATTR, "frozen") == frozen &&
@@ -3347,6 +3351,10 @@ static void paged_flush_fault(bool final, bool slot)
 		      "uncertain paged publication blocks writes and reports sync errors");
 		check(fsync(fd) < 0 && errno == EIO,
 		      "later fsync still reports an uncertain paged checkpoint");
+	} else if (batch) {
+		check(fsync(fd) == 0, "a failed batch leaves the committed file healthy");
+		check(syncfs(root) < 0 && errno == EIO && syncfs(root) == 0,
+		      "syncfs reports the backing write error once");
 	} else {
 		check(fsync(fd) == 0 && syncfs(root) == 0,
 		      "paged preflush failure leaves prior publication healthy");
@@ -4779,9 +4787,11 @@ int main(void)
 			paged_namespace_fault(!strcmp(mode, "paged-create-final-flush-fault"));
 		if (mode && (!strcmp(mode, "paged-preflush-fault") ||
 			     !strcmp(mode, "paged-final-flush-fault") ||
-			     !strcmp(mode, "paged-slot-fault")))
+			     !strcmp(mode, "paged-slot-fault") ||
+			     !strcmp(mode, "paged-batch-fault")))
 			paged_flush_fault(!strcmp(mode, "paged-final-flush-fault"),
-					  !strcmp(mode, "paged-slot-fault"));
+					  !strcmp(mode, "paged-slot-fault"),
+					  !strcmp(mode, "paged-batch-fault"));
 		if (mode && (!strcmp(mode, "create-error") || !strcmp(mode, "rename-error")))
 			namespace_fault(!strcmp(mode, "rename-error"));
 		if (mode && !strcmp(mode, "orphan-recovery-error"))

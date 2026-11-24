@@ -471,7 +471,10 @@ the new metadata pages, and the payload change, without walking the
 proposed tree. The initial descent supplies both the old extent and
 the required page count. Native writes cache the leaf and its ancestors
 in a lazily allocated per-mount scratch buffer, so each path page is
-read once. Offline updates can use less scratch and reread ancestors. Shrinking truncate still scans the proposed tree when
+read once. The writer stages modified pages in the same reusable
+workspace and submits payload and metadata in one block-I/O batch
+before the first flush. Offline updates can use less scratch and
+reread ancestors. Shrinking truncate still scans the proposed tree when
 it changes the root. Sparse growth reuses the claims without reading
 tree pages. The cache changes only after the final flush. Truncate prunes mappings past EOF and clips the
 boundary extent's visible length. Growing by truncate changes the inode
@@ -521,6 +524,10 @@ and verify the new checkpoint pair offline.
 write has synced. The host verifies the raw generation with fsck and
 a full byte comparison. A fresh NVMe guest mounts that generation,
 compresses it when cold, and leaves a verified compressed successor.
+
+`vm-paged-batch-fault` fails the initial payload and metadata batch.
+It verifies that publication stops before either flush, leaving the
+previous checkpoint mountable and writable after restart.
 
 `vm-paged-slot-fault` injects an error writing the alternate slot
 and checks that the mount reports stage 5. A failed final flush reports

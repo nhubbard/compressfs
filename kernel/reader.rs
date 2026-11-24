@@ -663,6 +663,15 @@ fn merge_paged_claims(
     Ok(space)
 }
 
+fn paged_write_pages(scratch: &mut Option<Buffer>) -> Result<&mut [extent_wire::Page]> {
+    const PAGES: usize = 2 + extent_wire::MAX_LEVEL as usize + extent_wire::MAX_UPDATE_PAGES;
+    if scratch.is_none() {
+        *scratch = Some(Buffer::new(PAGES * extent_wire::PAGE_SIZE)?);
+    }
+    let buffer = scratch.as_mut().ok_or(EUCLEAN)?;
+    Ok(buffer.bytes_mut().as_chunks_mut::<{ extent_wire::PAGE_SIZE }>().0)
+}
+
 /// The caller serializes access to the retained state and freezes further
 /// writes if the slot outcome is uncertain.
 #[no_mangle]
@@ -694,13 +703,9 @@ unsafe extern "C" fn cfs_overwrite_paged(
             return Err(EFBIG);
         }
         let key = (1, (offset / CHUNK as u64) as u32);
-        const SCRATCH_PAGES: usize = 2 + extent_wire::MAX_LEVEL as usize;
-        if mount.write_scratch.is_none() {
-            mount.write_scratch = Some(Buffer::new(SCRATCH_PAGES * extent_wire::PAGE_SIZE)?);
-        }
-        let scratch = mount.write_scratch.as_mut().ok_or(EUCLEAN)?;
-        let (pages, _) = scratch.bytes_mut().as_chunks_mut::<{ extent_wire::PAGE_SIZE }>();
-        let [page, sibling, ancestors @ ..] = pages else { return Err(EUCLEAN); };
+        let pages = paged_write_pages(&mut mount.write_scratch)?;
+        let (path_pages, staged) = pages.split_at_mut(2 + extent_wire::MAX_LEVEL as usize);
+        let [page, sibling, ancestors @ ..] = path_pages else { return Err(EUCLEAN); };
         let read = |offset, page: &mut extent_wire::Page| {
             // SAFETY: The caller pins the mount and the page is writable.
             kernel::error::to_result(unsafe {
@@ -777,7 +782,7 @@ unsafe extern "C" fn cfs_overwrite_paged(
         };
         // SAFETY: C pins the device and serializes publication.
         let space = unsafe {
-            publish_paged_extent(sb, &mut mount.index, path, sibling, key, replacement,
+            publish_paged_extent(sb, &mut mount.index, path, sibling, staged, key, replacement,
                                  inode, payload, failure_stage)?
         };
         if defer {
@@ -798,6 +803,7 @@ unsafe fn publish_paged_extent(
     index: &mut PagedIndex,
     path: extent_wire::UpdatePath<'_>,
     sibling: &mut extent_wire::Page,
+    staged: &mut [extent_wire::Page],
     key: extent_wire::Key,
     mut replacement: extent_wire::Extent,
     inode: paged_wire::Inode,
@@ -812,6 +818,8 @@ unsafe fn publish_paged_extent(
     replacement.offset = plan.payload;
     let mut obsolete = [0; extent_wire::MAX_LEVEL as usize + 1];
     let mut obsolete_count = 0;
+    let mut segments = [WriteSegment::new(plan.payload, payload); extent_wire::MAX_UPDATE_PAGES + 1];
+    let mut count = 1;
     let extent_root = path.replace(
         replacement, plan.metadata(), sibling,
         |offset, page| {
@@ -821,16 +829,20 @@ unsafe fn publish_paged_extent(
             })
         },
         |offset, page| {
-            // SAFETY: Rust validated the reserved page and its alignment.
-            unsafe { write_blocks(sb, offset, page) }
+            let buffer = staged.get_mut(count - 1).ok_or(EUCLEAN)?;
+            buffer.copy_from_slice(page);
+            segments[count] = WriteSegment::new(offset, buffer);
+            count += 1;
+            Ok::<_, kernel::error::Error>(())
         },
         |offset| {
             obsolete[obsolete_count] = offset;
             obsolete_count += 1;
         },
     )?;
-    // SAFETY: The reservation is aligned and the payload is block padded.
-    unsafe { write_blocks(sb, plan.payload, payload)? };
+    if count != plan.metadata().len() + 1 {
+        return Err(EUCLEAN);
+    }
     let updated = paged_wire::Checkpoint {
         extent_root, sequence: replacement.generation, extent_pages: None,
         inode: Some(inode), ..current
@@ -839,6 +851,9 @@ unsafe fn publish_paged_extent(
         &index.current_claims, &obsolete[..obsolete_count], plan.metadata(),
         old.map(|extent| PagedClaim::payload(key, extent)), PagedClaim::payload(key, replacement),
     )?;
+    // SAFETY: The device and all aligned segment buffers remain live until
+    // the block layer finishes. None is reachable from a retained checkpoint.
+    kernel::error::to_result(unsafe { cfs_write_segments(sb, segments.as_ptr(), count) })?;
     // SAFETY: The same lock and device pin cover publication and installation.
     unsafe { finish_paged(sb, index, updated, Some(claims), sibling, failure_stage) }
 }
@@ -3268,12 +3283,12 @@ unsafe extern "C" fn cfs_recompress_publish_paged(
         if bytes >= disk_v2::blocks(u64::from(candidate.stored)) {
             return Ok(false);
         }
-        let mut scratch = Buffer::new(2 * extent_wire::PAGE_SIZE)?;
-        let (pages, _) = scratch.bytes_mut().as_chunks_mut::<{ extent_wire::PAGE_SIZE }>();
-        let [page, sibling] = pages else { return Err(EUCLEAN); };
+        let pages = paged_write_pages(&mut mount.write_scratch)?;
+        let (path_pages, staged) = pages.split_at_mut(2 + extent_wire::MAX_LEVEL as usize);
+        let [page, sibling, ancestors @ ..] = path_pages else { return Err(EUCLEAN); };
         let key = (1, candidate.chunk);
         let geometry = extent_wire::Geometry::new(paged_wire::DATA_START, current.capacity, current.sequence)?;
-        let path = extent_wire::update_path(current.extent_root, geometry, key, false, page, &mut [],
+        let path = extent_wire::update_path(current.extent_root, geometry, key, false, page, ancestors,
             |offset, page| {
                 // SAFETY: The mount and writable scratch page are live.
                 kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), page.len()) })
@@ -3295,7 +3310,7 @@ unsafe extern "C" fn cfs_recompress_publish_paged(
         };
         // SAFETY: C pins the mount and serializes the transaction.
         let space = unsafe {
-            publish_paged_extent(sb, &mut mount.index, path, sibling, key, replacement,
+            publish_paged_extent(sb, &mut mount.index, path, sibling, staged, key, replacement,
                                  inode, packed.bytes(), failure_stage)?
         };
         // SAFETY: The caller lends a distinct accounting result.

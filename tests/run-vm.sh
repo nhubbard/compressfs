@@ -25,12 +25,12 @@ case "$mode" in
   --nvme-sync-final-flush-fault) nvme=1; mode=--sync-final-flush-fault ;;
 esac
 case "$mode" in
-  ''|--concurrent|--concurrent-rw|--power-cut|--paged-power-cut|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--paged-preflush-fault|--paged-final-flush-fault|--paged-slot-fault|--paged-create-final-flush-fault|--paged-rename-final-flush-fault|--v4-limit|--trim|--fitrim|--paged-fitrim) ;;
+  ''|--concurrent|--concurrent-rw|--power-cut|--paged-power-cut|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--paged-preflush-fault|--paged-final-flush-fault|--paged-slot-fault|--paged-batch-fault|--paged-create-final-flush-fault|--paged-rename-final-flush-fault|--v4-limit|--trim|--fitrim|--paged-fitrim) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
 paged_flush=0
 case "$mode" in
-  --paged*-preflush-fault|--paged*-final-flush-fault|--paged-slot-fault) paged_flush=1 ;;
+  --paged*-preflush-fault|--paged*-final-flush-fault|--paged-slot-fault|--paged-batch-fault) paged_flush=1 ;;
 esac
 if [[ ( "$mode" == --concurrent* || "$mode" == --trim || "$mode" == --fitrim || "$mode" == --paged-fitrim || "$mode" == --paged-power-cut ) && "$nvme" == 0 ]]; then
   printf 'This probe requires the --nvme variant\n' >&2
@@ -342,11 +342,13 @@ if [[ "$mode" == --paged-power-cut ]]; then
 fi
 if (( paged_flush )); then
   drive=$work/powercut.cfs
-  if [[ "$mode" == --paged-slot-fault ]]; then
-    cat > "$work/blkdebug.conf" <<'RULE'
+  if [[ "$mode" == --paged-slot-fault || "$mode" == --paged-batch-fault ]]; then
+    sector=8
+    if [[ "$mode" == --paged-batch-fault ]]; then sector=32; fi
+    cat > "$work/blkdebug.conf" <<RULE
 [inject-error]
 event = "write_aio"
-sector = "8"
+sector = "$sector"
 errno = "5"
 once = "on"
 RULE
