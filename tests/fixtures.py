@@ -137,6 +137,17 @@ seq5 = image.read_bytes()
 (out / "v2-writeback").write_bytes(seq5)
 source.unlink()
 
+repair = out / "v2-new-payload-damaged"
+v2("format", repair, 2 * 1024 * 1024, "a9707dedcdf5462d9006e74319bc23da", "sample")
+source.write_bytes(b"older data")
+v2("write", repair, "sample", 0, source)
+source.write_bytes(b"newer data")
+v2("write", repair, "sample", 0, source)
+source.unlink()
+damaged_payload = bytearray(repair.read_bytes())
+damaged_payload[794624 + 4096] ^= 1
+repair.write_bytes(damaged_payload)
+
 expected = sample[:chunk] + bytes(chunk + 17) + b"tail data" + bytes(74)
 save("v2-expected", expected)
 save("v2-fallback-expected", expected[: 2 * chunk + 26])

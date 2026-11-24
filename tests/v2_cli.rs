@@ -192,3 +192,48 @@ fn fsck_checks_v1_frames() {
     image.write_all_at(b"X", 4096).unwrap();
     assert_eq!(scratch.fsck(&["v1.img"]).status.code(), Some(4));
 }
+
+#[test]
+fn fsck_repairs_from_whichever_checkpoint_has_complete_payloads() {
+    let scratch = Scratch::create();
+    scratch.expect(&[
+        "format",
+        "v2.img",
+        "2097152",
+        "1bfb0449885b9ae2ce530fa87a304326",
+        "sample",
+    ]);
+    fs::write(scratch.0.join("input"), b"older").unwrap();
+    scratch.expect(&["write", "v2.img", "sample", "0", "input"]);
+    fs::write(scratch.0.join("input"), b"newer").unwrap();
+    scratch.expect(&["write", "v2.img", "sample", "0", "input"]);
+    let healthy = fs::read(scratch.0.join("v2.img")).unwrap();
+    assert_eq!(
+        scratch
+            .fsck(&["--repair-copy", "unneeded", "v2.img"])
+            .status
+            .code(),
+        Some(16)
+    );
+    assert!(!scratch.0.join("unneeded").exists());
+
+    for (name, offset, expected, sequence) in [
+        ("old-damaged", 794624, b"newer", 2),
+        ("new-damaged", 798720, b"older", 1),
+    ] {
+        let source = scratch.0.join(name);
+        let mut damaged = healthy.clone();
+        damaged[offset] ^= 1;
+        fs::write(&source, &damaged).unwrap();
+        assert_eq!(scratch.fsck(&["-n", name]).status.code(), Some(4));
+        let output = format!("{name}-repaired");
+        let repair = scratch.fsck(&["--repair-copy", &output, name]);
+        assert_eq!(repair.status.code(), Some(1), "{:?}", repair.stderr);
+        assert!(
+            String::from_utf8_lossy(&repair.stdout).contains(&format!("from sequence {sequence}"))
+        );
+        assert_eq!(scratch.expect(&["read", &output, "sample"]), expected);
+        assert_eq!(scratch.fsck(&["-n", &output]).status.code(), Some(0));
+        assert_eq!(fs::read(source).unwrap(), damaged);
+    }
+}

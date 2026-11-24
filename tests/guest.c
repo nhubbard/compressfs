@@ -1330,6 +1330,21 @@ static void verify_tail_backfill(void)
 	puts("VM: batch allocation backfills the short tail into an earlier gap");
 }
 
+static void verify_payload_repair(void)
+{
+	int loop = attach("v2-repaired-new-payload-damaged", 0);
+	int fd;
+
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+	      "mount copy recovered from damaged payload");
+	fd = open_file(ROOT "/sample");
+	check_window(fd, (const unsigned char *)"older data", 10, 0, 10);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount payload repair");
+	detach(loop);
+	puts("VM: fsck recovers a complete older checkpoint after payload damage");
+}
+
 static void run(void)
 {
 	struct stat st;
@@ -1403,6 +1418,7 @@ static void run(void)
 	verify_v2("v2-bad-slot-zero", "/fixtures/v2-slot-one-expected", 44);
 	verify_v2("v2-repaired-bad-slot-zero", "/fixtures/v2-slot-one-expected", 44);
 	verify_v2_faults();
+	verify_payload_repair();
 	if (getenv("compressfs_fsck"))
 		verify_block_fsck();
 	verify_v2_writes("v2", NULL);

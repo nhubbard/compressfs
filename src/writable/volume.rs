@@ -389,17 +389,7 @@ impl<D: Device> Volume<D> {
 
     pub fn verify(&self) -> io::Result<(u64, usize, usize)> {
         let ranges = live_ranges(&self.snapshot, self.previous.as_ref())?;
-        let mut packed = vec![0; MAX_STORED as usize];
-        let mut output = vec![0; CHUNK];
-        for (&offset, entry) in &ranges {
-            self.decode_extent(&entry.payload, &mut packed, &mut output)
-                .map_err(|error| {
-                    io::Error::new(
-                        error.kind(),
-                        format!("payload at image offset {offset}: {error}"),
-                    )
-                })?;
-        }
+        self.verify_payloads(ranges.values().map(|entry| &entry.payload))?;
         Ok((
             self.current.sequence,
             1 + usize::from(self.previous.is_some()),
@@ -407,11 +397,55 @@ impl<D: Device> Volume<D> {
         ))
     }
 
+    fn verify_payloads<'a>(&self, extents: impl IntoIterator<Item = &'a Extent>) -> io::Result<()> {
+        let mut packed = vec![0; MAX_STORED as usize];
+        let mut output = vec![0; CHUNK];
+        for extent in extents {
+            let offset = extent.offset;
+            self.decode_extent(extent, &mut packed, &mut output)
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("payload at image offset {offset}: {error}"),
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
+    pub fn repair_sequence(&self) -> io::Result<u64> {
+        let Some(previous) = self.previous.as_ref() else {
+            self.verify()?;
+            return Ok(self.current.sequence);
+        };
+        match self.verify() {
+            Ok(_) => return Err(bad_input("both checkpoints and all payloads are healthy")),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
+            Err(error) => return Err(error),
+        }
+        match self.verify_payloads(self.snapshot.extents.values()) {
+            Ok(()) => Ok(self.current.sequence),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                self.verify_payloads(previous.extents.values())?;
+                Ok(self.current.sequence - 1)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     // Preserve only the verified root and its live payloads in the new image.
     // Then publish a second root through the normal checkpoint commit path.
-    pub fn repair_copy(&self, mut device: D) -> io::Result<()> {
+    pub fn repair_copy(&self, mut device: D, sequence: u64) -> io::Result<()> {
+        let snapshot = if sequence == self.current.sequence {
+            &self.snapshot
+        } else {
+            self.previous
+                .as_ref()
+                .filter(|_| self.current.sequence.checked_sub(1) == Some(sequence))
+                .ok_or_else(|| bad_input("invalid repair checkpoint sequence"))?
+        };
         let mut payload = vec![0; MAX_STORED as usize];
-        for extent in self.snapshot.extents.values() {
+        for extent in snapshot.extents.values() {
             let bytes = &mut payload[..extent.stored as usize];
             self.device.read(extent.offset, bytes)?;
             if crc32(bytes) != extent.crc {
@@ -419,8 +453,9 @@ impl<D: Device> Volume<D> {
             }
             device.write(extent.offset, bytes)?;
         }
-        let metadata = self.snapshot.encode();
+        let metadata = snapshot.encode();
         let current = Checkpoint {
+            sequence,
             length: metadata.len(),
             snapshot_crc: crc32(&metadata),
             ..self.current.clone()

@@ -120,14 +120,15 @@ degraded checkpoint redundancy, 8 for operational errors, or 16 for
 invalid usage. A fresh v2 image with a sequence-zero checkpoint and an
 unused, zeroed second slot is clean.
 
-`fsck.compressfs --repair-copy OUTPUT SOURCE` verifies v2 or v3 storage with
-one readable checkpoint and publishes a new image under an unused name.
-It copies only the payloads referenced by the surviving checkpoint
-and writes two valid roots. Both roots initially describe the same
-recovered state. Changes present only in the damaged checkpoint cannot
-be recovered. A verified repair returns 1. The source stays intact,
-including after a failed repair. Conflicting roots and damaged payloads
-require manual recovery.
+`fsck.compressfs --repair-copy OUTPUT SOURCE` verifies v2 or v3 storage
+and publishes a new image under an unused name. It selects the newest
+checkpoint whose metadata and all referenced payloads verify. If payload
+damage is confined to the newest checkpoint, the tool copies the older
+checkpoint and reports its sequence. Changes exclusive to the damaged
+checkpoint are lost from the repaired copy. Both output roots initially
+describe the selected state. A verified repair returns 1. The source stays
+intact, including after a failed repair. Conflicting roots or a source
+without a fully readable checkpoint require manual recovery.
 
 `mkcompressfs --v2 verify IMAGE` opens an unmounted image read-only with
 a shared advisory lock. It reports the selected sequence and the number

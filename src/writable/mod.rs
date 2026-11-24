@@ -182,20 +182,18 @@ pub(super) fn open_image(path: &Path, writable: bool) -> io::Result<(File, u64)>
 
 pub(super) fn check_image(file: &File, capacity: u64, output: Option<&Path>) -> io::Result<u8> {
     let volume = Volume::open(ImageFile(file), capacity)?;
-    let (sequence, roots, payloads) = volume.verify()?;
-    println!("Verified v{} sequence {sequence}, {roots} valid checkpoint(s), {payloads} unique payload(s)", volume.current.version);
     if let Some(output) = output {
-        if roots != 1 {
-            return Err(invalid("repair requires exactly one valid checkpoint"));
-        }
+        let sequence = volume.repair_sequence()?;
         publish(output, |destination| {
             destination.set_len(capacity)?;
-            volume.repair_copy(ImageFile(destination))?;
+            volume.repair_copy(ImageFile(destination), sequence)?;
             Ok(())
         })?;
-        println!("Published a repaired copy with two checkpoints");
+        println!("Published a repaired copy with two checkpoints from sequence {sequence}");
         return Ok(1);
     }
+    let (sequence, roots, payloads) = volume.verify()?;
+    println!("Verified v{} sequence {sequence}, {roots} valid checkpoint(s), {payloads} unique payload(s)", volume.current.version);
     if roots == 1 {
         let mut alternate = [0; crate::disk_v2::BLOCK as usize];
         file.read_exact_at(
