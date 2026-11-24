@@ -18,8 +18,8 @@ pub(super) enum Repair<'a> {
 }
 
 impl Repair<'_> {
-    pub(super) fn writes_copy(&self) -> bool {
-        matches!(self, Self::Copy(_) | Self::Salvage(_))
+    pub(super) fn can_read_degraded(&self) -> bool {
+        !matches!(self, Self::InPlace)
     }
 }
 
@@ -43,7 +43,7 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     let mut header = [0; format::HEADER];
     match file.read_exact_at(&mut header, 0) {
         Ok(()) => {}
-        Err(error) if repair.writes_copy() && error.raw_os_error() == Some(libc::EIO) => {
+        Err(error) if repair.can_read_degraded() && error.raw_os_error() == Some(libc::EIO) => {
             return writable::check_image(&file, capacity, repair);
         }
         Err(error) => return Err(error),

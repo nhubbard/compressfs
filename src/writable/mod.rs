@@ -256,18 +256,17 @@ fn display_path(path: Option<Vec<u8>>) -> String {
 }
 
 pub(super) fn check_image(file: &File, capacity: u64, repair: Repair<'_>) -> io::Result<u8> {
-    let mut volume = if repair.writes_copy() {
-        let (volume, unreadable) = Volume::open_for_copy(ImageFile(file), capacity)?;
-        if let Some(slot) = unreadable {
-            eprintln!(
-                "fsck.compressfs: checkpoint slot {slot} could not be read, using sequence {} for copy recovery",
-                volume.current.sequence
-            );
-        }
-        volume
+    let (mut volume, unreadable) = if repair.can_read_degraded() {
+        Volume::open_for_inspection(ImageFile(file), capacity)?
     } else {
-        Volume::open(ImageFile(file), capacity)?
+        (Volume::open(ImageFile(file), capacity)?, None)
     };
+    if let Some(slot) = unreadable {
+        eprintln!(
+            "fsck.compressfs: checkpoint slot {slot} could not be read, inspecting sequence {}",
+            volume.current.sequence
+        );
+    }
     if let Repair::Copy(output) = repair {
         let sequence = volume.repair_sequence(true)?;
         publish(output, |destination| {
@@ -316,7 +315,11 @@ pub(super) fn check_image(file: &File, capacity: u64, repair: Repair<'_>) -> io:
                     finding.reason
                 );
             }
-            return Ok(if scan.read_errors { 8 } else { 4 });
+            return Ok(if scan.read_errors || unreadable.is_some() {
+                8
+            } else {
+                4
+            });
         }
         Ok((
             volume.current.sequence,
@@ -326,6 +329,11 @@ pub(super) fn check_image(file: &File, capacity: u64, repair: Repair<'_>) -> io:
     } else {
         volume.verify()
     };
+    if unreadable.is_some() {
+        let (sequence, _, payloads) = verification?;
+        println!("Verified readable sequence {sequence}, {payloads} unique payload(s)");
+        return Ok(8);
+    }
     let needs_repair = match &verification {
         Ok((0, 1, _)) => {
             let mut alternate = [0; crate::disk_v2::BLOCK as usize];

@@ -205,17 +205,17 @@ impl<D: Device> Volume<D> {
         Self::open_inner(device, capacity, false).map(|(volume, _)| volume)
     }
 
-    pub fn open_for_copy(device: D, capacity: u64) -> io::Result<(Self, Option<u64>)> {
+    pub fn open_for_inspection(device: D, capacity: u64) -> io::Result<(Self, Option<u64>)> {
         Self::open_inner(device, capacity, true)
     }
 
-    fn open_inner(device: D, capacity: u64, copy_only: bool) -> io::Result<(Self, Option<u64>)> {
+    fn open_inner(device: D, capacity: u64, allow_unreadable: bool) -> io::Result<(Self, Option<u64>)> {
         // With an unreadable slot, only a separate destination can be written.
         let mut unreadable = None;
         let mut read = |slot| match roots(&device, slot, capacity) {
             Ok(root) => Ok(Some(root)),
             Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(None),
-            Err(e) if copy_only && e.raw_os_error() == Some(libc::EIO) => {
+            Err(e) if allow_unreadable && e.raw_os_error() == Some(libc::EIO) => {
                 unreadable = Some((slot, e));
                 Ok(None)
             }

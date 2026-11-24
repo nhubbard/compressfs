@@ -373,3 +373,10 @@ if [[ "$mode" == --write-io-trace ]]; then
   cmp "$work/expected" "$work/recovered"
   "$mkfs" --v2 verify "$work/powercut.cfs" | tee -a "$log"
 fi
+
+if [[ "$mode" == --checkpoint-read-fault && "${GUEST_FSCK:-0}" == 1 ]]; then
+  if ! rg -q '^Verified readable sequence 1, 1 unique payload' "$log"; then
+    printf 'The checker did not verify the surviving checkpoint. See %s\n' "$log" >&2
+    exit 1
+  fi
+fi

@@ -160,8 +160,9 @@ describe the selected state. A verified repair returns 1. The source stays
 intact, including after a failed repair. If a device read returns
 `EIO` for one checkpoint slot or metadata bank, copy recovery reports
 the unreadable slot and can proceed from the other checkpoint once its
-payloads verify. In-place repair and ordinary checks surface the read
-error.
+payloads verify. The read-only checker also examines the surviving
+checkpoint and its payloads, reports its findings, and returns status 8
+for the unreadable checkpoint. In-place repair stops at the read error.
 
 If neither checkpoint has a complete set of readable payloads,
 `fsck.compressfs --salvage-copy OUTPUT SOURCE` can use the newest

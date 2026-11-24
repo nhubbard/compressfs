@@ -768,7 +768,7 @@ fn copy_recovery_uses_a_readable_root_without_writing_the_source() {
         Volume::open(disk.clone(), capacity),
         Err(e) if e.raw_os_error() == Some(libc::EIO)
     ));
-    let (mut volume, unreadable) = Volume::open_for_copy(&mut disk, capacity).unwrap();
+    let (mut volume, unreadable) = Volume::open_for_inspection(&mut disk, capacity).unwrap();
     assert_eq!(unreadable, Some(0));
     assert_eq!(volume.repair_sequence(false).unwrap(), 1);
     assert!(volume.write(0, 0, b"change", 3).is_err());
@@ -838,7 +838,7 @@ fn repair_copy_falls_back_from_unreadable_newest_payloads() {
     let capacity = seed.current.capacity;
     let mut disk = seed.device.crash();
     disk.unreadable = Some(seed.snapshot.extents[&(0, 0)].offset);
-    let volume = Volume::open_for_copy(&mut disk, capacity).unwrap().0;
+    let volume = Volume::open_for_inspection(&mut disk, capacity).unwrap().0;
     assert!(volume.repair_sequence(false).is_err());
     let sequence = volume.repair_sequence(true).unwrap();
     assert_eq!(sequence, 1);
