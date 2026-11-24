@@ -366,6 +366,15 @@ can save it alongside the I/O counters. The root report sets
 an invalid root page. A fresh image with a blank alternate slot
 reports zero. Fields that require a full
 extent walk are omitted.
+
+The userspace extent update primitive replaces an existing key by
+writing a new leaf and its ancestors, while both versions share
+unchanged branches. It verifies the replacement generation and
+requires a reserved metadata range disjoint from the new payload.
+The caller must reserve those blocks against both retained roots,
+write the replacement payload, and publish the resulting root in
+a durable checkpoint. Insertion, deletion, and checkpoint publication
+are outside this primitive.
 Inspect reports free
 bytes only with a complete checkpoint set. Inspect checks metadata
 and allocation ownership. Fsck also reads and verifies the payloads.

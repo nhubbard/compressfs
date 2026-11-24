@@ -365,14 +365,7 @@ pub fn build(
             }
             previous = Some(key);
             first.get_or_insert(key);
-            put_key(row, key);
-            put64(row, 12, value.offset);
-            put64(row, 20, value.generation);
-            put32(row, 28, value.stored);
-            put32(row, 32, value.logical);
-            put32(row, 36, value.visible);
-            put32(row, 40, value.codec);
-            put32(row, 44, value.crc);
+            put_extent(row, key, value);
             extent(row, data_start, capacity, sequence)?;
             let end = value.offset + u64::from(value.stored).next_multiple_of(PAGE_SIZE as u64);
             if value.offset < metadata_end && metadata_start < end {
@@ -445,6 +438,126 @@ fn emit_branch(
     Ok((first, offset))
 }
 
+/// Replace an existing key by copying its leaf and ancestors.
+///
+/// The caller must reserve the new payload and metadata range against
+/// both retained roots and keep partial output unpublished on error.
+/// The returned root belongs to the next checkpoint sequence.
+pub fn replace_extent(
+    checkpoint: &crate::paged_checkpoint::Checkpoint,
+    target: Key,
+    replacement: Extent,
+    metadata: std::ops::Range<u64>,
+    mut read: impl FnMut(u64, &mut Page) -> io::Result<()>,
+    mut write: impl FnMut(u64, &Page) -> io::Result<()>,
+) -> io::Result<u64> {
+    use crate::paged_checkpoint::DATA_START;
+
+    checkpoint.validate(checkpoint.capacity)?;
+    let geometry = Geometry::new(DATA_START, checkpoint.capacity, checkpoint.sequence)?;
+    if !valid_offset(metadata.start, PAGE_SIZE as u64, DATA_START, metadata.end)
+        || metadata.end > checkpoint.capacity
+        || !metadata.end.is_multiple_of(PAGE_SIZE as u64)
+    {
+        return Err(invalid("invalid replacement metadata reservation"));
+    }
+    let sequence = checkpoint
+        .sequence
+        .checked_add(1)
+        .ok_or_else(|| invalid("paged checkpoint sequence exhausted"))?;
+    if replacement.generation != sequence {
+        return Err(invalid(
+            "replacement extent generation does not match next checkpoint",
+        ));
+    }
+    checkpoint.validate_extent(target, replacement)?;
+    let mut row = [0; LEAF_ROW];
+    put_extent(&mut row, target, replacement);
+    extent(&row, DATA_START, checkpoint.capacity, sequence)?;
+    let payload_end = replacement.offset + crate::disk_v2::blocks(u64::from(replacement.stored));
+    if replacement.offset < metadata.end && metadata.start < payload_end {
+        return Err(invalid("replacement payload overlaps metadata reservation"));
+    }
+    if checkpoint.extent_root == 0 {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+
+    // Keep only node references and row offsets on descent. Each page is
+    // reread on unwind, so path construction needs just one page of scratch.
+    let mut path = Vec::new();
+    let mut page = [0; PAGE_SIZE];
+    let mut reference = NodeRef {
+        offset: checkpoint.extent_root,
+        ..NodeRef::default()
+    };
+    loop {
+        if metadata.contains(&reference.offset) {
+            return Err(invalid("replacement reservation overlaps the old path"));
+        }
+        let node = read_node(&mut page, reference, geometry, &mut read)?;
+        if node.level == 0 {
+            let slot = node
+                .rows()
+                .position(|row| key(row) == target)
+                .ok_or(io::ErrorKind::NotFound)?;
+            let start = HEADER + slot * LEAF_ROW;
+            page[start..start + LEAF_ROW].copy_from_slice(&row);
+            break;
+        }
+        let (slot, child) = node
+            .children(reference.upper)
+            .enumerate()
+            .take_while(|(_, child)| child.lower <= Some(target))
+            .last()
+            .ok_or(io::ErrorKind::NotFound)?;
+        path.push((reference, slot));
+        reference = child;
+    }
+    if (path.len() as u64 + 1) * PAGE_SIZE as u64 > metadata.end - metadata.start {
+        return Err(io::ErrorKind::StorageFull.into());
+    }
+
+    let mut address = metadata.start;
+    write_relocated_page(&mut page, address, &mut write)?;
+    while let Some((parent, slot)) = path.pop() {
+        let node = read_node(&mut page, parent, geometry, &mut read)?;
+        if !node
+            .children(parent.upper)
+            .nth(slot)
+            .is_some_and(|child| child.offset == reference.offset)
+        {
+            return Err(invalid("extent parent changed during replacement"));
+        }
+        put64(&mut page, HEADER + slot * BRANCH_ROW + 16, address);
+        address += PAGE_SIZE as u64;
+        write_relocated_page(&mut page, address, &mut write)?;
+        reference = parent;
+    }
+    Ok(address)
+}
+
+fn write_relocated_page(
+    page: &mut Page,
+    address: u64,
+    write: &mut impl FnMut(u64, &Page) -> io::Result<()>,
+) -> io::Result<()> {
+    put64(page, 8, address);
+    let checksum = crc32(&page[..CRC_OFFSET]);
+    put32(page, CRC_OFFSET, checksum);
+    write(address, page)
+}
+
+fn put_extent(row: &mut [u8], key: Key, value: Extent) {
+    put_key(row, key);
+    put64(row, 12, value.offset);
+    put64(row, 20, value.generation);
+    put32(row, 28, value.stored);
+    put32(row, 32, value.logical);
+    put32(row, 36, value.visible);
+    put32(row, 40, value.codec);
+    put32(row, 44, value.crc);
+}
+
 fn put32(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
@@ -462,6 +575,80 @@ fn put_key(row: &mut [u8], key: Key) {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn replacement_copies_only_the_leaf_and_its_ancestors() {
+        let checkpoint = crate::paged_checkpoint::Checkpoint {
+            uuid: [1; 16],
+            capacity: 65536,
+            sequence: 0,
+            extent_root: 8192,
+            extent_pages: None,
+            inode: None,
+        };
+        let old = BTreeMap::from([
+            (8192, page(8192, 1, &[((1, 0), 12288), ((1, 1), 16384)])),
+            (12288, page(12288, 0, &[((1, 0), 20480)])),
+            (16384, page(16384, 0, &[((1, 1), 24576)])),
+        ]);
+        let read_old = |offset, output: &mut Page| {
+            *output = old[&offset];
+            Ok(())
+        };
+        let replacement = Extent {
+            offset: 36864,
+            generation: 1,
+            stored: 1,
+            logical: 1,
+            visible: 1,
+            codec: 0,
+            crc: 42,
+        };
+        assert_eq!(
+            replace_extent(
+                &checkpoint,
+                (1, 0),
+                replacement,
+                28672..32768,
+                read_old,
+                |_, _| panic!("partial path must not be written on reservation exhaustion"),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::StorageFull
+        );
+        let mut written = BTreeMap::new();
+        let root = replace_extent(
+            &checkpoint,
+            (1, 0),
+            replacement,
+            28672..36864,
+            read_old,
+            |offset, page| {
+                written.insert(offset, *page);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(root, 32768);
+        assert_eq!(written.keys().copied().collect::<Vec<_>>(), [28672, 32768]);
+        let read = |offset, output: &mut Page| {
+            *output = *written.get(&offset).unwrap_or_else(|| &old[&offset]);
+            Ok(())
+        };
+        assert_eq!(
+            checkpoint.lookup((1, 0), read).unwrap().unwrap().offset,
+            20480
+        );
+        assert_eq!(
+            lookup(root, 8192, 65536, 1, (1, 0), read).unwrap(),
+            Some(replacement)
+        );
+        assert_eq!(
+            verify_retained_allocations((8192, 0), (root, 1), 8192, 65536, read).unwrap(),
+            (5, 3)
+        );
+    }
 
     #[test]
     fn formatted_layout_requires_contiguous_payloads() {
