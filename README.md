@@ -484,6 +484,11 @@ bytes in `mount_path_hex`. To resume an export, pass
 `--after-id ID` after the database path, using the last exported row's
 `id` for that database.
 Add `--limit COUNT` to export at most that many rows per invocation.
+Add `--file UUID:INODE` to select live and offline samples for one
+indexed file regardless of the recorded path. Use the 32-digit hex
+volume UUID from `mkcompressfs --indexed inspect SOURCE` and the decimal
+inode number from the file accounting report. Treat cloned volumes
+with the same UUID as one identity when using this filter.
 The export uses decimal strings for timestamps and
 counters to retain their full precision. New samples
 from checkpointed volumes include the persistent volume UUID as the two
