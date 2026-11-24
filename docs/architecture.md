@@ -98,7 +98,9 @@ chunk. Different workspaces can decode at the same time. Initially read-only
 mounts have immutable metadata. Mounts opened writable take a shared snapshot
 lock before the workspace mutex and hold both through the folio copy. That
 pins the metadata, referenced blocks and any pending write payload. The
-cache keys decoded data by physical offset and immutable extent ID. Metadata
+cache keys decoded data by physical offset and immutable extent ID. Raw
+extents are read and checksum-verified directly in the decoded buffer,
+so they need no scratch-to-scratch copy. Metadata
 commits and visible-prefix changes can reuse a cached allocation. A reused
 physical offset receives a new extent ID.
 Writers prepare and install snapshots under the exclusive lock and use

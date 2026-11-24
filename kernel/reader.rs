@@ -512,19 +512,19 @@ unsafe fn fill_chunk(state: &mut ReadState, ext: ChunkRead) -> Result {
         return Ok(());
     }
     state.cached_id = 0;
-    // SAFETY: A mounted block device and a sufficiently large buffer are live.
+    // Raw payloads already have the logical representation expected by folio
+    // fills and recompression. Read and verify them in the decoded buffer.
+    let target = if ext.raw { state.decoded } else { state.stored };
+    // SAFETY: A mounted block device and sufficiently large scratch are live.
     kernel::error::to_result(unsafe {
-        cfs_read_bytes(state.sb, ext.offset, state.stored, ext.stored)
+        cfs_read_bytes(state.sb, ext.offset, target, ext.stored)
     })?;
     // SAFETY: A successful block read initialized exactly ext.stored bytes.
-    let stored = unsafe { slice::from_raw_parts(state.stored, ext.stored) };
+    let stored = unsafe { slice::from_raw_parts(target, ext.stored) };
     if format::crc32(stored) != ext.crc {
         return Err(EIO);
     }
-    if ext.raw {
-        // SAFETY: The scratch buffers are disjoint and large enough.
-        unsafe { core::ptr::copy_nonoverlapping(state.stored, state.decoded, ext.logical) };
-    } else {
+    if !ext.raw {
         // SAFETY: The mount owns the decoder and output scratch, which are
         // disjoint from stored and exclusively borrowed under the workspace mutex.
         let (decoder, output) = unsafe {
