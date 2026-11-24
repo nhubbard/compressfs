@@ -364,8 +364,10 @@ least one allocation block. It replaces both the extent and inode paths
 in one checkpoint, preserving the logical bytes, timestamps, and older
 generation. It verifies both generations' metadata and reads back the
 modified chunk before publication. Full payload checks remain available
-through `fsck.compressfs -n`. Indexed background recompression remains
-pending.
+through `fsck.compressfs -n`. Use `mkcompressfs --indexed read-chunk
+SOURCE INODE CHUNK` to write the verified visible bytes of one mapped
+chunk to stdout. Unmapped chunks return an error. Indexed background
+recompression remains pending.
 The optional `verify_allocations` mount checks ownership across both
 retained checkpoints and reconciles per-inode allocation totals.
 Verified mounts report the resulting free space through `statfs`.

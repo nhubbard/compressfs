@@ -1553,15 +1553,27 @@ fn fsck_checks_indexed_namespace_and_extents_together() {
     assert_eq!(damaged.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&damaged.stderr).contains("payload checksum mismatch"));
     let run = |args: &[&str]| scratch.run_version("--indexed", args);
+    let damaged_chunk = run(&["read-chunk", "indexed", "3", "0"]);
+    assert!(!damaged_chunk.status.success());
+    assert!(damaged_chunk.stdout.is_empty());
     let refused = run(&["recompress", "indexed", "3", "0", "19"]);
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("payload checksum mismatch"));
     image.write_all_at(b"x", payload).unwrap();
+    let raw = run(&["read-chunk", "indexed", "3", "0"]);
+    assert!(raw.status.success(), "{:?}", raw.stderr);
+    assert_eq!(raw.stdout, [b'x'; 8192]);
+    let hole = run(&["read-chunk", "indexed", "3", "1"]);
+    assert!(!hole.status.success());
+    assert!(hole.stdout.is_empty());
 
     image.write_all_at(b"y", payload + 8192).unwrap();
     let recompressed = run(&["recompress", "indexed", "3", "0", "19"]);
     assert!(recompressed.status.success(), "{:?}", recompressed.stderr);
     assert!(String::from_utf8_lossy(&recompressed.stdout).contains("4096 bytes"));
+    let decoded = run(&["read-chunk", "indexed", "3", "0"]);
+    assert!(decoded.status.success(), "{:?}", decoded.stderr);
+    assert_eq!(decoded.stdout, raw.stdout);
     assert_eq!(scratch.fsck(&["-n", "indexed"]).status.code(), Some(4));
     image.write_all_at(b"x", payload + 8192).unwrap();
     let checked = scratch.fsck(&["-n", "indexed"]);

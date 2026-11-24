@@ -20,7 +20,7 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs::{self, File, Metadata, OpenOptions},
-    io,
+    io::{self, Write},
     ops::Range,
     os::unix::{
         ffi::OsStrExt,
@@ -29,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed inspect SOURCE\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed inspect SOURCE\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
 
 struct Input {
     inode: InodeRecord,
@@ -406,6 +406,36 @@ fn chmod(path: &Path, number: u64, mode: u16) -> io::Result<()> {
     )
 }
 
+fn read_chunk(source: &Path, inode: u64, chunk: u32) -> io::Result<()> {
+    let (file, capacity) = crate::check::open_source(source, false)?;
+    let retained = indexed_check::load(&file, capacity)?;
+    indexed_check::verify_layout(&file, &retained, |_| Ok(()))?;
+    let current = retained.current;
+    let extent = extent_tree::lookup(
+        current.extent_root,
+        DATA_START,
+        current.capacity,
+        current.sequence,
+        (inode, chunk),
+        |offset, page| file.read_exact_at(page, offset),
+    )?
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "no mapped indexed extent for this chunk",
+        )
+    })?;
+    let mut bytes = vec![0; CHUNK];
+    crate::check::read_paged_payload(&file, extent, &mut vec![0; MAX_STORED], &mut bytes)?;
+    io::stdout()
+        .lock()
+        .write_all(&bytes[..extent.visible as usize])
+}
+
+fn chunk_number(chunk: &OsString) -> io::Result<u32> {
+    u32::try_from(number(chunk)?).map_err(|_| invalid("chunk number exceeds u32"))
+}
+
 fn recompress(source: &Path, number: u64, chunk: u32, level: i32) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(source, true)?;
     let retained = indexed_check::load(&file, capacity)?;
@@ -618,9 +648,12 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             return trim(Path::new(target), true);
         }
     }
-    if let [command, target, inode, mode] = args.as_slice() {
+    if let [command, target, inode, argument] = args.as_slice() {
+        if command == "read-chunk" {
+            return read_chunk(Path::new(target), number(inode)?, chunk_number(argument)?);
+        }
         if command == "chmod" {
-            let mode = mode
+            let mode = argument
                 .to_str()
                 .and_then(|value| u16::from_str_radix(value, 8).ok())
                 .filter(|&value| value <= 0o777)
@@ -634,9 +667,12 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
                 level @ (10 | 19) => level as i32,
                 _ => return Err(invalid("compression level must be 10 or 19")),
             };
-            let chunk =
-                u32::try_from(number(chunk)?).map_err(|_| invalid("chunk number exceeds u32"))?;
-            return recompress(Path::new(target), number(inode)?, chunk, level);
+            return recompress(
+                Path::new(target),
+                number(inode)?,
+                chunk_number(chunk)?,
+                level,
+            );
         }
     }
     let [command, target, capacity_or_force, id, source] = args.as_slice() else {
