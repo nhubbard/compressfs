@@ -2318,6 +2318,22 @@ static void verify_paged(void)
 		expect_fsck_status("-n", 0);
 	detach(loop);
 
+	loop = attach("paged-grown-in-place", 1);
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount a paged image grown through its alternate checkpoint");
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0 && fstatfs(fd, &space) == 0 && space.f_blocks == 256 &&
+	      report_metric(fd, STATS_XATTR, "sequence") == 2 &&
+	      pread(fd, cross, 7, 84 * CHUNK) == 7 && !memcmp(cross, "new-end", 7),
+	      "paged growth mounts with mixed retained capacities");
+	check(pwrite(fd, "grown!!", 7, 84 * CHUNK) == 7 && fsync(fd) == 0,
+	      "write after in-place paged growth");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount paged growth fixture");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 0);
+	detach(loop);
+
 	loop = attach("paged-overwritten", 1);
 	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
 	      "mount paged image for verified synchronous overwrites");

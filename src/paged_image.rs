@@ -23,7 +23,7 @@ use std::{
     path::Path,
 };
 
-const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged inspect IMAGE\n       mkcompressfs --paged grow-copy IMAGE OUTPUT CAPACITY\n       mkcompressfs --paged read IMAGE NAME OFFSET LENGTH\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK\n       mkcompressfs --paged overwrite-chunk IMAGE NAME CHUNK SOURCE";
+const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged inspect IMAGE\n       mkcompressfs --paged grow IMAGE\n       mkcompressfs --paged grow-copy IMAGE OUTPUT CAPACITY\n       mkcompressfs --paged read IMAGE NAME OFFSET LENGTH\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK\n       mkcompressfs --paged overwrite-chunk IMAGE NAME CHUNK SOURCE";
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
@@ -32,8 +32,10 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         return Ok(());
     }
     if let [command, image] = args.as_slice() {
-        if command == "inspect" {
-            return inspect(Path::new(image));
+        match command.to_str() {
+            Some("inspect") => return inspect(Path::new(image)),
+            Some("grow") => return grow(Path::new(image)),
+            _ => {}
         }
     }
     if let [command, image, output, capacity] = args.as_slice() {
@@ -111,6 +113,48 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         })?;
         Ok(())
     })
+}
+
+fn grow(image: &Path) -> io::Result<()> {
+    let (file, capacity) = crate::writable::open_image(image, true)?;
+    if !capacity.is_multiple_of(PAGE_SIZE as u64) {
+        return Err(invalid("backing image size must be aligned to 4096 bytes"));
+    }
+    let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
+    let checkpoints = CheckpointSet::open(capacity, read)?;
+    if checkpoints.degraded() {
+        return Err(invalid("repair paged checkpoints before growing"));
+    }
+    crate::check::verify_paged(&file, &checkpoints)?;
+    let current = *checkpoints.current();
+    if capacity == current.capacity {
+        println!("Paged filesystem already uses {capacity} bytes");
+        return Ok(());
+    }
+    let grown = Checkpoint {
+        capacity,
+        sequence: current
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| invalid("paged checkpoint sequence exhausted"))?,
+        extent_pages: None,
+        ..current
+    };
+    crate::paged_checkpoint::publish_checkpoint(
+        &grown,
+        |offset, page| file.write_all_at(page, offset),
+        || file.sync_all(),
+    )?;
+    let reopened = CheckpointSet::open(capacity, read)?;
+    if reopened.current() != &grown || reopened.previous() != Some(&current) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "paged growth readback mismatch",
+        ));
+    }
+    crate::check::verify_paged(&file, &reopened)?;
+    println!("Grew paged filesystem to {capacity} bytes");
+    Ok(())
 }
 
 fn grow_copy(image: &Path, output: &Path, new_capacity: u64) -> io::Result<()> {

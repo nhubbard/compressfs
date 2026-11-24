@@ -1057,6 +1057,29 @@ fn paged_overwrites_rotate_checkpoints_and_reuse_retired_blocks() {
         .success());
     assert_eq!(fs::read(scratch.0.join("full")).unwrap(), full_before);
 
+    fs::copy(scratch.0.join("full"), scratch.0.join("enlarged")).unwrap();
+    let enlarged = OpenOptions::new()
+        .write(true)
+        .open(scratch.0.join("enlarged"))
+        .unwrap();
+    enlarged.set_len(32769).unwrap();
+    let unaligned = fs::read(scratch.0.join("enlarged")).unwrap();
+    assert!(!run(&["grow", "enlarged"]).status.success());
+    assert_eq!(fs::read(scratch.0.join("enlarged")).unwrap(), unaligned);
+    enlarged.set_len(32768).unwrap();
+    assert!(run(&["grow", "enlarged"]).status.success());
+    assert_eq!(scratch.fsck(&["-n", "enlarged"]).status.code(), Some(0));
+    let committed = fs::read(scratch.0.join("enlarged")).unwrap();
+    assert_eq!(&committed[..4096], &full_before[..4096]);
+    assert!(run(&["grow", "enlarged"]).status.success());
+    assert_eq!(fs::read(scratch.0.join("enlarged")).unwrap(), committed);
+    assert!(
+        run(&["overwrite-chunk", "enlarged", "input", "0", "replace"])
+            .status
+            .success()
+    );
+    assert_eq!(run(&["read", "enlarged", "input", "0", "3"]).stdout, b"new");
+
     let original = fs::read(scratch.0.join("image")).unwrap();
     assert!(run(&["grow-copy", "image", "grown", "65536"])
         .status

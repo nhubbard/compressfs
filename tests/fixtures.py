@@ -504,6 +504,10 @@ finally:
     paged_source.unlink()
 subprocess.run([mkfs, "--paged", "grow-copy", out / "paged-overwritten",
                 out / "paged-grown", "1048576"], check=True)
+save("paged-grown-in-place", (out / "paged-overwritten").read_bytes())
+with (out / "paged-grown-in-place").open("r+b") as image:
+    image.truncate(1048576)
+subprocess.run([mkfs, "--paged", "grow", out / "paged-grown-in-place"], check=True)
 paged = bytearray((out / "paged-overwritten").read_bytes())
 paged[4096] ^= 1
 save("paged-overwrite-fallback", paged)

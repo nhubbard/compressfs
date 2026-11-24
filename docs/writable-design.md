@@ -356,6 +356,11 @@ Paged mounts support `SEEK_DATA` and `SEEK_HOLE`. The search uses
 extent keys to skip unmapped chunks and checks visible lengths for
 partial chunks. Finding the end of a dense run can visit multiple leaves.
 
+`mkcompressfs --paged grow IMAGE` adopts the length of an already
+enlarged, detached regular image. It verifies the retained checkpoints,
+flushes the backing image, then publishes the new capacity in the
+alternate slot. The preceding checkpoint retains its original capacity.
+
 `mkcompressfs --paged grow-copy IMAGE OUTPUT CAPACITY` creates a larger
 detached image without modifying the source. It copies the reachable
 metadata and verified payloads from both retained checkpoints, keeps
