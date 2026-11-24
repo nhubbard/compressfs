@@ -484,7 +484,7 @@ impl<'a> View<'a> {
             previous = Some(range.key);
             *out = range;
         }
-        ranges.sort_unstable_by_key(|range| range.extent.offset);
+        sort_physical_ranges(ranges);
         if ranges
             .windows(2)
             .any(|pair| pair[0].extent.end() > pair[1].extent.offset)
@@ -492,6 +492,38 @@ impl<'a> View<'a> {
             return Err(Invalid("overlapping extents"));
         }
         Ok(())
+    }
+}
+
+// Kernel task stacks are small. Keep the sort iterative and allocation-free.
+fn sort_physical_ranges(ranges: &mut [Range]) {
+    if ranges
+        .windows(2)
+        .all(|pair| pair[0].extent.offset <= pair[1].extent.offset)
+    {
+        return;
+    }
+
+    fn sift_down(heap: &mut [Range], mut root: usize) {
+        while root < heap.len() / 2 {
+            let mut child = 2 * root + 1;
+            if child + 1 < heap.len() && heap[child].extent.offset < heap[child + 1].extent.offset {
+                child += 1;
+            }
+            if heap[root].extent.offset >= heap[child].extent.offset {
+                break;
+            }
+            heap.swap(root, child);
+            root = child;
+        }
+    }
+
+    for root in (0..ranges.len() / 2).rev() {
+        sift_down(ranges, root);
+    }
+    for end in (1..ranges.len()).rev() {
+        ranges.swap(0, end);
+        sift_down(&mut ranges[..end], 0);
     }
 }
 

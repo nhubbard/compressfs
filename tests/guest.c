@@ -492,6 +492,21 @@ static void verify_v2_writes(const char *image, const char *options)
 	check(fd >= 0, "open writable file");
 	check(mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0) == MAP_FAILED,
 	      "writable mount mmap disabled");
+	int root = open_file(ROOT);
+	int other = open(ROOT "/empty", O_RDWR);
+	unsigned long long decodes;
+
+	check(other >= 0 && posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM) == 0,
+	      "prepare isolated chunk-cache test");
+	check_window(fd, expected, size, 0, 1);
+	decodes = io_metric(root, "decode_attempts");
+	check(decodes == 1 && pwrite(other, "X", 1, 0) == 1 && fsync(other) == 0,
+	      "commit unrelated file after caching a compressed chunk");
+	check_window(fd, expected, size, 4096, 1);
+	check(io_metric(root, "decode_attempts") == decodes,
+	      "unrelated checkpoint preserves decoded allocation");
+	close(other);
+	close(root);
 	check_window(fd, expected, size, patch_at, sizeof(patch));
 	check(pwrite(fd, patch, sizeof(patch), patch_at) == sizeof(patch),
 	      "single write spans a chunk boundary");
@@ -1900,7 +1915,7 @@ static void sample_nvme_file(int file, int first_chunk)
 	close(fd);
 }
 
-static void concurrent_nvme_probe(void)
+static void concurrent_nvme_probe(int writable)
 {
 	const char *device;
 
@@ -1914,7 +1929,8 @@ static void concurrent_nvme_probe(void)
 		uint64_t start, elapsed;
 		unsigned long long contentions, wait, decode;
 
-		check(mount(device, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "mount NVMe image");
+		check(mount(device, ROOT, "compressfs", writable ? 0 : MS_RDONLY, NULL) == 0,
+		      "mount NVMe image");
 		root = open_file(ROOT);
 		start = monotonic_ns();
 		if (concurrent) {
@@ -1952,9 +1968,10 @@ static void concurrent_nvme_probe(void)
 		check(io_metric(root, "decode_attempts") == 256 &&
 		      !io_metric(root, "decode_errors"), "one decode per sampled chunk");
 		check(concurrent || (!contentions && !wait), "serial reads have uncontended mount lock");
-		printf("VM: %d NVMe reader(s), 256 cold pages, %llu ns elapsed, "
+		printf("VM: %s mount, %d NVMe reader(s), 256 cold pages, %llu ns elapsed, "
 		       "%llu lock contentions, %llu ns waiting, %llu ns decoding\n",
-		       concurrent ? 4 : 1, (unsigned long long)elapsed, contentions, wait, decode);
+		       writable ? "writable" : "read-only", concurrent ? 4 : 1,
+		       (unsigned long long)elapsed, contentions, wait, decode);
 		close(root);
 		check(umount(ROOT) == 0, "unmount NVMe image");
 	}
@@ -2047,8 +2064,8 @@ int main(void)
 			punch_fault();
 		if (mode)
 			powercut(strcmp(mode, "error") == 0);
-		if (probe && !strcmp(probe, "concurrent"))
-			concurrent_nvme_probe();
+		if (probe && (!strcmp(probe, "concurrent") || !strcmp(probe, "concurrent-rw")))
+			concurrent_nvme_probe(!strcmp(probe, "concurrent-rw"));
 		else if (probe)
 			io_probe(probe);
 		else

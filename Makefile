@@ -53,7 +53,7 @@ clean:
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" clean
 	$(CARGO) clean
 
-.PHONY: vm-nvme vm-nvme-concurrent
+.PHONY: vm-nvme vm-nvme-concurrent vm-nvme-concurrent-rw
 vm-nvme: tools module
 	VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme}-read.log" ./tests/run-vm.sh --nvme-read
 	VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme}-write.log" ./tests/run-vm.sh --nvme-write
@@ -61,6 +61,9 @@ vm-nvme: tools module
 
 vm-nvme-concurrent: tools module
 	VM_LOG="$${VM_LOG:-build/vm-nvme-concurrent.log}" ./tests/run-vm.sh --nvme-concurrent
+
+vm-nvme-concurrent-rw: tools module
+	VM_LOG="$${VM_LOG:-build/vm-nvme-concurrent-rw.log}" ./tests/run-vm.sh --nvme-concurrent-rw
 
 .PHONY: vm-fsck-block
 vm-fsck-block: tools module

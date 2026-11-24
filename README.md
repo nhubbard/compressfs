@@ -101,7 +101,9 @@ The runner accepts compressed module files. A guest with built-in
 NVMe needs no `NVME_MODULES` setting.
 `make vm-nvme-concurrent` uses the same setup to compare one reader with four
 readers sampling separate Zstd chunks. It verifies the contents and prints
-elapsed time, Zstd decode time, and mount mutex wait totals.
+elapsed time, Zstd decode time, and lock wait totals.
+`make vm-nvme-concurrent-rw` runs the same read workload on a writable
+checkpointed image.
 
 ## Compression accounting
 

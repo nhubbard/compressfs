@@ -38,6 +38,12 @@ took 30.5 ms with a single reader and 34.1 ms with four readers. The
 four readers recorded 39 contended acquisitions and 23.1 ms of
 cumulative wait.
 
+On a writable checkpointed v2 image, `vm-nvme-concurrent-rw` measured
+38.7 ms with one reader and 39.2 ms with four readers. The four readers
+recorded 103 contended acquisitions and 36.6 ms of cumulative wait.
+This probe runs without concurrent writes. The v2 fixture uses aligned
+allocations, while the v1 fixture packs compressed payloads.
+
 - The current VFS readahead groups locked folios by logical chunk and
   decodes each requested span once with a synchronous demand fallback.
   Measure cold-cache misses and contention before adding asynchronous

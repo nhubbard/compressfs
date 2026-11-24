@@ -68,7 +68,6 @@ enum cfs_metric {
 struct cfs_read_workspace {
 	struct mutex lock;
 	struct cfs_read_state state;
-	u64 sequence;
 };
 
 struct cfs_sb {
@@ -629,11 +628,6 @@ static struct cfs_read_workspace *cfs_begin_read(struct cfs_sb *s, struct inode 
 		atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_READ_LOCK_WAIT_NS]);
 	}
 	cfs_lock_read_span(s, &workspace->lock);
-	if (s->mounted_writable && workspace->sequence != s->commit.sequence) {
-		/* The same extent table index can identify different data after a commit. */
-		workspace->state.cached = 0;
-		workspace->sequence = s->commit.sequence;
-	}
 	return workspace;
 }
 

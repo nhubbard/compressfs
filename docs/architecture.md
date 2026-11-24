@@ -97,8 +97,10 @@ and logical chunk index. Each workspace has a mutex and caches one decoded
 chunk. Different workspaces can decode at the same time. Initially read-only
 mounts have immutable metadata. Mounts opened writable take a shared snapshot
 lock before the workspace mutex and hold both through the folio copy. That
-pins the metadata, referenced blocks and any pending write payload. A new
-checkpoint sequence invalidates each workspace's cached chunk on next use.
+pins the metadata, referenced blocks and any pending write payload. The
+cache keys decoded data by physical offset and immutable extent ID. Metadata
+commits and visible-prefix changes can reuse a cached allocation. A reused
+physical offset receives a new extent ID.
 Writers take the snapshot lock exclusively and use separate scratch buffers.
 Readahead holds the selected lock for one logical chunk at a time, resolves
 the span once, and copies into each requested folio in order. It uses the

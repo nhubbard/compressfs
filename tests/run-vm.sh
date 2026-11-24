@@ -8,16 +8,17 @@ mode=${1:-}
 nvme=0
 case "$mode" in
   --nvme-concurrent) nvme=1; mode=--concurrent ;;
+  --nvme-concurrent-rw) nvme=1; mode=--concurrent-rw ;;
   --nvme-read) nvme=1; mode=--io-trace ;;
   --nvme-write) nvme=1; mode=--write-io-trace ;;
   --nvme-power-cut) nvme=1; mode=--power-cut ;;
 esac
 case "$mode" in
-  ''|--concurrent|--power-cut|--writeback-fault|--payload-write-fault|--punch-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault) ;;
+  ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--payload-write-fault|--punch-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
-if [[ "$mode" == --concurrent && "$nvme" == 0 ]]; then
-  printf 'Use --nvme-concurrent for the concurrent probe\n' >&2
+if [[ "$mode" == --concurrent* && "$nvme" == 0 ]]; then
+  printf 'Use an --nvme-concurrent variant for the concurrent probe\n' >&2
   exit 2
 fi
 if [[ -z "$mode" ]]; then
@@ -76,7 +77,7 @@ if (( nvme )) && [[ -n "${NVME_MODULES:-}" ]]; then
   done
 fi
 
-if [[ "$mode" == --concurrent ]]; then
+if [[ "$mode" == --concurrent* ]]; then
   args=()
   for i in {0..3}; do
     python3 -c 'import sys
@@ -85,7 +86,21 @@ for chunk in range(128):
     sys.stdout.buffer.write(bytes([i * 32 + chunk]) * 131072)' "$i" > "$work/file$i"
     args+=(--file "file$i" "$work/file$i")
   done
-  "$mkfs" "$work/powercut.cfs" "${args[@]}"
+  if [[ "$mode" == --concurrent-rw ]]; then
+    "$mkfs" --v2 format "$work/powercut.cfs" $((72 * 1024 * 1024)) \
+      1f43bf7fc46843c0a82cfca781a438cc file{0..3}
+    for i in {0..3}; do
+      for start in {0..112..16}; do
+        dd if="$work/file$i" of="$work/batch" bs=131072 skip="$start" count=16 status=none
+        "$mkfs" --v2 write "$work/powercut.cfs" "file$i" "$((start * 131072))" "$work/batch"
+      done
+      for chunk in {0..127}; do
+        "$mkfs" --v2 recompress "$work/powercut.cfs" "file$i" "$chunk" 10
+      done
+    done
+  else
+    "$mkfs" "$work/powercut.cfs" "${args[@]}"
+  fi
 elif [[ -n "$mode" ]]; then
   format=--v2
   if [[ "$mode" == --create-fault || "$mode" == --rename-fault ]]; then format=--v3; fi
@@ -228,6 +243,9 @@ RULE
   cmdline+=" compressfs_io_probe=$probe"
 elif [[ "$mode" == --concurrent ]]; then
   cmdline+=" compressfs_io_probe=concurrent"
+  probe_marker=COMPRESSFS_CONCURRENT_NVME_PASS
+elif [[ "$mode" == --concurrent-rw ]]; then
+  cmdline+=" compressfs_io_probe=concurrent-rw"
   probe_marker=COMPRESSFS_CONCURRENT_NVME_PASS
 elif [[ "$mode" == --write-io-trace ]]; then
   if (( !nvme )); then

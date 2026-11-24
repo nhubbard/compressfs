@@ -99,7 +99,8 @@ struct cfs_read_state {
 	struct cfs_decoder *decoder;
 	u8 *stored;
 	u8 *decoded;
-	size_t cached;
+	u64 cached_offset;
+	u64 cached_id;
 	u32 version;
 };
 

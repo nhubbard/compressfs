@@ -103,7 +103,8 @@ struct ReadState {
     decoder: *mut zstd::Decoder,
     stored: *mut u8,
     decoded: *mut u8,
-    cached: usize,
+    cached_offset: u64,
+    cached_id: u64,
     version: u32,
 }
 
@@ -440,7 +441,7 @@ unsafe fn read_span(
         return Err(EIO);
     }
     let chunk = ChunkRead {
-        key,
+        id: (key + 1) as u64,
         offset: ext.offset,
         stored: ext.stored,
         logical: ext.logical,
@@ -478,7 +479,7 @@ unsafe fn v2_read_span(
         return Ok((state.decoded, 0));
     }
     let chunk = ChunkRead {
-        key: slot,
+        id: ext.id,
         offset: ext.offset,
         stored: ext.stored as usize,
         logical: ext.logical as usize,
@@ -492,7 +493,7 @@ unsafe fn v2_read_span(
 }
 
 struct ChunkRead {
-    key: usize,
+    id: u64,
     offset: u64,
     stored: usize,
     logical: usize,
@@ -503,13 +504,14 @@ struct ChunkRead {
 // SAFETY: The state must own live disjoint scratch allocations. The extent
 // must have been validated to fit them and a raw extent has equal lengths.
 unsafe fn fill_chunk(state: &mut ReadState, ext: ChunkRead) -> Result {
-    let hit = state.cached == ext.key + 1;
+    // An allocation keeps its bytes until replaced. Reusing its offset gets a new ID.
+    let hit = state.cached_offset == ext.offset && state.cached_id == ext.id;
     // SAFETY: The mount and its atomic counters are live.
     unsafe { cfs_account_chunk_cache(state.sb, hit) };
     if hit {
         return Ok(());
     }
-    state.cached = 0;
+    state.cached_id = 0;
     // SAFETY: A mounted block device and a sufficiently large buffer are live.
     kernel::error::to_result(unsafe {
         cfs_read_bytes(state.sb, ext.offset, state.stored, ext.stored)
@@ -538,7 +540,8 @@ unsafe fn fill_chunk(state: &mut ReadState, ext: ChunkRead) -> Result {
         unsafe { cfs_account_decode(state.sb, start, stored.len(), decoded.is_err()) };
         decoded?;
     }
-    state.cached = ext.key + 1;
+    state.cached_offset = ext.offset;
+    state.cached_id = ext.id;
     Ok(())
 }
 
@@ -955,7 +958,7 @@ unsafe extern "C" fn cfs_update_file(
                 index,
                 offset,
                 mtime_ns,
-                |_, mut record, base| {
+                |mut record, base| {
                     if base >= offset {
                         return Ok(None);
                     }
@@ -1144,7 +1147,6 @@ unsafe fn publish_prepared(
     commit.previous_ranges = core::mem::replace(&mut commit.current_ranges, current_ranges);
     commit.sequence = checkpoint.sequence;
     commit.frozen = false;
-    state.cached = 0;
     Ok(())
 }
 
@@ -1765,7 +1767,7 @@ unsafe fn build_write(
         if let Some(ext) = old {
             if within != 0 || count != CHUNK {
                 let chunk = ChunkRead {
-                    key: slot,
+                    id: ext.id,
                     offset: ext.offset,
                     stored: ext.stored as usize,
                     logical: ext.logical as usize,
@@ -1836,7 +1838,7 @@ fn build_pruned_snapshot(
     index: usize,
     size: u64,
     stamp: u64,
-    mut update: impl FnMut(usize, Range, u64) -> Result<Option<Range>>,
+    mut update: impl FnMut(Range, u64) -> Result<Option<Range>>,
 ) -> Result<(Buffer, usize)> {
     let table = view.file_offset(view.files);
     let mut snapshot = Buffer::new(disk_v2::blocks(bytes.len() as u64) as usize)?;
@@ -1856,7 +1858,7 @@ fn build_pruned_snapshot(
         let mut record = view.extent(i).map_err(|_| EUCLEAN)?;
         if record.key.0 == index as u32 {
             let base = u64::from(record.key.1) * CHUNK as u64;
-            let Some(updated) = update(i, record, base)? else {
+            let Some(updated) = update(record, base)? else {
                 continue;
             };
             record = updated;
@@ -1887,7 +1889,7 @@ fn build_punch(
 ) -> Result<Change> {
     let mut payloads = Payloads::with_capacity(1, GFP_KERNEL)?;
     let (snapshot, len) =
-        build_pruned_snapshot(bytes, view, index, size, stamp, |slot, mut record, base| {
+        build_pruned_snapshot(bytes, view, index, size, stamp, |mut record, base| {
             let old = record.extent;
             let visible = u64::from(old.visible);
             let start = hole.start.saturating_sub(base).min(visible);
@@ -1919,7 +1921,7 @@ fn build_punch(
             .ok_or(ENOSPC)?;
             let mut payload = Buffer::new(disk_v2::blocks(visible) as usize)?;
             let chunk = ChunkRead {
-                key: slot,
+                id: old.id,
                 offset: old.offset,
                 stored: old.stored as usize,
                 logical: old.logical as usize,
@@ -2040,7 +2042,7 @@ unsafe extern "C" fn cfs_recompress_pick(
             }
             attempt.levels |= bit;
             let decode = ChunkRead {
-                key: slot,
+                id: extent.id,
                 offset: extent.offset,
                 stored: extent.stored as usize,
                 logical: extent.logical as usize,
