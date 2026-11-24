@@ -1837,8 +1837,17 @@ static int cfs_tree_fiemap(struct inode *inode, struct fiemap_extent_info *info,
 			return -ENOMEM;
 	}
 	down_read(&s->snapshot_lock);
-	ret = cfs_fiemap_tree(inode->i_sb, s->metadata, indexed, inode->i_ino, start,
-				 start + length, records, limit, &count);
+	if (!indexed && s->verify_allocations && !limit && !start && length >= i_size_read(inode)) {
+		u64 mapped = s->paged_space.payload.raw + s->paged_space.payload.zstd;
+
+		if (mapped > U32_MAX)
+			ret = -EOVERFLOW;
+		else
+			count = mapped;
+	} else {
+		ret = cfs_fiemap_tree(inode->i_sb, s->metadata, indexed, inode->i_ino, start,
+				     start + length, records, limit, &count);
+	}
 	up_read(&s->snapshot_lock);
 	if (ret)
 		goto out;

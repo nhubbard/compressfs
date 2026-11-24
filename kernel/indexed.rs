@@ -351,6 +351,9 @@ unsafe extern "C" fn cfs_fiemap_tree(
             // SAFETY: C pins the indexed snapshot and selects its matching type.
             let mount = unsafe { &*metadata.cast::<IndexedMount>() };
             let inode = &mount.inodes[mount.inode_index(number)?];
+            if mount.verified && limit == 0 && start == 0 && end >= inode.payload_end {
+                return u32::try_from(inode.payload.raw + inode.payload.zstd).map_err(|_| EOVERFLOW);
+            }
             if mount.verified && start >= inode.payload_end {
                 return Ok(0);
             }

@@ -7313,6 +7313,14 @@ static void verify_indexed_wide(void)
 	      report_metric(root, STATS_XATTR, compressed ? "zstd_extents" : "raw_extents") ==
 	      (uint64_t)count,
 	      "verify allocation and logical size for the indexed wide fixture");
+	struct fiemap extent_count_query = { .fm_length = UINT64_MAX };
+	unsigned long long count_reads = io_metric(root, "read_windows");
+	check(ioctl(fd, FS_IOC_FIEMAP, &extent_count_query) == 0 &&
+	      extent_count_query.fm_mapped_extents == (uint32_t)count &&
+	      io_metric(root, "read_windows") == count_reads,
+	      "full-file FIEMAP reports the verified count without tree reads");
+	printf("VM: indexed full-file FIEMAP counted %u mappings without tree reads\n",
+	       extent_count_query.fm_mapped_extents);
 	check(pread(fd, &marker, 1, midpoint) == 1 && marker == 'M' &&
 	      pread(fd, &marker, 1, (count - 1) * CHUNK) == 1 && marker == 'T',
 	      "read markers from separate extent branches at the midpoint and end");
