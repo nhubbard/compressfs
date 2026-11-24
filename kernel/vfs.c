@@ -1643,6 +1643,17 @@ static int cfs_getattr(struct mnt_idmap *idmap, const struct path *path, struct 
 	struct inode *inode = d_inode(path->dentry);
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 
+	/* V1 is immutable and every nonempty regular file stores Zstd frames. */
+	if (!s->commit.version) {
+		generic_fillattr(idmap, request_mask, inode, stat);
+		if (S_ISREG(inode->i_mode)) {
+			stat->attributes_mask |= STATX_ATTR_COMPRESSED;
+			if (stat->size)
+				stat->attributes |= STATX_ATTR_COMPRESSED;
+		}
+		return 0;
+	}
+
 	down_read(&s->snapshot_lock);
 	generic_fillattr(idmap, request_mask, inode, stat);
 	if (s->verify_allocations && S_ISREG(inode->i_mode) &&

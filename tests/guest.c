@@ -257,6 +257,16 @@ static void verify_sample(const unsigned char *expected, size_t size, unsigned i
 	close(fd);
 }
 
+static void verify_compression_attribute(int fd, bool compressed)
+{
+	struct statx info;
+
+	check(syscall(SYS_statx, fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS, &info) == 0 &&
+	      (info.stx_attributes_mask & STATX_ATTR_COMPRESSED) &&
+	      !!(info.stx_attributes & STATX_ATTR_COMPRESSED) == compressed,
+	      "statx reports the file compression state");
+}
+
 static void verify_empty(void)
 {
 	struct statfs fs;
@@ -265,7 +275,11 @@ static void verify_empty(void)
 	int fd = open_file(ROOT "/empty");
 
 	check(fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0, "empty file stat");
+	verify_compression_attribute(fd, false);
 	check(read(fd, &byte, 1) == 0, "empty file read");
+	close(fd);
+	fd = open_file(ROOT "/sample");
+	verify_compression_attribute(fd, true);
 	close(fd);
 	check(statfs(ROOT, &fs) == 0 && fs.f_bsize == 4096 && fs.f_blocks > 1 &&
 	      fs.f_files == 4 && fs.f_bfree == 0 && fs.f_namelen == 63, "statfs");
@@ -2348,16 +2362,6 @@ static void verify_indexed_level19(void)
 	check(umount(ROOT) == 0, "unmount verified indexed level-19 volume");
 	detach(loop);
 	puts("VM: indexed level-19 recompression saves blocks and survives remount");
-}
-
-static void verify_compression_attribute(int fd, bool compressed)
-{
-	struct statx info;
-
-	check(syscall(SYS_statx, fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS, &info) == 0 &&
-	      (info.stx_attributes_mask & STATX_ATTR_COMPRESSED) &&
-	      !!(info.stx_attributes & STATX_ATTR_COMPRESSED) == compressed,
-	      "statx reports the file compression state");
 }
 
 static void verify_indexed_fiemap(int fd)
