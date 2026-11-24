@@ -1231,25 +1231,29 @@ static int cfs_read_folio(struct file *file, struct folio *folio)
 	return len < 0 ? len : 0;
 }
 
-static void cfs_submit_readahead_pair(struct super_block *sb, u64 offset, size_t len)
+static void cfs_submit_readahead_pair(struct super_block *sb, u64 offset, size_t len, bool wait)
 {
 	struct buffer_head *buffers[CFS_READ_BATCH_BLOCKS];
 	u64 block = offset / CFS_BLOCK;
 	unsigned int remaining = DIV_ROUND_UP(offset % CFS_BLOCK + len, CFS_BLOCK);
-	struct blk_plug plug;
 
-	blk_start_plug(&plug);
 	while (remaining) {
+		struct blk_plug plug;
 		unsigned int count = min_t(unsigned int, remaining, ARRAY_SIZE(buffers));
 
 		if (cfs_pin_buffers(sb, block, buffers, count, GFP_NOFS | __GFP_MOVABLE))
 			break;
+		blk_start_plug(&plug);
 		bh_readahead_batch(count, buffers, REQ_RAHEAD);
+		blk_finish_plug(&plug);
+		/* Finish I/O while the snapshot still protects these extents from reuse. */
+		if (wait)
+			for (unsigned int i = 0; i < count; i++)
+				wait_on_buffer(buffers[i]);
 		cfs_put_buffers(buffers, count);
 		block += count;
 		remaining -= count;
 	}
-	blk_finish_plug(&plug);
 }
 
 static void cfs_readahead(struct readahead_control *ractl)
@@ -1258,7 +1262,8 @@ static void cfs_readahead(struct readahead_control *ractl)
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	loff_t end = readahead_pos(ractl) + readahead_length(ractl);
 	struct folio *folio = readahead_folio(ractl);
-	bool prefetch_pair = !s->mounted_writable && s->pair_readahead;
+	bool indexed = s->commit.version == CFS_INDEXED_VERSION;
+	bool prefetch_pair = s->pair_readahead && (!s->mounted_writable || indexed);
 
 	if (folio)
 		cfs_note_access(inode);
@@ -1284,7 +1289,7 @@ static void cfs_readahead(struct readahead_control *ractl)
 			if (bytes) {
 				u64 submit_start = ktime_get_ns();
 
-				cfs_submit_readahead_pair(inode->i_sb, physical, bytes);
+				cfs_submit_readahead_pair(inode->i_sb, physical, bytes, s->mounted_writable);
 				atomic64_inc(&s->metrics[CFS_READAHEAD_PAIRS]);
 				atomic64_add(bytes, &s->metrics[CFS_READAHEAD_PAIR_BYTES]);
 				atomic64_add(ktime_get_ns() - submit_start,

@@ -30,7 +30,10 @@ chunk and its adjacent raw tail. With default readahead, the two
 4 KiB payload blocks used two requests. With `pair_readahead`, they
 used one 16-sector NVMe request. The test flushes the guest partition's
 block cache before each fresh mount and verifies the returned bytes
-across the logical chunk boundary in both runs.
+across the logical chunk boundary in both runs. Writable indexed mounts
+wait for the paired backing reads while the shared snapshot lock
+still protects those allocations from reuse. The guest checks that an
+overwrite invalidates the prefetched file data.
 
 The `vm-nvme-concurrent` probe measures 256 cold file-cache pages on two
 QEMU vCPUs. Each page comes from a different 128 KiB Zstd chunk, with

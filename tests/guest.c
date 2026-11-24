@@ -4050,8 +4050,8 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	expect_device_maintenance_format(device, "trim-device", "--indexed", "--force", 1);
 	expect_device_maintenance_format(device, "reclaim", "--indexed", NULL, 1);
 	check(umount(ROOT) == 0, "unmount indexed NVMe partition");
-	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
-	      "mount the NVMe partition writable");
+	check(mount(device, ROOT, "compressfs", 0, "verify_allocations,pair_readahead") == 0,
+	      "mount the NVMe partition writable with paired readahead");
 	int root_fd = open_file(ROOT);
 	struct fstrim_range protected = { .start = 0, .len = 12288 };
 	struct fstrim_range stale = { .start = 255 * 4096, .len = 4096 };
@@ -4070,6 +4070,10 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	      "indexed FITRIM discards the selected free block");
 	free(aligned);
 	close(raw);
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0 && posix_fadvise(fd, CHUNK - 4096, 8192, POSIX_FADV_WILLNEED) == 0 &&
+	      io_metric(root_fd, "readahead_pairs") == 1,
+	      "pair adjacent extents on a writable indexed mount");
 	close(root_fd);
 	struct timespec legacy_times[] = {{0, UTIME_OMIT}, {4321, 123}};
 	check(utimensat(AT_FDCWD, ROOT "/sample", legacy_times, 0) == 0 &&
@@ -4079,6 +4083,13 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	check(stat(ROOT "/inside/alias", &alias) == 0 && alias.st_ino == source.st_ino &&
 	      alias.st_nlink == 2 && alias.st_mtim.tv_nsec == 123,
 	      "timestamp update preserves the imported alias");
+	check(pwrite(fd, "TAIL", 4, CHUNK) == 4 &&
+	      pread(fd, data, sizeof(data), CHUNK - 4) == sizeof(data) &&
+	      !memcmp(data, "IIIITAIL", sizeof(data)),
+	      "overwrite invalidates the prefetched indexed tail");
+	check(pwrite(fd, "tail", 4, CHUNK) == 4 && fsync(fd) == 0,
+	      "restore the source after testing writable paired readahead");
+	close(fd);
 	check(mkdir(ROOT "/work", 0755) == 0, "mkdir on the NVMe partition");
 	struct timespec epoch[] = {{0, UTIME_OMIT}, {0, 0}};
 	struct stat dir;
