@@ -119,7 +119,7 @@ struct cfs_sb {
 	struct cfs_recompress_attempt *attempts;
 	size_t scan_cursor;
 	u64 recompress_sequence;
-	u8 *compress_input;
+	struct cfs_read_state recompress_read;
 	u8 *compress_output;
 	struct cfs_encoder *encoder;
 };
@@ -182,6 +182,37 @@ static int cfs_publish_checkpoint(struct cfs_sb *s, struct cfs_prepared *prepare
 }
 
 #if IS_REACHABLE(CONFIG_ZSTD_COMPRESS)
+static int cfs_init_read_state(struct cfs_sb *s, struct cfs_read_state *state);
+
+static bool cfs_recompress_can_reclaim(struct cfs_sb *s)
+{
+	return s->recompress_sequence && s->recompress_sequence == s->commit.sequence &&
+	       !s->commit.frozen && !s->private_checkpoint && !s->pending &&
+	       !atomic_read(&s->foreground);
+}
+
+static void cfs_recompress_reclaim(struct cfs_sb *s)
+{
+	struct cfs_prepared *prepared;
+	int ret;
+
+	if (!down_write_trylock(&s->snapshot_lock))
+		return;
+	if (cfs_recompress_can_reclaim(s)) {
+		ret = cfs_prepare_reclaim(&s->commit, s->info.image_len, s->metadata,
+					  s->length, s->info.free_blocks, &prepared);
+		if (ret > 0)
+			ret = cfs_publish_checkpoint(s, prepared) ?: ret;
+		if (ret > 0)
+			atomic64_inc(&s->metrics[CFS_RECOMPRESS_RECLAIMS]);
+		else if (ret < 0)
+			atomic64_inc(&s->metrics[CFS_RECOMPRESS_ERRORS]);
+		if (ret != -ENOMEM)
+			s->recompress_sequence = 0;
+	}
+	up_write(&s->snapshot_lock);
+}
+
 static bool cfs_recompress_one(struct cfs_sb *s)
 {
 	struct super_block *sb = s->read.sb;
@@ -191,6 +222,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	ssize_t stored;
 	size_t workspace_bytes;
 	u64 start;
+	bool reclaim;
 	int picked;
 
 	/* Foreground operations win both snapshot lock acquisitions. */
@@ -201,7 +233,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		return false;
 	}
 	nofs = memalloc_nofs_save();
-	if (!down_write_trylock(&s->snapshot_lock))
+	if (!down_read_trylock(&s->snapshot_lock))
 		goto release;
 	picked = 0;
 	if (s->private_checkpoint || s->pending || atomic_read(&s->foreground)) {
@@ -209,27 +241,14 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	} else if (!s->commit.frozen && s->info.free_blocks <= 1) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_NO_SPACE]);
 	} else if (!s->commit.frozen) {
-		picked = cfs_recompress_pick(&s->read, &s->commit, s->info.image_len,
+		picked = cfs_recompress_pick(&s->recompress_read, &s->commit, s->info.image_len,
 					     s->metadata, s->length, s->attempts,
-					     &s->scan_cursor, s->compress_input, &candidate);
+					     &s->scan_cursor, &candidate);
 	}
-	if (!picked && s->recompress_sequence &&
-	    s->recompress_sequence == s->commit.sequence &&
-	    !s->private_checkpoint && !s->pending &&
-	    !atomic_read(&s->foreground)) {
-		int reclaimed = cfs_prepare_reclaim(&s->commit, s->info.image_len, s->metadata,
-						    s->length, s->info.free_blocks, &prepared);
-
-		if (reclaimed > 0)
-			reclaimed = cfs_publish_checkpoint(s, prepared) ?: reclaimed;
-		if (reclaimed > 0)
-			atomic64_inc(&s->metrics[CFS_RECOMPRESS_RECLAIMS]);
-		else if (reclaimed < 0)
-			atomic64_inc(&s->metrics[CFS_RECOMPRESS_ERRORS]);
-		if (reclaimed != -ENOMEM)
-			s->recompress_sequence = 0;
-	}
-	up_write(&s->snapshot_lock);
+	reclaim = !picked && cfs_recompress_can_reclaim(s);
+	up_read(&s->snapshot_lock);
+	if (reclaim)
+		cfs_recompress_reclaim(s);
 	memalloc_nofs_restore(nofs);
 	sb_end_write(sb);
 	if (picked < 0)
@@ -239,7 +258,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 
 	/* No device extent or filesystem lock is pinned during CPU work. */
 	start = ktime_get_ns();
-	stored = cfs_encode_frame(s->encoder, s->compress_input, candidate.visible, s->compress_output,
+	stored = cfs_encode_frame(s->encoder, s->recompress_read.decoded, candidate.visible, s->compress_output,
 				  s->info.max_stored, candidate.level, &workspace_bytes);
 	if (atomic64_read(&s->metrics[CFS_ENCODE_WORKSPACE_BYTES]) != workspace_bytes) {
 		atomic64_set(&s->metrics[CFS_ENCODE_WORKSPACE_BYTES], workspace_bytes);
@@ -325,15 +344,18 @@ static void cfs_recompress_work(struct work_struct *work)
 static int cfs_start_recompress(struct cfs_sb *s, u32 delay)
 {
 	unsigned int i;
+	int ret;
 
 	if (!delay)
 		return 0;
 	s->last_touch = kvcalloc(max_t(u32, 1, s->info.file_slots), sizeof(*s->last_touch), GFP_KERNEL);
 	s->attempts = kvcalloc(s->info.max_extents, sizeof(*s->attempts), GFP_KERNEL);
-	s->compress_input = vmalloc(s->info.chunk_size);
+	ret = cfs_init_read_state(s, &s->recompress_read);
+	if (ret)
+		return ret;
 	s->compress_output = vmalloc(s->info.max_stored);
 	s->encoder = cfs_encoder_create();
-	if (!s->last_touch || !s->attempts || !s->compress_input || !s->compress_output || !s->encoder)
+	if (!s->last_touch || !s->attempts || !s->compress_output || !s->encoder)
 		return -ENOMEM;
 	for (i = 0; i < s->info.entries; i++)
 		atomic64_set(&s->last_touch[i], get_jiffies_64());
@@ -1909,7 +1931,7 @@ static void cfs_kill_super(struct super_block *sb)
 	if (s) {
 		cfs_encoder_destroy(s->encoder);
 		vfree(s->compress_output);
-		vfree(s->compress_input);
+		cfs_free_read_state(&s->recompress_read);
 		kvfree(s->attempts);
 		kvfree(s->last_touch);
 		if (s->parallel_reads) {

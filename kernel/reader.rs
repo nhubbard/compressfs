@@ -2013,11 +2013,10 @@ unsafe extern "C" fn cfs_recompress_pick(
     length: usize,
     attempts: *mut RecompressAttempt,
     cursor: *mut usize,
-    decoded: *mut u8,
     candidate: *mut RecompressCandidate,
 ) -> i32 {
-    // SAFETY: The mount lock protects the live metadata and scratch, and
-    // worker ownership grants exclusive access to attempts, cursor and output.
+    // SAFETY: The shared snapshot lock pins the committed roots. The worker
+    // exclusively owns its decoder, attempts, cursor and result.
     let (state, commit, bytes, attempts, cursor) = unsafe {
         (
             &mut *state,
@@ -2079,10 +2078,9 @@ unsafe extern "C" fn cfs_recompress_pick(
                 return Err(error);
             }
             let (_, size, _) = view.file(index as usize).map_err(|_| EUCLEAN)?;
-            // SAFETY: The decoded prefix is initialized and the worker buffer is a
-            // separate CHUNK-byte allocation. No physical reference escapes.
+            // SAFETY: C lends the exclusive result slot. The decoded prefix
+            // stays in worker-owned scratch for encoding after unlocking.
             unsafe {
-                core::ptr::copy_nonoverlapping(state.decoded, decoded, extent.visible as usize);
                 candidate.write(RecompressCandidate {
                     id: extent.id,
                     size,

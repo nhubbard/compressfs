@@ -429,8 +429,10 @@ and truncate use the same prepared transaction and commit in the caller.
 The optional v2 worker runs once a second on the freezable workqueue. It
 scans at most 256 extent records per invocation and stages at most one
 candidate. In-memory file activity covers page-cache hits. The worker
-copies verified visible bytes while holding the mount mutex, then encodes
-with kernel Zstd outside that mutex and with no live disk mapping borrowed.
+loads and verifies a candidate using its own decode workspace under the
+shared snapshot lock. Foreground reads can fill folios during this step.
+The worker encodes directly from its decoded buffer after releasing the
+snapshot lock, with no live disk mapping borrowed.
 It re-enters the filesystem write section before publication and uses a
 try-lock plus the foreground-writer count to give foreground work priority.
 Rust rechecks the candidate's extent ID and visible length, file size, and
