@@ -70,6 +70,73 @@ def wide_checkpoint(wide, names, spare_blocks, wide_extents=4097, sparse_payload
         image.write(header)
 
 
+def indexed_wide_checkpoint(image_path):
+    page_size, chunk, count = 4096, 128 * 1024, 131_073
+    source = out / "indexed-wide-source"
+    source.mkdir()
+    (source / "sample").touch()
+    capacity = (count + 2048) * page_size
+    subprocess.run([mkfs, "--indexed", "format", str(image_path), str(capacity),
+                    "215bca19acd2446aabf8fdf67a484a28", str(source)], check=True)
+    with image_path.open("r+b") as image:
+        checkpoint = bytearray(image.read(page_size))
+        inode_page, directory_page = struct.unpack_from("<QQ", checkpoint, 40)
+        next_page = max(inode_page, directory_page) + page_size
+        payload_base = 2048 * page_size
+
+        def write_page(address, page):
+            struct.pack_into("<I", page, page_size - 4, zlib.crc32(page[:-4]))
+            image.seek(address)
+            image.write(page)
+
+        def node(level, rows):
+            nonlocal next_page
+            address = next_page
+            next_page += page_size
+            page = bytearray(page_size)
+            struct.pack_into("<8sQB3xI", page, 0, b"CFSEXT01", address, level, len(rows))
+            content = b"".join(rows)
+            page[64:64 + len(content)] = content
+            write_page(address, page)
+            return address
+
+        children = []
+        for first in range(0, count, 83):
+            rows = []
+            for index in range(first, min(first + 83, count)):
+                offset = payload_base + index * page_size
+                marker = {count // 2: b"M", count - 1: b"T"}.get(index, b"\0")
+                rows.append(struct.pack("<QIQQIIIII", 2, index, offset, 0, 1, 1, 1, 0,
+                                        zlib.crc32(marker)))
+                if marker != b"\0":
+                    image.seek(offset)
+                    image.write(marker)
+            children.append((first, node(0, rows)))
+        level = 1
+        while len(children) > 1:
+            parents = []
+            for start in range(0, len(children), 167):
+                rows = children[start:start + 167]
+                address = node(level, [struct.pack("<QI4xQ", 2, key, offset)
+                                       for key, offset in rows])
+                parents.append((rows[0][0], address))
+            children = parents
+            level += 1
+        assert next_page <= payload_base
+        image.seek(inode_page)
+        inodes = bytearray(image.read(page_size))
+        row = 32 + {b"CFSINO01": 48, b"CFSINO02": 64}[bytes(inodes[:8])]
+        assert struct.unpack_from("<Q", inodes, row)[0] == 2
+        struct.pack_into("<QQ", inodes, row + 8, (count - 1) * chunk + 1, count * page_size)
+        write_page(inode_page, inodes)
+        struct.pack_into("<Q", checkpoint, 56, children[0][1])
+        write_page(0, checkpoint)
+
+
+if len(sys.argv) == 4 and sys.argv[3] == "--indexed-wide":
+    indexed_wide_checkpoint(out / "powercut.cfs")
+    sys.exit(0)
+
 if len(sys.argv) == 4 and sys.argv[3] == "--wide-flush":
     wide_checkpoint(out / "powercut.cfs", ["bulk", "clean", "sample"], 64)
     sys.exit(0)

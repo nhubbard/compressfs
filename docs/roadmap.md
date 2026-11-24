@@ -56,6 +56,16 @@ when all its inodes have consistent link counts.
 
 ## NVMe and multiqueue I/O
 
+The `vm-nvme-indexed-wide` probe mounts an indexed volume with 131,073
+extents, appends one more, remounts, and verifies the volume offline.
+The sparse fixture has one visible byte in each mapped 128 KiB chunk.
+It exercises tree depth and extent count with a logical file size above
+16 GiB. In one emulated run the verified mount took 956 ms. Insertion
+and fsync took 957 ms, of which 943 ms was staged checkpoint validation
+and 4 ms was checkpoint I/O. The current writer walks the changed
+extent tree after staging the new path. This fixture provides a
+baseline for reducing that validation cost.
+
 The filesystem is a client of the Linux block layer. Backing reads
 submit up to 64 adjacent 4 KiB buffer heads. Aligned write windows can
 submit up to 64 blocks spanning multiple payloads.

@@ -6472,6 +6472,58 @@ static void nvme_trim_probe(int mounted)
 	puts("COMPRESSFS_NVME_TRIM_PASS");
 }
 
+static void verify_indexed_wide(void)
+{
+	const off_t count = 131073;
+	const off_t end = count * CHUNK;
+	char marker;
+	struct stat info;
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed wide devtmpfs");
+	load("/compressfs.ko", "");
+	const char *device = probe_device();
+	uint64_t start = monotonic_ns();
+
+	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount an indexed volume beyond the v4 extent ceiling");
+	printf("VM: indexed mount with %lld extents took %llu ms\n",
+	       (long long)count, (unsigned long long)((monotonic_ns() - start) / 1000000));
+	int fd = open(ROOT "/sample", O_RDWR);
+	int root = open_file(ROOT);
+
+	check(fd >= 0 && fstat(fd, &info) == 0 && info.st_blocks == count * 8 &&
+	      info.st_size == (count - 1) * CHUNK + 1 &&
+	      report_metric(root, STATS_XATTR, "raw_extents") == (uint64_t)count,
+	      "verify allocation and logical size for the indexed wide fixture");
+	check(pread(fd, &marker, 1, (count / 2) * CHUNK) == 1 && marker == 'M' &&
+	      pread(fd, &marker, 1, (count - 1) * CHUNK) == 1 && marker == 'T',
+	      "read markers from separate extent branches at and beyond 8 GiB");
+	unsigned long long validation = io_metric(root, "indexed_validation_ns");
+	unsigned long long checkpoint_io = io_metric(root, "checkpoint_io_ns");
+
+	start = monotonic_ns();
+	check(pwrite(fd, "N", 1, end) == 1 && fsync(fd) == 0 &&
+	      report_metric(root, STATS_XATTR, "raw_extents") == (uint64_t)count + 1,
+	      "insert and sync another indexed extent beyond the v4 ceiling");
+	printf("VM: indexed wide extent insertion and fsync took %llu ms\n",
+	       (unsigned long long)((monotonic_ns() - start) / 1000000));
+	printf("VM: indexed wide validation %llu ms, checkpoint I/O %llu ms\n",
+	       (io_metric(root, "indexed_validation_ns") - validation) / 1000000,
+	       (io_metric(root, "checkpoint_io_ns") - checkpoint_io) / 1000000);
+	close(root);
+	close(fd);
+	check(umount(ROOT) == 0 && mount(device, ROOT, "compressfs", MS_RDONLY,
+					"verify_allocations") == 0, "remount the wide indexed fixture");
+	fd = open_file(ROOT "/sample");
+	check(fstat(fd, &info) == 0 && info.st_size == end + 1 &&
+	      info.st_blocks == (count + 1) * 8 &&
+	      pread(fd, &marker, 1, end) == 1 && marker == 'N',
+	      "verify the appended indexed extent after remount");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount the wide indexed fixture");
+	puts("COMPRESSFS_INDEXED_WIDE_PASS");
+}
+
 static void verify_v4_extent_limit(void)
 {
 	const off_t extent_count = 131072;
@@ -6775,6 +6827,8 @@ int main(void)
 			paged_checkpoint_read_fault();
 		else if (probe && !strncmp(probe, "paged-recovered-", sizeof("paged-recovered-") - 1))
 			paged_flush_recovered(probe);
+		else if (probe && !strcmp(probe, "indexed-wide"))
+			verify_indexed_wide();
 		else if (probe && !strcmp(probe, "v4-limit"))
 			verify_v4_extent_limit();
 		else if (probe && (!strcmp(probe, "recovered-published") || !strcmp(probe, "recovered-old")))
