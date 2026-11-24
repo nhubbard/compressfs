@@ -13,6 +13,7 @@
 #include <linux/pagemap.h>
 #include <linux/slab.h>
 #include <linux/sched/mm.h>
+#include <linux/seq_file.h>
 #include <linux/statfs.h>
 #include <linux/uio.h>
 #include <linux/vmalloc.h>
@@ -36,7 +37,10 @@ struct cfs_sb {
 	struct cfs_mount_info info;
 	struct cfs_commit_state commit;
 	bool v2;
+	bool mounted_writable;
+	bool remounting_ro;
 	bool writeback;
+	bool recompress_stopped;
 	struct delayed_work writeback_work;
 	struct cfs_prepared *pending;
 	struct inode *pending_inode;
@@ -506,6 +510,10 @@ static ssize_t cfs_update_inode(struct inode *inode, u64 offset, const u8 *input
 		cfs_drain_writeback(s);
 		mutex_lock(&s->lock);
 	}
+	if (s->remounting_ro && !s->commit.frozen) {
+		ret = -EROFS;
+		goto unlock_commit;
+	}
 	ret = cfs_update_file(&s->read, &s->commit, s->info.image_len,
 			      &s->metadata, &s->length, inode->i_ino - CFS_FIRST_INO,
 			      offset, input, len, timespec64_to_ns(&stamp), &written,
@@ -528,6 +536,7 @@ static ssize_t cfs_update_inode(struct inode *inode, u64 offset, const u8 *input
 	} else if (s->commit.frozen) {
 		mapping_set_error(inode->i_mapping, ret);
 	}
+unlock_commit:
 	mutex_unlock(&s->lock);
 	memalloc_nofs_restore(nofs);
 unlock_mapping:
@@ -672,7 +681,7 @@ static struct inode *cfs_iget(struct super_block *sb, unsigned long ino,
 		inode->i_op = entry ? &simple_dir_inode_operations : &cfs_root_iops;
 		inode->i_fop = entry ? &simple_dir_operations : &cfs_root_fops;
 	} else {
-		inode->i_mode = S_IFREG | (sb_rdonly(sb) ? 0444 : 0644);
+		inode->i_mode = S_IFREG | (s->mounted_writable ? 0644 : 0444);
 		i_size_write(inode, entry->size);
 		inode_set_mtime_to_ts(inode, (struct timespec64) {
 			.tv_sec = entry->mtime_ns / NSEC_PER_SEC,
@@ -680,8 +689,8 @@ static struct inode *cfs_iget(struct super_block *sb, unsigned long ino,
 		});
 		inode->i_blocks = entry->blocks;
 		inode_set_ctime_to_ts(inode, inode_get_mtime(inode));
-		inode->i_fop = sb_rdonly(sb) ? &generic_ro_fops : &cfs_rw_fops;
-		if (!sb_rdonly(sb))
+		inode->i_fop = s->mounted_writable ? &cfs_rw_fops : &generic_ro_fops;
+		if (s->mounted_writable)
 			inode->i_op = &cfs_rw_iops;
 		inode->i_mapping->a_ops = &cfs_aops;
 	}
@@ -773,6 +782,17 @@ static int cfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	return ret;
 }
 
+static int cfs_show_options(struct seq_file *seq, struct dentry *root)
+{
+	struct cfs_sb *s = root->d_sb->s_fs_info;
+
+	if (s->writeback)
+		seq_puts(seq, ",writeback");
+	if (s->cold_seconds)
+		seq_printf(seq, ",recompress=%u", s->cold_seconds);
+	return 0;
+}
+
 static int cfs_freeze_fs(struct super_block *sb)
 {
 	struct cfs_sb *s = sb->s_fs_info;
@@ -836,6 +856,7 @@ static const struct super_operations cfs_super_ops = {
 	.statfs = cfs_statfs,
 	.sync_fs = cfs_sync_fs,
 	.freeze_fs = cfs_freeze_fs,
+	.show_options = cfs_show_options,
 };
 
 static int cfs_load_v1(struct super_block *sb, struct cfs_sb *s, u64 size)
@@ -893,6 +914,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		return -EINVAL;
 
 	mutex_init(&s->lock);
+	s->mounted_writable = !sb_rdonly(sb);
 	atomic_set(&s->foreground, 0);
 	s->read.sb = sb;
 	if (opts && opts->writeback) {
@@ -918,12 +940,21 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	return cfs_start_recompress(s, opts ? opts->cold_seconds : 0);
 }
 
+/* Serialized by s_umount during reconfigure and teardown. */
+static void cfs_stop_recompress(struct cfs_sb *s)
+{
+	if (!s->cold_seconds || s->recompress_stopped)
+		return;
+	disable_delayed_work_sync(&s->recompress);
+	s->recompress_stopped = true;
+}
+
 static void cfs_kill_super(struct super_block *sb)
 {
 	struct cfs_sb *s = sb->s_fs_info;
 
-	if (s && s->cold_seconds)
-		disable_delayed_work_sync(&s->recompress);
+	if (s)
+		cfs_stop_recompress(s);
 	if (s && s->writeback) {
 		cfs_drain_writeback(s);
 		disable_delayed_work_sync(&s->writeback_work);
@@ -1002,10 +1033,25 @@ static void cfs_free_context(struct fs_context *fc)
 static int cfs_reconfigure(struct fs_context *fc)
 {
 	const struct cfs_mount_options *opts = fc->fs_private;
+	struct super_block *sb = fc->root->d_sb;
+	struct cfs_sb *s = sb->s_fs_info;
 
-	if (opts && (opts->recompress_set || opts->writeback))
+	if (opts && ((opts->recompress_set && opts->cold_seconds != s->cold_seconds) ||
+		     (opts->writeback && !s->writeback)))
 		return -EOPNOTSUPP;
-	return (fc->sb_flags ^ fc->root->d_sb->s_flags) & SB_RDONLY ? -EROFS : 0;
+	if (!(fc->sb_flags_mask & SB_RDONLY) ||
+	    !!(fc->sb_flags & SB_RDONLY) == sb_rdonly(sb))
+		return 0;
+	if (!(fc->sb_flags & SB_RDONLY))
+		return -EROFS;
+
+	/* Also gate existing writers during an emergency forced remount. */
+	mutex_lock(&s->lock);
+	s->remounting_ro = true;
+	mutex_unlock(&s->lock);
+	cfs_stop_recompress(s);
+	/* An EIO here means the commit path is frozen until unmount. */
+	return cfs_sync_fs(sb, 1);
 }
 
 static const struct fs_context_operations cfs_context_ops = {

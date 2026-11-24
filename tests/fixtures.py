@@ -195,6 +195,8 @@ v2("format", online, 2 * 1024 * 1024,
 v2("write", online, "z-level", 0, strong_source)
 v2("recompress", online, "z-level", 0, 10)
 
+v2("format", out / "v2-remount", 2 * 1024 * 1024,
+   "60bcec92889041d09cc6bd79a87605f9", "sample")
 v2("format", out / "v2-batch", 4 * 1024 * 1024,
    "da47ca4af6b74446810631435e95ad23", "sample", "second")
 v2("format", out / "v2-batch-full", 794624 + chunk,

@@ -786,6 +786,70 @@ static void verify_block_fsck(void)
 	puts("VM: fsck claims unmounted block devices and refuses mounted devices");
 }
 
+static void verify_readonly_remount(void)
+{
+	int loop = attach("v2-remount", 1);
+	unsigned char *payload = malloc(CHUNK);
+	char *line = NULL;
+	size_t capacity = 0;
+	struct space_stats stats;
+	FILE *mountinfo;
+	int fd;
+	int found = 0;
+
+	check(payload != NULL, "allocate remount payload");
+	memset(payload, 'R', CHUNK);
+	check(mount(LOOP, ROOT, "compressfs", 0, "writeback,recompress=1") == 0,
+	      "mount for read-only transition");
+	check(mkdir("/proc", 0700) == 0 && mount("proc", "/proc", "proc", 0, NULL) == 0,
+	      "mount proc for mount options");
+	mountinfo = fopen("/proc/self/mountinfo", "r");
+	check(mountinfo != NULL, "open mountinfo");
+	while (getline(&line, &capacity, mountinfo) >= 0)
+		if (strstr(line, " /mnt ") && strstr(line, ",writeback,recompress=1"))
+			found = 1;
+	check(!ferror(mountinfo) && found, "mountinfo lists CompressFS options");
+	free(line);
+	fclose(mountinfo);
+	check(umount("/proc") == 0, "unmount proc");
+	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT, "writeback,recompress=1") == 0,
+	      "idempotent remount options");
+	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT, "recompress=2") < 0 &&
+	      errno == EOPNOTSUPP, "reject changing recompression policy");
+
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0, "open writable file before remount");
+	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT | MS_RDONLY, NULL) < 0 &&
+	      errno == EBUSY, "read-only remount rejects an open writer");
+	check(write(fd, payload, CHUNK) == CHUNK && close(fd) == 0,
+	      "stage data without an explicit fsync");
+	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT | MS_RDONLY,
+		    "writeback,recompress=1") == 0, "read-only remount drains writes");
+	check(open(ROOT "/sample", O_WRONLY) < 0 && errno == EROFS, "write open after remount");
+	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT, NULL) < 0 && errno == EROFS,
+	      "read-only remount cannot resume writes");
+	sleep(3);
+	fd = open_file(ROOT "/sample");
+	stats = space_stats(fd);
+	check(stats.sequence == 1 && stats.logical == CHUNK && stats.raw == 1 &&
+	      !stats.pending && !stats.frozen, "remount drains writes and stops recompression");
+	check_window(fd, payload, CHUNK, CHUNK - 512, 512);
+	close(fd);
+	check(umount(ROOT) == 0, "read-only transition unmount");
+	detach(loop);
+
+	loop = attach("v2-remount", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+	      "reopen image after read-only transition");
+	fd = open_file(ROOT "/sample");
+	check_window(fd, payload, CHUNK, CHUNK - 512, 512);
+	close(fd);
+	check(umount(ROOT) == 0, "reopened image unmount");
+	detach(loop);
+	free(payload);
+	puts("VM: read-only remount, option reporting and durable writeback verified");
+}
+
 static void run(void)
 {
 	struct stat st;
@@ -869,6 +933,7 @@ static void run(void)
 	puts("VM: explicit readahead remained coherent with concurrent overwrites");
 	verify_batch();
 	verify_online_recompression();
+	verify_readonly_remount();
 	puts("VM: compression accounting verified across v1, sparse v2, repair and online recompression");
 	puts("VM: v2 native writes, append, truncate, fsync, remount and ENOSPC verified");
 	puts("VM: v2 raw, Zstd, sparse and clipped reads, checkpoint fallback, fsck repair and errors verified");
@@ -947,6 +1012,8 @@ static void powercut(int inject_error)
 		check_window(fd, (const unsigned char *)payload, size, 0, 4096);
 		check_window(fd, (const unsigned char *)payload, size, CHUNK - 2, 64);
 		close(fd);
+		check(mount(NULL, ROOT, "compressfs", MS_REMOUNT | MS_RDONLY, NULL) < 0 &&
+		      errno == EIO, "read-only remount reports failed writeback");
 		check(umount(ROOT) == 0, "failed writeback unmount");
 		puts("COMPRESSFS_CUT_AFTER_WRITEBACK_ERROR");
 	} else {

@@ -139,6 +139,14 @@ successful verification.
 
 ## Native writable baseline
 
+A v2 read-write mount can transition to read-only with a filesystem
+remount. The VFS rejects the transition while a file is open for
+writing. The filesystem stops recompression and drains staged writes
+before allowing the transition. A failed commit returns `EIO`.
+To resume writing, unmount and mount again. The mount reports its
+configured `writeback` and `recompress` options in mountinfo. An
+idempotent remount can replay those options.
+
 A read-write v2 mount supports overwrite, append, sparse extension, shrink,
 and sync of existing files. A write can stage up to eight adjacent 128 KiB
 chunks in one checkpoint. The maximum accepted length is 1 MiB less the
