@@ -87,6 +87,8 @@ payload and one for the checkpoint slot. Namespace transactions stage
 their copied pages in batches of up to eight. The long-name churn
 test verifies that its final create stages metadata in one window
 before publishing the checkpoint slot in a separate window.
+Foreground indexed encoding allocates its output workspace on the first
+compression attempt and reuses it across checkpoints.
 
 The `vm-nvme-concurrent` probe measures 256 cold file-cache pages on two
 QEMU vCPUs. Each page comes from a different 128 KiB Zstd chunk, with

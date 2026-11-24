@@ -122,6 +122,7 @@ struct IndexedMount {
     roots: u32,
     allocator: Option<(PagedClaims, PagedGaps)>,
     encoder: super::zstd::Encoder,
+    encode_output: Option<Buffer>,
 }
 
 impl IndexedMount {
@@ -411,6 +412,7 @@ fn load_namespace(
         roots: 1,
         allocator: None,
         encoder: super::zstd::Encoder::default(),
+        encode_output: None,
     };
     let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
     let mut scratch = Buffer::new(PAGE * (usize::from(namespace_tree::MAX_LEVEL) + 1))?;
@@ -961,6 +963,7 @@ unsafe fn finish_indexed(
     // SAFETY: C pins the device and serializes publication.
     unsafe { publish_indexed_checkpoint(sb, current, next, scratch, failure_stage)? };
     updated.encoder = core::mem::take(&mut mount.encoder);
+    updated.encode_output = mount.encode_output.take();
     if updated.recompressible_offsets.is_none() {
         updated.recompressible_offsets = mount.recompressible_offsets.take();
     }
@@ -1115,8 +1118,13 @@ unsafe extern "C" fn cfs_write_indexed(
             && fits_timestamps
             && raw_bytes / PAGE as u64 + metadata_pages <= raw_budget
             && mount.space.largest_free_range >= raw_bytes;
-        let mut packed = if !defer && raw_bytes > PAGE as u64 {
-            let mut compressed = Buffer::new(disk_v2::blocks(format::MAX_STORED as u64) as usize)?;
+        let packed = if !defer && raw_bytes > PAGE as u64 {
+            if mount.encode_output.is_none() {
+                mount.encode_output = Some(Buffer::new(
+                    disk_v2::blocks(format::MAX_STORED as u64) as usize,
+                )?);
+            }
+            let compressed = mount.encode_output.as_mut().ok_or(EUCLEAN)?;
             // SAFETY: The pinned device covers I/O accounting for this encode.
             let start = unsafe { super::cfs_measure_start() };
             let workspace = mount.encoder.workspace_bytes();
@@ -1135,14 +1143,19 @@ unsafe extern "C" fn cfs_write_indexed(
             };
             let stored = result?;
             let blocks = disk_v2::blocks(stored as u64);
-            (stored != 0 && blocks < raw_bytes).then_some((compressed, stored, blocks))
+            if stored != 0 && blocks < raw_bytes {
+                compressed.bytes_mut()[stored..blocks as usize].fill(0);
+                Some((stored, blocks))
+            } else {
+                None
+            }
         } else {
             None
         };
         let mut padded_raw;
-        let (payload, stored, blocks, codec) = if let Some((buffer, stored, blocks)) = &mut packed {
-            buffer.bytes_mut()[*stored..*blocks as usize].fill(0);
-            (&buffer.bytes()[..*blocks as usize], *stored, *blocks, disk_v2::ZSTD)
+        let (payload, stored, blocks, codec) = if let Some((stored, blocks)) = packed {
+            let buffer = mount.encode_output.as_ref().ok_or(EUCLEAN)?;
+            (&buffer.bytes()[..blocks as usize], stored, blocks, disk_v2::ZSTD)
         } else if raw_bytes == visible as u64 {
             (data, visible, raw_bytes, disk_v2::RAW)
         } else {
