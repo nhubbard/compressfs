@@ -31,7 +31,19 @@ with `recompress=60`.
 
 ## Mount a partition
 
-The indexed format is ready for experiments on disposable partitions.
+The indexed format is ready for writable experiments on disposable
+partitions. The same filesystem driver mounts loop devices and direct
+partitions through the kernel block layer. An image file and a loop device
+are optional.
+
+Use regular files and directories for these experiments. Symbolic links,
+general-purpose extended attributes, POSIX ACLs, and shared writable
+mappings are outside the current compatibility envelope. Recursive copies
+and archives involving those features can fail to preserve the source
+tree. Keep the original data on a mature filesystem while evaluating
+CompressFS. Physical-drive qualification and validation at the scale of
+the Lean workload are still pending.
+
 The QEMU `make vm-nvme-indexed-format` test formats an actual NVMe
 partition with `--preserve-mtime` and verifies imported file and
 directory modification times. It reads compressed data, writes and syncs
