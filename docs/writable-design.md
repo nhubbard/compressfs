@@ -278,7 +278,10 @@ capacity, sequence, and extent root fields at bytes 24, 32, and 40.
 The optional inline inode records its 64-bit size at byte 48, name
 length at byte 56, and raw name at byte 57. At byte 128, an optional
 64-bit value records payload allocation bytes plus one. Zero means
-the allocation total is unavailable. At byte 136, sequence zero can
+the allocation total is unavailable. A reported allocation is zero
+bytes exactly when the extent tree is empty. For a nonempty tree, the
+reported payload allocation must leave room for at least its root page.
+At byte 136, sequence zero can
 record the extent metadata page count plus one. Zero means that summary
 is unavailable. Unused bytes through 4091
 are zero. The last four bytes hold the IEEE

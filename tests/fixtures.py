@@ -478,6 +478,21 @@ paged[48:144] = bytes(96)
 set32(paged, 4092, zlib.crc32(paged[:4092]))
 save("paged-inode-less-root", paged)
 
+# These headers pass CRC validation but contradict their allocation geometry.
+for label, root, allocated in (
+    ("root-with-zero-allocation", 4 * 4096, 0),
+    ("allocation-without-root", 0, 4096),
+    ("allocation-without-metadata-space", 4 * 4096, None),
+):
+    paged = bytearray((out / "paged").read_bytes())
+    capacity = struct.unpack_from("<Q", paged, 24)[0]
+    if allocated is None:
+        allocated = capacity - 8192
+    struct.pack_into("<Q", paged, 40, root)
+    struct.pack_into("<QQ", paged, 128, allocated + 1, 0)
+    set32(paged, 4092, zlib.crc32(paged[:4092]))
+    save("paged-" + label, paged)
+
 paged = bytearray((out / "paged").read_bytes())
 leaf = 8192
 assert paged[leaf:leaf + 8] == b"CFSEXT01"

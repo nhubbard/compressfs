@@ -136,7 +136,8 @@ impl Checkpoint {
                 inode.size > crate::disk_v2::MAX_SIZE
                     || inode.allocated_bytes.is_some_and(|bytes| {
                         !bytes.is_multiple_of(PAGE_SIZE as u64)
-                            || bytes > self.capacity - DATA_START
+                            || (bytes == 0) != (self.extent_root == 0)
+                            || bytes > self.capacity - DATA_START - PAGE_SIZE as u64
                     })
             })
             || (self.extent_root != 0

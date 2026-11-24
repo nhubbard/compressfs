@@ -2753,12 +2753,18 @@ static void verify_paged(void)
 	      "reject paged image with no valid root");
 	detach(loop);
 
-	loop = attach("paged-inode-less-root", 0);
-	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) < 0 && errno == EUCLEAN,
-	      "reject a paged checkpoint with an extent root and no inode");
-	if (getenv("compressfs_fsck"))
-		expect_fsck_status("-n", 4);
-	detach(loop);
+	const char *const invalid_geometry[] = {
+		"paged-inode-less-root", "paged-root-with-zero-allocation",
+		"paged-allocation-without-root", "paged-allocation-without-metadata-space",
+	};
+	for (size_t i = 0; i < sizeof(invalid_geometry) / sizeof(invalid_geometry[0]); i++) {
+		loop = attach(invalid_geometry[i], 0);
+		check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) < 0 && errno == EUCLEAN,
+		      invalid_geometry[i]);
+		if (getenv("compressfs_fsck"))
+			expect_fsck_status("-n", 4);
+		detach(loop);
+	}
 
 	loop = attach("paged-bad-payload", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "mount paged image with damaged payload");
