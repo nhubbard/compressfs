@@ -8,7 +8,7 @@ use core::{
     slice,
 };
 use kernel::{
-    alloc::{flags::GFP_KERNEL, KBox, KVec},
+    alloc::{flags::GFP_KERNEL, KBox, KVVec, KVec},
     error::code::{EAGAIN, EEXIST, EFBIG, EINVAL, EIO, ENOMEM, ENOSPC, ENOTEMPTY, ENXIO, EUCLEAN},
     prelude::*,
 };
@@ -438,7 +438,8 @@ fn paged_free_blocks(sb: *mut c_void, retained: &paged_wire::Retained) -> Result
     const LEVELS: usize = extent_wire::MAX_LEVEL as usize + 1;
     let mut scratch = Buffer::new(LEVELS * extent_wire::PAGE_SIZE)?;
     let (pages, _) = scratch.bytes_mut().as_chunks_mut::<{ extent_wire::PAGE_SIZE }>();
-    let mut claims = KVec::<PagedClaim>::new();
+    // Large volumes can outgrow a physically contiguous allocation.
+    let mut claims = KVVec::<PagedClaim>::new();
     for (root, checkpoint) in [Some(&retained.current), retained.previous.as_ref()]
         .into_iter().flatten()
         .enumerate()
@@ -448,6 +449,7 @@ fn paged_free_blocks(sb: *mut c_void, retained: &paged_wire::Retained) -> Result
         )?;
         let mut nodes = 0;
         let mut payload_bytes = 0;
+        let mut unclaimed = checkpoint.capacity - paged_wire::DATA_START;
         extent_wire::walk_items(
             checkpoint.extent_root,
             geometry,
@@ -473,6 +475,9 @@ fn paged_free_blocks(sb: *mut c_void, retained: &paged_wire::Retained) -> Result
                         })))
                     }
                 };
+                // Every allocation must fit within its own checkpoint even
+                // before exact ownership and cross-root sharing are checked.
+                unclaimed = unclaimed.checked_sub(length).ok_or(EUCLEAN)?;
                 claims.push(PagedClaim {
                     offset, end: offset + length, root, payload,
                 }, GFP_KERNEL).map_err(|_| ENOMEM)?;

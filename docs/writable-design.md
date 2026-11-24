@@ -370,8 +370,10 @@ mount option walks both retained trees before exposing the mount. It
 rejects degraded checkpoints, overlapping claims, and inconsistent
 inode block or metadata page totals. It reports free blocks through
 `statfs` after counting shared allocations once. The scan holds one
-record per reference in memory and checks metadata and allocation
-ownership. Payload CRCs remain checked on read or by offline fsck.
+record per reference in a virtually contiguous buffer. Total claimed
+bytes in each tree cannot exceed its volume capacity. The scan sorts
+the claims to detect allocation conflicts. Reads and offline fsck
+check payload CRCs.
 
 The shared Rust extent update primitive replaces an existing key by
 writing a new leaf and its ancestors, while both versions share
