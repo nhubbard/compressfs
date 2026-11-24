@@ -288,3 +288,9 @@ an unreadable slot could hold a newer generation. Two valid headers
 must agree on the UUID, carry consecutive sequences, and have
 nondecreasing capacity. The extent allocation checker uses each
 root's own recorded capacity.
+
+`fsck.compressfs -n` recognizes experimental paged checkpoint records.
+It checks both retained extent roots and verifies each unique payload's
+CRC and Zstd frame where applicable. It exits with status 4 for a
+degraded checkpoint set or invalid data and refuses repair operations
+on this format. This check covers the extent index and its payloads.

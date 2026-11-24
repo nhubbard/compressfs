@@ -744,3 +744,66 @@ fn salvage_reports_nested_paths_with_escaped_bytes() {
     assert!(report.lines().any(|line| line.contains("in checkpoint 4") &&
         line.contains(r#""/moved/line\n\xFF""#)), "{report}");
 }
+
+#[test]
+fn fsck_checks_paged_checkpoints_and_payloads() {
+    use compressfs::{
+        extent_tree::{self, Extent, PAGE_SIZE},
+        paged_checkpoint::{Checkpoint, DATA_START},
+    };
+
+    let scratch = Scratch::create();
+    let path = scratch.0.join("paged");
+    let file = fs::File::create(path).unwrap();
+    let capacity = 4 * PAGE_SIZE as u64;
+    file.set_len(capacity).unwrap();
+    let payload_offset = 3 * PAGE_SIZE as u64;
+    file.write_all_at(b"x", payload_offset).unwrap();
+    let root = extent_tree::build(
+        DATA_START,
+        payload_offset,
+        DATA_START,
+        capacity,
+        0,
+        [Ok((
+            (1, 0),
+            Extent {
+                offset: payload_offset,
+                generation: 0,
+                stored: 1,
+                logical: 1,
+                visible: 1,
+                codec: 0,
+                crc: 0x8cdc1683,
+            },
+        ))],
+        |offset, page| file.write_all_at(page, offset),
+    )
+    .unwrap();
+    let mut checkpoint = Checkpoint {
+        uuid: [1; 16],
+        sequence: 0,
+        capacity,
+        extent_root: root,
+    };
+    for slot in 0..2 {
+        checkpoint.sequence = slot;
+        file.write_all_at(&checkpoint.encode().unwrap(), slot * PAGE_SIZE as u64)
+            .unwrap();
+    }
+    let checked = scratch.fsck(&["-n", "paged"]);
+    assert_eq!(checked.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("1 unique payload(s)"));
+    assert_eq!(
+        scratch.fsck(&["--repair-in-place", "paged"]).status.code(),
+        Some(16)
+    );
+    file.write_all_at(b"!", 0).unwrap();
+    let degraded = scratch.fsck(&["-n", "paged"]);
+    assert_eq!(degraded.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&degraded.stderr).contains("alternate checkpoint invalid"));
+    file.write_all_at(b"y", payload_offset).unwrap();
+    let damaged = scratch.fsck(&["-n", "paged"]);
+    assert_eq!(damaged.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&damaged.stderr).contains("paged payload checksum mismatch"));
+}

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-use crate::{codec, format, invalid, writable};
+use crate::{codec, extent_tree::PAGE_SIZE, format, invalid, paged_checkpoint, writable};
 use std::{
     ffi::{OsStr, OsString},
     fs::{File, OpenOptions},
@@ -86,7 +86,52 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             Err(e) => return Err(e),
         }
     }
+    let mut alternate = [0; 8];
+    if header.starts_with(paged_checkpoint::MAGIC)
+        || (!header.starts_with(crate::disk_v2::MAGIC)
+            && file.read_exact_at(&mut alternate, PAGE_SIZE as u64).is_ok()
+            && &alternate == paged_checkpoint::MAGIC)
+    {
+        if !matches!(repair, Repair::Check) {
+            return Err(invalid(
+                "experimental paged images support read-only checking",
+            ));
+        }
+        return check_paged(&file, capacity);
+    }
     writable::check_image(&file, capacity, repair)
+}
+
+fn check_paged(file: &File, capacity: u64) -> io::Result<u8> {
+    let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
+    let checkpoints = paged_checkpoint::CheckpointSet::open(capacity, read)?;
+    let mut packed = vec![0; format::MAX_STORED];
+    let mut output = vec![0; format::CHUNK];
+    let (nodes, payloads) = checkpoints.verify_extents(read, |extent| {
+        let frame = &mut packed[..extent.stored as usize];
+        file.read_exact_at(frame, extent.offset)?;
+        if format::crc32(frame) != extent.crc {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("paged payload checksum mismatch at byte {}", extent.offset),
+            ));
+        }
+        if extent.codec == crate::disk_v2::ZSTD {
+            codec::decode(frame, &mut output[..extent.logical as usize])?;
+        }
+        Ok(())
+    })?;
+    let sequence = checkpoints.current().sequence;
+    if checkpoints.degraded() {
+        eprintln!(
+            "fsck.compressfs: verified paged sequence {sequence}, alternate checkpoint invalid"
+        );
+        return Ok(4);
+    }
+    println!(
+        "Verified paged sequence {sequence}, {nodes} extent node(s), {payloads} unique payload(s)"
+    );
+    Ok(0)
 }
 
 pub(super) fn open_source(path: &Path, writable: bool) -> io::Result<(File, u64)> {

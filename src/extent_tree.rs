@@ -323,7 +323,7 @@ pub fn verify_allocations(
     sequence: u64,
     read: impl FnMut(u64, &mut Page) -> io::Result<()>,
 ) -> io::Result<(u64, u64)> {
-    verify_root_allocations(&[(root, sequence, capacity)], start, read)
+    verify_root_allocations(&[(root, sequence, capacity)], start, read, |_| Ok(()))
 }
 
 /// Verify both retained roots on a stable backing image. Each tuple contains
@@ -342,6 +342,7 @@ pub fn verify_retained_allocations(
         &[(older.0, older.1, capacity), (newer.0, newer.1, capacity)],
         start,
         read,
+        |_| Ok(()),
     )
 }
 
@@ -355,6 +356,7 @@ pub(crate) fn verify_root_allocations(
     roots: &[(u64, u64, u64)],
     start: u64,
     mut read: impl FnMut(u64, &mut Page) -> io::Result<()>,
+    mut verify_payload: impl FnMut(Extent) -> io::Result<()>,
 ) -> io::Result<(u64, u64)> {
     let mut occupied: BTreeMap<u64, Allocation> = BTreeMap::new();
     let (mut nodes, mut payloads) = (0, 0);
@@ -393,7 +395,8 @@ pub(crate) fn verify_root_allocations(
                         return Err(invalid("overlapping extent tree allocations"));
                     }
                 }
-                if payload.is_some() {
+                if let Some((_, extent)) = payload {
+                    verify_payload(extent)?;
                     payloads += 1;
                 } else {
                     nodes += 1;

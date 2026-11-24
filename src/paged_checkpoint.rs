@@ -8,7 +8,7 @@ use crate::{
 };
 use std::io;
 
-const MAGIC: &[u8; 8] = b"CFSPG001";
+pub(crate) const MAGIC: &[u8; 8] = b"CFSPG001";
 const CRC_OFFSET: usize = PAGE_SIZE - 4;
 pub const DATA_START: u64 = 2 * PAGE_SIZE as u64;
 
@@ -167,6 +167,14 @@ impl CheckpointSet {
         &self,
         read: impl FnMut(u64, &mut [u8; PAGE_SIZE]) -> io::Result<()>,
     ) -> io::Result<(u64, u64)> {
+        self.verify_extents(read, |_| Ok(()))
+    }
+
+    pub(crate) fn verify_extents(
+        &self,
+        read: impl FnMut(u64, &mut [u8; PAGE_SIZE]) -> io::Result<()>,
+        verify_payload: impl FnMut(Extent) -> io::Result<()>,
+    ) -> io::Result<(u64, u64)> {
         let root = |checkpoint: Checkpoint| {
             (
                 checkpoint.extent_root,
@@ -176,9 +184,14 @@ impl CheckpointSet {
         };
         let current = root(self.current);
         if let Some(previous) = self.previous {
-            extent_tree::verify_root_allocations(&[root(previous), current], DATA_START, read)
+            extent_tree::verify_root_allocations(
+                &[root(previous), current],
+                DATA_START,
+                read,
+                verify_payload,
+            )
         } else {
-            extent_tree::verify_root_allocations(&[current], DATA_START, read)
+            extent_tree::verify_root_allocations(&[current], DATA_START, read, verify_payload)
         }
     }
 }
