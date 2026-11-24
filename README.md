@@ -135,6 +135,22 @@ UUID and requires an unmounted block device with zeroed checkpoint slots.
 `make vm-nvme-indexed-mkfs` tests formatting on emulated NVMe,
 including refusal to reformat a mounted or already initialized volume.
 
+An `/etc/fstab` entry can identify a partition by its partition-table
+ID. Obtain it with `lsblk -no PARTUUID "$DEVICE"`, create the mountpoint,
+and substitute the ID and mountpoint in this example.
+
+```fstab
+PARTUUID=53c0f501-01 /srv/compressfs compressfs defaults,verify_allocations 0 2
+```
+
+The last field enables an offline boot-time check through the installed
+`fsck.compressfs` helper on systems that honor the fstab pass number.
+Use the explicit filesystem type and the partition ID with stock
+util-linux. The tested libblkid (2.42.4) has no CompressFS superblock
+probe for resolving the filesystem's own `UUID=` or detecting its type.
+The NVMe partition suite exercises `mount -T` with a read-only entry
+and verifies the mounted device and its compressed contents.
+
 ## Build an image
 
 Install a userspace Rust toolchain, Cargo, and the libzstd and SQLite development files.

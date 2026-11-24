@@ -4748,6 +4748,31 @@ static void verify_indexed_tmpfile(void)
 
 static void indexed_foreground_latency(const char *device);
 
+static void mount_indexed_partition_from_fstab(const char *device)
+{
+	static const char entry[] =
+		"PARTUUID=53c0f501-01 " ROOT " compressfs ro,verify_allocations 0 2\n";
+	char *mount_cmd[] = {"/bin/mount", "-T", "/fstab", ROOT, NULL};
+	struct statfs space;
+	struct stat source, mounted;
+	int fstab = open("/fstab", O_WRONLY | O_CREAT | O_EXCL, 0600);
+
+	check(fstab >= 0 && write(fstab, entry, sizeof(entry) - 1) == sizeof(entry) - 1 &&
+	      close(fstab) == 0, "write the indexed partition fstab fixture");
+	check(mkdir("/proc", 0755) == 0 && mount("proc", "/proc", "proc", 0, NULL) == 0,
+	      "mount procfs for fstab partition lookup");
+	check(mount("sysfs", "/sys", "sysfs", 0, NULL) == 0,
+	      "mount sysfs for fstab partition lookup");
+	run_partition_command(mount_cmd);
+	check(stat(device, &source) == 0 && stat(ROOT, &mounted) == 0 &&
+	      mounted.st_dev == source.st_rdev &&
+	      statfs(ROOT, &space) == 0 && (space.f_flags & ST_RDONLY),
+	      "fstab mounts the indexed partition read-only by PARTUUID");
+	check(umount("/sys") == 0 && umount("/proc") == 0 &&
+	      rmdir("/proc") == 0,
+	      "release fstab lookup mounts");
+}
+
 static void indexed_format_device(bool recovered, bool repair_in_place)
 {
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed format devtmpfs");
@@ -4815,8 +4840,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	indexed_readahead_probe(device, true);
 	trace_setting("/trace/events/block/block_rq_issue/enable", "0");
 	check(umount("/trace") == 0, "unmount indexed NVMe tracefs");
-	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
-	      "mount an indexed volume formatted directly on NVMe");
+	mount_indexed_partition_from_fstab(device);
 	verify_indexed_symlink();
 	struct statfs space;
 	check(statfs(ROOT, &space) == 0 && space.f_blocks == 256 && !space.f_bavail,

@@ -212,7 +212,7 @@ elif [[ "$mode" == --indexed-format ]]; then
   stage_tool "$mkfs" /mkcompressfs
   stage_tool "$fsck" /fsck.compressfs
   stage_tool "${CFSSTAT:-target/release/cfsstat}" /cfsstat
-  for tool in chmod cp install ln mv rm tar touch; do
+  for tool in chmod cp install ln mount mv rm tar touch; do
     if [[ -n "${GUEST_PARTITION_TOOLS:-}" ]]; then
       stage_tool "$GUEST_PARTITION_TOOLS/$tool" "/bin/$tool"
     else
@@ -229,6 +229,7 @@ import struct
 import sys
 
 mbr = bytearray(512)
+struct.pack_into("<I", mbr, 440, 0x53c0f501)
 struct.pack_into("<B3xB3xII", mbr, 446, 0, 0x83, 2048, 2048)
 mbr[510:] = b"\x55\xaa"
 with open(sys.argv[1], "r+b") as disk:
