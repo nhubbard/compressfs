@@ -1027,7 +1027,7 @@ unsafe extern "C" fn cfs_write_indexed(
         let defer = raw_bytes > PAGE as u64
             && mount.inodes[mount.inode_index(number)?].fits_timestamps
             && raw_bytes / PAGE as u64 + path.required() as u64 + inode_path_budget <= raw_budget
-            && gaps.iter().any(|gap| gap.end - gap.start >= raw_bytes);
+            && mount.space.largest_free_range >= raw_bytes;
         let packed = if !defer && raw_bytes > PAGE as u64 {
             // SAFETY: The pinned device covers I/O accounting for this encode.
             let start = unsafe { super::cfs_measure_start() };
@@ -1055,6 +1055,11 @@ unsafe extern "C" fn cfs_write_indexed(
             payload.bytes_mut()[..visible].copy_from_slice(merged.bytes());
             (visible, raw_bytes, disk_v2::RAW)
         };
+        if blocks > mount.space.largest_free_range
+            || blocks + path.required() as u64 * PAGE as u64 > mount.space.free_bytes
+        {
+            return Err(ENOSPC);
+        }
         payload.bytes_mut()[stored..blocks as usize].fill(0);
         let extent = extent_wire::Extent {
             offset: 0,
