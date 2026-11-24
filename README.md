@@ -415,6 +415,10 @@ and verifies reads, extent-table exhaustion, and an overwrite that
 persists across remount. It needs GNU Make 4.4 or later and guest support for loop,
 virtio block, NVMe, and block and NVMe tracepoints. It enables the guest fsck
 checks on the read-fault images and uses separate logs under `build/`.
+Supply the guest's `LOOP_MODULE` and, if NVMe is modular, `NVME_MODULES`.
+If you set `GUEST_FSCK_RUNTIME`, include the runtime for the partition
+tools too. The runner stages every resolved shared library from that
+directory, including dependencies of `mount`, `fsck`, and `modprobe`.
 The paged NVMe tests cover direct formatting, recovery of a synced write
 after an abrupt stop, cold recompression, online and offline discard,
 offline reclaim, and growth followed by a verified remount.
