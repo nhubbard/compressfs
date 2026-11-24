@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <linux/blkpg.h>
 #include <linux/loop.h>
 #include <linux/fs.h>
 #include <linux/fiemap.h>
@@ -4872,6 +4873,24 @@ static void mount_indexed_partition_from_fstab(const char *device)
 	      "release fstab lookup mounts");
 }
 
+static void set_nvme_fixture_partition_size(long long length)
+{
+	struct blkpg_partition partition = {
+		.start = 1024 * 1024,
+		.length = length,
+		.pno = 1,
+	};
+	struct blkpg_ioctl_arg resize = {
+		.op = BLKPG_RESIZE_PARTITION,
+		.datalen = sizeof(partition),
+		.data = &partition,
+	};
+	int disk = open_file("/dev/nvme0n1");
+
+	check(ioctl(disk, BLKPG, &resize) == 0 && close(disk) == 0,
+	      "resize the guest's disposable partition mapping");
+}
+
 static void indexed_format_device(bool recovered, bool repair_in_place)
 {
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed format devtmpfs");
@@ -4928,7 +4947,21 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	check(utimensat(AT_FDCWD, "/tree/sample", imported_file_time, 0) == 0 &&
 	      utimensat(AT_FDCWD, "/tree/inside", imported_dir_time, 0) == 0,
 	      "set source modification times before NVMe format");
+	set_nvme_fixture_partition_size(768 * 1024);
 	expect_format_device_at(device, "--indexed", "/tree", "--preserve-mtime", "--extended-format", 0);
+	set_nvme_fixture_partition_size(1024 * 1024);
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "mount the original filesystem on the expanded partition");
+	int before_grow = open_file(ROOT);
+
+	check(report_metric(before_grow, STATS_XATTR, "filesystem_bytes") == 768 * 1024 &&
+	      report_metric(before_grow, STATS_XATTR, "backing_device_bytes") == 1024 * 1024 &&
+	      report_metric(before_grow, STATS_XATTR, "growable_bytes") == 256 * 1024,
+	      "report the space available after NVMe partition expansion");
+	expect_device_maintenance_format(device, "grow", "--indexed", NULL, 1);
+	check(close(before_grow) == 0 && umount(ROOT) == 0, "unmount before growing");
+	expect_device_maintenance_format(device, "grow", "--indexed", NULL, 0);
+	expect_offline_check(device, "-n", NULL, 0);
 	expect_format_device_at(device, "--indexed", "/tree", NULL, NULL, 1);
 	check(mkdir("/trace", 0700) == 0 && mount("tracefs", "/trace", "tracefs", 0, NULL) == 0,
 	      "mount indexed NVMe tracefs");
@@ -4944,7 +4977,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	verify_indexed_symlink();
 	struct statfs space;
 	check(statfs(ROOT, &space) == 0 && space.f_blocks == 256 && !space.f_bavail,
-	      "indexed direct formatter uses the partition capacity");
+	      "indexed filesystem uses the expanded partition capacity after offline growth");
 	int fd = open_file(ROOT "/sample");
 	unsigned char data[8];
 	struct stat source, alias, imported;

@@ -76,7 +76,11 @@ checkpoint history are preserved in the copy.
 
 The QEMU `make vm-nvme-indexed-format` test formats an actual NVMe
 partition with `--preserve-mtime` and verifies imported file and
-directory modification times. It reads compressed data, writes and syncs
+directory modification times. It also expands the guest partition
+mapping and verifies the available growth. It runs
+`mkcompressfs --indexed grow` offline before exercising the expanded
+filesystem.
+It reads compressed data, writes and syncs
 a new file, renames it,
 changes its permissions, remounts, and checks it offline. The runner also
 checks the partition table and a guard after the partition. It then
