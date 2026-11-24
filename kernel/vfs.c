@@ -73,6 +73,8 @@ enum cfs_metric {
 	CFS_FINAL_FLUSH_ERRORS,
 	CFS_FILE_PREPARE_CALLS,
 	CFS_FILE_PREPARE_NS,
+	CFS_WRITE_ALLOCATION_CALLS,
+	CFS_WRITE_ALLOCATION_NS,
 	CFS_CHECKPOINT_IO_CALLS,
 	CFS_CHECKPOINT_IO_NS,
 	CFS_WRITEBACK_STARTS,
@@ -638,6 +640,14 @@ void cfs_account_chunk_cache(struct super_block *sb, bool hit)
 u64 cfs_measure_start(void)
 {
 	return ktime_get_ns();
+}
+
+void cfs_account_write_allocation(struct super_block *sb, u64 start)
+{
+	struct cfs_sb *s = sb->s_fs_info;
+
+	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_WRITE_ALLOCATION_NS]);
+	atomic64_inc(&s->metrics[CFS_WRITE_ALLOCATION_CALLS]);
 }
 
 void cfs_account_payload_crc(struct super_block *sb, u64 start, size_t len, bool failed)
@@ -2129,6 +2139,8 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_FINAL_FLUSH_ERRORS] = "final_flush_errors",
 		[CFS_FILE_PREPARE_CALLS] = "file_prepare_calls",
 		[CFS_FILE_PREPARE_NS] = "file_prepare_ns",
+		[CFS_WRITE_ALLOCATION_CALLS] = "write_allocation_calls",
+		[CFS_WRITE_ALLOCATION_NS] = "write_allocation_ns",
 		[CFS_CHECKPOINT_IO_CALLS] = "checkpoint_io_calls",
 		[CFS_CHECKPOINT_IO_NS] = "checkpoint_io_ns",
 		[CFS_WRITEBACK_STARTS] = "writeback_starts",

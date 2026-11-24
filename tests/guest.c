@@ -3648,11 +3648,16 @@ static void verify_v4_extent_limit(void)
 	      fstat(fd, &st) == 0 && st.st_size == last + 1 &&
 	      space_stats(fd).sequence == 1, "extent exhaustion leaves the old checkpoint intact");
 	unsigned long long prepare_ns = io_metric(root, "file_prepare_ns");
+	unsigned long long allocation_ns = io_metric(root, "write_allocation_ns");
+	unsigned long long allocation_calls = io_metric(root, "write_allocation_calls");
 
 	check(pwrite(fd, "Y", 1, last) == 1 && fsync(fd) == 0,
 	      "overwrite an existing extent at the v4 limit");
-	printf("VM: v4 131072-extent overwrite preparation %llu ns\n",
-	       io_metric(root, "file_prepare_ns") - prepare_ns);
+	check(io_metric(root, "write_allocation_calls") == allocation_calls + 1,
+	      "account for the single allocation at the v4 extent limit");
+	printf("VM: v4 131072-extent overwrite preparation %llu ns, placement %llu ns\n",
+	       io_metric(root, "file_prepare_ns") - prepare_ns,
+	       io_metric(root, "write_allocation_ns") - allocation_ns);
 	check(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, CHUNK) == 0 &&
 	      lseek(fd, 0, SEEK_DATA) == CHUNK &&
 	      report_metric(root, STATS_XATTR, "free_extent_slots") == 1,

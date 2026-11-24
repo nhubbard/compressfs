@@ -136,6 +136,7 @@ u64 cfs_find_trim_range(const struct cfs_commit_state *commit, u64 capacity,
 int cfs_read_bytes(struct super_block *sb, u64 offset, u8 *dst, size_t len);
 void cfs_account_chunk_cache(struct super_block *sb, bool hit);
 u64 cfs_measure_start(void);
+void cfs_account_write_allocation(struct super_block *sb, u64 start);
 void cfs_account_payload_crc(struct super_block *sb, u64 start, size_t len, bool failed);
 void cfs_account_decode(struct super_block *sb, u64 start, size_t len, bool failed);
 struct cfs_write_segment {

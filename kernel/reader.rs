@@ -61,6 +61,7 @@ unsafe extern "C" {
     fn cfs_read_bytes(sb: *mut c_void, offset: u64, dst: *mut u8, len: usize) -> i32;
     fn cfs_account_chunk_cache(sb: *mut c_void, hit: bool);
     fn cfs_measure_start() -> u64;
+    fn cfs_account_write_allocation(sb: *mut c_void, start: u64);
     fn cfs_account_payload_crc(sb: *mut c_void, start: u64, len: usize, failed: bool);
     fn cfs_account_decode(sb: *mut c_void, start: u64, len: usize, failed: bool);
     fn crc32_le(crc: u32, data: *const c_void, len: usize) -> u32;
@@ -1826,7 +1827,7 @@ unsafe fn build_write(
     let current = commit.current_ranges.ranges();
     let previous = commit.previous_ranges.ranges();
     let allocation_start = commit.allocation_start;
-    let mut scan = disk_v2::AllocationScan::new(current, previous, capacity, allocation_start);
+    let mut scan = None;
     let mut reserved = [Range::default(); MAX_BATCH_CHUNKS];
     let mut payloads = Payloads::with_capacity(chunks, GFP_KERNEL)?;
     let mut accepted = 0;
@@ -1854,6 +1855,11 @@ unsafe fn build_write(
         }
         let logical = (old_size.max(at + count as u64) - base).min(CHUNK as u64) as usize;
         let length = logical as u64;
+        // SAFETY: This helper only reads the kernel clock.
+        let started = unsafe { cfs_measure_start() };
+        let scan = scan.get_or_insert_with(|| {
+            disk_v2::AllocationScan::new(current, previous, capacity, allocation_start)
+        });
         let placement = if scan.can_continue(length) {
             scan.reserve(length)
         } else {
@@ -1865,6 +1871,8 @@ unsafe fn build_write(
                 allocation_start,
             )
         };
+        // SAFETY: The snapshot lock pins the mounted superblock.
+        unsafe { cfs_account_write_allocation(state.sb, started) };
         let Some(physical) = placement else {
             break;
         };

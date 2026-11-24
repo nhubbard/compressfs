@@ -318,6 +318,9 @@ operations can contain values from slightly different instants.
 - `file_prepare_calls` and `file_prepare_ns` cover checkpoint preparation
   for writes, truncates, and hole punches. Timing starts after acquiring
   the snapshot lock and includes old payload reads required by the change.
+  `write_allocation_calls` and `write_allocation_ns` count and time physical
+  placement attempts for ordinary writes, including scan setup and failures
+  to find a free range. They exclude payload reads and snapshot construction.
   `checkpoint_io_calls` and `checkpoint_io_ns` cover the device I/O phase
   for all synchronous and deferred publications, including failed attempts.
 - `read_lock_contentions` counts contended acquisitions of the workspace

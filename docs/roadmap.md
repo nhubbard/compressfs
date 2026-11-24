@@ -156,6 +156,13 @@ offline verification. The timer includes extent-table validation and
 snapshot construction. These samples do not establish an improvement
 in total preparation time.
 
+With a separate placement timer, two runs starting the first-fit scan
+at the beginning of the data area spent 1.70 and 1.91 ms finding space.
+Two runs starting at the recorded first gap spent 0.15 and 0.14 ms.
+All four runs used the same kernel instrumentation and verified both
+checkpoints offline. The placement improvement is specific to the
+fixture's occupied prefix. Total preparation still took 87–130 ms.
+
 - The current VFS readahead groups locked folios by logical chunk and
   decodes each requested span once with a synchronous demand fallback.
   Measure cold-cache misses and contention before adding asynchronous
