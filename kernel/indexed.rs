@@ -1105,7 +1105,6 @@ unsafe extern "C" fn cfs_write_indexed(
             merged.bytes_mut()[within..within + length].copy_from_slice(input);
             merged.bytes()
         };
-        let mut payload = Buffer::new(disk_v2::blocks(format::MAX_STORED as u64) as usize)?;
         let raw_bytes = disk_v2::blocks(visible as u64);
         let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
         // A normal update copies exactly one page per inode level.
@@ -1116,13 +1115,14 @@ unsafe extern "C" fn cfs_write_indexed(
             && fits_timestamps
             && raw_bytes / PAGE as u64 + metadata_pages <= raw_budget
             && mount.space.largest_free_range >= raw_bytes;
-        let packed = if !defer && raw_bytes > PAGE as u64 {
+        let mut packed = if !defer && raw_bytes > PAGE as u64 {
+            let mut compressed = Buffer::new(disk_v2::blocks(format::MAX_STORED as u64) as usize)?;
             // SAFETY: The pinned device covers I/O accounting for this encode.
             let start = unsafe { super::cfs_measure_start() };
             let workspace = mount.encoder.workspace_bytes();
             let result = mount
                 .encoder
-                .encode_chunk(data, payload.bytes_mut());
+                .encode_chunk(data, compressed.bytes_mut());
             // SAFETY: sb stays pinned for the accounting call.
             unsafe {
                 super::cfs_account_encode(
@@ -1133,22 +1133,28 @@ unsafe extern "C" fn cfs_write_indexed(
                     start,
                 )
             };
-            result?
+            let stored = result?;
+            let blocks = disk_v2::blocks(stored as u64);
+            (stored != 0 && blocks < raw_bytes).then_some((compressed, stored, blocks))
         } else {
-            0
+            None
         };
-        let (stored, blocks, codec) = if packed > 0 && disk_v2::blocks(packed as u64) < raw_bytes {
-            (packed, disk_v2::blocks(packed as u64), disk_v2::ZSTD)
+        let mut padded_raw;
+        let (payload, stored, blocks, codec) = if let Some((buffer, stored, blocks)) = &mut packed {
+            buffer.bytes_mut()[*stored..*blocks as usize].fill(0);
+            (&buffer.bytes()[..*blocks as usize], *stored, *blocks, disk_v2::ZSTD)
+        } else if raw_bytes == visible as u64 {
+            (data, visible, raw_bytes, disk_v2::RAW)
         } else {
-            payload.bytes_mut()[..visible].copy_from_slice(data);
-            (visible, raw_bytes, disk_v2::RAW)
+            padded_raw = Buffer::new(raw_bytes as usize)?;
+            padded_raw.bytes_mut()[..visible].copy_from_slice(data);
+            (padded_raw.bytes(), visible, raw_bytes, disk_v2::RAW)
         };
         if blocks > mount.space.largest_free_range
             || blocks + metadata_pages * PAGE as u64 > mount.space.free_bytes
         {
             return Err(ENOSPC);
         }
-        payload.bytes_mut()[stored..blocks as usize].fill(0);
         let extent = extent_wire::Extent {
             offset: 0,
             generation: sequence,
@@ -1156,7 +1162,7 @@ unsafe extern "C" fn cfs_write_indexed(
             logical: visible as u32,
             visible: visible as u32,
             codec,
-            crc: kernel_crc32(&payload.bytes()[..stored]),
+            crc: kernel_crc32(&payload[..stored]),
         };
         let size = inode.size.max(end);
         let total = inode
@@ -1172,7 +1178,7 @@ unsafe extern "C" fn cfs_write_indexed(
                 path,
                 sibling,
                 extent,
-                &payload.bytes()[..blocks as usize],
+                payload,
                 if fits_timestamps { inode_pages as usize } else { 0 },
             )?
         };
