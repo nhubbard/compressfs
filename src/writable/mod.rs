@@ -12,7 +12,7 @@ use crate::{
     invalid, publish,
 };
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{File, OpenOptions},
     io::{self, Read, Write},
     os::unix::{
@@ -270,8 +270,12 @@ pub(super) fn check_image(file: &File, capacity: u64, repair: Repair<'_>) -> io:
         for range in &damaged {
             let (inode, chunk) = range.key;
             let offset = u64::from(chunk) * crate::format::CHUNK as u64;
+            let path = volume.inode_path(inode).map_or_else(
+                || String::from("(unlinked)"),
+                |path| format!("{:?}", OsStr::from_bytes(&path)),
+            );
             eprintln!(
-                "fsck.compressfs: replaced inode slot {inode} logical byte range {offset}..{} with a hole (payload at image offset {})",
+                "fsck.compressfs: replaced inode slot {inode} logical byte range {offset}..{} with a hole in {path} (payload at image offset {})",
                 offset + u64::from(range.extent.visible),
                 range.extent.offset
             );

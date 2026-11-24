@@ -239,6 +239,27 @@ impl<D: Device> Volume<D> {
         self.create_node(name, mtime_ns, false)
     }
 
+    pub fn inode_path(&self, inode: u32) -> Option<Vec<u8>> {
+        let mut file = self.snapshot.files.get(inode as usize)?;
+        let mut components = Vec::new();
+        loop {
+            if file.name.is_empty() {
+                return None;
+            }
+            components.push(file.name.as_slice());
+            if file.parent == 0 {
+                break;
+            }
+            file = self.snapshot.files.get(usize::from(file.parent) - 1)?;
+        }
+        let mut path = Vec::new();
+        for name in components.into_iter().rev() {
+            path.push(b'/');
+            path.extend_from_slice(name);
+        }
+        Some(path)
+    }
+
     fn split_parent<'a>(&self, path: &'a [u8], default: u16) -> io::Result<(u16, &'a [u8])> {
         match path.iter().rposition(|&byte| byte == b'/') {
             Some(split) => {

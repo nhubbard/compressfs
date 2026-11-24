@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use std::{
+    ffi::OsStr,
     fs::{self, OpenOptions},
-    os::unix::fs::FileExt,
+    os::unix::{ffi::OsStrExt, fs::FileExt},
     path::PathBuf,
     process::{Command, Output},
 };
@@ -432,6 +433,7 @@ fn salvage_copy_omits_only_damaged_payloads() {
     assert!(
         String::from_utf8_lossy(&result.stderr).contains("inode slot 0 logical byte range 0..7")
     );
+    assert!(String::from_utf8_lossy(&result.stderr).contains(r#"with a hole in "/sample""#));
     assert_eq!(scratch.fsck(&salvage).status.code(), Some(8));
     assert_eq!(fs::read(&path).unwrap(), before);
     assert_eq!(scratch.fsck(&["-n", "salvage.img"]).status.code(), Some(0));
@@ -440,4 +442,53 @@ fn salvage_copy_omits_only_damaged_payloads() {
     let mut expected = vec![0; 131072];
     expected.extend_from_slice(b"survives");
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn salvage_reports_nested_paths_with_escaped_bytes() {
+    let scratch = Scratch::create();
+    let mkfs = |args: &[&OsStr]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_mkcompressfs"))
+            .current_dir(&scratch.0)
+            .arg("--v3")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    mkfs(
+        &[
+            "format",
+            "source",
+            "2097152",
+            "82a67fe781144c36aa19f4817be3dd3b",
+        ]
+        .map(OsStr::new),
+    );
+    mkfs(&["mkdir", "source", "dir"].map(OsStr::new));
+    let file = OsStr::from_bytes(b"dir/line\n\xff");
+    mkfs(&[OsStr::new("create"), OsStr::new("source"), file]);
+    fs::write(scratch.0.join("input"), b"bad").unwrap();
+    mkfs(&[
+        OsStr::new("write"),
+        OsStr::new("source"),
+        file,
+        OsStr::new("0"),
+        OsStr::new("input"),
+    ]);
+    let image = OpenOptions::new()
+        .write(true)
+        .open(scratch.0.join("source"))
+        .unwrap();
+    image.write_all_at(b"X", 794624).unwrap();
+
+    let result = scratch.fsck(&["--salvage-copy", "salvaged", "source"]);
+    assert_eq!(result.status.code(), Some(1));
+    let report = String::from_utf8(result.stderr).unwrap();
+    assert_eq!(report.lines().count(), 1);
+    assert!(report.contains(r#""/dir/line\n\xFF""#), "{report}");
 }
