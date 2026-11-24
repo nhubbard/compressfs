@@ -4438,6 +4438,30 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	      io_metric(root_fd, "readahead_pairs") == 1,
 	      "pair adjacent extents on a writable indexed mount");
 	close(root_fd);
+	/* Exercise both boundary seconds, where generic ktime conversion saturates. */
+	struct timespec endpoints[] = {{-9223372037LL, 145224192}, {9223372036LL, 854775807}};
+
+	check(futimens(fd, endpoints) == 0 && fstat(fd, &source) == 0 &&
+	      source.st_atim.tv_sec == endpoints[0].tv_sec &&
+	      source.st_atim.tv_nsec == endpoints[0].tv_nsec &&
+	      source.st_mtim.tv_sec == endpoints[1].tv_sec &&
+	      source.st_mtim.tv_nsec == endpoints[1].tv_nsec,
+	      "set both endpoints of the indexed timestamp range");
+	endpoints[0].tv_nsec--;
+	check(futimens(fd, endpoints) < 0 && errno == EOVERFLOW,
+	      "reject a timestamp below the indexed range");
+	endpoints[0].tv_nsec++;
+	endpoints[1].tv_nsec++;
+	check(futimens(fd, endpoints) < 0 && errno == EOVERFLOW,
+	      "reject a timestamp above the indexed range");
+	endpoints[0].tv_nsec++;
+	endpoints[1].tv_nsec -= 2;
+	check(futimens(fd, endpoints) == 0 && fstat(fd, &source) == 0 &&
+	      source.st_atim.tv_sec == endpoints[0].tv_sec &&
+	      source.st_atim.tv_nsec == endpoints[0].tv_nsec &&
+	      source.st_mtim.tv_sec == endpoints[1].tv_sec &&
+	      source.st_mtim.tv_nsec == endpoints[1].tv_nsec,
+	      "preserve nanoseconds inside both boundary seconds");
 	struct timespec updated_times[] = {{0, UTIME_OMIT}, {4321, 123}};
 	check(utimensat(AT_FDCWD, ROOT "/sample", updated_times, 0) == 0 &&
 	      stat(ROOT "/sample", &source) == 0 && source.st_mtim.tv_sec == 4321 &&

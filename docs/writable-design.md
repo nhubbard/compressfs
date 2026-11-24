@@ -501,6 +501,9 @@ new children with the group of a setgid directory. New subdirectories
 also inherit setgid. Update the module and offline tools before enabling
 either bit on an existing indexed volume.
 Mounted permission, ownership, and explicit timestamp changes persist ctime.
+Indexed atime and mtime accept the full signed 64-bit nanosecond range
+around the Unix epoch. Explicit times outside that range return
+`EOVERFLOW` before a checkpoint is staged.
 Reapplying the same permissions or ownership skips the checkpoint.
 They copy only the inode leaf and its ancestors when the new rows fit
 on the existing leaf. For a legacy leaf that is too full to expand in

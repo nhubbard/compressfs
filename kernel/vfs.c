@@ -16,6 +16,7 @@
 #include <linux/module.h>
 #include <linux/mount.h>
 #include <linux/mutex.h>
+#include <linux/overflow.h>
 #include <linux/pagemap.h>
 #include <linux/random.h>
 #include <linux/rwsem.h>
@@ -1570,6 +1571,20 @@ static const struct inode_operations cfs_ro_iops = {
 	.listxattr = generic_listxattr,
 };
 
+/* Negative timestamps can need one more second than fits as nanoseconds. */
+static bool cfs_indexed_timestamp_ns(struct timespec64 time, s64 *ns)
+{
+	s64 seconds = time.tv_sec;
+	s64 fraction = time.tv_nsec;
+
+	if (seconds < 0) {
+		seconds++;
+		fraction -= NSEC_PER_SEC;
+	}
+	return !check_mul_overflow(seconds, (s64)NSEC_PER_SEC, ns) &&
+	       !check_add_overflow(*ns, fraction, ns);
+}
+
 static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 			       struct iattr *attr)
 {
@@ -1579,7 +1594,7 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	const unsigned int allowed = changes | ATTR_CTIME | ATTR_FORCE | ATTR_KILL_PRIV |
 				     ATTR_KILL_SUID | ATTR_KILL_SGID | ATTR_ATIME_SET |
 				     ATTR_MTIME_SET | ATTR_TIMES_SET | ATTR_TOUCH;
-	struct timespec64 atime, mtime, ctime, roundtrip;
+	struct timespec64 atime, mtime, ctime;
 	bool set_atime = attr->ia_valid & ATTR_ATIME;
 	bool set_mtime = attr->ia_valid & ATTR_MTIME;
 	s64 atime_ns, mtime_ns, ctime_ns;
@@ -1622,14 +1637,9 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	atime = set_atime ? attr->ia_atime : (struct timespec64){};
 	mtime = set_mtime ? attr->ia_mtime : (struct timespec64){};
 	ctime = current_time(inode);
-	atime_ns = timespec64_to_ns(&atime);
-	mtime_ns = timespec64_to_ns(&mtime);
-	ctime_ns = timespec64_to_ns(&ctime);
-	roundtrip = ns_to_timespec64(atime_ns);
-	if (!timespec64_equal(&atime, &roundtrip))
-		return -EOVERFLOW;
-	roundtrip = ns_to_timespec64(mtime_ns);
-	if (!timespec64_equal(&mtime, &roundtrip))
+	if (!cfs_indexed_timestamp_ns(atime, &atime_ns) ||
+	    !cfs_indexed_timestamp_ns(mtime, &mtime_ns) ||
+	    !cfs_indexed_timestamp_ns(ctime, &ctime_ns))
 		return -EOVERFLOW;
 
 	nofs = memalloc_nofs_save();
