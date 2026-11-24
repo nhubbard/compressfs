@@ -13,6 +13,8 @@ mod extent_wire;
 mod format;
 pub mod paged_checkpoint;
 mod paged_image;
+#[path = "../format/paged_checkpoint.rs"]
+mod paged_wire;
 mod writable;
 #[path = "../format/zstd.rs"]
 mod zstd_frame;

@@ -8,74 +8,21 @@ use crate::{
 };
 use std::io;
 
-pub(crate) const MAGIC: &[u8; 8] = b"CFSPG001";
-const CRC_OFFSET: usize = PAGE_SIZE - 4;
-pub const DATA_START: u64 = 2 * PAGE_SIZE as u64;
-const NAME_MAX: usize = crate::format::NAME_MAX;
-const INODE_END: usize = 57 + NAME_MAX;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Inode {
-    pub size: u64,
-    name: [u8; NAME_MAX],
-    name_len: u8,
-}
-
-impl Inode {
-    pub fn new(name: &[u8], size: u64) -> io::Result<Self> {
-        if !crate::format::valid_name(name) || size > crate::disk_v2::MAX_SIZE {
-            return Err(invalid("invalid paged inode name or size"));
-        }
-        let mut stored = [0; NAME_MAX];
-        stored[..name.len()].copy_from_slice(name);
-        Ok(Self {
-            name: stored,
-            name_len: name.len() as u8,
-            size,
-        })
-    }
-
-    pub fn name(&self) -> &[u8] {
-        &self.name[..self.name_len as usize]
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Checkpoint {
-    pub uuid: [u8; 16],
-    pub capacity: u64,
-    pub sequence: u64,
-    pub extent_root: u64,
-    pub inode: Option<Inode>,
-}
+use crate::paged_wire::CRC_OFFSET;
+pub(crate) use crate::paged_wire::MAGIC;
+pub use crate::paged_wire::{Checkpoint, Inode, DATA_START};
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+impl Inode {
+    pub fn new(name: &[u8], size: u64) -> io::Result<Self> {
+        Ok(Self::from_parts(name, size)?)
+    }
+}
+
 impl Checkpoint {
-    pub fn slot(&self) -> u64 {
-        self.sequence % 2
-    }
-
-    fn validate(&self, device_capacity: u64) -> io::Result<()> {
-        if self.uuid == [0; 16]
-            || self.capacity < DATA_START + PAGE_SIZE as u64
-            || self.capacity > device_capacity
-            || !self.capacity.is_multiple_of(PAGE_SIZE as u64)
-            || self
-                .inode
-                .is_some_and(|inode| inode.size > crate::disk_v2::MAX_SIZE)
-            || (self.extent_root != 0
-                && (self.extent_root < DATA_START
-                    || !self.extent_root.is_multiple_of(PAGE_SIZE as u64)
-                    || self.extent_root > self.capacity - PAGE_SIZE as u64))
-        {
-            return Err(invalid("invalid paged checkpoint geometry"));
-        }
-        Ok(())
-    }
-
     pub fn encode(&self) -> io::Result<[u8; PAGE_SIZE]> {
         self.validate(self.capacity)?;
         let mut page = [0; PAGE_SIZE];
@@ -86,7 +33,7 @@ impl Checkpoint {
         page[40..48].copy_from_slice(&self.extent_root.to_le_bytes());
         if let Some(inode) = self.inode {
             page[48..56].copy_from_slice(&inode.size.to_le_bytes());
-            page[56] = inode.name_len;
+            page[56] = inode.name().len() as u8;
             page[57..57 + inode.name().len()].copy_from_slice(inode.name());
         }
         let checksum = crc32(&page[..CRC_OFFSET]);
@@ -95,36 +42,7 @@ impl Checkpoint {
     }
 
     pub fn decode(page: &[u8; PAGE_SIZE], slot: u64, device_capacity: u64) -> io::Result<Self> {
-        if &page[..8] != MAGIC
-            || page[INODE_END..CRC_OFFSET].iter().any(|&byte| byte != 0)
-            || crc32(&page[..CRC_OFFSET])
-                != u32::from_le_bytes(page[CRC_OFFSET..].try_into().unwrap())
-        {
-            return Err(invalid("invalid paged checkpoint header"));
-        }
-        let length = usize::from(page[56]);
-        let size = u64::from_le_bytes(page[48..56].try_into().unwrap());
-        if length > NAME_MAX
-            || page[57 + length..INODE_END].iter().any(|&byte| byte != 0)
-            || (length == 0 && size != 0)
-        {
-            return Err(invalid("invalid paged inode record"));
-        }
-        let inode = (length != 0)
-            .then(|| Inode::new(&page[57..57 + length], size))
-            .transpose()?;
-        let checkpoint = Self {
-            uuid: page[8..24].try_into().unwrap(),
-            capacity: u64::from_le_bytes(page[24..32].try_into().unwrap()),
-            sequence: u64::from_le_bytes(page[32..40].try_into().unwrap()),
-            extent_root: u64::from_le_bytes(page[40..48].try_into().unwrap()),
-            inode,
-        };
-        if checkpoint.slot() != slot {
-            return Err(invalid("paged checkpoint in wrong slot"));
-        }
-        checkpoint.validate(device_capacity)?;
-        Ok(checkpoint)
+        Ok(Self::decode_wire(page, slot, device_capacity)?)
     }
 
     pub fn lookup(
@@ -132,30 +50,7 @@ impl Checkpoint {
         key: Key,
         read: impl FnMut(u64, &mut [u8; PAGE_SIZE]) -> io::Result<()>,
     ) -> io::Result<Option<Extent>> {
-        self.validate(self.capacity)?;
-        let extent = extent_tree::lookup(
-            self.extent_root,
-            DATA_START,
-            self.capacity,
-            self.sequence,
-            key,
-            read,
-        )?;
-        if let Some(extent) = extent {
-            self.validate_extent(key, extent)?;
-        }
-        Ok(extent)
-    }
-
-    fn validate_extent(&self, key: Key, extent: Extent) -> io::Result<()> {
-        if let Some(inode) = self.inode {
-            let logical_end =
-                u64::from(key.1) * crate::format::CHUNK as u64 + u64::from(extent.visible);
-            if key.0 != 1 || logical_end > inode.size {
-                return Err(invalid("paged extent lies outside its inode"));
-            }
-        }
-        Ok(())
+        self.lookup_with_page(key, &mut [0; PAGE_SIZE], read)
     }
 }
 
@@ -252,7 +147,7 @@ impl CheckpointSet {
             } else {
                 self.current
             };
-            checkpoint.validate_extent(key, extent)
+            Ok(checkpoint.validate_extent(key, extent)?)
         };
         let current = root(self.current);
         if let Some(previous) = self.previous {
