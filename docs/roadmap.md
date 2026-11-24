@@ -77,6 +77,12 @@ all four queues, with 64 read commands on each. These counts measure
 command distribution. Per-queue overlap and physical NVMe performance
 remain unmeasured.
 
+Switching payload checksums to Linux's IEEE CRC-32 routine preserved
+read and write compatibility with the userspace tools in the full VM
+matrix. In one traced wide-fixture comparison, cumulative four-reader
+CRC time was 20.44 ms before and 18.69 ms after. This sample does not
+establish a throughput gain on physical hardware.
+
 On a writable checkpointed v2 image, `vm-nvme-concurrent-rw` measured
 38.7 ms with one reader and 39.2 ms with four readers. The four readers
 recorded 103 contended acquisitions and 36.6 ms of cumulative wait.

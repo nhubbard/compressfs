@@ -63,6 +63,13 @@ unsafe extern "C" {
     fn cfs_measure_start() -> u64;
     fn cfs_account_payload_crc(sb: *mut c_void, start: u64, len: usize, failed: bool);
     fn cfs_account_decode(sb: *mut c_void, start: u64, len: usize, failed: bool);
+    fn crc32_le(crc: u32, data: *const c_void, len: usize) -> u32;
+}
+
+fn payload_crc(data: &[u8]) -> u32 {
+    // SAFETY: The kernel CRC routine reads exactly len bytes without retaining
+    // the pointer. The initial seed and final complement match the disk format.
+    !unsafe { crc32_le(!0, data.as_ptr().cast(), data.len()) }
 }
 
 #[repr(C)]
@@ -524,7 +531,7 @@ unsafe fn fill_chunk(state: &mut ReadState, ext: ChunkRead) -> Result {
     let stored = unsafe { slice::from_raw_parts(target, ext.stored) };
     // SAFETY: The clock helper has no lifetime requirements.
     let start = unsafe { cfs_measure_start() };
-    let bad_crc = format::crc32(stored) != ext.crc;
+    let bad_crc = payload_crc(stored) != ext.crc;
     // SAFETY: The live mount owns the counters and start uses the same clock.
     unsafe { cfs_account_payload_crc(state.sb, start, stored.len(), bad_crc) };
     if bad_crc {
@@ -1817,7 +1824,7 @@ unsafe fn build_write(
                 logical: logical as u32,
                 visible: logical as u32,
                 codec: disk_v2::RAW,
-                crc: format::crc32(&payload.bytes()[..logical]),
+                crc: payload_crc(&payload.bytes()[..logical]),
             },
         };
         let pos = reserved[..reserved_len].partition_point(|entry| entry.extent.offset < physical);
@@ -1975,7 +1982,7 @@ fn build_punch(
                 logical: visible as u32,
                 visible: visible as u32,
                 codec: disk_v2::RAW,
-                crc: format::crc32(out),
+                crc: payload_crc(out),
             };
             payloads
                 .push(
@@ -2199,7 +2206,7 @@ unsafe extern "C" fn cfs_prepare_recompress(
                 logical: candidate.visible,
                 visible: candidate.visible,
                 codec: disk_v2::ZSTD,
-                crc: format::crc32(encoded),
+                crc: payload_crc(encoded),
             },
         };
         let mut payloads = Payloads::with_capacity(1, GFP_KERNEL)?;

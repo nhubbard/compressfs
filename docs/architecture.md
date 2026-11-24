@@ -120,8 +120,12 @@ this callback. This is a correctness baseline for later I/O batching. [VFS folio
 
 The shared wire-format CRC-32 implementation uses eight lookup tables
 to process eight bytes per iteration. It preserves the IEEE polynomial
-and the existing on-disk checksums. Kernel and userspace tools use the
-same Rust implementation.
+and the existing on-disk checksums. The kernel module uses the shared
+Rust implementation for metadata and calls the exported Linux
+`crc32_le` routine for data payloads. This lets the kernel select its
+architecture-specific implementation. The Rust wrapper borrows a
+byte slice and applies the format's initial seed and final complement.
+Userspace uses the shared Rust implementation for both paths.
 
 Buffered `RWF_NOWAIT` reads serve resident pages and return `EAGAIN`
 when no data can be returned without I/O or waiting for the inode lock.
