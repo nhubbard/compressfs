@@ -345,8 +345,10 @@ preserves holes when growing. Indexed `FALLOC_FL_PUNCH_HOLE |
 FALLOC_FL_KEEP_SIZE` removes complete logical chunks and rewrites
 partial boundary chunks with the punched bytes zeroed. The extent
 and inode changes publish together without changing file size. Sparse
-seek reports holes for removed extents. Partial boundary chunks keep
-their mapped extent.
+seek reports holes for removed extents. A punch covering the visible
+suffix of a boundary chunk clips the extent without writing a new
+payload. Sparse seek reports the hole starting at that clipped offset.
+Interior zeroed bytes remain inside the mapped extent.
 Indexed mounts support regular-file
 creation and `mkdir` under existing directories. Creation stores a
 fresh inode number and publishes both namespace roots together.

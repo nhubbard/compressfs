@@ -1069,6 +1069,17 @@ unsafe fn stage_punch_boundaries(
         if lo >= visible {
             continue;
         }
+        if lo != 0 && hi >= visible {
+            // Retain the verified frame and expose only the untouched prefix.
+            replacements[slot] = Some((
+                key,
+                extent_wire::Extent {
+                    visible: lo as u32,
+                    ..old
+                },
+            ));
+            continue;
+        }
         // SAFETY: The verified extent fits the caller's exclusive decode workspace.
         unsafe { fill_paged_chunk(state, old)? };
         let mut raw = Buffer::new(visible)?;

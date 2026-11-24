@@ -4053,7 +4053,7 @@ static void verify_indexed_punched_file(void)
 	int fd = open_file(ROOT "/work/punched");
 
 	check(fstat(fd, &info) == 0 && info.st_size == 2 * CHUNK + 4 &&
-	      info.st_blocks == 8 && lseek(fd, 0, SEEK_HOLE) == CHUNK &&
+	      info.st_blocks == 8 && lseek(fd, 0, SEEK_HOLE) == CHUNK - 4 &&
 	      lseek(fd, CHUNK, SEEK_DATA) < 0 && errno == ENXIO &&
 	      pread(fd, bytes, sizeof(bytes), CHUNK - 8) == sizeof(bytes) &&
 	      !memcmp(bytes, "AAAA\0\0\0\0", sizeof(bytes)),
@@ -4076,6 +4076,7 @@ static void punch_indexed_fixture(void)
 	check(pread(fd, edge, sizeof(edge), CHUNK - 8) == sizeof(edge),
 	      "cache the indexed punch boundary before replacement");
 	check(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, CHUNK - 4, CHUNK + 6) == 0 &&
+	      lseek(fd, 0, SEEK_HOLE) == CHUNK - 4 &&
 	      lseek(fd, CHUNK, SEEK_DATA) == 2 * CHUNK &&
 	      pread(fd, edge, sizeof(edge), CHUNK - 8) == sizeof(edge) &&
 	      !memcmp(edge, "AAAA\0\0\0\0", sizeof(edge)) &&
