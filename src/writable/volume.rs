@@ -721,7 +721,10 @@ impl<D: Device> Volume<D> {
         let mut copy = Self::open(device, current.capacity)?;
         let transaction = copy.transaction()?;
         copy.commit(transaction)?;
-        copy.verify()?;
+        let (sequence, roots, _) = Volume::open(&mut copy.device, current.capacity)?.verify()?;
+        if sequence != copy.current.sequence || roots != 2 {
+            return Err(corrupt("repaired copy did not retain both checkpoints"));
+        }
         Ok(())
     }
 
@@ -829,7 +832,10 @@ impl<D: Device> Volume<D> {
         publish(&mut device, &self.snapshot, self.current.sequence)?;
         // Copying checks the stored CRC. Decode the destination so the full
         // verification also checks the bytes that will actually be published.
-        Self::open(device, capacity)?.verify()?;
+        let (sequence, roots, _) = Self::open(device, capacity)?.verify()?;
+        if sequence != self.current.sequence || roots != self.checkpoint_count() {
+            return Err(corrupt("copy did not retain all source checkpoints"));
+        }
         Ok(())
     }
 

@@ -256,7 +256,9 @@ Use `--v3` or `--v4` for a newer image. The copy preserves the source UUID, both
 retained checkpoint sequences when present, and all payloads referenced
 by those checkpoints. The tool checks the stored checksum while copying
 each source payload and verifies the destination checkpoints and decoded
-payloads before publishing the new image. A degraded source requires repair first.
+payloads before publishing the new image. It reopens the staged image
+and requires the expected checkpoint count and newest sequence.
+A degraded source requires repair first.
 The source image and any existing destination are preserved. The
 filesystem's inode and extent count limits still apply after growth.
 

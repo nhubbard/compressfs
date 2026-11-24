@@ -21,6 +21,7 @@ struct Disk {
     operation: usize,
     fail: Option<(usize, Failure)>,
     unreadable: Option<u64>,
+    dropped_write: Option<u64>,
 }
 
 impl Disk {
@@ -32,6 +33,7 @@ impl Disk {
             operation: 0,
             fail: None,
             unreadable: None,
+            dropped_write: None,
         }
     }
 
@@ -50,6 +52,7 @@ impl Disk {
             operation: 0,
             fail: None,
             unreadable: None,
+            dropped_write: None,
         }
     }
 }
@@ -69,6 +72,9 @@ impl Device for Disk {
     }
 
     fn write(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        if self.dropped_write == Some(offset) {
+            return Ok(());
+        }
         let fault = self.fault();
         let offset = offset as usize;
         if matches!(fault, Some(Failure::Before)) {
@@ -656,6 +662,33 @@ fn inactive_bank_diff_skips_only_full_matching_blocks() {
     assert_eq!(
         changed_bank_runs(&[], &new).collect::<Vec<_>>(),
         vec![0..5 * block]
+    );
+}
+
+#[test]
+fn offline_copies_reject_silently_lost_checkpoint_writes() {
+    let mut source = volume(260);
+    source.write(0, 0, b"first generation", 1).unwrap();
+    source.write(0, 0, b"second generation", 2).unwrap();
+    let capacity = source.current.capacity;
+
+    for slot in [0, BLOCK] {
+        let mut destination = Disk::new(capacity);
+        destination.dropped_write = Some(slot);
+        assert_eq!(
+            source
+                .copy_retained(destination, capacity, 2)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    let mut destination = Disk::new(capacity);
+    destination.dropped_write = Some(0);
+    assert_eq!(
+        source.repair_copy(destination, 1).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
     );
 }
 
