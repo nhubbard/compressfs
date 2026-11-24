@@ -2549,9 +2549,19 @@ static void verify_indexed(void)
 	      pread(fd, bytes, 3, 3 * CHUNK) == 3 && !memcmp(bytes, "far", 3),
 	      "truncate the lower inode without disturbing a following inode");
 	check(ftruncate(fd, CHUNK + 2) == 0 && fstat(fd, &left) == 0 &&
-	      left.st_size == CHUNK + 2 && left.st_blocks == 16 &&
-	      ftruncate(fd, 4 * CHUNK) == 0 && fsync(fd) == 0,
-	      "indexed truncate drops later extents and can regrow sparsely");
+	      left.st_size == CHUNK + 2 && left.st_blocks == 16,
+	      "indexed truncate drops later extents");
+	root = open_file(ROOT);
+	uint64_t sparse_reads = io_metric(root, "read_windows");
+
+	check(ftruncate(fd, 4 * CHUNK) == 0, "regrow the indexed file sparsely");
+	uint64_t before_shrink = io_metric(root, "read_windows");
+
+	check(ftruncate(fd, 3 * CHUNK + 1) == 0 && fsync(fd) == 0 &&
+	      io_metric(root, "read_windows") - before_shrink <= before_shrink - sparse_reads &&
+	      fstat(fd, &left) == 0 && left.st_size == 3 * CHUNK + 1 && left.st_blocks == 16,
+	      "shrinking a sparse tail avoids extra extent reads");
+	close(root);
 	close(fd);
 	close(other_fd);
 	check(umount(ROOT) == 0, "unmount after indexed truncate");

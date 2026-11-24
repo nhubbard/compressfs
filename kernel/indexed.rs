@@ -1355,7 +1355,9 @@ unsafe extern "C" fn cfs_resize_indexed(
         let (mount, state) = unsafe { (&mut *metadata.cast::<IndexedMount>(), &mut *state) };
         let sb = state.sb;
         let current = mount.checkpoint;
-        let inode = mount.inode(number)?;
+        let entry = &mount.inodes[mount.inode_index(number)?];
+        let inode = entry.record;
+        let edit_extents = offset < entry.payload_end;
         if directory(inode) {
             return Err(EINVAL);
         }
@@ -1372,7 +1374,7 @@ unsafe extern "C" fn cfs_resize_indexed(
         let mut batch = IndexedWriteBatch::new(INDEXED_METADATA_BATCH_PAGES, None)?;
         let punch_end = punch_end.min(inode.size);
         let mut replacements = [None; 2];
-        if punch_end != 0 {
+        if edit_extents && punch_end != 0 {
             // SAFETY: C pins the mount and device, and lends an exclusive decode workspace.
             replacements = unsafe {
                 stage_punch_boundaries(
@@ -1407,7 +1409,7 @@ unsafe extern "C" fn cfs_resize_indexed(
         let mut extent_root = current.extent_root;
         let mut total = inode.allocated;
         let size = if punch_end == 0 { offset } else { inode.size };
-        if punch_end != 0 || size < inode.size {
+        if edit_extents {
             let relocate = |page: &mut extent_wire::Page| {
                 let address = free.next().ok_or(ENOSPC)?;
                 extent_wire::write_relocated_page(page, address, &mut |offset, page| {
