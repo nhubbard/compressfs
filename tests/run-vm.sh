@@ -820,6 +820,11 @@ PYTHON
       -append "$cmdline compressfs_io_probe=indexed-overwrite-recovered compressfs_recovered_sequence=$recovered_sequence" 2>&1 | tee -a "$log"
     rg -q '^COMPRESSFS_INDEXED_OVERWRITE_RECOVERED[[:space:]]*$' "$log"
     if rg -n "$faults" "$log"; then exit 1; fi
+    "$fsck" -n "$drive" | tee -a "$log"
+    "$mkfs" --indexed inspect "$drive" > "$work/inspect"
+    rg -qx "sequence=$((recovered_sequence + 1))" "$work/inspect"
+    "$mkfs" --indexed read "$drive" 2 131072 8 > "$work/resumed"
+    printf 'resumed!' | cmp - "$work/resumed"
   fi
   exit
 fi

@@ -5723,7 +5723,8 @@ static void verify_recovered_indexed_overwrite(void)
 	      "prepare the expected recovered indexed overwrite");
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "overwrite recovery devtmpfs");
 	load("/compressfs.ko", "");
-	check(mount(probe_device(), ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	const char *device = probe_device();
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "mount the recovered indexed overwrite checkpoint");
 	int root = open_file(ROOT);
 	int fd = open_file(ROOT "/sample");
@@ -5740,8 +5741,20 @@ static void verify_recovered_indexed_overwrite(void)
 		check_window(fd, expected, 3 * CHUNK, offset, 4096);
 	close(fd);
 	close(root);
-	free(expected);
 	check(umount(ROOT) == 0, "unmount the recovered indexed overwrite checkpoint");
+	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount the recovered indexed overwrite checkpoint writable");
+	root = open_file(ROOT);
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0 && pwrite(fd, "resumed!", 8, CHUNK) == 8 && fsync(fd) == 0 &&
+	      report_metric(root, STATS_XATTR, "sequence") == (unsigned int)(sequence[0] - '0' + 1),
+	      "publish and sync the next indexed generation after recovery");
+	memcpy(expected + CHUNK, "resumed!", 8);
+	check_window(fd, expected, 3 * CHUNK, CHUNK - 8, 24);
+	close(fd);
+	close(root);
+	free(expected);
+	check(umount(ROOT) == 0, "unmount after publishing the resumed indexed write");
 	puts("COMPRESSFS_INDEXED_OVERWRITE_RECOVERED");
 }
 

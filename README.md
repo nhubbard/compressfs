@@ -455,7 +455,8 @@ verifies the durable generation offline.
 ordinary indexed overwrite at both logical sector sizes. It also verifies
 that the live mount rejects another write after a final-flush failure.
 A fresh guest mounts each recovered image and compares the selected
-checkpoint and every file byte against the offline result.
+checkpoint and every file byte against the offline result. It then
+mounts writable, syncs a new generation, and checks it offline again.
 `make vm-indexed-checkpoint-read-fault` injects an I/O failure into each
 checkpoint header in turn. It verifies the degraded read-only mount,
 then mounts an offline repair copy and checks the restored checkpoint
