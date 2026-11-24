@@ -463,7 +463,11 @@ pub(super) fn check_image(file: &File, capacity: u64, repair: Repair<'_>) -> io:
         Err(error) => error.kind() == io::ErrorKind::InvalidData,
     };
     if needs_repair && matches!(repair, Repair::InPlace) {
-        let sequence = volume.repair_sequence(false)?;
+        let sequence = match verification {
+            Ok((sequence, _, _)) => sequence,
+            Err(error) if volume.checkpoint_count() == 1 => return Err(error),
+            Err(_) => volume.repair_sequence_after_damage(false)?,
+        };
         volume.repair_in_place(sequence)?;
         println!("Rebuilt checkpoint redundancy from sequence {sequence}");
         return Ok(1);

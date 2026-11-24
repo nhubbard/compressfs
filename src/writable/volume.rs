@@ -580,15 +580,24 @@ impl<D: Device> Volume<D> {
     }
 
     pub fn repair_sequence(&self, copy_only: bool) -> io::Result<u64> {
-        let Some(previous) = self.previous.as_ref() else {
+        if self.previous.is_none() {
             self.verify()?;
             return Ok(self.current.sequence);
-        };
+        }
         match self.verify() {
             Ok(_) => return Err(bad_input("both checkpoints and all payloads are healthy")),
             Err(error) if recoverable_payload(&error, copy_only) => {}
             Err(error) => return Err(error),
         }
+        self.repair_sequence_after_damage(copy_only)
+    }
+
+    // The caller already checked the union of both checkpoints' payloads.
+    pub(super) fn repair_sequence_after_damage(&self, copy_only: bool) -> io::Result<u64> {
+        let previous = self
+            .previous
+            .as_ref()
+            .ok_or_else(|| corrupt("no alternate checkpoint to recover damaged payloads"))?;
         match self.verify_payloads(self.snapshot.extents.values()) {
             Ok(()) => Ok(self.current.sequence),
             Err(error) if recoverable_payload(&error, copy_only) => {

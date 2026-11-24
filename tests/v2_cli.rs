@@ -301,6 +301,13 @@ fn fsck_repairs_from_whichever_checkpoint_has_complete_payloads() {
         assert_eq!(scratch.expect(&["read", &output, "sample"]), expected);
         assert_eq!(scratch.fsck(&["-n", &output]).status.code(), Some(0));
         assert_eq!(fs::read(source).unwrap(), damaged);
+        let repair = scratch.fsck(&["--repair-in-place", name]);
+        assert_eq!(repair.status.code(), Some(1), "{:?}", repair.stderr);
+        assert!(
+            String::from_utf8_lossy(&repair.stdout).contains(&format!("from sequence {sequence}"))
+        );
+        assert_eq!(scratch.expect(&["read", name, "sample"]), expected);
+        assert_eq!(scratch.fsck(&["-n", name]).status.code(), Some(0));
     }
 
     let mut damaged = healthy;
