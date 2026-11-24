@@ -348,7 +348,10 @@ waits for in-progress work and reports any recorded error. Writable mounts suppo
 `copy_splice_read` helper for splice and sendfile reads. The helper calls
 the normal read iterator and queues independent pipe pages, so writes
 can invalidate the filesystem page cache while previously queued bytes
-remain available. Mount mode is fixed for the life of the superblock.
+remain available. Pipe-to-file splice uses `iter_file_splice_write` to
+route writes through the normal checkpointed iterator. The pipe advances
+by the accepted byte count. Mount mode is fixed for the life of the
+superblock.
 [Linux splice implementation](https://github.com/torvalds/linux/blob/master/fs/splice.c)
 
 ## Bounded asynchronous v2 commits

@@ -551,8 +551,15 @@ static void verify_v2_writes(const char *image, const char *options)
 	check(splice(fd, &splice_offset, queued[1], NULL, sizeof(before), 0) == sizeof(before) &&
 	      splice_offset == patch_at + sizeof(before), "splice across a compression chunk boundary");
 	check_window(fd, expected, size, patch_at, sizeof(patch));
-	check(pwrite(fd, patch, sizeof(patch), patch_at) == sizeof(patch),
-	      "single write spans a chunk boundary");
+	int incoming[2];
+	off_t write_offset = patch_at;
+
+	check(pipe(incoming) == 0 && write(incoming[1], patch, sizeof(patch)) == sizeof(patch),
+	      "queue data for a checkpointed splice write");
+	check(splice(incoming[0], NULL, fd, &write_offset, sizeof(patch), 0) == sizeof(patch) &&
+	      write_offset == patch_at + sizeof(patch), "splice write spans a chunk boundary");
+	close(incoming[0]);
+	close(incoming[1]);
 	memcpy(expected + patch_at, patch, sizeof(patch));
 	check(read(queued[0], received, sizeof(received)) == sizeof(received) &&
 	      !memcmp(received, before, sizeof(before)), "queued splice bytes survive an overwrite");
@@ -669,6 +676,17 @@ static void verify_v2_space(const char *image, const char *options)
 	check(pwrite(fd, "old!", 4, 0) == 4 && pwrite(fd, "new!", 4, 0) == 4, "fill retained roots");
 	check(fstatfs(fd, &fs) == 0 && fs.f_bavail == 0, "no free data blocks");
 	check(pwrite(fd, "bad!", 4, 0) < 0 && errno == ENOSPC, "retained roots prevent reuse");
+	int queued[2];
+	off_t offset = 0;
+	char rejected[4];
+
+	check(pipe(queued) == 0 && write(queued[1], "bad!", 4) == 4, "queue disk-full write");
+	check(splice(queued[0], NULL, fd, &offset, 4, 0) < 0 && errno == ENOSPC &&
+	      offset == 0, "disk-full splice preserves file offset");
+	check(read(queued[0], rejected, sizeof(rejected)) == sizeof(rejected) &&
+	      !memcmp(rejected, "bad!", sizeof(rejected)), "disk-full splice preserves pipe data");
+	close(queued[0]);
+	close(queued[1]);
 	check(pread(fd, &byte, 1, 0) == 1 && byte == 'n', "ENOSPC preserves committed data");
 	check(ftruncate(fd, 1) == 0 && ftruncate(fd, 4) == 0, "metadata-only shrink at ENOSPC");
 	check(pread(fd, &byte, 1, 1) == 1 && byte == 0, "discarded data stays hidden");

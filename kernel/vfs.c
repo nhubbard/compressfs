@@ -1065,6 +1065,7 @@ static const struct file_operations cfs_rw_fops = {
 	.splice_read = copy_splice_read,
 	.mmap_prepare = generic_file_readonly_mmap_prepare,
 	.write_iter = cfs_rw_write,
+	.splice_write = iter_file_splice_write,
 	.fallocate = cfs_fallocate,
 	.fsync = cfs_rw_fsync,
 };
