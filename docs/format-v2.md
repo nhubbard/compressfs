@@ -236,6 +236,13 @@ punching. The output counts the free bytes covered by the operation,
 including ranges that were already holes. Detach the image from any loop
 device before running the command.
 
+Use `mkcompressfs --v4 trim-device DEVICE --force` for an unmounted block
+device with discard support. The command holds an exclusive block-device
+claim and submits only ranges free in both checkpoints. Run `reclaim`
+first to release space held solely by the older checkpoint. Discarded
+bytes report the ranges accepted by the device. Readback contents and
+physical space reclaimed depend on the device.
+
 ## Grow a detached image by copying
 
 `mkcompressfs --v2 grow-copy IMAGE OUTPUT CAPACITY` creates a new

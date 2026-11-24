@@ -1148,7 +1148,8 @@ static void expect_device_maintenance(const char *operation, int expected)
 
 	check(child >= 0, "fork device maintenance tool");
 	if (!child) {
-		execl("/mkcompressfs", "mkcompressfs", "--v3", operation, LOOP, NULL);
+		execl("/mkcompressfs", "mkcompressfs", "--v3", operation, LOOP,
+		      !strcmp(operation, "trim-device") ? "--force" : NULL, NULL);
 		perror("exec guest device maintenance tool");
 		_exit(127);
 	}
@@ -1185,6 +1186,7 @@ static void verify_block_format(void)
 	expect_format_device(1);
 	expect_device_maintenance("grow", 1);
 	expect_device_maintenance("reclaim", 1);
+	expect_device_maintenance("trim-device", 1);
 	int root = open_file(ROOT);
 
 	check(report_metric(root, STATS_XATTR, "checkpoint_roots") == 1 &&
@@ -1201,7 +1203,10 @@ static void verify_block_format(void)
 	close(root);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount newly formatted device");
+	expect_device_maintenance("trim-device", 0);
+	expect_fsck_status("-n", 0);
 	expect_device_maintenance("reclaim", 0);
+	expect_device_maintenance("trim-device", 0);
 	expect_fsck_status("-n", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "remount formatted device");
 	root = open_file(ROOT);
