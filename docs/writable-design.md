@@ -317,7 +317,8 @@ tree under inode key 1 and keeps Zstd when it saves a
 4 KiB allocation. It verifies the resulting checkpoint, tree, and
 payloads before publishing the image. The inode stores the source
 basename and logical size. The checker verifies that its extent rows
-reference inode key 1 and fit in that size.
+reference inode key 1 and fit in that size. Both the kernel and offline
+tools reject a nonempty extent root without an inode of nonzero size.
 Formatter readback checks its reserved metadata range and contiguous
 payload order with one page of scratch per tree level and fixed
 payload buffers. General fsck uses an allocation index to check

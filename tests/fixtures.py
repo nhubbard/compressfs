@@ -437,6 +437,11 @@ paged[5 * 4096] ^= 1  # Two leaves and one branch follow the checkpoint slots.
 save("paged-bad-payload", paged)
 
 paged = bytearray((out / "paged").read_bytes())
+paged[48:144] = bytes(96)
+set32(paged, 4092, zlib.crc32(paged[:4092]))
+save("paged-inode-less-root", paged)
+
+paged = bytearray((out / "paged").read_bytes())
 leaf = 8192
 assert paged[leaf:leaf + 8] == b"CFSEXT01"
 # Keep the second key but give it the first chunk's physical allocation.

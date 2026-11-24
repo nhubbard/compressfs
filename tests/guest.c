@@ -2513,6 +2513,13 @@ static void verify_paged(void)
 	      "reject paged image with no valid root");
 	detach(loop);
 
+	loop = attach("paged-inode-less-root", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) < 0 && errno == EUCLEAN,
+	      "reject a paged checkpoint with an extent root and no inode");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 4);
+	detach(loop);
+
 	loop = attach("paged-bad-payload", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "mount paged image with damaged payload");
 	fd = open_file(ROOT "/sample");

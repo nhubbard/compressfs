@@ -522,7 +522,10 @@ mod tests {
             sequence: 0,
             extent_root: 8192,
             extent_pages: None,
-            inode: None,
+            inode: Some(
+                crate::paged_checkpoint::Inode::new(b"sample", crate::format::CHUNK as u64 + 1)
+                    .unwrap(),
+            ),
         };
         let old = BTreeMap::from([
             (8192, page(8192, 1, &[((1, 0), 12288), ((1, 1), 16384)])),

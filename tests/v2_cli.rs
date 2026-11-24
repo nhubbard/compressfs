@@ -785,7 +785,7 @@ fn fsck_checks_paged_checkpoints_and_payloads() {
         sequence: 0,
         capacity,
         extent_root: root,
-        inode: None,
+        inode: Some(compressfs::paged_checkpoint::Inode::new(b"sample", 1).unwrap()),
         extent_pages: None,
     };
     for slot in 0..2 {

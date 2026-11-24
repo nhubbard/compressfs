@@ -271,6 +271,7 @@ mod tests {
         let new = Checkpoint {
             sequence: 1,
             extent_root: DATA_START,
+            inode: Some(Inode::new(b"sample", 1).unwrap()),
             ..old
         };
         for fail_at in 1..=4 {
@@ -436,7 +437,7 @@ mod tests {
             capacity: 16384,
             sequence: 0,
             extent_root: DATA_START,
-            inode: None,
+            inode: Some(Inode::new(b"sample", 1).unwrap()),
             extent_pages: None,
         };
         let new = Checkpoint {
@@ -489,11 +490,22 @@ mod tests {
             capacity: 16384,
             sequence: 5,
             extent_root: DATA_START,
-            inode: None,
+            inode: Some(Inode::new(b"sample", 1).unwrap()),
             extent_pages: None,
         };
         let mut page = checkpoint.encode().unwrap();
         assert_eq!(Checkpoint::decode(&page, 1, 16384).unwrap(), checkpoint);
+        let mut orphan = page;
+        orphan[48..144].fill(0);
+        let crc = crc32(&orphan[..PAGE_SIZE - 4]);
+        orphan[PAGE_SIZE - 4..].copy_from_slice(&crc.to_le_bytes());
+        assert!(Checkpoint::decode(&orphan, 1, 16384).is_err());
+        assert!(Checkpoint {
+            inode: None,
+            ..checkpoint
+        }
+        .encode()
+        .is_err());
         assert!(Checkpoint::decode(&page, 0, 16384).is_err());
         assert!(Checkpoint::decode(&page, 1, 12288).is_err());
         page[40] ^= 1;
@@ -509,7 +521,7 @@ mod tests {
     #[test]
     fn opens_an_extent_tree_through_a_serialized_checkpoint() {
         let capacity = 16384;
-        let key = (1 << 40, 9);
+        let key = (1, 9);
         let extent = Extent {
             offset: 12288,
             generation: 1,
@@ -539,7 +551,7 @@ mod tests {
             capacity,
             sequence: 1,
             extent_root,
-            inode: None,
+            inode: Some(Inode::new(b"sample", 9 * crate::format::CHUNK as u64 + 1).unwrap()),
             extent_pages: None,
         };
         image[PAGE_SIZE..2 * PAGE_SIZE].copy_from_slice(&checkpoint.encode().unwrap());

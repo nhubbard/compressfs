@@ -1021,9 +1021,6 @@ unsafe extern "C" fn cfs_load_paged(
             if checkpoint.extent_root == 0 {
                 return Ok(());
             }
-            if checkpoint.inode.is_none() {
-                return Err(EUCLEAN);
-            }
             let geometry = extent_wire::Geometry::new(
                 paged_wire::DATA_START, checkpoint.capacity, checkpoint.sequence,
             )?;

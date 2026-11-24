@@ -140,7 +140,8 @@ impl Checkpoint {
                     })
             })
             || (self.extent_root != 0
-                && (self.extent_root < DATA_START
+                && (self.inode.is_none_or(|inode| inode.size == 0)
+                    || self.extent_root < DATA_START
                     || !self.extent_root.is_multiple_of(PAGE_SIZE as u64)
                     || self.extent_root > self.capacity - PAGE_SIZE as u64))
         {
@@ -236,12 +237,11 @@ impl Checkpoint {
     }
 
     pub(crate) fn validate_extent(&self, key: Key, extent: Extent) -> Result<(), Invalid> {
-        if let Some(inode) = self.inode {
-            let logical_end =
-                u64::from(key.1) * crate::format::CHUNK as u64 + u64::from(extent.visible);
-            if key.0 != 1 || logical_end > inode.size {
-                return Err(Invalid("paged extent lies outside its inode"));
-            }
+        let inode = self.inode.ok_or(Invalid("paged extent has no inode"))?;
+        let logical_end =
+            u64::from(key.1) * crate::format::CHUNK as u64 + u64::from(extent.visible);
+        if key.0 != 1 || logical_end > inode.size {
+            return Err(Invalid("paged extent lies outside its inode"));
         }
         Ok(())
     }
