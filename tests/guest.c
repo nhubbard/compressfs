@@ -267,6 +267,14 @@ static void verify_compression_attribute(int fd, bool compressed)
 	      "statx reports the file compression state");
 }
 
+static void verify_extent_attribute(int fd, uint32_t extents)
+{
+	struct fsxattr attrs;
+
+	check(ioctl(fd, FS_IOC_FSGETXATTR, &attrs) == 0 && attrs.fsx_nextents == extents,
+	      "filesystem attributes report the verified file extent count");
+}
+
 static void verify_empty(void)
 {
 	struct statfs fs;
@@ -2420,6 +2428,8 @@ static void verify_indexed(void)
 	nested = open_file(ROOT "/empty-dir/sample");
 	verify_compression_attribute(fd, true);
 	verify_compression_attribute(nested, false);
+	verify_extent_attribute(fd, 3);
+	verify_extent_attribute(nested, 1);
 	check(fstat(fd, &left) == 0 && fstat(nested, &right) == 0 &&
 	      left.st_ino != right.st_ino && left.st_size == 3 * CHUNK + 3 &&
 	      (left.st_mode & 0777) == 0640 && right.st_size == 6,
@@ -2910,6 +2920,7 @@ static void verify_paged(void)
 	      "mount paged image read-only for compression attributes");
 	fd = open_file(ROOT "/sample");
 	verify_compression_attribute(fd, true);
+	verify_extent_attribute(fd, 85);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount verified read-only paged image");
 	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations,pair_readahead") == 0,
@@ -2949,6 +2960,7 @@ static void verify_paged(void)
 	      "paged file creation consumes the free inode slot");
 	verify_compression_attribute(fd, false);
 	verify_statfs_uuid(fd);
+	verify_extent_attribute(fd, 0);
 	check(open(ROOT "/second", O_CREAT | O_EXCL | O_WRONLY, 0644) < 0 &&
 	      errno == ENOSPC, "paged create leaves the one-file capacity intact");
 	check(write(fd, "created", 7) == 7 && fsync(fd) == 0,

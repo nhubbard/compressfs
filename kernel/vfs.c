@@ -8,6 +8,7 @@
 #include <linux/fs_context.h>
 #include <linux/fs_dirent.h>
 #include <linux/falloc.h>
+#include <linux/fileattr.h>
 #include <linux/fs_parser.h>
 #include <linux/highmem.h>
 #include <linux/jiffies.h>
@@ -1667,14 +1668,44 @@ static int cfs_getattr(struct mnt_idmap *idmap, const struct path *path, struct 
 	return 0;
 }
 
+static int cfs_fileattr_get(struct dentry *dentry, struct file_kattr *fa)
+{
+	struct inode *inode = d_inode(dentry);
+	struct cfs_sb *s = inode->i_sb->s_fs_info;
+	struct cfs_paged_space indexed_space;
+	const struct cfs_paged_space *space = &s->paged_space;
+	int ret = 0;
+
+	if (!s->verify_allocations || !S_ISREG(inode->i_mode))
+		return -EOPNOTSUPP;
+	down_read(&s->snapshot_lock);
+	if (s->commit.version == CFS_INDEXED_VERSION) {
+		struct cfs_indexed_report report;
+		u64 logical, allocated;
+
+		ret = cfs_indexed_totals(s->metadata, inode->i_ino, &logical,
+					 &allocated, &indexed_space, &report);
+		space = &indexed_space;
+	}
+	if (ret >= 0) {
+		fileattr_fill_xflags(fa, 0);
+		fa->fsx_nextents = min_t(u64, space->payload.raw + space->payload.zstd, U32_MAX);
+		ret = 0;
+	}
+	up_read(&s->snapshot_lock);
+	return ret;
+}
+
 static const struct inode_operations cfs_rw_iops = {
 	.getattr = cfs_getattr,
+	.fileattr_get = cfs_fileattr_get,
 	.setattr = cfs_rw_setattr,
 	.listxattr = generic_listxattr,
 };
 
 static const struct inode_operations cfs_ro_iops = {
 	.getattr = cfs_getattr,
+	.fileattr_get = cfs_fileattr_get,
 	.listxattr = generic_listxattr,
 };
 
@@ -1831,6 +1862,7 @@ out:
 static const struct inode_operations cfs_indexed_file_iops = {
 	.fiemap = cfs_indexed_fiemap,
 	.getattr = cfs_getattr,
+	.fileattr_get = cfs_fileattr_get,
 	.setattr = cfs_indexed_setattr,
 	.listxattr = generic_listxattr,
 };

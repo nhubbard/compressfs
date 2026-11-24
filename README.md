@@ -448,6 +448,10 @@ readahead is enabled by default.
 
 ## Compression accounting
 
+On verified paged and indexed mounts, `FS_IOC_FSGETXATTR` reports the
+number of mapped file extents in `fsx_nextents`. Both raw and compressed
+extents count, and holes do not.
+
 Run `cfsstat /path/to/mount` for volume totals or
 `cfsstat /path/to/mount/file` for one file. The tool is built by
 `make tools` and installed by `make install-tools`. Applications can
