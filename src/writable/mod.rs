@@ -9,7 +9,7 @@ mod tests;
 use self::volume::{Device, Volume, MAX_WRITE};
 use crate::{
     check::{open_block_device, open_source, Repair},
-    invalid, publish,
+    invalid, publish, same_source,
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -306,10 +306,22 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
         }
         (Some("rename"), [new]) => volume.rename(inode, new.as_os_str().as_bytes()),
         (Some("write"), [offset, source]) => {
-            let mut bytes = Vec::new();
-            File::open(source)?
-                .take(MAX_WRITE as u64 + 1)
-                .read_to_end(&mut bytes)?;
+            let expected = std::fs::metadata(source)?;
+            if !expected.is_file() || expected.len() > MAX_WRITE as u64 {
+                return Err(invalid("write source must be a regular file up to 2 MiB"));
+            }
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(source)?;
+            if !same_source(&expected, &file.metadata()?) {
+                return Err(invalid("write source changed before reading"));
+            }
+            let mut bytes = Vec::with_capacity(expected.len() as usize);
+            (&file).take(expected.len() + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 != expected.len() || !same_source(&expected, &file.metadata()?) {
+                return Err(invalid("write source changed while reading"));
+            }
             volume.write(inode, number(offset)?, &bytes, now())
         }
         (Some("truncate"), [size]) => volume.truncate(inode, number(size)?, now()),

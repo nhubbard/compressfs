@@ -67,6 +67,17 @@ fn writable_image_round_trip_across_processes() {
     scratch.expect(&format);
     assert!(!scratch.run(&format).status.success());
 
+    let original = fs::read(scratch.0.join("v2.img")).unwrap();
+    let oversized = fs::File::create(scratch.0.join("oversized")).unwrap();
+    oversized.set_len(2 * 1024 * 1024 + 1).unwrap();
+    for source in [".", "oversized"] {
+        let output = scratch.run(&["write", "v2.img", "sample", "0", source]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("write source must be a regular file up to 2 MiB"));
+    }
+    assert_eq!(fs::read(scratch.0.join("v2.img")).unwrap(), original);
+
     let expected = vec![0x6b; 140_000];
     fs::write(scratch.0.join("input"), &expected).unwrap();
     scratch.expect(&["write", "v2.img", "sample", "0", "input"]);

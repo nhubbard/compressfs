@@ -22,7 +22,8 @@ tool=target/release/mkcompressfs
 Use a fresh nonzero 16-byte UUID for each independent image. Formatting
 takes a fixed image capacity in bytes, a 4096-byte multiple. Mutating
 commands commit one transaction and flush it before success. Writes take
-up to 2 MiB of input per command. New writes use raw extents. Explicit
+up to 2 MiB from a regular file per command. The source must remain
+stable until it has been read. New writes use raw extents. Explicit
 recompression accepts levels 10 and 19 and replaces a payload when it
 reduces allocated block count. The namespace contains up to 256 regular
 files established at format time. Sparse holes allocate no data blocks.
