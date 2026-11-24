@@ -289,9 +289,198 @@ pub fn walk(
     Ok(())
 }
 
+/// Write a tree from records in strictly increasing key order.
+///
+/// The caller reserves `metadata_start..metadata_end` exclusively for nodes.
+/// The result is the root offset, or zero for an empty input. Any partial
+/// output belongs to the caller and must remain unpublished on failure.
+pub fn build(
+    metadata_start: u64,
+    metadata_end: u64,
+    data_start: u64,
+    capacity: u64,
+    sequence: u64,
+    records: impl IntoIterator<Item = io::Result<(Key, Extent)>>,
+    mut write: impl FnMut(u64, &Page) -> io::Result<()>,
+) -> io::Result<u64> {
+    let geometry = Geometry::new(data_start, capacity, sequence)?;
+    if metadata_end < metadata_start
+        || metadata_end > capacity
+        || !geometry.contains_page(metadata_start)
+        || !metadata_end.is_multiple_of(PAGE_SIZE as u64)
+    {
+        return Err(invalid("invalid extent node reservation"));
+    }
+    let mut next = metadata_start;
+    let mut emit = |level: u8, count: usize, mut page: Page| {
+        if !valid_offset(next, PAGE_SIZE as u64, metadata_start, metadata_end) {
+            return Err(io::Error::from(io::ErrorKind::StorageFull));
+        }
+        page[..8].copy_from_slice(MAGIC);
+        put64(&mut page, 8, next);
+        page[16] = level;
+        put32(&mut page, 20, count as u32);
+        let crc = crc32(&page[..CRC_OFFSET]);
+        put32(&mut page, CRC_OFFSET, crc);
+        let offset = next;
+        write(offset, &page)?;
+        next += PAGE_SIZE as u64;
+        Ok(offset)
+    };
+
+    let mut records = records.into_iter().peekable();
+    let mut children = Vec::new();
+    let mut previous = None;
+    while records.peek().is_some() {
+        let mut page = [0; PAGE_SIZE];
+        let mut first = None;
+        let mut count = 0;
+        for row in page[HEADER..CRC_OFFSET].chunks_exact_mut(LEAF_ROW) {
+            let Some((key, value)) = records.next().transpose()? else {
+                break;
+            };
+            if key.0 == 0 || previous.is_some_and(|old| old >= key) {
+                return Err(invalid("invalid extent input key order"));
+            }
+            previous = Some(key);
+            first.get_or_insert(key);
+            put_key(row, key);
+            put64(row, 12, value.offset);
+            put64(row, 20, value.generation);
+            put32(row, 28, value.stored);
+            put32(row, 32, value.logical);
+            put32(row, 36, value.visible);
+            put32(row, 40, value.codec);
+            put32(row, 44, value.crc);
+            extent(row, data_start, capacity, sequence)?;
+            let end = value.offset + u64::from(value.stored).next_multiple_of(PAGE_SIZE as u64);
+            if value.offset < metadata_end && metadata_start < end {
+                return Err(invalid("payload overlaps extent node reservation"));
+            }
+            count += 1;
+        }
+        let offset = emit(0, count, page)?;
+        children.push((first.expect("nonempty leaf"), offset));
+    }
+
+    let fanout = (CRC_OFFSET - HEADER) / BRANCH_ROW;
+    for level in 1..=MAX_LEVEL {
+        if children.len() <= 1 {
+            break;
+        }
+        let mut parents = Vec::new();
+        for group in children.chunks(fanout) {
+            let mut page = [0; PAGE_SIZE];
+            for (row, &(key, offset)) in page[HEADER..].chunks_exact_mut(BRANCH_ROW).zip(group) {
+                put_key(row, key);
+                put64(row, 16, offset);
+            }
+            parents.push((group[0].0, emit(level, group.len(), page)?));
+        }
+        children = parents;
+    }
+    match children.as_slice() {
+        [] => Ok(0),
+        [(_, offset)] => Ok(*offset),
+        _ => Err(invalid("extent tree exceeds maximum depth")),
+    }
+}
+
+fn put32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put64(bytes: &mut [u8], offset: usize, value: u64) {
+    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_key(row: &mut [u8], key: Key) {
+    put64(row, 0, key.0);
+    put32(row, 8, key.1);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn generated_multilevel_tree_round_trips() {
+        let payload_start = 2 * 1024 * 1024;
+        let record = |chunk: u32| {
+            (
+                (1u64 << 40, chunk),
+                Extent {
+                    offset: payload_start + u64::from(chunk) * PAGE_SIZE as u64,
+                    generation: 2,
+                    stored: 1,
+                    logical: 1,
+                    visible: 1,
+                    codec: 0,
+                    crc: 0,
+                },
+            )
+        };
+        let count = 15_000;
+        let capacity = payload_start + u64::from(count) * PAGE_SIZE as u64;
+        let mut pages = BTreeMap::new();
+        let root = build(
+            4096,
+            payload_start,
+            4096,
+            capacity,
+            2,
+            (0..count).map(|chunk| Ok(record(chunk))),
+            |offset, page| {
+                assert!(pages.insert(offset, *page).is_none());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(pages[&root][16], 2);
+        let read = |offset, dest: &mut Page| {
+            *dest = pages[&offset];
+            Ok(())
+        };
+        let mut seen = 0;
+        walk(root, 4096, capacity, 2, read, |key, extent| {
+            assert_eq!((key, extent), record(seen));
+            seen += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, count);
+        let (key, expected) = record(count - 1);
+        assert_eq!(
+            lookup(root, 4096, capacity, 2, key, read).unwrap(),
+            Some(expected)
+        );
+        assert_eq!(
+            lookup(root, 4096, capacity, 2, (key.0, count), read).unwrap(),
+            None
+        );
+        let error = build(
+            4096,
+            8192,
+            4096,
+            capacity,
+            2,
+            (0..100).map(|chunk| Ok(record(chunk))),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert!(build(
+            4096,
+            8192,
+            4096,
+            capacity,
+            2,
+            [Ok(record(1)), Ok(record(0))],
+            |_, _| panic!("invalid leaf must not be written"),
+        )
+        .is_err());
+    }
 
     fn page(offset: u64, level: u8, rows: &[(Key, u64)]) -> [u8; PAGE_SIZE] {
         let mut page = [0; PAGE_SIZE];
