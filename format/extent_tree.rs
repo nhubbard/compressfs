@@ -104,13 +104,9 @@ pub(crate) fn key(row: &[u8]) -> Key {
     (u64_at(row, 0), u32_at(row, 8))
 }
 
-pub(crate) fn extent(
-    row: &[u8],
-    start: u64,
-    capacity: u64,
-    sequence: u64,
-) -> Result<Extent, Invalid> {
-    let value = Extent {
+// The caller supplies a complete leaf row. Use extent() for new rows.
+fn decode_extent(row: &[u8]) -> Extent {
+    Extent {
         offset: u64_at(row, 12),
         generation: u64_at(row, 20),
         stored: u32_at(row, 28),
@@ -118,7 +114,16 @@ pub(crate) fn extent(
         visible: u32_at(row, 36),
         codec: u32_at(row, 40),
         crc: u32_at(row, 44),
-    };
+    }
+}
+
+pub(crate) fn extent(
+    row: &[u8],
+    start: u64,
+    capacity: u64,
+    sequence: u64,
+) -> Result<Extent, Invalid> {
+    let value = decode_extent(row);
     let length = u64::from(value.stored).next_multiple_of(PAGE_SIZE as u64);
     if value.visible == 0
         || value.visible > value.logical
@@ -295,8 +300,7 @@ pub(crate) fn lookup<E: From<Invalid>>(
             return Ok(node
                 .rows()
                 .find(|row| key(row) == target)
-                .map(|row| extent(row, start, capacity, sequence))
-                .transpose()?);
+                .map(decode_extent));
         }
         let Some(child) = node
             .children(reference.upper)
@@ -353,7 +357,7 @@ pub(crate) fn seek<E: From<Invalid>>(
             if key.0 != inode {
                 return Ok((!data).then_some(offset));
             }
-            let value = extent(row, geometry.start, geometry.capacity, geometry.sequence)?;
+            let value = decode_extent(row);
             let base = u64::from(key.1) * CHUNK as u64;
             let end = base + u64::from(value.visible);
             if end > size {
@@ -461,10 +465,7 @@ fn walk_entries<E: From<Invalid>>(
                 if first.is_some_and(|first| key.0 != first.0 || key < first) {
                     continue;
                 }
-                visit(Item::Payload(
-                    key,
-                    extent(row, geometry.start, geometry.capacity, geometry.sequence)?,
-                ))?;
+                visit(Item::Payload(key, decode_extent(row)))?;
             }
         }
         Ok(())
@@ -602,8 +603,7 @@ pub(crate) fn update_path<'a, E: From<Invalid> + From<ReplaceError>>(
                 .rows()
                 .nth(path.slot)
                 .filter(|row| key(row) == target)
-                .map(|row| extent(row, geometry.start, geometry.capacity, geometry.sequence))
-                .transpose()?;
+                .map(decode_extent);
             if path.old.is_none() && !insert {
                 return Err(ReplaceError::Missing.into());
             }

@@ -116,8 +116,12 @@ preceding run that sorted the combined list.
 Set `VM_INDEXED_WIDE_LAYOUT=permuted` to exercise the sort when logical
 and physical payload order differ. This works with both payload modes.
 Large out-of-order payload sets sort compact offset and source-index
-pairs and then permute the claims in place. If allocation of the
-temporary pairs fails, the sort operates directly on the claims.
+pairs and then permute the claims in place. The optional pairs use a
+nonblocking allocation. If it fails, the sort operates directly on
+the claims with constant extra space.
+One 1 GiB run was killed during remount with the blocking reservation.
+The repeat with the nonblocking reservation completed the probe and
+offline check. The probe does not report which sort path was selected.
 A million-extent permuted run mounted in 3.48 s with the compact sort,
 compared with 5.29 s in an earlier run.
 With 5,340,577 permuted extents and a 2 GiB QEMU guest, one run mounted
@@ -172,6 +176,8 @@ as before. This trades an extra extent-tree walk for avoiding a large
 temporary vector and spare capacity while the peer's map is resident.
 The counting walk uses each validated leaf's row count directly, so
 it does not expand every extent a second time just to count it.
+The full walk checks every extent when opening its leaf and reuses
+that validation when it reads the record fields for the caller.
 With this change, the same 1 GiB guest completed the 5,340,577-extent
 permuted probe, including all synced mutations and the verified remount.
 Offline fsck verified both retained checkpoints.

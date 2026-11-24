@@ -6,7 +6,7 @@ use super::{
 };
 use core::{ffi::c_void, mem::size_of, ptr, slice};
 use kernel::{
-    alloc::{flags::GFP_KERNEL, KBox, KVVec},
+    alloc::{flags::{GFP_KERNEL, GFP_NOWAIT}, KBox, KVVec},
     error::{
         code::{
             EEXIST, EFBIG, EINVAL, EIO, ENOENT, ENOSPC, ENOTEMPTY, ENXIO, EOPNOTSUPP, EOVERFLOW, EROFS, EUCLEAN,
@@ -521,9 +521,10 @@ fn sort_payload_claims(payload: &mut [PagedClaim]) -> Result {
     if payload.is_sorted_by_key(|claim| claim.offset) {
         return Ok(());
     }
-    // Keep small sorts and allocation failures on the constant-space path.
+    // This scratch is optional. Fall back to the constant-space sort under
+    // memory pressure instead of reclaiming or invoking the OOM killer.
     let order = (payload.len() >= MIN_COMPACT_SORT_CLAIMS)
-        .then(|| KVVec::with_capacity(payload.len(), GFP_KERNEL))
+        .then(|| KVVec::with_capacity(payload.len(), GFP_NOWAIT))
         .and_then(core::result::Result::ok);
     let Some(mut order) = order else {
         sort_paged_claims(payload);
