@@ -241,3 +241,21 @@ overwrite whose metadata writes scale with tree height. Inject
 failures before and after each checkpoint flush and verify both
 recovery and space reuse. The current v4 limit test remains the
 regression gate for the existing format.
+
+### Experimental extent nodes
+
+The userspace extent lookup prototype reads 4 KiB little-endian nodes
+through a caller-supplied block reader. Each node starts with the
+eight-byte magic `CFSEXT01`, its byte offset at byte 8, a level byte
+at 16, and a 32-bit row count at 20. Rows start at byte 64. Unused
+bytes are zero. The last four bytes hold the IEEE CRC-32 of the
+preceding bytes.
+
+Each row starts with the 64-bit inode key and 32-bit logical chunk.
+A branch row adds four zero bytes and a 64-bit child offset. Its key
+is the child's first key. A 48-byte leaf row adds the 64-bit payload
+offset, 64-bit generation, and five 32-bit fields for stored length,
+logical length, visible length, codec, and payload CRC. The lookup
+checks every row on the selected path and uses one page of scratch.
+A complete checker must also walk untouched subtrees and reconcile
+payload ownership with the inode and physical allocation indexes.

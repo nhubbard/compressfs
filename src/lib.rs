@@ -5,6 +5,7 @@ pub use check::check_image;
 mod codec;
 #[path = "../format/v2.rs"]
 mod disk_v2;
+pub mod extent_tree;
 #[cfg_attr(not(test), allow(dead_code, reason = "kernel-only read helpers"))]
 #[path = "../format/v1.rs"]
 mod format;
