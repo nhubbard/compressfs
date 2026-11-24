@@ -21,13 +21,23 @@ use std::{
     path::Path,
 };
 
-const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK";
+const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged read IMAGE NAME OFFSET LENGTH\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK";
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
     if args.as_slice() == ["--help"] {
         println!("{USAGE}");
         return Ok(());
+    }
+    if let [command, image, name, offset, length] = args.as_slice() {
+        if command == "read" {
+            return read_file(
+                Path::new(image),
+                name.as_bytes(),
+                number(offset)?,
+                number(length)?,
+            );
+        }
     }
     if let [command, image, inode, chunk] = args.as_slice() {
         if command == "read-chunk" {
@@ -91,6 +101,38 @@ fn read_chunk(image: &Path, key: extent_tree::Key) -> io::Result<()> {
     io::stdout()
         .lock()
         .write_all(&output[..extent.visible as usize])
+}
+
+fn read_file(image: &Path, name: &[u8], mut offset: u64, length: u64) -> io::Result<()> {
+    let (file, capacity) = crate::check::open_source(image, false)?;
+    let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
+    let checkpoints = CheckpointSet::open(capacity, read)?;
+    let checkpoint = checkpoints.current();
+    let inode = checkpoint
+        .inode
+        .filter(|inode| inode.name() == name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "paged file not found"))?;
+    let end = offset.saturating_add(length).min(inode.size);
+    if offset >= end {
+        return Ok(());
+    }
+    let mut packed = vec![0; MAX_STORED];
+    let mut chunk = vec![0; CHUNK];
+    let mut stdout = io::stdout().lock();
+    while offset < end {
+        let index = (offset / CHUNK as u64) as u32;
+        let within = (offset % CHUNK as u64) as usize;
+        let count = (end - offset).min((CHUNK - within) as u64) as usize;
+        if let Some(extent) = checkpoint.lookup((1, index), read)? {
+            crate::check::read_paged_payload(&file, extent, &mut packed, &mut chunk)?;
+            chunk[extent.visible as usize..].fill(0);
+        } else {
+            chunk.fill(0);
+        }
+        stdout.write_all(&chunk[within..within + count])?;
+        offset += count as u64;
+    }
+    Ok(())
 }
 
 fn write_source(image: &File, path: &Path, capacity: u64) -> io::Result<(u64, Inode)> {

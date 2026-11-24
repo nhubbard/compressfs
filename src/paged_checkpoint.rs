@@ -133,14 +133,29 @@ impl Checkpoint {
         read: impl FnMut(u64, &mut [u8; PAGE_SIZE]) -> io::Result<()>,
     ) -> io::Result<Option<Extent>> {
         self.validate(self.capacity)?;
-        extent_tree::lookup(
+        let extent = extent_tree::lookup(
             self.extent_root,
             DATA_START,
             self.capacity,
             self.sequence,
             key,
             read,
-        )
+        )?;
+        if let Some(extent) = extent {
+            self.validate_extent(key, extent)?;
+        }
+        Ok(extent)
+    }
+
+    fn validate_extent(&self, key: Key, extent: Extent) -> io::Result<()> {
+        if let Some(inode) = self.inode {
+            let logical_end =
+                u64::from(key.1) * crate::format::CHUNK as u64 + u64::from(extent.visible);
+            if key.0 != 1 || logical_end > inode.size {
+                return Err(invalid("paged extent lies outside its inode"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -237,14 +252,7 @@ impl CheckpointSet {
             } else {
                 self.current
             };
-            if let Some(inode) = checkpoint.inode {
-                let logical_end =
-                    u64::from(key.1) * crate::format::CHUNK as u64 + u64::from(extent.visible);
-                if key.0 != 1 || logical_end > inode.size {
-                    return Err(invalid("paged extent lies outside its inode"));
-                }
-            }
-            Ok(())
+            checkpoint.validate_extent(key, extent)
         };
         let current = root(self.current);
         if let Some(previous) = self.previous {

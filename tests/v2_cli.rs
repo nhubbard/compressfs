@@ -875,6 +875,39 @@ fn paged_formatter_produces_deterministic_images_checked_by_fsck() {
     assert!(raw_tail.status.success());
     assert_eq!(raw_tail.stdout, b"aaaaaaa");
     assert!(!read_chunk("85").status.success());
+    let read_range = |image: &str, offset: u64, length: u64| {
+        Command::new(env!("CARGO_BIN_EXE_mkcompressfs"))
+            .current_dir(&scratch.0)
+            .args([
+                "--paged",
+                "read",
+                image,
+                "input",
+                &offset.to_string(),
+                &length.to_string(),
+            ])
+            .output()
+            .unwrap()
+    };
+    let crossing = read_range("first", 84 * 131072 - 3, 100);
+    assert!(crossing.status.success());
+    assert_eq!(crossing.stdout, b"aaaaaaaaaa");
+    let eof = read_range("first", inode.size, 100);
+    assert!(eof.status.success() && eof.stdout.is_empty());
+
+    let mut sparse = fs::read(scratch.0.join("first")).unwrap();
+    let extended = compressfs::paged_checkpoint::Checkpoint {
+        inode: Some(compressfs::paged_checkpoint::Inode::new(b"input", 86 * 131072).unwrap()),
+        ..checkpoint
+    };
+    sparse[..4096].copy_from_slice(&extended.encode().unwrap());
+    fs::write(scratch.0.join("sparse"), sparse).unwrap();
+    let tail_and_hole = read_range("sparse", inode.size - 2, 6);
+    assert!(tail_and_hole.status.success());
+    assert_eq!(tail_and_hole.stdout, b"aa\0\0\0\0");
+    let hole = read_range("sparse", 85 * 131072, 16);
+    assert!(hole.status.success());
+    assert_eq!(hole.stdout, [0; 16]);
     assert!(!format("full", "32768", Some("input")).status.success());
     assert!(!scratch.0.join("full").exists());
 }

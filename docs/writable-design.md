@@ -305,5 +305,7 @@ basename and logical size. The checker verifies that its extent rows
 reference inode key 1 and fit in that size.
 `mkcompressfs --paged read-chunk IMAGE INODE CHUNK` writes the visible
 prefix of a mapped chunk to stdout after checking its payload checksum.
-An unmapped chunk returns an error. Regular reads with file-size and hole
-semantics require inode metadata.
+An unmapped chunk returns an error. For images with an inline inode,
+`mkcompressfs --paged read IMAGE NAME OFFSET LENGTH` streams a byte range
+to stdout, stops at the recorded file size, and zero-fills unmapped
+chunks and invisible tails.
