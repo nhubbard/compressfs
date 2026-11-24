@@ -24,12 +24,12 @@ case "$mode" in
   --nvme-sync-final-flush-fault) nvme=1; mode=--sync-final-flush-fault ;;
 esac
 case "$mode" in
-  ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--paged-preflush-fault|--paged-final-flush-fault|--paged-create-final-flush-fault|--paged-rename-final-flush-fault|--v4-limit|--trim|--fitrim|--paged-fitrim) ;;
+  ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--paged-preflush-fault|--paged-final-flush-fault|--paged-slot-fault|--paged-create-final-flush-fault|--paged-rename-final-flush-fault|--v4-limit|--trim|--fitrim|--paged-fitrim) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
 paged_flush=0
 case "$mode" in
-  --paged*-preflush-fault|--paged*-final-flush-fault) paged_flush=1 ;;
+  --paged*-preflush-fault|--paged*-final-flush-fault|--paged-slot-fault) paged_flush=1 ;;
 esac
 if [[ ( "$mode" == --concurrent* || "$mode" == --trim || "$mode" == --fitrim || "$mode" == --paged-fitrim ) && "$nvme" == 0 ]]; then
   printf 'This probe requires the --nvme variant\n' >&2
@@ -313,12 +313,22 @@ fi
 faults='COMPRESSFS_VM_FAIL|BUG:|Oops:|WARNING:|Kernel panic|general protection fault|KASAN:|UBSAN:'
 if (( paged_flush )); then
   drive=$work/powercut.cfs
-  cat > "$work/blkdebug.conf" <<'RULE'
+  if [[ "$mode" == --paged-slot-fault ]]; then
+    cat > "$work/blkdebug.conf" <<'RULE'
+[inject-error]
+event = "write_aio"
+sector = "8"
+errno = "5"
+once = "on"
+RULE
+  else
+    cat > "$work/blkdebug.conf" <<'RULE'
 [inject-error]
 event = "flush_to_disk"
 errno = "5"
 once = "on"
 RULE
+  fi
   # A metadata-only transaction has no writes before its preflush, so
   # QEMU elides that backend flush. Fail the first actual flush in that case.
   if [[ "$mode" == --paged-final-flush-fault ]]; then

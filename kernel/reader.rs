@@ -711,7 +711,7 @@ unsafe extern "C" fn cfs_overwrite_paged(
     input: *const u8,
     length: usize,
     verified_space: *mut PagedSpace,
-    uncertain: *mut bool,
+    failure_stage: *mut u32,
 ) -> i32 {
     let result = (|| -> Result {
         if !(1..=CHUNK).contains(&length) {
@@ -834,7 +834,7 @@ unsafe extern "C" fn cfs_overwrite_paged(
         )?;
         // SAFETY: C pins the device and serializes publication, and the
         // uncertainty output is exclusively borrowed.
-        let space = unsafe { finish_paged(sb, &mut mount.index, updated, Some(claims), page, uncertain)? };
+        let space = unsafe { finish_paged(sb, &mut mount.index, updated, Some(claims), page, failure_stage)? };
         // SAFETY: The caller lends the accounting output exclusively.
         unsafe { verified_space.write(space) };
         Ok(())
@@ -849,7 +849,7 @@ unsafe fn finish_paged(
     mut updated: paged_wire::Checkpoint,
     claims: Option<PagedClaims>,
     page: &mut extent_wire::Page,
-    uncertain: *mut bool,
+    failure_stage: *mut u32,
 ) -> Result<PagedSpace> {
     let mut next = paged_wire::Retained {
         current: updated, previous: Some(index.retained.current), degraded: false,
@@ -874,17 +874,22 @@ unsafe fn finish_paged(
     }
     next.current = updated;
     let mut final_flush = false;
+    let mut reached_final_flush = false;
     if let Err(failure) = paged_wire::publish(&updated, page, |offset, page| {
         // SAFETY: Publication supplies an aligned checkpoint slot and page.
         unsafe { write_blocks(sb, offset, page) }
     }, || {
         // SAFETY: The caller pins the block device throughout publication.
+        reached_final_flush = final_flush;
         let result = kernel::error::to_result(unsafe { cfs_flush(sb, final_flush) });
         final_flush = true;
         result
     }) {
-        // SAFETY: The caller lends the status output exclusively.
-        unsafe { uncertain.write(matches!(failure, paged_wire::PublishFailure::SlotUncertain(_))) };
+        if matches!(failure, paged_wire::PublishFailure::SlotUncertain(_)) {
+            let stage = if reached_final_flush { CheckpointStage::FinalFlush } else { CheckpointStage::Slot };
+            // SAFETY: The caller lends the status output exclusively.
+            unsafe { failure_stage.write(stage as u32) };
+        }
         return Err(failure.into_error());
     }
     index.retained = next;
@@ -903,7 +908,7 @@ unsafe extern "C" fn cfs_name_paged(
     length: usize,
     create: bool,
     verified_space: *mut PagedSpace,
-    uncertain: *mut bool,
+    failure_stage: *mut u32,
 ) -> i32 {
     let result = (|| -> Result {
         // SAFETY: VFS pins the name and holds the snapshot lock exclusively.
@@ -927,7 +932,7 @@ unsafe extern "C" fn cfs_name_paged(
         let mut scratch = Buffer::new(extent_wire::PAGE_SIZE)?;
         let page: &mut extent_wire::Page = scratch.bytes_mut().try_into().map_err(|_| EUCLEAN)?;
         // SAFETY: VFS pins the device and serializes the transaction.
-        let space = unsafe { finish_paged(sb, &mut mount.index, updated, None, page, uncertain)? };
+        let space = unsafe { finish_paged(sb, &mut mount.index, updated, None, page, failure_stage)? };
         // SAFETY: The caller lends the accounting output exclusively.
         unsafe { verified_space.write(space) };
         Ok(())
@@ -941,7 +946,7 @@ unsafe extern "C" fn cfs_truncate_paged(
     state: *mut u8,
     size: u64,
     verified_space: *mut PagedSpace,
-    uncertain: *mut bool,
+    failure_stage: *mut u32,
 ) -> i32 {
     let result = (|| -> Result {
         if size > disk_v2::MAX_SIZE {
@@ -1003,7 +1008,7 @@ unsafe extern "C" fn cfs_truncate_paged(
         inode.size = size;
         updated.inode = Some(inode);
         // SAFETY: C pins the device and serializes the transaction.
-        let space = unsafe { finish_paged(sb, &mut mount.index, updated, None, page, uncertain)? };
+        let space = unsafe { finish_paged(sb, &mut mount.index, updated, None, page, failure_stage)? };
         // SAFETY: The caller lends the accounting output exclusively.
         unsafe { verified_space.write(space) };
         Ok(())
@@ -1173,15 +1178,17 @@ unsafe extern "C" fn cfs_drop_paged(state: *mut u8) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_paged_totals(state: *const u8, logical: *mut u64, allocated: *mut u64) {
+unsafe extern "C" fn cfs_paged_totals(state: *const u8, logical: *mut u64, allocated: *mut u64) -> u32 {
     // SAFETY: The caller pins the decoded checkpoint under the snapshot lock and
     // supplies distinct writable result slots.
     unsafe {
-        let checkpoint = &(*state.cast::<PagedMount>()).index.retained.current;
+        let retained = &(*state.cast::<PagedMount>()).index.retained;
+        let checkpoint = &retained.current;
         logical.write(checkpoint.inode.map_or(0, |inode| inode.size));
         allocated.write(checkpoint.inode.map_or(0, |inode| {
             inode.allocated_bytes.unwrap_or(u64::MAX)
         }));
+        1 + u32::from(retained.previous.is_some())
     }
 }
 

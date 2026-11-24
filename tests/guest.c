@@ -2139,6 +2139,8 @@ static void verify_paged(void)
 	loop = attach("paged-empty", 1);
 	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
 	      "mount empty paged image for creation");
+	check(statfs(ROOT, &space) == 0 && space.f_files == 2 && space.f_ffree == 1,
+	      "empty paged volume reports one free inode slot");
 	check(open(ROOT "/private", O_CREAT | O_EXCL | O_WRONLY, 0600) < 0 &&
 	      errno == EOPNOTSUPP, "paged create refuses permissions it cannot store");
 	fd = open(ROOT "/created", O_CREAT | O_EXCL | O_RDWR, 0644);
@@ -2146,6 +2148,8 @@ static void verify_paged(void)
 	      (st.st_mode & 0777) == 0644 && st.st_uid == 0 && st.st_gid == 0 &&
 	      report_metric(fd, STATS_XATTR, "sequence") == 1,
 	      "create and publish the empty paged file");
+	check(fstatfs(fd, &space) == 0 && space.f_files == 2 && !space.f_ffree,
+	      "paged file creation consumes the free inode slot");
 	check(open(ROOT "/second", O_CREAT | O_EXCL | O_WRONLY, 0644) < 0 &&
 	      errno == ENOSPC, "paged create leaves the one-file capacity intact");
 	check(write(fd, "created", 7) == 7 && fsync(fd) == 0,
@@ -3023,11 +3027,12 @@ static void punch_fault(void)
 		pause();
 }
 
-static void paged_flush_fault(bool final)
+static void paged_flush_fault(bool final, bool slot)
 {
 	char data[4];
 	struct stat st;
 	int fd, root, flush_error;
+	bool frozen = final || slot;
 
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "paged flush devtmpfs");
 	load("/compressfs.ko", "");
@@ -3045,10 +3050,15 @@ static void paged_flush_fault(bool final)
 	      pread(fd, data, sizeof(data), 0) == 3 && !memcmp(data, "old", 3),
 	      "failed paged write leaves old size, generation, and bytes visible");
 	check(io_metric(root, "flush_calls") == (final ? 2 : 1) &&
-	      io_metric(root, "preflush_errors") == !final &&
+	      io_metric(root, "preflush_errors") == (!final && !slot) &&
 	      io_metric(root, "final_flush_errors") == final,
 	      "paged write failed at the requested flush stage");
-	if (final) {
+	check(report_metric(root, STATS_XATTR, "frozen") == frozen &&
+	      report_metric(root, STATS_XATTR, "checkpoint_error_stage") == (final ? 6 : slot ? 5 : 0) &&
+	      report_metric(root, STATS_XATTR, "checkpoint_error") == (unsigned int)(frozen ? flush_error : 0) &&
+	      (report_metric(root, STATS_XATTR, "allocatable_data_bytes") > 0) == !frozen,
+	      "paged health accounting marks only uncertain publication as frozen");
+	if (frozen) {
 		check(pwrite(fd, "again", 5, 0) < 0 && errno == EIO &&
 		      syncfs(root) < 0 && errno == EIO &&
 		      fsync(fd) < 0 && errno == flush_error,
@@ -3142,6 +3152,12 @@ static void paged_flush_recovered(const char *mode)
 	      !memcmp(data, expected, count) && data[count] == 'R',
 	      "publish another paged generation after abrupt-stop recovery");
 	close(fd);
+	int root = open_file(ROOT);
+	check(report_metric(root, STATS_XATTR, "checkpoint_roots") == 2 &&
+	      !report_metric(root, STATS_XATTR, "frozen") &&
+	      !report_metric(root, STATS_XATTR, "checkpoint_error"),
+	      "resumed publication reports a healthy retained pair");
+	close(root);
 	check(umount(ROOT) == 0, "unmount recovered paged writer");
 	puts("VM: verified and resumed writes on the recovered paged generation");
 }
@@ -4478,8 +4494,10 @@ int main(void)
 			     !strcmp(mode, "paged-rename-final-flush-fault")))
 			paged_namespace_fault(!strcmp(mode, "paged-create-final-flush-fault"));
 		if (mode && (!strcmp(mode, "paged-preflush-fault") ||
-			     !strcmp(mode, "paged-final-flush-fault")))
-			paged_flush_fault(!strcmp(mode, "paged-final-flush-fault"));
+			     !strcmp(mode, "paged-final-flush-fault") ||
+			     !strcmp(mode, "paged-slot-fault")))
+			paged_flush_fault(!strcmp(mode, "paged-final-flush-fault"),
+					  !strcmp(mode, "paged-slot-fault"));
 		if (mode && (!strcmp(mode, "create-error") || !strcmp(mode, "rename-error")))
 			namespace_fault(!strcmp(mode, "rename-error"));
 		if (mode && !strcmp(mode, "orphan-recovery-error"))

@@ -1385,15 +1385,15 @@ static const struct inode_operations cfs_ro_iops = {
 };
 
 /* Called with snapshot_lock held exclusively after synchronous publication. */
-static void cfs_paged_commit_result(struct inode *inode, int ret, bool uncertain)
+static void cfs_paged_commit_result(struct inode *inode, int ret, u32 failure_stage)
 {
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 
 	if (!ret) {
 		s->commit.sequence++;
 		s->info.free_blocks = s->paged_space.free_bytes / CFS_BLOCK;
-	} else if (uncertain) {
-		s->commit.frozen = true;
+	} else if (failure_stage) {
+		cfs_checkpoint_failed(s, ret, failure_stage);
 		mapping_set_error(inode->i_mapping, ret);
 	}
 }
@@ -1403,7 +1403,7 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 {
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	loff_t old_size = i_size_read(inode);
-	bool uncertain = false;
+	u32 failure_stage = 0;
 	unsigned int nofs;
 	int ret;
 
@@ -1423,11 +1423,11 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 		ret = -EIO;
 	else if (input)
 		ret = cfs_overwrite_paged(&s->read, s->metadata, offset, input, len,
-					  &s->paged_space, &uncertain);
+					  &s->paged_space, &failure_stage);
 	else
 		ret = cfs_truncate_paged(inode->i_sb, s->metadata, offset,
-					 &s->paged_space, &uncertain);
-	cfs_paged_commit_result(inode, ret, uncertain);
+					 &s->paged_space, &failure_stage);
+	cfs_paged_commit_result(inode, ret, failure_stage);
 	if (!ret) {
 		u64 logical, allocated;
 
@@ -1812,7 +1812,7 @@ static int cfs_paged_create(struct inode *dir, struct dentry *dentry, umode_t mo
 	struct cfs_sb *s = sb->s_fs_info;
 	struct cfs_entry entry = {};
 	struct inode *inode = NULL;
-	bool uncertain = false;
+	u32 failure_stage = 0;
 	unsigned int nofs;
 	int ret;
 
@@ -1839,8 +1839,8 @@ static int cfs_paged_create(struct inode *dir, struct dentry *dentry, umode_t mo
 		goto out;
 	}
 	ret = cfs_name_paged(sb, s->metadata, dentry->d_name.name, dentry->d_name.len,
-			     true, &s->paged_space, &uncertain);
-	cfs_paged_commit_result(inode, ret, uncertain);
+			     true, &s->paged_space, &failure_stage);
+	cfs_paged_commit_result(inode, ret, failure_stage);
 	if (!ret)
 		s->info.entries = 1;
 out:
@@ -1878,7 +1878,7 @@ static int cfs_paged_rename(struct inode *old_dir, struct dentry *old,
 {
 	struct super_block *sb = old_dir->i_sb;
 	struct cfs_sb *s = sb->s_fs_info;
-	bool uncertain = false;
+	u32 failure_stage = 0;
 	unsigned int nofs;
 	int ret;
 
@@ -1897,8 +1897,8 @@ static int cfs_paged_rename(struct inode *old_dir, struct dentry *old,
 		ret = -EIO;
 	else
 		ret = cfs_name_paged(sb, s->metadata, new->d_name.name, new->d_name.len,
-				     false, &s->paged_space, &uncertain);
-	cfs_paged_commit_result(d_inode(old), ret, uncertain);
+				     false, &s->paged_space, &failure_stage);
+	cfs_paged_commit_result(d_inode(old), ret, failure_stage);
 	up_write(&s->snapshot_lock);
 	memalloc_nofs_restore(nofs);
 	return ret;
@@ -2137,6 +2137,8 @@ static int cfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	down_read(&s->snapshot_lock);
 	buf->f_files = s->info.entries + 1;
 	if (s->commit.version == CFS_PAGED_VERSION) {
+		buf->f_files = 2;
+		buf->f_ffree = 1 - s->info.entries;
 		buf->f_bfree = s->info.free_blocks;
 		buf->f_bavail = cfs_can_allocate(dentry->d_sb, s) ? buf->f_bfree : 0;
 	}
@@ -2217,14 +2219,15 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 	seq_buf_init(&report, value, sizeof(value));
 	if (s->commit.version == CFS_PAGED_VERSION) {
 		u64 logical, allocated;
+		u32 roots;
 
 		down_read(&s->snapshot_lock);
-		cfs_paged_totals(s->metadata, &logical, &allocated);
+		roots = cfs_paged_totals(s->metadata, &logical, &allocated);
 		seq_buf_printf(&report,
-			       "version=1\nformat=%u\nsequence=%llu\nlogical_bytes=%llu\n"
+			       "version=1\nformat=%u\nsequence=%llu\nlogical_bytes=%llu\nfrozen=%u\n"
 			       "mount_id_hi=%llu\nmount_id_lo=%llu\n"
 			       "volume_uuid_hi=%llu\nvolume_uuid_lo=%llu\n",
-			       CFS_PAGED_VERSION, s->commit.sequence, logical,
+			       CFS_PAGED_VERSION, s->commit.sequence, logical, s->commit.frozen,
 			       s->mount_id[0], s->mount_id[1],
 			       get_unaligned_be64(s->commit.uuid), get_unaligned_be64(s->commit.uuid + 8));
 		if (s->verify_allocations) {
@@ -2238,16 +2241,21 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 			seq_buf_printf(&report, "allocated_bytes=%llu\n", allocated);
 		if (root)
 			seq_buf_printf(&report,
-				       "filesystem_bytes=%llu\nbacking_device_bytes=%llu\ncheckpoint_degraded=%u\n",
+				       "filesystem_bytes=%llu\nbacking_device_bytes=%llu\n"
+				       "checkpoint_roots=%u\ncheckpoint_degraded=%u\n"
+				       "checkpoint_error=%u\ncheckpoint_error_stage=%u\n",
 				       s->info.image_len, bdev_nr_bytes(inode->i_sb->s_bdev),
-				       s->commit.degraded);
+				       roots, s->commit.degraded, (unsigned int)-s->checkpoint_error,
+				       s->checkpoint_error_stage);
 		else
 			seq_buf_printf(&report, "inode_number=%llu\n", (u64)inode->i_ino);
 		if (root && s->verify_allocations)
 			seq_buf_printf(&report,
-				       "free_data_bytes=%llu\nfree_data_ranges=%llu\n"
+				       "free_data_bytes=%llu\nallocatable_data_bytes=%llu\nfree_data_ranges=%llu\n"
 				       "largest_free_data_range_bytes=%llu\nretained_only_bytes=%llu\n",
-				       s->paged_space.free_bytes, s->paged_space.free_ranges,
+				       s->paged_space.free_bytes,
+				       cfs_can_allocate(inode->i_sb, s) ? s->paged_space.free_bytes : 0,
+				       s->paged_space.free_ranges,
 				       s->paged_space.largest_free_range, s->paged_space.retained_payload_bytes);
 		up_read(&s->snapshot_lock);
 		goto copy_report;

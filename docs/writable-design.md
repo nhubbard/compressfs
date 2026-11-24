@@ -363,7 +363,10 @@ in `system.compressfs.stats`, with format value 5. The report includes
 the checkpoint sequence, volume UUID, and mount ID, so `cfsstat --record`
 can save it alongside the I/O counters. The root report sets
 `checkpoint_degraded` when a slot or either retained root page fails
-validation. A fresh image with a blank alternate slot
+validation. It reports the retained root count and any error and stage
+that froze publication. Verified mounts distinguish known free bytes
+from space available to a writable, healthy mount. `statfs` reports
+two inode slots, including the root, and one free slot before creation. A fresh image with a blank alternate slot
 reports zero. Fields that require a full
 extent walk are omitted by default. The paged `verify_allocations`
 mount option walks both retained trees before exposing the mount. It
@@ -469,6 +472,11 @@ runner checks the detached image with fsck and mounts the recovered
 generation in a new guest. The guest then remounts writable, publishes
 another checkpoint, and unmounts so the runner can compare the bytes
 and verify the new checkpoint pair offline.
+
+`vm-paged-slot-fault` injects an error writing the alternate slot
+and checks that the mount reports stage 5. A failed final flush reports
+stage 6. The first flush can fail before the slot is touched, leaving
+the previous publication healthy.
 
 `vm-paged-namespace-fault` fails the final flush during create and
 rename. The live mount keeps its previous namespace and freezes

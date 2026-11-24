@@ -47,6 +47,10 @@ vm-paged-flush-fault: tools module
 	VM_LOG="$${VM_LOG_PREFIX:-build/vm-paged}-preflush-fault.log" ./tests/run-vm.sh --paged-preflush-fault
 	VM_LOG="$${VM_LOG_PREFIX:-build/vm-paged}-final-flush-fault.log" ./tests/run-vm.sh --paged-final-flush-fault
 
+.PHONY: vm-paged-slot-fault
+vm-paged-slot-fault: tools module
+	VM_LOG="$${VM_LOG:-build/vm-paged-slot-fault.log}" ./tests/run-vm.sh --paged-slot-fault
+
 .PHONY: vm-paged-namespace-fault
 vm-paged-namespace-fault: tools module
 	VM_LOG="$${VM_LOG_PREFIX:-build/vm-paged}-create-final-flush-fault.log" ./tests/run-vm.sh --paged-create-final-flush-fault
@@ -94,7 +98,7 @@ check: test vm-test
 check-full: override export VM_LOG :=
 check-full: override export GUEST_FSCK := 1
 check-full: test vm-fsck-block vm-powercut vm-writeback-fault vm-flush-fault vm-final-flush-fault vm-sync-final-flush-fault \
-	vm-io-trace vm-write-io-trace vm-read-fault vm-checkpoint-read-fault vm-paged-checkpoint-read-fault vm-paged-flush-fault vm-paged-namespace-fault \
+	vm-io-trace vm-write-io-trace vm-read-fault vm-checkpoint-read-fault vm-paged-checkpoint-read-fault vm-paged-flush-fault vm-paged-namespace-fault vm-paged-slot-fault \
 	vm-payload-write-fault vm-punch-fault vm-reclaim-fault vm-v4-limit \
 	vm-orphan-recovery-fault vm-create-fault vm-rename-fault \
 	vm-nvme vm-nvme-paged-flush-fault vm-nvme-concurrent vm-nvme-wide vm-nvme-concurrent-rw vm-nvme-trim vm-nvme-fitrim vm-nvme-paged-fitrim

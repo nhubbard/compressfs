@@ -193,12 +193,12 @@ u64 cfs_find_paged_trim_range(const u8 *state, u64 start, u64 length, u64 minlen
 			     u64 resume, u64 *offset);
 int cfs_overwrite_paged(struct cfs_read_state *read, u8 *state, u64 offset,
 			const u8 *input, size_t length,
-			struct cfs_paged_space *verified_space, bool *uncertain);
+			struct cfs_paged_space *verified_space, u32 *failure_stage);
 int cfs_name_paged(struct super_block *sb, u8 *state, const u8 *name, size_t length, bool create,
-		     struct cfs_paged_space *verified_space, bool *uncertain);
+		     struct cfs_paged_space *verified_space, u32 *failure_stage);
 int cfs_truncate_paged(struct super_block *sb, u8 *state, u64 size,
-		       struct cfs_paged_space *verified_space, bool *uncertain);
-void cfs_paged_totals(const u8 *state, u64 *logical, u64 *allocated);
+		       struct cfs_paged_space *verified_space, u32 *failure_stage);
+u32 cfs_paged_totals(const u8 *state, u64 *logical, u64 *allocated);
 s64 cfs_seek_paged(struct super_block *sb, const u8 *state, u64 offset, bool data);
 int cfs_retired_slots(u32 version, const u8 *metadata, size_t length, size_t *first);
 int cfs_prepare_name(const struct cfs_commit_state *commit, u64 capacity,
