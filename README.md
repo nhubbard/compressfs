@@ -198,6 +198,9 @@ NVMe submission queue. This target defaults to four guest CPUs and
 compares sequential reads with folio order limits 0, 1, and 2, with
 paired readahead enabled and disabled. The guest
 clears its backing-device cache before each sequential pass.
+When the guest allocates large folios in the order-two comparison,
+the probe checks that every paired pass issues fewer requests than
+the unpaired passes.
 Set `VM_NVME_CACHE=none` on a read-only NVMe concurrency probe to
 bypass the host page cache for QEMU's backing image. The default is
 `writeback`.

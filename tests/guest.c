@@ -2730,7 +2730,7 @@ static uint64_t monotonic_ns(void)
 	return (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
 }
 
-static void verify_read_overlap(dev_t device, unsigned long long sectors, bool concurrent)
+static unsigned int verify_read_overlap(dev_t device, unsigned long long sectors, bool concurrent)
 {
 	FILE *trace = fopen("/trace/trace", "r");
 	unsigned long long issued = 0, completed = 0, peak = 0;
@@ -2808,6 +2808,7 @@ static void verify_read_overlap(dev_t device, unsigned long long sectors, bool c
 	printf("VM: %u NVMe read requests, %u issued before earlier reads drained, "
 	       "%llu peak bytes in flight, %llu bytes in largest request\n",
 	       requests, overlapping, peak * 512, (unsigned long long)largest * 512);
+	return requests;
 }
 
 enum { NVME_FILES = 4, NVME_SAMPLES_PER_FILE = 64 };
@@ -2945,6 +2946,7 @@ static void compare_sequential_nvme_folios(const char *device, dev_t dev)
 		{ 0, true }, { 0, false },
 	};
 	unsigned char *data = malloc(size);
+	unsigned int most_paired = 0, fewest_unpaired = 0;
 
 	check(data != NULL, "allocate sequential NVMe output");
 	for (size_t pass = 0; pass < sizeof(passes) / sizeof(passes[0]); pass++) {
@@ -2992,7 +2994,14 @@ static void compare_sequential_nvme_folios(const char *device, dev_t dev)
 		      "disabled paired readahead submits no pairs");
 		printf("VM: sequential NVMe order %u, pairs %s, %llu large folios, %llu device bytes, %llu ns elapsed\n",
 		       order, paired ? "on" : "off", large_folios, sectors * 512, (unsigned long long)elapsed);
-		verify_read_overlap(dev, sectors, false);
+		unsigned int requests = verify_read_overlap(dev, sectors, false);
+
+		if (order == 2 && large_folios) {
+			if (paired && requests > most_paired)
+				most_paired = requests;
+			if (!paired && (!fewest_unpaired || requests < fewest_unpaired))
+				fewest_unpaired = requests;
+		}
 		printf("VM: sequential NVMe order %u, %llu backing pairs, %llu backing windows, %llu ns backing reads, "
 		       "%llu ns payload checksums, %llu ns decoding\n",
 		       order, io_metric(root, "readahead_pairs"), io_metric(root, "read_windows") - windows_start,
@@ -3004,6 +3013,9 @@ static void compare_sequential_nvme_folios(const char *device, dev_t dev)
 		close(root);
 		check(umount(ROOT) == 0, "unmount sequential NVMe fixture");
 	}
+	if (most_paired && fewest_unpaired)
+		check(most_paired < fewest_unpaired,
+		      "paired wide reads coalesce with order-two folios");
 	free(data);
 }
 
