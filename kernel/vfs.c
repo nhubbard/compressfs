@@ -1001,7 +1001,7 @@ static void cfs_readahead(struct readahead_control *ractl)
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	loff_t end = readahead_pos(ractl) + readahead_length(ractl);
 	struct folio *folio = readahead_folio(ractl);
-	bool prefetch_pair = !s->v2;
+	bool prefetch_pair = !s->mounted_writable;
 
 	if (folio)
 		cfs_note_access(inode);
@@ -1022,7 +1022,7 @@ static void cfs_readahead(struct readahead_control *ractl)
 			struct super_block *sb = inode->i_sb;
 			struct blk_plug plug;
 			u64 physical;
-			size_t bytes = cfs_v1_prefetch_pair(s->metadata, s->length,
+			size_t bytes = cfs_prefetch_pair(s->commit.version, s->metadata, s->length,
 						inode->i_ino - CFS_FIRST_INO, start, &physical);
 
 			if (bytes) {

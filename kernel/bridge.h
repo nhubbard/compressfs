@@ -193,7 +193,7 @@ int cfs_entry(u32 version, const u8 *bytes, size_t length, size_t selector,
 ssize_t cfs_read_span(bool v2, struct cfs_read_state *state, const u8 *bytes,
 		      size_t length, size_t index, u64 offset, size_t span_len,
 		      const u8 **out);
-size_t cfs_v1_prefetch_pair(const u8 *bytes, size_t length, size_t index,
+size_t cfs_prefetch_pair(u32 version, const u8 *bytes, size_t length, size_t index,
 			   u64 offset, u64 *physical);
 
 #endif

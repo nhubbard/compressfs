@@ -453,6 +453,8 @@ static void verify_v2(const char *name, const char *fixture, size_t tail_mapped,
 	      io_metric(root, "decode_input_bytes") > 0 &&
 	      io_metric(root, "decode_ns") > 0 && !io_metric(root, "decode_errors"),
 	      "decode once for two cold pages, then serve a warm page");
+	check(posix_fadvise(fd, CHUNK - 4096, 8192, POSIX_FADV_WILLNEED) == 0 &&
+	      !io_metric(root, "readahead_pairs"), "checkpoint readahead skips a sparse chunk");
 	close(root);
 	check(stats.format == 2 && stats.logical == size && stats.mapped == CHUNK + tail_mapped &&
 	      stats.stored < stats.allocated && stats.allocated == 8192 &&
@@ -3462,6 +3464,17 @@ static void io_probe(const char *mode)
 		      io_metric(root, "payload_crc_bytes") == CHUNK &&
 		      io_metric(root, "payload_crc_ns") > 0 &&
 		      !io_metric(root, "payload_crc_errors"), "one checksum for the successfully read raw extent");
+		if (!inject_error) {
+			char boundary[2];
+
+			check(posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) == 0 &&
+			      posix_fadvise(fd, CHUNK - 4096, 8192, POSIX_FADV_WILLNEED) == 0,
+			      "prefetch adjacent checkpointed chunks");
+			check(io_metric(root, "readahead_pairs") == 1 &&
+			      pread(fd, boundary, sizeof(boundary), CHUNK - 1) == sizeof(boundary) &&
+			      boundary[0] == 'Z' && boundary[1] == 'y',
+			      "paired checkpointed readahead preserves cross-chunk reads");
+		}
 	}
 	close(root);
 	close(fd);

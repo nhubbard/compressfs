@@ -424,7 +424,8 @@ unsafe extern "C" fn cfs_read_span(
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_v1_prefetch_pair(
+unsafe extern "C" fn cfs_prefetch_pair(
+    version: u32,
     bytes: *const u8,
     length: usize,
     index: usize,
@@ -433,27 +434,58 @@ unsafe extern "C" fn cfs_v1_prefetch_pair(
 ) -> usize {
     // SAFETY: The read-only mount supplies live metadata and a separate result slot.
     let bytes = unsafe { slice::from_raw_parts(bytes, length) };
-    let pair = (|| {
-        let image = Image::open(bytes, u64::MAX).ok()?;
-        let record = image.record(index).ok()?;
-        if offset >= record.size {
-            return None;
-        }
-        let chunk = (offset / CHUNK as u64) as usize;
-        if chunk + 1 >= record.count {
-            return None;
-        }
-        let first = image.extent(record.first + chunk).ok()?;
-        let second = image.extent(record.first + chunk + 1).ok()?;
-        (first.offset.checked_add(first.stored as u64)? == second.offset)
-            .then_some((first.offset, first.stored + second.stored))
-    })();
+    let pair = if version >= 2 {
+        checkpoint_prefetch_pair(version, bytes, index, offset)
+    } else {
+        packed_prefetch_pair(bytes, index, offset)
+    };
     let Some((start, len)) = pair else {
         return 0;
     };
     // SAFETY: The caller exclusively lends space for the payload start.
     unsafe { physical.write(start) };
     len
+}
+
+fn packed_prefetch_pair(bytes: &[u8], index: usize, offset: u64) -> Option<(u64, usize)> {
+    let image = Image::open(bytes, u64::MAX).ok()?;
+    let record = image.record(index).ok()?;
+    if offset >= record.size {
+        return None;
+    }
+    let chunk = (offset / CHUNK as u64) as usize;
+    if chunk + 1 >= record.count {
+        return None;
+    }
+    let first = image.extent(record.first + chunk).ok()?;
+    let second = image.extent(record.first + chunk + 1).ok()?;
+    (first.offset.checked_add(first.stored as u64)? == second.offset)
+        .then_some((first.offset, first.stored + second.stored))
+}
+
+fn checkpoint_prefetch_pair(
+    version: u32,
+    bytes: &[u8],
+    index: usize,
+    offset: u64,
+) -> Option<(u64, usize)> {
+    let view = View::tables(bytes, u64::MAX, u64::MAX, version).ok()?;
+    let (_, size, _) = view.file(index).ok()?;
+    if offset >= size {
+        return None;
+    }
+    let key = (index as u32, (offset / CHUNK as u64) as u32);
+    let slot = find_index(view.extents, key, |i| Ok(view.extent(i)?.key)).ok()?;
+    let first = view.extent(slot).ok()?;
+    let second = view.extent(slot + 1).ok()?;
+    if first.key != key
+        || second.key != (key.0, key.1.checked_add(1)?)
+        || first.extent.end() != second.extent.offset
+    {
+        return None;
+    }
+    let len = second.extent.offset - first.extent.offset + u64::from(second.extent.stored);
+    Some((first.extent.offset, len as usize))
 }
 
 // SAFETY: The state owns live, disjoint scratch buffers and a Zstd workspace.
