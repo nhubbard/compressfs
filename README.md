@@ -294,6 +294,10 @@ checks on the read-fault images and uses separate logs under `build/`.
 The paged NVMe tests cover direct formatting, recovery of a synced write
 after an abrupt stop, cold recompression, online and offline discard,
 offline reclaim, and growth followed by a verified remount.
+`make vm-nvme-indexed-powercut` checks the indexed cold-write lifecycle.
+It abruptly stops QEMU after a raw write is synced, checks the bytes
+offline, then boots a fresh guest to recompress the recovered chunk.
+The runner compares the full chunk again and checks both checkpoints.
 
 The mount option `read_workspaces=N` sets the decode workspace count.
 Use a power of two from 1 to 32. The default is 4 and a fresh mount is

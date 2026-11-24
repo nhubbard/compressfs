@@ -4077,37 +4077,40 @@ static void unlink_powercut(bool recovered, bool indexed)
 	check(umount(ROOT) == 0, "unmount paged replacement after recovery");
 }
 
-static void paged_raw_powercut(bool recovered)
+static void raw_powercut(bool recovered, bool indexed)
 {
 	unsigned char *expected = malloc(CHUNK);
 	int fd, root;
 	const char *device;
 
-	check(expected != NULL, "allocate paged power-cut payload");
+	check(expected != NULL, "allocate cold-write power-cut payload");
 	memset(expected, 'H', CHUNK);
-	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "paged power-cut devtmpfs");
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "cold-write power-cut devtmpfs");
 	load("/compressfs.ko", "");
 	device = probe_device();
 	if (!recovered) {
-		expect_format_device_at(device, "--paged", "/sample", 0);
-		expect_format_device_at(device, "--paged", "/sample", 1);
+		const char *format = indexed ? "--indexed" : "--paged";
+		const char *source = indexed ? "/tree" : "/sample";
+
+		expect_format_device_at(device, format, source, 0);
+		expect_format_device_at(device, format, source, 1);
 	}
 	check(mount(device, ROOT, "compressfs", 0,
 		    recovered ? "verify_allocations,recompress=1" : "verify_allocations,recompress=60") == 0,
-	      "mount paged NVMe power-cut fixture");
+	      "mount cold-write NVMe power-cut fixture");
 	root = open_file(ROOT);
 	fd = open(ROOT "/sample", O_RDWR);
-	check(fd >= 0, "open paged NVMe power-cut inode");
+	check(fd >= 0, "open cold-write NVMe power-cut inode");
 	if (!recovered) {
 		check_window(fd, (const unsigned char *)"seed", 4, 0, 4);
 		check(pwrite(fd, expected, CHUNK, 0) == CHUNK && fsync(fd) == 0 &&
 		      report_metric(fd, STATS_XATTR, "sequence") == 1 &&
 		      report_metric(fd, STATS_XATTR, "raw_extents") == 1 &&
 		      !io_metric(root, "encode_attempts") &&
-		      io_metric(root, "paged_raw_deferrals") == 1 &&
-		      io_metric(root, "paged_raw_deferred_bytes") == CHUNK,
-		      "sync and account for a raw paged write before abrupt stop");
-		puts("COMPRESSFS_PAGED_RAW_CUT");
+		      io_metric(root, indexed ? "indexed_raw_deferrals" : "paged_raw_deferrals") == 1 &&
+		      io_metric(root, indexed ? "indexed_raw_deferred_bytes" : "paged_raw_deferred_bytes") == CHUNK,
+		      "sync and account for a raw write before abrupt stop");
+		puts(indexed ? "COMPRESSFS_INDEXED_RAW_CUT" : "COMPRESSFS_PAGED_RAW_CUT");
 		for (;;)
 			pause();
 	}
@@ -4127,7 +4130,7 @@ static void paged_raw_powercut(bool recovered)
 	close(root);
 	free(expected);
 	check(umount(ROOT) == 0, "unmount recompressed NVMe image");
-	puts("VM: raw paged NVMe write survives abrupt stop and compresses after restart");
+	puts("VM: raw NVMe write survives abrupt stop and compresses after restart");
 }
 
 static void paged_flush_fault(bool final, bool slot, bool batch, bool truncate)
@@ -5633,7 +5636,9 @@ int main(void)
 		const char *probe = getenv("compressfs_io_probe");
 
 		if (mode && !strcmp(mode, "paged-raw"))
-			paged_raw_powercut(false);
+			raw_powercut(false, false);
+		else if (mode && !strcmp(mode, "indexed-raw"))
+			raw_powercut(false, true);
 		if (mode && !strcmp(mode, "paged-unlink"))
 			unlink_powercut(false, false);
 		if (mode && !strcmp(mode, "indexed-unlink"))
@@ -5668,7 +5673,9 @@ int main(void)
 		if (probe && (!strcmp(probe, "concurrent") || !strcmp(probe, "concurrent-rw")))
 			concurrent_nvme_probe(!strcmp(probe, "concurrent-rw"));
 		else if (probe && !strcmp(probe, "paged-cold-after-cut"))
-			paged_raw_powercut(true);
+			raw_powercut(true, false);
+		else if (probe && !strcmp(probe, "indexed-cold-after-cut"))
+			raw_powercut(true, true);
 		else if (probe && !strcmp(probe, "paged-unlink-recovered"))
 			unlink_powercut(true, false);
 		else if (probe && !strcmp(probe, "indexed-unlink-recovered"))

@@ -19,6 +19,7 @@ case "$mode" in
   --nvme-indexed-unlink-power-cut) nvme=1; mode=--indexed-unlink-power-cut ;;
   --nvme-paged-unlink-power-cut) nvme=1; mode=--paged-unlink-power-cut ;;
   --nvme-paged-power-cut) nvme=1; mode=--paged-power-cut ;;
+  --nvme-indexed-power-cut) nvme=1; mode=--indexed-power-cut ;;
   --nvme-power-cut) nvme=1; mode=--power-cut ;;
   --nvme-flush-fault) nvme=1; mode=--flush-fault ;;
   --nvme-final-flush-fault) nvme=1; mode=--final-flush-fault ;;
@@ -28,14 +29,14 @@ case "$mode" in
   --nvme-sync-final-flush-fault) nvme=1; mode=--sync-final-flush-fault ;;
 esac
 case "$mode" in
-  ''|--concurrent|--concurrent-rw|--power-cut|--paged-power-cut|--paged-unlink-power-cut|--indexed-unlink-power-cut|--indexed-format|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--paged-older-root-read-fault|--paged-preflush-fault|--paged-final-flush-fault|--paged-slot-fault|--paged-batch-fault|--paged-truncate-batch-fault|--paged-create-final-flush-fault|--paged-rename-final-flush-fault|--v4-limit|--trim|--fitrim|--paged-fitrim) ;;
+  ''|--concurrent|--concurrent-rw|--power-cut|--paged-power-cut|--indexed-power-cut|--paged-unlink-power-cut|--indexed-unlink-power-cut|--indexed-format|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--paged-older-root-read-fault|--paged-preflush-fault|--paged-final-flush-fault|--paged-slot-fault|--paged-batch-fault|--paged-truncate-batch-fault|--paged-create-final-flush-fault|--paged-rename-final-flush-fault|--v4-limit|--trim|--fitrim|--paged-fitrim) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
 paged_flush=0
 case "$mode" in
   --paged*-preflush-fault|--paged*-final-flush-fault|--paged-slot-fault|--paged-batch-fault|--paged-truncate-batch-fault) paged_flush=1 ;;
 esac
-if [[ ( "$mode" == --concurrent* || "$mode" == --trim || "$mode" == --fitrim || "$mode" == --paged-fitrim || "$mode" == --paged-power-cut || "$mode" == --paged-unlink-power-cut || "$mode" == --indexed-format || "$mode" == --indexed-unlink-power-cut ) && "$nvme" == 0 ]]; then
+if [[ ( "$mode" == --concurrent* || "$mode" == --trim || "$mode" == --fitrim || "$mode" == --paged-fitrim || "$mode" == --paged-power-cut || "$mode" == --indexed-power-cut || "$mode" == --paged-unlink-power-cut || "$mode" == --indexed-format || "$mode" == --indexed-unlink-power-cut ) && "$nvme" == 0 ]]; then
   printf 'This probe requires the --nvme variant\n' >&2
   exit 2
 fi
@@ -239,9 +240,14 @@ elif [[ "$mode" == --indexed-unlink-power-cut ]]; then
 elif [[ "$mode" == --paged-unlink-power-cut ]]; then
   printf 'seed' > "$work/sample"
   "$mkfs" --paged format "$work/powercut.cfs" 524288 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/sample"
-elif [[ "$mode" == --paged-power-cut ]]; then
+elif [[ "$mode" == --paged-power-cut || "$mode" == --indexed-power-cut ]]; then
   stage_tool "$mkfs" /mkcompressfs
-  printf 'seed' > "$work/root/sample"
+  if [[ "$mode" == --indexed-power-cut ]]; then
+    mkdir "$work/root/tree"
+    printf 'seed' > "$work/root/tree/sample"
+  else
+    printf 'seed' > "$work/root/sample"
+  fi
   truncate -s 524288 "$work/powercut.cfs"
 elif (( paged_flush )); then
   source=()
@@ -473,27 +479,41 @@ if [[ "$mode" == --paged-unlink-power-cut ]]; then
   "$fsck" -n "$drive" | tee -a "$log"
   exit
 fi
-if [[ "$mode" == --paged-power-cut ]]; then
+if [[ "$mode" == --paged-power-cut || "$mode" == --indexed-power-cut ]]; then
+  format=paged
+  marker=COMPRESSFS_PAGED_RAW_CUT
+  if [[ "$mode" == --indexed-power-cut ]]; then
+    format=indexed
+    marker=COMPRESSFS_INDEXED_RAW_CUT
+  fi
   drive=$work/powercut.cfs
   attach_nvme "$drive"
-  python3 tests/powercut.py "${VM_TIMEOUT:-180}" COMPRESSFS_PAGED_RAW_CUT "${qemu_args[@]}" \
-    -append "$cmdline compressfs_powercut=paged-raw" 2>&1 | tee "$log"
+  python3 tests/powercut.py "${VM_TIMEOUT:-180}" "$marker" "${qemu_args[@]}" \
+    -append "$cmdline compressfs_powercut=$format-raw" 2>&1 | tee "$log"
   if rg -n "$faults" "$log"; then exit 1; fi
   python3 -c 'import sys; sys.stdout.buffer.write(b"H" * 131072)' > "$work/expected"
-  "$mkfs" --paged read "$drive" sample 0 131073 > "$work/recovered"
+  if [[ "$format" == indexed ]]; then
+    "$mkfs" --indexed read-chunk "$drive" 2 0 > "$work/recovered"
+  else
+    "$mkfs" --paged read "$drive" sample 0 131073 > "$work/recovered"
+  fi
   cmp "$work/expected" "$work/recovered"
-  "$mkfs" --paged inspect "$drive" > "$work/inspect"
+  "$mkfs" "--$format" inspect "$drive" > "$work/inspect"
   rg -qx 'sequence=1' "$work/inspect"
   rg -qx 'raw_extents=1' "$work/inspect"
   "$fsck" -n "$drive" | tee -a "$log"
   timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
-    -append "$cmdline compressfs_io_probe=paged-cold-after-cut" 2>&1 | tee -a "$log"
+    -append "$cmdline compressfs_io_probe=$format-cold-after-cut" 2>&1 | tee -a "$log"
   rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"
   if rg -n "$faults" "$log"; then exit 1; fi
-  "$mkfs" --paged inspect "$drive" > "$work/inspect"
+  "$mkfs" "--$format" inspect "$drive" > "$work/inspect"
   rg -qx 'sequence=2' "$work/inspect"
   rg -qx 'zstd_extents=1' "$work/inspect"
-  "$mkfs" --paged read "$drive" sample 0 131073 > "$work/recovered"
+  if [[ "$format" == indexed ]]; then
+    "$mkfs" --indexed read-chunk "$drive" 2 0 > "$work/recovered"
+  else
+    "$mkfs" --paged read "$drive" sample 0 131073 > "$work/recovered"
+  fi
   cmp "$work/expected" "$work/recovered"
   "$fsck" -n "$drive" | tee -a "$log"
   exit
