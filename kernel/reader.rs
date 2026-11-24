@@ -2000,6 +2000,7 @@ struct RecompressCandidate {
     index: u32,
     chunk: u32,
     visible: u32,
+    stored: u32,
     level: u32,
     attempt_slot: u32,
 }
@@ -2087,6 +2088,7 @@ unsafe extern "C" fn cfs_recompress_pick(
                     index,
                     chunk,
                     visible: extent.visible,
+                    stored: extent.stored,
                     level,
                     attempt_slot: slot as u32,
                 });

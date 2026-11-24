@@ -895,6 +895,10 @@ static void verify_low_space_recompression(void)
 	check(stats.zstd == 2 && stats.allocated == 2 * 4096 &&
 	      fstatfs(fd, &space) == 0 && space.f_bavail == 2 * CHUNK / 4096 + 1,
 	      "idle checkpoint rotation releases both replaced chunks");
+	check(io_metric(root, "recompress_saved_bytes") == 2 * (CHUNK - 4096) &&
+	      io_metric(root, "recompress_pick_ns") > 0 &&
+	      io_metric(root, "recompress_publish_ns") > 0,
+	      "recompression accounts for saved blocks and time by phase");
 	close(root);
 	check(fsync(fd) == 0, "sync low-space compression");
 	close(fd);

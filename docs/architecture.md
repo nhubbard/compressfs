@@ -241,6 +241,12 @@ operations can contain values from slightly different instants.
   replacement. `level10_commits` and `level19_commits` count published
   replacements by level. `recompress_reclaims` counts metadata-only
   checkpoint publications that release allocations after recompression.
+- `recompress_pick_ns` measures scans and candidate loading under the shared
+  snapshot lock. `recompress_publish_ns` measures publication attempts for
+  replacement extents, including device I/O and reacquiring the lock.
+  `recompress_saved_bytes` counts the reduction in allocated payload bytes
+  for successful replacements. Previous checkpoints can still pin the old
+  allocations until reclamation.
 - `recompress_busy` counts worker attempts deferred by a blocked write
   gate, snapshot contention, staged writes, foreground reads or mutation, or renewed
   file activity before publication. `recompress_no_space` counts attempts

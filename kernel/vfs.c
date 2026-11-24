@@ -75,6 +75,9 @@ enum cfs_metric {
 	CFS_SNAPSHOT_READ_CONTENTIONS,
 	CFS_SNAPSHOT_READ_WAIT_NS,
 	CFS_RECOMPRESS_RECLAIMS,
+	CFS_RECOMPRESS_PICK_NS,
+	CFS_RECOMPRESS_PUBLISH_NS,
+	CFS_RECOMPRESS_SAVED_BYTES,
 	CFS_RECOMPRESS_BUSY,
 	CFS_RECOMPRESS_CPU_YIELDS,
 	CFS_RECOMPRESS_NO_SPACE,
@@ -243,9 +246,11 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	} else if (!s->commit.frozen && s->info.free_blocks <= 1) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_NO_SPACE]);
 	} else if (!s->commit.frozen) {
+		start = ktime_get_ns();
 		picked = cfs_recompress_pick(&s->recompress_read, &s->commit, s->info.image_len,
 					     s->metadata, s->length, s->attempts,
 					     &s->scan_cursor, &candidate);
+		atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_RECOMPRESS_PICK_NS]);
 	}
 	reclaim = !picked && cfs_recompress_can_reclaim(s);
 	up_read(&s->snapshot_lock);
@@ -297,10 +302,16 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 			picked = cfs_prepare_recompress(sb, &s->commit, s->info.image_len,
 							s->metadata, s->length, &candidate,
 							s->compress_output, stored, &prepared, s->attempts);
-		if (picked > 0)
-			picked = cfs_publish_checkpoint(s, prepared) ?: picked;
 		if (picked > 0) {
+			start = ktime_get_ns();
+			picked = cfs_publish_checkpoint(s, prepared) ?: picked;
+			atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_RECOMPRESS_PUBLISH_NS]);
+		}
+		if (picked > 0) {
+			u64 saved = (DIV_ROUND_UP(candidate.stored, CFS_BLOCK) - blocks) * CFS_BLOCK;
+
 			s->recompress_sequence = s->commit.sequence;
+			atomic64_add(saved, &s->metrics[CFS_RECOMPRESS_SAVED_BYTES]);
 			atomic64_inc(&s->metrics[candidate.level == 10 ?
 						 CFS_LEVEL10_COMMITS : CFS_LEVEL19_COMMITS]);
 		}
@@ -1704,6 +1715,9 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_LEVEL10_COMMITS] = "level10_commits",
 		[CFS_LEVEL19_COMMITS] = "level19_commits",
 		[CFS_RECOMPRESS_RECLAIMS] = "recompress_reclaims",
+		[CFS_RECOMPRESS_PICK_NS] = "recompress_pick_ns",
+		[CFS_RECOMPRESS_PUBLISH_NS] = "recompress_publish_ns",
+		[CFS_RECOMPRESS_SAVED_BYTES] = "recompress_saved_bytes",
 		[CFS_RECOMPRESS_BUSY] = "recompress_busy",
 		[CFS_RECOMPRESS_CPU_YIELDS] = "recompress_cpu_yields",
 		[CFS_RECOMPRESS_NO_SPACE] = "recompress_no_space",

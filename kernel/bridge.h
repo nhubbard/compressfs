@@ -93,6 +93,7 @@ struct cfs_recompress_candidate {
 	u32 index;
 	u32 chunk;
 	u32 visible;
+	u32 stored;
 	u32 level;
 	u32 attempt_slot;
 };
