@@ -812,7 +812,7 @@ static int cfs_create(struct mnt_idmap *idmap, struct inode *dir,
 	entry.uid = i_uid_read(inode);
 	entry.gid = i_gid_read(inode);
 	ret = cfs_commit_name(&s->read, &s->commit, s->info.image_len,
-			      &s->metadata, &s->length, &entry, &s->info.free_blocks);
+			      &s->metadata, &s->length, &entry, SIZE_MAX, &s->info.free_blocks);
 	if (!ret) {
 		s->info.entries++;
 		cfs_note_access(inode);
@@ -838,13 +838,19 @@ static int cfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 		.len = new->d_name.len,
 		.index = d_inode(old)->i_ino - CFS_FIRST_INO,
 	};
+	size_t other = SIZE_MAX;
 	unsigned int nofs;
 	int ret;
 
-	if (s->commit.version != 3 || old_dir != new_dir || flags & ~RENAME_NOREPLACE)
+	if (s->commit.version != 3 || old_dir != new_dir || flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE))
 		return -EOPNOTSUPP;
-	if (d_really_is_positive(new))
+	if (flags & RENAME_EXCHANGE) {
+		if (d_really_is_negative(new))
+			return -ENOENT;
+		other = d_inode(new)->i_ino - CFS_FIRST_INO;
+	} else if (d_really_is_positive(new)) {
 		return flags & RENAME_NOREPLACE ? -EEXIST : -EOPNOTSUPP;
+	}
 	if (entry.len > s->info.name_max)
 		return -ENAMETOOLONG;
 
@@ -854,7 +860,7 @@ static int cfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 		ret = -EROFS;
 	else
 		ret = cfs_commit_name(&s->read, &s->commit, s->info.image_len,
-				      &s->metadata, &s->length, &entry, &s->info.free_blocks);
+				      &s->metadata, &s->length, &entry, other, &s->info.free_blocks);
 	mutex_unlock(&s->lock);
 	memalloc_nofs_restore(nofs);
 	/* VFS moves the dentry after this callback succeeds. */

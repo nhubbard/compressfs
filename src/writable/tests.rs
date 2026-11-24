@@ -382,3 +382,37 @@ fn v3_namespace_creation_preserves_inode_keys_through_interrupted_commits() {
         }
     }
 }
+
+#[test]
+fn v3_exchange_recovers_both_names_together() {
+    let capacity = DATA + 8 * BLOCK;
+    let mut initial = Volume::format(
+        Disk::new(capacity),
+        capacity,
+        3,
+        [1; 16],
+        vec![b"a".to_vec(), b"b".to_vec()],
+    )
+    .unwrap();
+    initial.write(0, 0, b"first", 1).unwrap();
+    initial.write(1, 0, b"second", 2).unwrap();
+
+    for at in 1..=4 {
+        for failure in [Failure::Before, Failure::After, Failure::Tear] {
+            let mut volume = Volume::open(initial.device.crash(), capacity).unwrap();
+            volume.device.fail = Some((at, failure));
+            assert!(volume.exchange(0, 1).is_err());
+            let recovered = Volume::open(volume.device.crash(), capacity).unwrap();
+            let a = recovered.inode(b"a").unwrap();
+            let b = recovered.inode(b"b").unwrap();
+            assert!(matches!((a, b), (0, 1) | (1, 0)));
+            assert_eq!(bytes(&recovered, 0), b"first");
+            assert_eq!(bytes(&recovered, 1), b"second");
+            recovered.verify().unwrap();
+        }
+    }
+    initial.exchange(0, 1).unwrap();
+    let recovered = Volume::open(initial.device.crash(), capacity).unwrap();
+    assert_eq!(recovered.inode(b"a").unwrap(), 1);
+    assert_eq!(recovered.inode(b"b").unwrap(), 0);
+}

@@ -962,25 +962,43 @@ fn append_file(bytes: &[u8], view: &View<'_>, name: &[u8], entry: &Entry) -> Res
     })
 }
 
-fn rename_file(bytes: &[u8], view: &View<'_>, name: &[u8], index: usize) -> Result<Change> {
+fn rename_file(
+    bytes: &[u8],
+    view: &View<'_>,
+    name: &[u8],
+    index: usize,
+    exchange: Option<usize>,
+) -> Result<Change> {
     if !format::valid_name(name) || index >= view.files {
         return Err(EINVAL);
     }
-    for i in 0..view.files {
-        if i != index && view.file(i).map_err(|_| EUCLEAN)?.0 == name {
-            return Err(EEXIST);
+    let (old_name, size, _) = view.file(index).map_err(|_| EUCLEAN)?;
+    if let Some(other) = exchange {
+        if other == index || view.file(other).map_err(|_| EUCLEAN)?.0 != name {
+            return Err(EUCLEAN);
+        }
+    } else {
+        for i in 0..view.files {
+            if i != index && view.file(i).map_err(|_| EUCLEAN)?.0 == name {
+                return Err(EEXIST);
+            }
         }
     }
-    let (_, size, _) = view.file(index).map_err(|_| EUCLEAN)?;
     let len = bytes.len();
     let mut snapshot = Buffer::new(disk_v2::blocks(len as u64) as usize)?;
     let out = snapshot.bytes_mut();
     out[..len].copy_from_slice(bytes);
-    let at = view.file_offset(index);
-    out[at + 16] = name.len() as u8;
-    let field = &mut out[at + 24..at + disk_v2::FILE];
-    field.fill(0);
-    field[..name.len()].copy_from_slice(name);
+    let mut set_name = |index, name: &[u8]| {
+        let at = view.file_offset(index);
+        out[at + 16] = name.len() as u8;
+        let field = &mut out[at + 24..at + disk_v2::FILE];
+        field.fill(0);
+        field[..name.len()].copy_from_slice(name);
+    };
+    set_name(index, name);
+    if let Some(other) = exchange {
+        set_name(other, old_name);
+    }
     Ok(Change {
         snapshot,
         len,
@@ -998,6 +1016,7 @@ unsafe extern "C" fn cfs_commit_name(
     metadata: *mut *mut u8,
     length: *mut usize,
     entry: *const Entry,
+    other: usize,
     free_blocks: *mut u64,
 ) -> i32 {
     // SAFETY: The mount mutex pins the existing snapshot and protects the
@@ -1020,7 +1039,13 @@ unsafe extern "C" fn cfs_commit_name(
         let change = if entry.index == view.files {
             append_file(bytes, &view, name, entry)?
         } else {
-            rename_file(bytes, &view, name, entry.index)?
+            rename_file(
+                bytes,
+                &view,
+                name,
+                entry.index,
+                (other != usize::MAX).then_some(other),
+            )?
         };
         let mut prepared = prepare_snapshot(commit, capacity, &view, entry.index, change)?;
         // SAFETY: The mount mutex protects all slots and the result counter.

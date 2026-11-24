@@ -230,6 +230,20 @@ impl<D: Device> Volume<D> {
         self.commit(transaction)
     }
 
+    pub fn exchange(&mut self, first: u32, second: u32) -> io::Result<()> {
+        if self.current.version != 3 {
+            return Err(bad_input("exchange requires a v3 image"));
+        }
+        if first == second {
+            return Ok(());
+        }
+        let mut tx = self.transaction()?;
+        let (lo, hi) = (first.min(second) as usize, first.max(second) as usize);
+        let (left, right) = tx.snapshot.files.split_at_mut(hi);
+        std::mem::swap(&mut left[lo].name, &mut right[0].name);
+        self.commit(tx)
+    }
+
     pub fn size(&self, file: u32) -> io::Result<u64> {
         self.snapshot
             .files

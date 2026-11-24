@@ -901,7 +901,17 @@ static void verify_v3(void)
 	check(fstat(renamed, &original) == 0 && original.st_ino == 2, "rename keeps inode key");
 	close(renamed);
 	check_window(old, (const unsigned char *)"original inode", 14, 0, 14);
+	fd = open_file(ROOT "/first");
+	check(syscall(SYS_renameat2, AT_FDCWD, ROOT "/renamed", AT_FDCWD, ROOT "/first",
+		      RENAME_EXCHANGE) == 0, "exchange existing v3 names");
+	check_window(old, (const unsigned char *)"original inode", 14, 0, 14);
+	check_window(fd, (const unsigned char *)"created", 7, 0, 7);
+	close(fd);
 	close(old);
+	fd = open_file(ROOT "/first");
+	check(fstat(fd, &original) == 0 && original.st_ino == 2, "exchange first inode");
+	check_window(fd, (const unsigned char *)"original inode", 14, 0, 14);
+	close(fd);
 	check(umount(ROOT) == 0, "unmount v3");
 	detach(loop);
 
@@ -910,16 +920,16 @@ static void verify_v3(void)
 	fd = open_file(ROOT "/a");
 	check_window(fd, (const unsigned char *)"new payload", 11, 0, 11);
 	close(fd);
-	renamed = open_file(ROOT "/renamed");
-	check_window(renamed, (const unsigned char *)"original inode", 14, 0, 14);
-	close(renamed);
-	check(open(ROOT "/z", O_RDONLY) < 0 && errno == ENOENT, "rename persists on disk");
 	fd = open_file(ROOT "/first");
-	check(fstat(fd, &appended) == 0 && appended.st_ino == 4 &&
-	      (appended.st_mode & 0777) == 0640 && appended.st_gid == 1234,
-	      "recovered created inode mode, owner and key");
-	check_window(fd, (const unsigned char *)"created", 7, 0, 7);
+	check_window(fd, (const unsigned char *)"original inode", 14, 0, 14);
 	close(fd);
+	check(open(ROOT "/z", O_RDONLY) < 0 && errno == ENOENT, "rename persists on disk");
+	renamed = open_file(ROOT "/renamed");
+	check(fstat(renamed, &appended) == 0 && appended.st_ino == 4 &&
+	      (appended.st_mode & 0777) == 0640 && appended.st_gid == 1234,
+	      "recovered exchanged inode mode, owner and key");
+	check_window(renamed, (const unsigned char *)"created", 7, 0, 7);
+	close(renamed);
 	check(umount(ROOT) == 0, "unmount reopened v3");
 	detach(loop);
 	loop = attach("v3-full", 1);

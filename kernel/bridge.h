@@ -123,6 +123,7 @@ int cfs_load_v2(struct super_block *sb, u64 device, u8 **metadata,
 		struct cfs_commit_state *commit);
 int cfs_commit_name(struct cfs_read_state *state, struct cfs_commit_state *commit,
 		    u64 capacity, u8 **metadata, size_t *length, const struct cfs_entry *entry,
+		    size_t other,
 		    u64 *free_blocks);
 int cfs_update_file(struct cfs_read_state *state, struct cfs_commit_state *commit,
 		    u64 capacity, u8 **metadata, size_t *length, size_t index,

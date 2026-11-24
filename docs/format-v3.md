@@ -47,6 +47,11 @@ same operation with `--v3 rename IMAGE OLD NEW`. The
 `vm-rename-fault` probe checks that a failed checkpoint write leaves
 the old name intact.
 
-Replacement and exchange rename, unlink, nested directories, and
+A pair of existing names can be swapped with `RENAME_EXCHANGE`.
+Both name changes are written in the same checkpoint. Inode numbers,
+ownership, and payloads stay with their original files. The detached
+image tool provides `--v3 exchange IMAGE FIRST SECOND`.
+
+Replacement rename, unlink, nested directories, and
 changes to ownership and permissions remain pending. The snapshot
 is limited to 256 files and 4096 extents.
