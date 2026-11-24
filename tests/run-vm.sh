@@ -207,6 +207,9 @@ else
     stage_tool "${CFSSTAT:-target/release/cfsstat}" /cfsstat
   fi
   python3 tests/fixtures.py "$work/root/fixtures" "$mkfs"
+  if [[ "${GUEST_FSCK:-0}" == 1 ]]; then
+    cp --sparse=always "$work/root/fixtures/v2" "$work/root/fixtures/v2-accounting"
+  fi
   "$fsck" -n "$work/root/fixtures/v3-appended" >> "$log"
   "$fsck" -n "$work/root/fixtures/v3-retired" >> "$log"
   "$fsck" -n "$work/root/fixtures/v3-nested" >> "$log"
