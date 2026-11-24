@@ -167,6 +167,9 @@ that neither pass submits backing reads.
 checkpointed image, then repeats the four-reader pass with two writers on
 separate files. It tests synchronous writes and deferred writes with `fsync`,
 then remounts the image to verify both files.
+Set `VM_READ_WORKSPACES=1` (or another supported count) on either
+concurrency target to measure a specific workspace count. Each pass
+reports the count observed on the mount.
 
 `make vm-nvme-trim` runs offline discard on an emulated NVMe namespace.
 It verifies that mounted devices are refused, both checkpoints survive,

@@ -2734,6 +2734,7 @@ static void verify_contended_nvme_readahead(int root, int stride)
 static void concurrent_nvme_probe(int writable)
 {
 	const char *device;
+	const char *workspace_option = getenv("compressfs_read_workspaces");
 	const size_t samples = NVME_FILES * NVME_SAMPLES_PER_FILE;
 	const size_t bytes = (samples + 1) * sizeof(uint64_t);
 	uint64_t *latencies = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
@@ -2758,14 +2759,27 @@ static void concurrent_nvme_probe(int writable)
 		uint64_t start, elapsed;
 		unsigned long long contentions, wait, decode, crc, sectors;
 		unsigned long long snapshot_contentions, snapshot_wait;
+		unsigned long long workspaces;
+		const char *options = deferred ? "writeback" : NULL;
+		char option_buffer[64];
 
 		int block = open_file(device);
 
 		check(ioctl(block, BLKFLSBUF, 0) == 0, "drop detached NVMe device cache");
 		close(block);
-		check(mount(device, ROOT, "compressfs", writable ? 0 : MS_RDONLY, deferred ? "writeback" : NULL) == 0,
+		if (workspace_option) {
+			int length = snprintf(option_buffer, sizeof(option_buffer), "%sread_workspaces=%s",
+					      deferred ? "writeback," : "", workspace_option);
+
+			check(length > 0 && (size_t)length < sizeof(option_buffer), "format workspace mount option");
+			options = option_buffer;
+		}
+		check(mount(device, ROOT, "compressfs", writable ? 0 : MS_RDONLY, options) == 0,
 		      "mount NVMe image");
 		root = open_file(ROOT);
+		workspaces = io_metric(root, "read_workspaces");
+		if (workspace_option)
+			check(workspaces == strtoull(workspace_option, NULL, 10), "report requested workspace count");
 		sequence = space_stats(root).sequence;
 		sectors = nvme_sectors_read();
 		start = monotonic_ns();
@@ -2841,13 +2855,13 @@ static void concurrent_nvme_probe(int writable)
 		check(io_metric(root, "payload_crc_calls") >= samples && crc &&
 		      !io_metric(root, "payload_crc_errors"), "sampled chunks pass payload CRC");
 		check(concurrent || (!contentions && !wait), "serial reads have uncontended mount lock");
-		printf("VM: %s mount, %d NVMe reader(s)%s, %zu cold pages, %llu ns elapsed, "
+		printf("VM: %s mount, %d NVMe reader(s)%s, %llu decode workspaces, %zu cold pages, %llu ns elapsed, "
 		       "p50 %llu ns, p99 %llu ns, %llu device bytes read, "
 		       "%llu lock contentions, %llu ns waiting, %llu ns decoding, %llu ns checking payload CRC, "
 		       "%llu snapshot contentions, %llu ns snapshot wait\n",
 		       writable ? "writable" : "read-only", concurrent ? NVME_FILES : 1,
 		       deferred ? " with writeback and fsync" : mixed ? " with synchronous checkpoint writers" : "",
-		       samples,
+		       workspaces, samples,
 		       (unsigned long long)elapsed,
 		       (unsigned long long)latencies[(samples + 1) / 2 - 1],
 		       (unsigned long long)latencies[(99 * samples + 99) / 100 - 1],

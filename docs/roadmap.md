@@ -38,6 +38,20 @@ took 30.5 ms with a single reader and 34.1 ms with four readers. The
 four readers recorded 39 contended acquisitions and 23.1 ms of
 cumulative wait.
 
+A QEMU run with the current workspace mapping compared explicit counts
+using the same read-only fixture, two vCPUs, and four readers.
+
+| Decode workspaces | Elapsed | p99 | Lock contentions | Cumulative lock wait |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 16.59 ms | 2.25 ms | 107 | 16.44 ms |
+| 4 | 13.22 ms | 1.51 ms | 26 | 4.34 ms |
+| 8 | 14.90 ms | 1.64 ms | 19 | 8.91 ms |
+
+Each run read 12 KiB from the emulated device. Four workspaces gave the
+lowest elapsed time and p99 in this sample. The default stays at four.
+Repeat the sweep on physical NVMe with representative chunk sizes and
+reader counts before using these results to size production mounts.
+
 On a writable checkpointed v2 image, `vm-nvme-concurrent-rw` measured
 38.7 ms with one reader and 39.2 ms with four readers. The four readers
 recorded 103 contended acquisitions and 36.6 ms of cumulative wait.

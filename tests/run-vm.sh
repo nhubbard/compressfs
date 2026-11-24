@@ -26,6 +26,16 @@ fi
 if [[ -z "$mode" ]]; then
   : "${LOOP_MODULE:?set LOOP_MODULE to the matching loop.ko (or loop.ko.zst/xz/gz)}"
 fi
+if [[ -n "${VM_READ_WORKSPACES:-}" ]]; then
+  if [[ "$mode" != --concurrent && "$mode" != --concurrent-rw ]]; then
+    printf 'VM_READ_WORKSPACES requires an NVMe concurrency probe\n' >&2
+    exit 2
+  fi
+  case "$VM_READ_WORKSPACES" in
+    1|2|4|8|16|32) ;;
+    *) printf 'VM_READ_WORKSPACES must be one of 1, 2, 4, 8, 16, 32\n' >&2; exit 2 ;;
+  esac
+fi
 qemu=${QEMU:-qemu-system-x86_64}
 cc=${GUEST_CC:-cc}
 log=${VM_LOG:-build/vm.log}
@@ -177,6 +187,9 @@ qemu_args=(
   -kernel "$KERNEL_IMAGE" -initrd "$work/initramfs.gz"
 )
 cmdline="console=ttyS0 rdinit=/init panic=-1 ${VM_CMDLINE:-}"
+if [[ -n "${VM_READ_WORKSPACES:-}" ]]; then
+  cmdline+=" compressfs_read_workspaces=$VM_READ_WORKSPACES"
+fi
 if (( nvme )); then
   discard=ignore
   if [[ "$mode" == --trim || "$mode" == --fitrim ]]; then discard=unmap; fi
