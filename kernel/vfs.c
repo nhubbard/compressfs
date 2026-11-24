@@ -1024,15 +1024,18 @@ static int cfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 		.name = new->d_name.name,
 		.len = new->d_name.len,
 		.index = d_inode(old)->i_ino - CFS_FIRST_INO,
+		.parent = cfs_parent_key(new_dir),
 	};
+	bool old_is_dir = d_is_dir(old);
+	bool new_is_dir = d_is_dir(new);
+	bool exchange = flags & RENAME_EXCHANGE;
 	size_t other = SIZE_MAX;
 	unsigned int nofs;
 	int ret;
 
-	if (s->commit.version != 3 || old_dir != new_dir || d_is_dir(old) || d_is_dir(new) ||
-	    flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE))
+	if (s->commit.version != 3 || flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE))
 		return -EOPNOTSUPP;
-	if (flags & RENAME_EXCHANGE) {
+	if (exchange) {
 		if (d_really_is_negative(new))
 			return -ENOENT;
 		other = d_inode(new)->i_ino - CFS_FIRST_INO;
@@ -1051,16 +1054,34 @@ static int cfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 	else
 		ret = cfs_commit_name(&s->read, &s->commit, s->info.image_len,
 				      &s->metadata, &s->length, &entry, other,
-				      flags & RENAME_EXCHANGE, &s->info.free_blocks);
-	if (!ret && other != SIZE_MAX && !(flags & RENAME_EXCHANGE))
-		drop_nlink(d_inode(new));
+				      exchange, &s->info.free_blocks);
+	if (!ret) {
+		if (other != SIZE_MAX && !exchange) {
+			if (new_is_dir) {
+				clear_nlink(d_inode(new));
+				drop_nlink(new_dir);
+			} else {
+				drop_nlink(d_inode(new));
+			}
+		}
+		if (old_dir != new_dir) {
+			if (old_is_dir) {
+				drop_nlink(old_dir);
+				inc_nlink(new_dir);
+			}
+			if (exchange && new_is_dir) {
+				drop_nlink(new_dir);
+				inc_nlink(old_dir);
+			}
+		}
+	}
 	mutex_unlock(&s->lock);
 	memalloc_nofs_restore(nofs);
 	/* VFS moves the dentry after this callback succeeds. */
 	return ret;
 }
 
-static int cfs_unlink(struct inode *dir, struct dentry *dentry)
+static int cfs_remove_name(struct inode *dir, struct dentry *dentry)
 {
 	struct inode *inode = d_inode(dentry);
 	struct cfs_sb *s = dir->i_sb->s_fs_info;
@@ -1078,8 +1099,14 @@ static int cfs_unlink(struct inode *dir, struct dentry *dentry)
 		ret = cfs_commit_name(&s->read, &s->commit, s->info.image_len,
 				      &s->metadata, &s->length, &entry, SIZE_MAX, false,
 				      &s->info.free_blocks);
-	if (!ret)
-		drop_nlink(inode);
+	if (!ret) {
+		if (S_ISDIR(inode->i_mode)) {
+			clear_nlink(inode);
+			drop_nlink(dir);
+		} else {
+			drop_nlink(inode);
+		}
+	}
 	mutex_unlock(&s->lock);
 	memalloc_nofs_restore(nofs);
 	return ret;
@@ -1089,7 +1116,8 @@ static const struct inode_operations cfs_root_iops = {
 	.create = cfs_create,
 	.mkdir = cfs_mkdir,
 	.rename = cfs_rename,
-	.unlink = cfs_unlink,
+	.unlink = cfs_remove_name,
+	.rmdir = cfs_remove_name,
 	.setattr = cfs_dir_setattr,
 	.lookup = cfs_lookup,
 };

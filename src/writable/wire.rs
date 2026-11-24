@@ -53,7 +53,7 @@ impl Snapshot {
             put(&mut out, at + 8, file.mtime_ns.to_le_bytes());
             out[at + 16] = file.name.len() as u8;
             if file.orphan {
-                out[at + 17] = ORPHAN;
+                out[at + 17] = if file.directory { ORPHAN_DIR } else { ORPHAN };
             } else if file.directory {
                 out[at + 17] = DIRECTORY;
             }
@@ -90,8 +90,8 @@ impl Snapshot {
                 size,
                 mtime_ns,
                 attrs: view.attrs(i).map_err(|e| corrupt(e.0))?,
-                orphan: view.inode_state(i) == ORPHAN,
-                directory: view.inode_state(i) == DIRECTORY,
+                orphan: is_orphan(view.inode_state(i)),
+                directory: is_directory(view.inode_state(i)),
                 parent: view.parent(i),
             });
         }

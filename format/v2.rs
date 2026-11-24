@@ -21,6 +21,15 @@ pub(crate) const FILE: usize = 88;
 pub(crate) const RETIRED: u8 = 1;
 pub(crate) const ORPHAN: u8 = 2;
 pub(crate) const DIRECTORY: u8 = 3;
+pub(crate) const ORPHAN_DIR: u8 = 4;
+
+pub(crate) fn is_orphan(state: u8) -> bool {
+    matches!(state, ORPHAN | ORPHAN_DIR)
+}
+
+pub(crate) fn is_directory(state: u8) -> bool {
+    matches!(state, DIRECTORY | ORPHAN_DIR)
+}
 pub(crate) const OWNED_FILE: usize = 100;
 pub(crate) const OWNED_RECORDS: u32 = 1 << 31;
 pub(crate) const TIMED_RECORDS: u32 = 1 << 30;
@@ -273,6 +282,7 @@ impl<'a> View<'a> {
             0 => valid_name(name),
             DIRECTORY => valid_name(name) && size == 0,
             ORPHAN => name.is_empty() && self.parent(index) == 0,
+            ORPHAN_DIR => name.is_empty() && self.parent(index) == 0 && size == 0,
             _ => false,
         };
         if !valid || !zero(&row[20..24]) || !zero(&row[24 + length..]) || size > MAX_SIZE {
@@ -472,11 +482,11 @@ pub(crate) fn validate_retained(
         let old_state = older.inode_state(i);
         let new_state = newer.inode_state(i);
         if (version == 2 && old != new)
-            || (old_state == ORPHAN && !new.is_empty())
-            || (old_state == RETIRED && (new_state == ORPHAN || new_size != 0))
+            || (is_orphan(old_state) && !new.is_empty())
+            || (old_state == RETIRED && (is_orphan(new_state) || new_size != 0))
             || (old_state != RETIRED
                 && new_state != RETIRED
-                && (old_state == DIRECTORY) != (new_state == DIRECTORY))
+                && is_directory(old_state) != is_directory(new_state))
         {
             return Err(Invalid("conflicting namespaces"));
         }

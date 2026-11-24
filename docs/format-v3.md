@@ -58,10 +58,13 @@ files retain the mode and owner assigned at creation. A root-directory
 fsync also drains queued writes. The `vm-create-fault` probe verifies
 recovery after a failed checkpoint write.
 
-A v3 regular file can be renamed within its parent directory.
-The rename commits before the VFS moves the directory entry. Existing
-descriptors keep the original inode. The offline tool supports the
-same operation with `--v3 rename IMAGE OLD NEW`. The
+A v3 file or directory can be renamed within or across directories.
+Moving a directory moves its subtree, and replacing a directory
+requires an empty destination. The rename commits before the VFS
+moves the directory entry. Existing descriptors keep the original
+inode. The detached image tool provides `--v3 rename IMAGE OLD NEW`
+for an unused destination. A bare new name stays in the original
+parent. A path containing a slash is relative to the image root. The
 `vm-rename-fault` probe checks that a failed checkpoint write leaves
 the old name intact.
 
@@ -85,11 +88,12 @@ the previous inode has been evicted. Recovery accepts a retired key
 becoming live only as a new empty file. An orphan with an open descriptor
 cannot be reused.
 
-Live unlink and replacement rename commit an orphan record. Byte 17 is
-two, the name length and name bytes are zero, and the record keeps its
-size, attributes, and extents. An open descriptor can keep reading and
-writing through the original key. Replacement rename orphans the
-destination in the same checkpoint that moves the source name.
+Live unlink, `rmdir`, and replacement rename commit an orphan
+record. Byte 17 is two for a regular file and four for a directory.
+The name and parent are cleared, and the record retains its attributes
+and any payloads. An open file descriptor can continue using the original
+key. Replacement rename orphans the destination in the same checkpoint
+that moves the source name. `rmdir` rejects a directory with children.
 
 Final inode eviction queues retirement on a background worker. Open
 orphans retain their payloads and count toward volume storage accounting.
@@ -99,7 +103,6 @@ reusable. This also works when there is no free data space. A writable
 mount resumes interrupted retirement or checkpoint rotation. A
 read-only mount leaves both checkpoints untouched. The snapshot is
 limited to 256 inode slots and 4096 extents. Writable `statfs` counts
-retired slots as available. Directory removal, directory rename, and
-cross-directory rename remain pending. Earlier development builds must
+retired slots as available. Earlier development builds must
 be upgraded before using images with directories, orphan records, or
 reused records.

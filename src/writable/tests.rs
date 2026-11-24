@@ -491,3 +491,35 @@ fn v3_validates_tree_edges_and_sibling_names() {
         assert!(Snapshot::decode(&metadata, &checkpoint).is_err());
     }
 }
+
+#[test]
+fn v3_moves_directory_subtrees_and_rejects_nonempty_removal() {
+    let capacity = DATA + 8 * BLOCK;
+    let mut vol = Volume::format(Disk::new(capacity), capacity, 3, [1; 16], vec![]).unwrap();
+    vol.create_node(b"old", 1, true).unwrap();
+    vol.create_node(b"new", 2, true).unwrap();
+    vol.create_node(b"old/child", 3, false).unwrap();
+    let child = vol.inode(b"old/child").unwrap();
+    vol.write(child, 0, b"subtree", 4).unwrap();
+
+    assert_eq!(
+        vol.remove(0).unwrap_err().kind(),
+        io::ErrorKind::DirectoryNotEmpty
+    );
+    vol.rename(0, b"new/moved").unwrap();
+    assert_eq!(vol.inode(b"new/moved/child").unwrap(), child);
+    assert_eq!(
+        vol.inode(b"old").unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(bytes(&vol, child), b"subtree");
+
+    vol.remove(child).unwrap();
+    vol.remove(0).unwrap();
+    let recovered = Volume::open(vol.device.crash(), capacity).unwrap();
+    assert_eq!(
+        recovered.inode(b"new/moved").unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(recovered.inode(b"new").unwrap(), 1);
+}

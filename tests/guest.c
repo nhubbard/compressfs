@@ -1169,7 +1169,7 @@ static void verify_orphan_space_reuse(void)
 static void verify_nested_directories(void)
 {
 	int loop = attach("v3-nested", 1);
-	int fd;
+	int fd, removed, dst;
 	struct stat st, parent;
 	DIR *dir;
 	struct dirent *entry;
@@ -1201,19 +1201,51 @@ static void verify_nested_directories(void)
 			      "readdir only emits immediate children");
 	}
 	check(names == 3 && closedir(dir) == 0, "nested readdir");
+	check(rmdir(ROOT "/outer/inner") < 0 && errno == ENOTEMPTY, "nonempty rmdir");
+	check(rename(ROOT "/outer", ROOT "/outer/inner/cycle") < 0 && errno == EINVAL,
+	      "reject directory ancestry cycle");
+	check(mkdir(ROOT "/destination", 0755) == 0, "create move destination");
+	check(mkdir(ROOT "/destination/empty", 0755) == 0, "create replacement directory");
+	check(rename(ROOT "/destination/empty", ROOT "/outer/inner") < 0 &&
+	      errno == ENOTEMPTY, "reject replacement of a nonempty directory");
+	removed = open_file(ROOT "/destination/empty");
+	check(rename(ROOT "/outer/inner", ROOT "/destination/empty") == 0,
+	      "cross-directory replacement of empty directory");
+	check(fstat(removed, &st) == 0 && st.st_nlink == 0,
+	      "replaced directory descriptor remains valid");
+	close(removed);
+	check(stat(ROOT "/outer", &parent) == 0 && parent.st_nlink == 2 &&
+	      stat(ROOT "/destination", &st) == 0 && st.st_nlink == 3,
+	      "cross-directory replacement link counts");
+	check(rename(ROOT "/destination/empty/result", ROOT "/outer/moved") == 0,
+	      "cross-directory regular file rename");
+	check(syscall(SYS_renameat2, AT_FDCWD, ROOT "/destination/empty",
+		      AT_FDCWD, ROOT "/outer/shared", RENAME_EXCHANGE) == 0,
+	      "cross-directory exchange of a directory and a file");
+	check(stat(ROOT "/outer", &parent) == 0 && parent.st_nlink == 3 &&
+	      stat(ROOT "/destination", &st) == 0 && st.st_nlink == 2,
+	      "cross-directory exchange link counts");
+	removed = open_file(ROOT "/outer/shared");
+	check(rmdir(ROOT "/outer/shared") == 0 && fstat(removed, &st) == 0 &&
+	      st.st_nlink == 0, "rmdir preserves open directory descriptor");
+	dst = openat(removed, "no-child", O_CREAT | O_RDWR, 0600);
+	check(dst < 0 && errno == ENOENT, "cannot create children in removed directory");
+	close(removed);
+	check(stat(ROOT "/outer", &parent) == 0 && parent.st_nlink == 2,
+	      "rmdir updates parent link count");
 	check(umount(ROOT) == 0, "unmount nested namespace");
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "reopen nested namespace");
-	check(stat(ROOT "/outer", &st) == 0 && st.st_nlink == 3 && st.st_ino == parent.st_ino,
+	check(stat(ROOT "/outer", &st) == 0 && st.st_nlink == 2 && st.st_ino == parent.st_ino,
 	      "persistent nested link count and inode");
-	fd = open_file(ROOT "/outer/inner/result");
+	fd = open_file(ROOT "/outer/moved");
 	check_window(fd, (const unsigned char *)"nested child", 12, 0, 12);
 	close(fd);
-	fd = open_file(ROOT "/outer/shared");
+	fd = open_file(ROOT "/destination/empty");
 	check_window(fd, (const unsigned char *)"offline child", 13, 0, 13);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount reopened directories");
 	detach(loop);
-	puts("VM: v3 nested mkdir, create, lookup, readdir, rename and remount verified");
+	puts("VM: nested directories, rmdir, cross-directory rename and exchange verified");
 }
 
 static void run(void)

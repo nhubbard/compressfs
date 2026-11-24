@@ -9,7 +9,7 @@ use core::{
 };
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox, KVec},
-    error::code::{EAGAIN, EEXIST, EFBIG, EINVAL, EIO, ENOMEM, ENOSPC, EUCLEAN},
+    error::code::{EAGAIN, EEXIST, EFBIG, EINVAL, EIO, ENOMEM, ENOSPC, ENOTEMPTY, EUCLEAN},
     prelude::*,
 };
 
@@ -256,7 +256,7 @@ fn v2_entry(
         ctime_ns: attrs.ctime_ns,
         atime_ns: attrs.atime_ns,
         index,
-        directory: view.inode_state(index) == disk_v2::DIRECTORY,
+        directory: disk_v2::is_directory(view.inode_state(index)),
         mode: attrs.mode,
         uid: attrs.uid,
         gid: attrs.gid,
@@ -1011,9 +1011,22 @@ fn append_file(bytes: &[u8], view: &View<'_>, name: &[u8], entry: &Entry) -> Res
 
 fn orphan_name(bytes: &mut [u8], at: usize) {
     bytes[at + 16] = 0;
-    bytes[at + 17] = disk_v2::ORPHAN;
+    bytes[at + 17] = if bytes[at + 17] == disk_v2::DIRECTORY {
+        disk_v2::ORPHAN_DIR
+    } else {
+        disk_v2::ORPHAN
+    };
     bytes[at + 18..at + 20].fill(0);
     bytes[at + 24..at + disk_v2::FILE].fill(0);
+}
+
+fn check_empty_directory(view: &View<'_>, index: usize) -> Result {
+    if view.inode_state(index) == disk_v2::DIRECTORY
+        && (0..view.files).any(|i| usize::from(view.parent(i)) == index + 1)
+    {
+        return Err(ENOTEMPTY);
+    }
+    Ok(())
 }
 
 fn rename_file(
@@ -1021,6 +1034,7 @@ fn rename_file(
     view: &View<'_>,
     name: &[u8],
     index: usize,
+    parent: u16,
     target: Option<usize>,
     exchange: bool,
 ) -> Result<Change> {
@@ -1029,13 +1043,19 @@ fn rename_file(
     }
     let (old_name, size, _) = view.file(index).map_err(|_| EUCLEAN)?;
     if let Some(other) = target {
-        if other == index || view.file(other).map_err(|_| EUCLEAN)?.0 != name {
+        if other == index
+            || view.file(other).map_err(|_| EUCLEAN)?.0 != name
+            || view.parent(other) != parent
+        {
             return Err(EUCLEAN);
+        }
+        if !exchange {
+            check_empty_directory(view, other)?;
         }
     } else {
         for i in 0..view.files {
             if i != index
-                && view.parent(i) == view.parent(index)
+                && view.parent(i) == parent
                 && view.file(i).map_err(|_| EUCLEAN)?.0 == name
             {
                 return Err(EEXIST);
@@ -1046,17 +1066,18 @@ fn rename_file(
     let mut snapshot = Buffer::new(disk_v2::blocks(len as u64) as usize)?;
     let out = snapshot.bytes_mut();
     out[..len].copy_from_slice(bytes);
-    let mut set_name = |index, name: &[u8]| {
+    let mut set_name = |index, name: &[u8], parent: u16| {
         let at = view.file_offset(index);
         out[at + 16] = name.len() as u8;
+        disk_v2::put(out, at + 18, parent.to_le_bytes());
         let field = &mut out[at + 24..at + disk_v2::FILE];
         field.fill(0);
         field[..name.len()].copy_from_slice(name);
     };
-    set_name(index, name);
+    set_name(index, name, parent);
     if let Some(other) = target {
         if exchange {
-            set_name(other, old_name);
+            set_name(other, old_name, view.parent(index));
         } else {
             orphan_name(out, view.file_offset(other));
         }
@@ -1133,6 +1154,7 @@ unsafe extern "C" fn cfs_commit_name(
             if old_name.is_empty() {
                 return Err(EUCLEAN);
             }
+            check_empty_directory(&view, entry.index)?;
             let len = bytes.len();
             let mut snapshot = Buffer::new(disk_v2::blocks(len as u64) as usize)?;
             snapshot.bytes_mut()[..len].copy_from_slice(bytes);
@@ -1154,6 +1176,7 @@ unsafe extern "C" fn cfs_commit_name(
                 &view,
                 name,
                 entry.index,
+                entry.parent,
                 (other != usize::MAX).then_some(other),
                 exchange,
             )?
@@ -1197,7 +1220,7 @@ unsafe extern "C" fn cfs_reap_orphans(
             Some(unsafe { slice::from_raw_parts(ready, count_ready) })
         };
         let reap = |i| {
-            view.inode_state(i) == disk_v2::ORPHAN
+            disk_v2::is_orphan(view.inode_state(i))
                 && selected.is_none_or(|keys| keys.get(i).copied().unwrap_or(0) != 0)
         };
         if !(0..view.files).any(reap) {

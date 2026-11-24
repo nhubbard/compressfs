@@ -203,6 +203,7 @@ impl<D: Device> Volume<D> {
 
     pub fn inode(&self, path: &[u8]) -> io::Result<u32> {
         let mut parent = 0;
+        let path = path.strip_prefix(b"/").unwrap_or(path);
         let mut parts = path.split(|&byte| byte == b'/').peekable();
         while let Some(part) = parts.next() {
             let index = self.child(parent, part).ok_or(io::ErrorKind::NotFound)?;
@@ -222,17 +223,24 @@ impl<D: Device> Volume<D> {
         self.create_node(name, mtime_ns, false)
     }
 
-    pub fn create_node(&mut self, path: &[u8], mtime_ns: u64, directory: bool) -> io::Result<()> {
-        let (parent, name) = match path.iter().rposition(|&byte| byte == b'/') {
+    fn split_parent<'a>(&self, path: &'a [u8], default: u16) -> io::Result<(u16, &'a [u8])> {
+        match path.iter().rposition(|&byte| byte == b'/') {
             Some(split) => {
+                if split == 0 {
+                    return Ok((0, &path[1..]));
+                }
                 let index = self.inode(&path[..split])? as usize;
                 if !self.snapshot.files[index].directory {
                     return Err(io::ErrorKind::NotADirectory.into());
                 }
-                (index as u16 + 1, &path[split + 1..])
+                Ok((index as u16 + 1, &path[split + 1..]))
             }
-            None => (0, path),
-        };
+            None => Ok((default, path)),
+        }
+    }
+
+    pub fn create_node(&mut self, path: &[u8], mtime_ns: u64, directory: bool) -> io::Result<()> {
+        let (parent, name) = self.split_parent(path, 0)?;
         if self.current.version != 3 || !valid_name(name) {
             return Err(bad_input("creation requires a v3 image and a valid name"));
         }
@@ -271,15 +279,12 @@ impl<D: Device> Volume<D> {
         self.commit(transaction)
     }
 
-    pub fn rename(&mut self, file: u32, name: &[u8]) -> io::Result<()> {
+    pub fn rename(&mut self, file: u32, path: &[u8]) -> io::Result<()> {
+        let (parent, name) = self.split_parent(path, self.snapshot.files[file as usize].parent)?;
         if self.current.version != 3 || !valid_name(name) {
             return Err(bad_input("rename requires a v3 image and a valid name"));
         }
-        let record = &self.snapshot.files[file as usize];
-        if record.directory {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
-        if let Some(existing) = self.child(record.parent, name) {
+        if let Some(existing) = self.child(parent, name) {
             return if existing == file as usize {
                 Ok(())
             } else {
@@ -287,18 +292,15 @@ impl<D: Device> Volume<D> {
             };
         }
         let mut transaction = self.transaction()?;
-        transaction.snapshot.files[file as usize].name = name.to_vec();
+        let record = &mut transaction.snapshot.files[file as usize];
+        record.name = name.to_vec();
+        record.parent = parent;
         self.commit(transaction)
     }
 
     pub fn exchange(&mut self, first: u32, second: u32) -> io::Result<()> {
         if self.current.version != 3 {
             return Err(bad_input("exchange requires a v3 image"));
-        }
-        let a = &self.snapshot.files[first as usize];
-        let b = &self.snapshot.files[second as usize];
-        if a.directory || b.directory || a.parent != b.parent {
-            return Err(io::ErrorKind::Unsupported.into());
         }
         if first == second {
             return Ok(());
@@ -307,12 +309,21 @@ impl<D: Device> Volume<D> {
         let (lo, hi) = (first.min(second) as usize, first.max(second) as usize);
         let (left, right) = tx.snapshot.files.split_at_mut(hi);
         std::mem::swap(&mut left[lo].name, &mut right[0].name);
+        std::mem::swap(&mut left[lo].parent, &mut right[0].parent);
         self.commit(tx)
     }
 
     pub fn remove(&mut self, file: u32) -> io::Result<()> {
         if self.current.version != 3 {
             return Err(bad_input("remove requires a v3 image"));
+        }
+        if self
+            .snapshot
+            .files
+            .iter()
+            .any(|record| u32::from(record.parent) == file + 1)
+        {
+            return Err(io::ErrorKind::DirectoryNotEmpty.into());
         }
         let mut tx = self.transaction()?;
         let record = tx
@@ -321,10 +332,8 @@ impl<D: Device> Volume<D> {
             .get_mut(file as usize)
             .filter(|record| !record.name.is_empty())
             .ok_or(io::ErrorKind::NotFound)?;
-        if record.directory {
-            return Err(io::ErrorKind::IsADirectory.into());
-        }
         record.name.clear();
+        record.directory = false;
         record.parent = 0;
         record.size = 0;
         record.mtime_ns = 0;
