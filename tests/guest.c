@@ -6798,9 +6798,17 @@ static void paged_checkpoint_read_fault(void)
 		      "0", "64", "--previous", "--output", "/fixtures/unreadable", (char *)NULL);
 		_exit(127);
 	}
-	check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1 &&
-	      access("/fixtures/unreadable", F_OK) < 0 && errno == ENOENT,
-	      "reject export from an unavailable previous paged checkpoint");
+	bool newest_root = getenv("compressfs_paged_newest_root_unreadable") != NULL;
+	check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+	      WEXITSTATUS(status) == (newest_root ? 0 : 1), "select the explicit previous checkpoint");
+	if (newest_root) {
+		fd = open_file("/fixtures/unreadable");
+		check_window(fd, payload, sizeof(payload) - 1, 0, sizeof(payload) - 1);
+		close(fd);
+	} else {
+		check(access("/fixtures/unreadable", F_OK) < 0 && errno == ENOENT,
+		      "leave no export from an unavailable previous checkpoint");
+	}
 	expect_offline_check(device, "-n", NULL, 8);
 	expect_offline_check(device, "--repair-copy", "/fixtures/recovered.cfs", 1);
 	expect_offline_check("/fixtures/recovered.cfs", "-n", NULL, 0);
@@ -6809,7 +6817,7 @@ static void paged_checkpoint_read_fault(void)
 	      "mount recovered paged copy");
 	fd = open_file(ROOT "/sample");
 	check_window(fd, payload, sizeof(payload) - 1, 0, sizeof(payload) - 1);
-	unsigned long long repaired_sequence = getenv("compressfs_paged_newest_unreadable") ? 1 : 2;
+	unsigned long long repaired_sequence = newest_root || getenv("compressfs_paged_newest_unreadable") ? 1 : 2;
 	check(report_metric(fd, STATS_XATTR, "sequence") == repaired_sequence,
 	      "recovered paged copy published a new checkpoint");
 	close(fd);

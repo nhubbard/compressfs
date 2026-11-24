@@ -536,8 +536,10 @@ it with `--previous` to recover from the older checkpoint.
 Paged volumes support the same sparse output with
 `mkcompressfs --paged read SOURCE NAME OFFSET LENGTH --output FILE`.
 On paged volumes, both `read` and `read-chunk` accept `--previous`.
-If a paged checkpoint slot is unreadable, the default offline read can
-use the surviving slot and reports the selected sequence on stderr.
+If a paged checkpoint slot or the newest extent root is unreadable,
+the default offline read can use the surviving checkpoint and reports
+its sequence on stderr. Errors deeper in the tree or in payloads fail
+the selected read, so a range never mixes data from two checkpoints.
 `--previous` requires a separately readable older checkpoint.
 
 `make tools` builds `target/release/fsck-compressfs`. The

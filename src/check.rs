@@ -314,7 +314,7 @@ fn repair_paged_copy(file: &File, capacity: u64, output: &Path) -> io::Result<u8
     Ok(1)
 }
 
-fn is_paged_damage(error: &io::Error) -> bool {
+pub(super) fn is_paged_damage(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof

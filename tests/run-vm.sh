@@ -367,6 +367,9 @@ elif [[ "$mode" == --paged-checkpoint-read-fault || "$mode" == --paged-older-roo
   printf 'paged recovery payload' > "$work/sample"
   "$mkfs" --paged format "$work/powercut.cfs" 65536 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/sample"
   if [[ "$mode" == --paged-older-root-read-fault ]]; then
+    if [[ "${VM_PAGED_FAULT_ROOT:-older}" == newest ]]; then
+      printf 'paged damaged! payload' > "$work/sample"
+    fi
     "$mkfs" --paged overwrite-chunk "$work/powercut.cfs" sample 0 "$work/sample"
   else
     python3 - "$work/powercut.cfs" <<'PYTHON'
@@ -1129,6 +1132,18 @@ elif [[ "$mode" == --paged-checkpoint-read-fault || "$mode" == --paged-older-roo
     # The formatter puts the original leaf immediately after both slots.
     sector=16
     probe=paged-older-root-error
+    if [[ "${VM_PAGED_FAULT_ROOT:-older}" == newest ]]; then
+      sector=$(python3 - "$work/powercut.cfs" <<'PYTHON'
+import struct
+import sys
+
+with open(sys.argv[1], "rb") as image:
+    image.seek(4096 + 40)
+    print(struct.unpack("<Q", image.read(8))[0] // 512)
+PYTHON
+)
+      cmdline+=" compressfs_paged_newest_root_unreadable=1"
+    fi
   elif [[ "${VM_PAGED_FAULT_SLOT:-0}" == 1 ]]; then
     sector=8
     cmdline+=" compressfs_paged_newest_unreadable=1"

@@ -394,7 +394,7 @@ fn read_chunk(image: &Path, key: extent_tree::Key, previous: bool) -> io::Result
     let (file, capacity) = crate::check::open_source(image, false)?;
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
     let checkpoints = open_recovery_checkpoints(capacity, read)?;
-    let extent = recovery_checkpoint(&checkpoints, previous)?.lookup(key, read)?.ok_or_else(|| {
+    let extent = recovery_checkpoint(&checkpoints, previous, read)?.lookup(key, read)?.ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "no mapped extent for this chunk")
     })?;
     let mut packed = vec![0; MAX_STORED];
@@ -416,18 +416,37 @@ fn open_recovery_checkpoints(
     Ok(checkpoints)
 }
 
-fn recovery_checkpoint(checkpoints: &CheckpointSet, previous: bool) -> io::Result<&Checkpoint> {
+fn recovery_checkpoint(
+    checkpoints: &CheckpointSet,
+    previous: bool,
+    mut read: impl FnMut(u64, &mut [u8; PAGE_SIZE]) -> io::Result<()>,
+) -> io::Result<&Checkpoint> {
     if previous {
-        checkpoints.previous().ok_or_else(|| {
+        return checkpoints.previous().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "no previous paged checkpoint")
-        })
-    } else {
-        let checkpoint = checkpoints.current();
-        if checkpoints.degraded() {
-            eprintln!("reading paged data from surviving checkpoint {}", checkpoint.sequence);
-        }
-        Ok(checkpoint)
+        });
     }
+    let current = checkpoints.current();
+    if let Some(older) = checkpoints.previous().filter(|_| current.extent_root != 0) {
+        use crate::extent_wire::{read_node, Geometry, NodeRef};
+
+        let geometry = Geometry::new(DATA_START, current.capacity, current.sequence)?;
+        let reference = NodeRef { offset: current.extent_root, ..NodeRef::default() };
+        let mut page = [0; PAGE_SIZE];
+        match read_node(&mut page, reference, geometry, &mut read) {
+            Ok(_) => {}
+            Err(error) if crate::check::is_paged_damage(&error) => {
+                eprintln!("paged checkpoint {} extent root could not be read or verified: {error}", current.sequence);
+                eprintln!("reading paged data from surviving checkpoint {}", older.sequence);
+                return Ok(older);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if checkpoints.degraded() {
+        eprintln!("reading paged data from surviving checkpoint {}", current.sequence);
+    }
+    Ok(current)
 }
 
 fn read_file(
@@ -441,7 +460,7 @@ fn read_file(
     let (file, capacity) = crate::check::open_source(image, false)?;
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
     let checkpoints = open_recovery_checkpoints(capacity, read)?;
-    let checkpoint = recovery_checkpoint(&checkpoints, previous)?;
+    let checkpoint = recovery_checkpoint(&checkpoints, previous, read)?;
     let inode = checkpoint
         .linked_inode()
         .filter(|inode| inode.name() == name)
