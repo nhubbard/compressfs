@@ -4381,6 +4381,7 @@ static void partition_artifact_churn(void)
 	int previous = -1;
 	uint64_t written_before = io_metric(root, "write_bytes");
 	uint64_t windows_before = io_metric(root, "write_windows");
+	uint64_t slowest_file_sync = 0, slowest_publish = 0;
 	uint64_t start = monotonic_ns();
 
 	check(data != NULL, "allocate a multi-chunk build artifact");
@@ -4389,9 +4390,17 @@ static void partition_artifact_churn(void)
 
 		memset(data, 'A' + generation, CHUNK);
 		memset(data + CHUNK, 'a' + generation, 8);
-		check(fd >= 0 && write(fd, data, CHUNK + 8) == CHUNK + 8 && fsync(fd) == 0 &&
-		      rename(staged, published) == 0 && fsync(directory) == 0,
+		uint64_t begin = monotonic_ns();
+		check(fd >= 0 && write(fd, data, CHUNK + 8) == CHUNK + 8 && fsync(fd) == 0,
+		      "write and sync the staged build artifact");
+		uint64_t synced = monotonic_ns();
+		check(rename(staged, published) == 0 && fsync(directory) == 0,
 		      "write and atomically publish a build artifact");
+		uint64_t published_at = monotonic_ns();
+		if (synced - begin > slowest_file_sync)
+			slowest_file_sync = synced - begin;
+		if (published_at - synced > slowest_publish)
+			slowest_publish = published_at - synced;
 		int current = open_file(published);
 
 		verify_partition_artifact(current, generation);
@@ -4403,11 +4412,13 @@ static void partition_artifact_churn(void)
 		close(fd);
 	}
 	printf("VM: published and verified %u build artifact generations in %llu ms, "
-	       "%zu logical bytes, %llu backing write bytes, %llu write windows\n",
+	       "%zu logical bytes, %llu backing write bytes, %llu write windows, "
+	       "max write+fsync %llu ns, max rename+directory fsync %llu ns\n",
 	       GENERATIONS, (unsigned long long)((monotonic_ns() - start) / 1000000),
 	       (size_t)GENERATIONS * (CHUNK + 8),
 	       (unsigned long long)(io_metric(root, "write_bytes") - written_before),
-	       (unsigned long long)(io_metric(root, "write_windows") - windows_before));
+	       (unsigned long long)(io_metric(root, "write_windows") - windows_before),
+	       (unsigned long long)slowest_file_sync, (unsigned long long)slowest_publish);
 	close(previous);
 	close(root);
 	close(directory);
