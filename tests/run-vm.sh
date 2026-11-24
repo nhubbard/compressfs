@@ -536,6 +536,16 @@ DAMAGE
   "$fsck" -n "$work/in-place.cfs" | tee -a "$log"
   exit
 fi
+if [[ "$mode" == --indexed-salvage ]]; then
+  (
+    attach_nvme "$work/damaged.cfs"
+    timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
+      -append "$cmdline compressfs_io_probe=indexed-decode-cache-fault"
+  ) 2>&1 | tee "$log.decode-cache"
+  rg -q '^COMPRESSFS_INDEXED_DECODE_CACHE_PASS[[:space:]]*$' "$log.decode-cache"
+  rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log.decode-cache"
+  if rg -n "$faults" "$log.decode-cache"; then exit 1; fi
+fi
 if [[ "$mode" == --indexed-symlink-power-cut ]]; then
   (
     attach_nvme "$work/full.cfs"

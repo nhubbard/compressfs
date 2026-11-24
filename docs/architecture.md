@@ -116,9 +116,11 @@ decode and keeps the scratch allocation and random-read amplification bounded.
 By default each mount reserves four read workspace slots and selects one by inode number
 and logical chunk index. Folding higher chunk bits into the index spreads
 a four-chunk stride across the four workspaces. Each workspace has a mutex and caches one decoded
-chunk. Scratch and decoder memory are allocated the first time a slot
-is used. A failed initialization releases partial allocations and lets
-the next read retry. Different workspaces can decode at the same time. Initially read-only
+chunk. Scratch buffers are allocated the first time a slot is used.
+The Zstd workspace is allocated only when a valid compressed frame
+needs decoding. Raw reads use no Zstd workspace. A failed initialization
+releases partial allocations and lets the next read retry. Different
+workspaces can decode at the same time. Initially read-only
 mounts have immutable metadata. Mounts opened writable take a shared snapshot
 lock before the workspace mutex and hold both through the folio copy. That
 pins the metadata, referenced blocks and any pending write payload. The
@@ -127,6 +129,8 @@ extents are read and checksum-verified directly in the decoded buffer,
 so they need no scratch-to-scratch copy. Metadata
 commits and visible-prefix changes can reuse a cached allocation. A reused
 physical offset receives a new extent ID.
+A failed backing read or decode invalidates the decoded cache even
+when the prior extent's generation was zero.
 Writers prepare and install snapshots under the exclusive lock and use
 separate scratch buffers. Namespace lookup and enumeration, sparse seeks,
 file and filesystem statistics, and per-file fsync status checks acquire
@@ -356,6 +360,8 @@ a volume sample.
   `checkpoint_io_calls` and `checkpoint_io_ns` cover the device I/O phase
   for all synchronous and deferred publications, including failed attempts.
 - `read_workspace_inits` counts reader slots initialized since mount.
+- `decode_workspace_inits` counts Zstd workspace allocations, including
+  work on the writer and background recompression paths.
 - `read_lock_contentions` counts contended acquisitions of the workspace
   mutex and, on mounts opened writable, the shared snapshot lock.
   `read_lock_wait_ns` sums the wait time for those acquisitions. Warm

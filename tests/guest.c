@@ -4529,8 +4529,9 @@ static void indexed_readahead_probe(const char *device, bool paired)
 	      "indexed readahead honors the pair option");
 	check(pread(fd, data, sizeof(data), CHUNK - 4) == sizeof(data) &&
 	      !memcmp(data, "IIIItail", sizeof(data)), "read the indexed chunk boundary");
-	check(io_metric(root, "read_workspace_inits") == 2,
-	      "two chunk slots initialize on first use");
+	check(io_metric(root, "read_workspace_inits") == 2 &&
+	      io_metric(root, "decode_workspace_inits") == 1,
+	      "two chunk slots initialize, with Zstd scratch only for the compressed one");
 	check(pread(fd, data, sizeof(data), CHUNK - 4) == sizeof(data) &&
 	      io_metric(root, "read_workspace_inits") == 2,
 	      "repeat reads reuse initialized slots");
@@ -6773,6 +6774,41 @@ static void verify_indexed_mkfs(void)
 	puts("COMPRESSFS_INDEXED_MKFS_PASS");
 }
 
+static void verify_indexed_decode_cache_fault(void)
+{
+	char byte;
+	int fd, root;
+	const char *device;
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "decode cache devtmpfs");
+	load("/compressfs.ko", "");
+	device = probe_device();
+	check(mount(device, ROOT, "compressfs", MS_RDONLY,
+		    "verify_allocations,read_workspaces=1") == 0,
+	      "mount indexed checksum-fault fixture with one decoder slot");
+	fd = open_file(ROOT "/sample");
+	root = open_file(ROOT);
+	check(posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM) == 0 &&
+	      pread(fd, &byte, 1, CHUNK) < 0 && errno == EIO &&
+	      io_metric(root, "read_workspace_inits") == 1 &&
+	      !io_metric(root, "decode_workspace_inits"),
+	      "raw checksum failure does not allocate Zstd scratch");
+	check(pread(fd, &byte, 1, 0) == 1 && byte == 'A' &&
+	      io_metric(root, "decode_workspace_inits") == 1 &&
+	      posix_fadvise(fd, 0, CHUNK, POSIX_FADV_DONTNEED) == 0,
+	      "first compressed read initializes one decoder workspace");
+	uint64_t decodes = io_metric(root, "decode_attempts");
+	check(pread(fd, &byte, 1, CHUNK) < 0 && errno == EIO &&
+	      pread(fd, &byte, 1, 0) == 1 && byte == 'A' &&
+	      io_metric(root, "decode_attempts") == decodes + 1 &&
+	      io_metric(root, "decode_workspace_inits") == 1,
+	      "failed raw read invalidates generation-zero cached bytes and reuses the decoder");
+	close(root);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount the checksum-fault fixture");
+	puts("COMPRESSFS_INDEXED_DECODE_CACHE_PASS");
+}
+
 static void verify_indexed_salvage(void)
 {
 	struct stat info;
@@ -7238,6 +7274,8 @@ int main(void)
 			paged_flush_recovered(probe);
 		else if (probe && !strcmp(probe, "indexed-mkfs"))
 			verify_indexed_mkfs();
+		else if (probe && !strcmp(probe, "indexed-decode-cache-fault"))
+			verify_indexed_decode_cache_fault();
 		else if (probe && !strcmp(probe, "indexed-salvage"))
 			verify_indexed_salvage();
 		else if (probe && !strcmp(probe, "indexed-write-enospc"))

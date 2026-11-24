@@ -73,7 +73,7 @@ impl Drop for CompressFs {
 unsafe extern "C" {
     fn cfs_register() -> i32;
     fn cfs_unregister();
-    fn cfs_alloc_zeroed(len: usize) -> *mut u8;
+    fn cfs_alloc_zeroed(len: usize, nofs: bool) -> *mut u8;
     fn cfs_free(ptr: *mut u8);
     fn cfs_write_segments(sb: *mut c_void, segments: *const WriteSegment, count: usize) -> i32;
     fn cfs_flush(sb: *mut c_void, final_flush: bool) -> i32;
@@ -87,7 +87,7 @@ unsafe extern "C" {
     fn cfs_account_indexed_checkpoint(sb: *mut c_void, start: u64, validation: bool);
     fn cfs_account_write_allocation(sb: *mut c_void, start: u64);
     fn cfs_account_payload_crc(sb: *mut c_void, start: u64, len: usize, failed: bool);
-    fn cfs_account_decode(sb: *mut c_void, start: u64, len: usize, failed: bool);
+    fn cfs_account_decode(sb: *mut c_void, start: u64, len: usize, failed: bool, initialized: bool);
     fn crc32_le(crc: u32, data: *const c_void, len: usize) -> u32;
 }
 
@@ -1686,7 +1686,8 @@ unsafe fn fill_chunk(state: &mut ReadState, ext: ChunkRead) -> Result {
     if hit {
         return Ok(());
     }
-    state.cached_id = 0;
+    // Offset zero is outside every payload range, including generation zero.
+    state.cached_offset = 0;
     // Raw payloads already have the logical representation expected by folio
     // fills and recompression. Read and verify them in the decoded buffer.
     let target = if ext.raw { state.decoded } else { state.stored };
@@ -1715,9 +1716,15 @@ unsafe fn fill_chunk(state: &mut ReadState, ext: ChunkRead) -> Result {
         };
         // SAFETY: The clock helper takes no arguments and has no lifetime requirements.
         let start = unsafe { cfs_measure_start() };
+        let was_initialized = decoder.initialized();
         let decoded = decoder.decode(stored, output);
         // SAFETY: The mount is live and start came from the matching clock.
-        unsafe { cfs_account_decode(state.sb, start, stored.len(), decoded.is_err()) };
+        unsafe {
+            cfs_account_decode(
+                state.sb, start, stored.len(), decoded.is_err(),
+                !was_initialized && decoder.initialized(),
+            )
+        };
         decoded?;
     }
     state.cached_offset = ext.offset;
@@ -1732,8 +1739,16 @@ struct Buffer {
 
 impl Buffer {
     fn new(len: usize) -> Result<Self> {
+        Self::allocate(len, false)
+    }
+
+    fn new_nofs(len: usize) -> Result<Self> {
+        Self::allocate(len, true)
+    }
+
+    fn allocate(len: usize, nofs: bool) -> Result<Self> {
         // SAFETY: The allocator takes a size and returns an aligned, zeroed buffer.
-        let base = NonNull::new(unsafe { cfs_alloc_zeroed(len.max(1)) }).ok_or(ENOMEM)?;
+        let base = NonNull::new(unsafe { cfs_alloc_zeroed(len.max(1), nofs) }).ok_or(ENOMEM)?;
         Ok(Self { base, len })
     }
 

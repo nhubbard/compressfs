@@ -169,7 +169,7 @@ int cfs_prepare_recompress(struct super_block *sb, const struct cfs_commit_state
 			   struct cfs_recompress_attempt *attempts);
 int cfs_register(void);
 void cfs_unregister(void);
-u8 *cfs_alloc_zeroed(size_t len);
+u8 *cfs_alloc_zeroed(size_t len, bool nofs);
 void cfs_free(u8 *ptr);
 u64 cfs_find_trim_range(const struct cfs_commit_state *commit, u64 capacity,
 			u64 start, u64 length, u64 minlen, u64 resume, u64 *offset);
@@ -180,7 +180,7 @@ u64 cfs_measure_start(void);
 void cfs_account_indexed_checkpoint(struct super_block *sb, u64 start, bool validation);
 void cfs_account_write_allocation(struct super_block *sb, u64 start);
 void cfs_account_payload_crc(struct super_block *sb, u64 start, size_t len, bool failed);
-void cfs_account_decode(struct super_block *sb, u64 start, size_t len, bool failed);
+void cfs_account_decode(struct super_block *sb, u64 start, size_t len, bool failed, bool initialized);
 struct cfs_write_segment {
 	u64 offset;
 	const u8 *src;

@@ -380,7 +380,8 @@ pair, file contents, and permissions.
 The mount option `read_workspaces=N` sets the decode workspace count.
 Use a power of two from 1 to 32. The default is 4 and a fresh mount is
 required to change it. Each workspace allocates about 257 KiB of
-scratch space plus its Zstd decoder workspace on first use.
+scratch space on first use and allocates its Zstd workspace only
+when it needs to decode a compressed frame.
 
 `max_folio_order=N` caps page-cache folio size at `2^N` base pages.
 The default is 2. Use 0 to compare against base-page-only caching.

@@ -115,6 +115,7 @@ enum cfs_metric {
 	CFS_PAYLOAD_CRC_BYTES,
 	CFS_PAYLOAD_CRC_NS,
 	CFS_PAYLOAD_CRC_ERRORS,
+	CFS_DECODE_WORKSPACE_INITS,
 	CFS_DECODE_ATTEMPTS,
 	CFS_DECODE_INPUT_BYTES,
 	CFS_DECODE_NS,
@@ -652,9 +653,9 @@ void cfs_account_encode(struct super_block *sb, size_t bytes, size_t old_workspa
 	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_ENCODE_NS]);
 }
 
-u8 *cfs_alloc_zeroed(size_t len)
+u8 *cfs_alloc_zeroed(size_t len, bool nofs)
 {
-	return kvzalloc(len, GFP_KERNEL);
+	return kvzalloc(len, nofs ? GFP_NOFS : GFP_KERNEL);
 }
 
 void cfs_free(u8 *ptr)
@@ -821,10 +822,12 @@ void cfs_account_payload_crc(struct super_block *sb, u64 start, size_t len, bool
 		atomic64_inc(&s->metrics[CFS_PAYLOAD_CRC_ERRORS]);
 }
 
-void cfs_account_decode(struct super_block *sb, u64 start, size_t len, bool failed)
+void cfs_account_decode(struct super_block *sb, u64 start, size_t len, bool failed, bool initialized)
 {
 	struct cfs_sb *s = sb->s_fs_info;
 
+	if (initialized)
+		atomic64_inc(&s->metrics[CFS_DECODE_WORKSPACE_INITS]);
 	atomic64_inc(&s->metrics[CFS_DECODE_ATTEMPTS]);
 	atomic64_add(len, &s->metrics[CFS_DECODE_INPUT_BYTES]);
 	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_DECODE_NS]);
@@ -3260,6 +3263,7 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_PAYLOAD_CRC_BYTES] = "payload_crc_bytes",
 		[CFS_PAYLOAD_CRC_NS] = "payload_crc_ns",
 		[CFS_PAYLOAD_CRC_ERRORS] = "payload_crc_errors",
+		[CFS_DECODE_WORKSPACE_INITS] = "decode_workspace_inits",
 		[CFS_DECODE_ATTEMPTS] = "decode_attempts",
 		[CFS_DECODE_INPUT_BYTES] = "decode_input_bytes",
 		[CFS_DECODE_NS] = "decode_ns",

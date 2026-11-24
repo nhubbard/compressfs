@@ -33,36 +33,38 @@ unsafe extern "C" {
 }
 
 pub(crate) struct Decoder {
-    workspace: Buffer,
+    workspace: Option<Buffer>,
 }
 
 impl Decoder {
     fn new() -> Result<KBox<Self>> {
-        // SAFETY: The C query is a pure calculation and takes no arguments.
-        let capacity = unsafe { cfs_zstd_decoder_capacity() };
-        if capacity == 0 {
-            return Err(EIO);
-        }
-        KBox::new(
-            Self {
-                workspace: Buffer::new(capacity)?,
-            },
-            GFP_KERNEL,
-        )
-        .map_err(Into::into)
+        KBox::new(Self { workspace: None }, GFP_KERNEL).map_err(Into::into)
+    }
+
+    pub(crate) fn initialized(&self) -> bool {
+        self.workspace.is_some()
     }
 
     pub(crate) fn decode(&mut self, src: &[u8], dst: &mut [MaybeUninit<u8>]) -> Result {
         if !zstd_frame::valid(src, dst.len()) {
             return Err(EIO);
         }
+        if self.workspace.is_none() {
+            // SAFETY: The C query is a pure calculation and takes no arguments.
+            let capacity = unsafe { cfs_zstd_decoder_capacity() };
+            if capacity == 0 {
+                return Err(EIO);
+            }
+            self.workspace = Some(Buffer::new_nofs(capacity)?);
+        }
+        let workspace = self.workspace.as_mut().ok_or(EIO)?;
         // SAFETY: Rust enforces disjoint live slices and an exclusive workspace
         // allocated to the size and alignment required by the kernel codec.
         // The C function returns success only after initializing all of dst.
         kernel::error::to_result(unsafe {
             cfs_zstd_decode(
-                self.workspace.base.as_ptr(),
-                self.workspace.len,
+                workspace.base.as_ptr(),
+                workspace.len,
                 src.as_ptr(),
                 src.len(),
                 dst.as_mut_ptr().cast(),
