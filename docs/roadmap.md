@@ -121,7 +121,9 @@ nonblocking allocation. If it fails, the sort operates directly on
 the claims with constant extra space.
 One 1 GiB run was killed during remount with the blocking reservation.
 The repeat with the nonblocking reservation completed the probe and
-offline check. The probe does not report which sort path was selected.
+offline check. The probe now reports the compact and fallback counts on
+both mounts. One instrumented 1 GiB run used compact sorting on all
+three maps, including both retained checkpoints during remount.
 A million-extent permuted run mounted in 3.48 s with the compact sort,
 compared with 5.29 s in an earlier run.
 With 5,340,577 permuted extents and a 2 GiB QEMU guest, one run mounted
@@ -167,13 +169,14 @@ the fixture and synced the append, but the guest killed its test process
 under memory pressure later in the probe. The 1.5 and 2 GiB guests
 completed all mutations and the remount, and both images passed offline
 verification.
-When both indexed checkpoints are present and a checkpoint reports at
-least 4 GiB of inode allocations, mount counts the claims from the
-decoded tree before allocating that checkpoint's map. The inode total
+When an indexed checkpoint reports at least 4 GiB of inode allocations,
+verified mount counts the claims from the decoded tree before
+allocating that checkpoint's map. The inode total
 only selects the path. The tree count is bounded by the device geometry,
 and the subsequent walk checks the same ownership and allocation totals
 as before. This trades an extra extent-tree walk for avoiding a large
-temporary vector and spare capacity while the peer's map is resident.
+temporary vector and spare capacity while a peer's map is resident or
+the first write stages a new map.
 The counting walk uses each validated leaf's row count directly, so
 it does not expand every extent a second time just to count it.
 The full walk checks every extent when opening its leaf and reuses
@@ -181,6 +184,12 @@ that validation when it reads the record fields for the caller.
 With this change, the same 1 GiB guest completed the 5,340,577-extent
 permuted probe, including all synced mutations and the verified remount.
 Offline fsck verified both retained checkpoints.
+An 896 MiB guest initially mounted but ran out of memory before syncing
+its first append. After exact sizing was extended to the initial
+single-checkpoint mount, the same guest completed the probe and offline
+verification. It used compact sorting on all three maps.
+At 768 MiB, the guest synced its mutations but ran out of memory during
+remount. That run did not establish whether the optional sort fell back.
 Single-extent edits also carry forward verified per-inode totals and
 apply the replacement's accounting delta. Edits confined to one-block
 extents can retain the recompression candidate list when the orphan

@@ -87,6 +87,8 @@ enum cfs_metric {
 	CFS_INDEXED_RETAINED_MERGE_NS,
 	CFS_INDEXED_CLAIM_RESERVE_NS,
 	CFS_INDEXED_CLAIM_STAGE_NS,
+	CFS_INDEXED_SORT_COMPACT,
+	CFS_INDEXED_SORT_FALLBACK,
 	CFS_CHECKPOINT_IO_CALLS,
 	CFS_CHECKPOINT_IO_NS,
 	CFS_WRITEBACK_STARTS,
@@ -831,6 +833,13 @@ void cfs_account_indexed_claims(struct super_block *sb, u64 start, bool reserve)
 
 	atomic64_add(ktime_get_ns() - start,
 		     &s->metrics[reserve ? CFS_INDEXED_CLAIM_RESERVE_NS : CFS_INDEXED_CLAIM_STAGE_NS]);
+}
+
+void cfs_account_indexed_sort(struct super_block *sb, bool compact)
+{
+	struct cfs_sb *s = sb->s_fs_info;
+
+	atomic64_inc(&s->metrics[compact ? CFS_INDEXED_SORT_COMPACT : CFS_INDEXED_SORT_FALLBACK]);
 }
 
 void cfs_account_write_allocation(struct super_block *sb, u64 start)
@@ -3268,6 +3277,8 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_INDEXED_RETAINED_MERGE_NS] = "indexed_retained_merge_ns",
 		[CFS_INDEXED_CLAIM_RESERVE_NS] = "indexed_claim_reserve_ns",
 		[CFS_INDEXED_CLAIM_STAGE_NS] = "indexed_claim_stage_ns",
+		[CFS_INDEXED_SORT_COMPACT] = "indexed_sort_compact",
+		[CFS_INDEXED_SORT_FALLBACK] = "indexed_sort_fallback",
 		[CFS_CHECKPOINT_IO_CALLS] = "checkpoint_io_calls",
 		[CFS_CHECKPOINT_IO_NS] = "checkpoint_io_ns",
 		[CFS_WRITEBACK_STARTS] = "writeback_starts",

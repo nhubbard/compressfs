@@ -7188,6 +7188,7 @@ static void verify_indexed_wide(void)
 	check(count > 131072 && count < (1LL << 32), "validate the indexed wide extent count");
 	const off_t end = count * CHUNK;
 	bool compressed = getenv("compressfs_indexed_wide_compressed") != NULL;
+	bool permuted = getenv("compressfs_indexed_wide_permuted") != NULL;
 	const off_t midpoint = (count / 2) * CHUNK;
 	const off_t tail = compressed ? end - 2 : (count - 1) * CHUNK;
 	const uint64_t mapped = compressed ? (uint64_t)end : (uint64_t)count;
@@ -7205,6 +7206,10 @@ static void verify_indexed_wide(void)
 	       (long long)count, (unsigned long long)((monotonic_ns() - start) / 1000000));
 	int fd = open(ROOT "/sample", O_RDWR);
 	int root = open_file(ROOT);
+	unsigned long long compact = io_metric(root, "indexed_sort_compact");
+	unsigned long long fallback = io_metric(root, "indexed_sort_fallback");
+	check(compact + fallback == (unsigned int)permuted, "record indexed sort path at first mount");
+	printf("VM: indexed mount sorts %llu compact, %llu fallback\n", compact, fallback);
 
 	check(fd >= 0 && fstat(fd, &info) == 0 && info.st_blocks == count * 8 &&
 	      info.st_size == (compressed ? end : tail + 1) &&
@@ -7284,6 +7289,12 @@ static void verify_indexed_wide(void)
 	puts("VM: indexed wide synced mutations complete, verifying both roots on remount");
 	check(umount(ROOT) == 0 && mount(device, ROOT, "compressfs", MS_RDONLY,
 					"verify_allocations") == 0, "remount the wide indexed fixture");
+	root = open_file(ROOT);
+	compact = io_metric(root, "indexed_sort_compact");
+	fallback = io_metric(root, "indexed_sort_fallback");
+	check(!permuted || compact + fallback == 2, "record indexed sorts for both permuted roots");
+	printf("VM: indexed remount sorts %llu compact, %llu fallback\n", compact, fallback);
+	close(root);
 	fd = open_file(compressed ? ROOT "/converted-link" : ROOT "/sample");
 	check(fstat(fd, &info) == 0 && info.st_size == end + 1 &&
 	      (compressed || (info.st_mode & 0777) == 0600) &&

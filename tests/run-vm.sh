@@ -1097,6 +1097,9 @@ elif [[ "$mode" == --indexed-salvage ]]; then
   probe_marker=COMPRESSFS_INDEXED_SALVAGE_PASS
 elif [[ "$mode" == --indexed-wide ]]; then
   cmdline+=" compressfs_io_probe=indexed-wide compressfs_indexed_wide_extents=$indexed_wide_extents"
+  if [[ "${VM_INDEXED_WIDE_LAYOUT:-ordered}" == permuted ]]; then
+    cmdline+=" compressfs_indexed_wide_permuted=1"
+  fi
   if [[ "$fixture" == --indexed-wide-compressed ]]; then
     cmdline+=" compressfs_indexed_wide_compressed=1"
   fi

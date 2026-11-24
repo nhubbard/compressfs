@@ -516,17 +516,21 @@ impl IndexedExtentEdit {
     }
 }
 
-fn sort_payload_claims(payload: &mut [PagedClaim]) -> Result {
+fn sort_payload_claims(sb: *mut c_void, payload: &mut [PagedClaim]) -> Result {
     const MIN_COMPACT_SORT_CLAIMS: usize = 4096;
     if payload.is_sorted_by_key(|claim| claim.offset) {
         return Ok(());
     }
     // This scratch is optional. Fall back to the constant-space sort under
     // memory pressure instead of reclaiming or invoking the OOM killer.
-    let order = (payload.len() >= MIN_COMPACT_SORT_CLAIMS)
-        .then(|| KVVec::with_capacity(payload.len(), GFP_NOWAIT))
-        .and_then(core::result::Result::ok);
-    let Some(mut order) = order else {
+    if payload.len() < MIN_COMPACT_SORT_CLAIMS {
+        sort_paged_claims(payload);
+        return Ok(());
+    }
+    let order = KVVec::with_capacity(payload.len(), GFP_NOWAIT);
+    // SAFETY: The mount owns the live superblock during claim verification.
+    unsafe { super::cfs_account_indexed_sort(sb, order.is_ok()) };
+    let Ok(mut order) = order else {
         sort_paged_claims(payload);
         return Ok(());
     };
@@ -556,10 +560,11 @@ fn sort_payload_claims(payload: &mut [PagedClaim]) -> Result {
 }
 
 fn sort_indexed_claims(
+    sb: *mut c_void,
     payload: &mut KVVec<PagedClaim>,
     metadata: &mut [PagedClaim],
 ) -> Result {
-    sort_payload_claims(payload)?;
+    sort_payload_claims(sb, payload)?;
     sort_paged_claims(metadata);
     let Some(last_metadata) = metadata.last() else { return Ok(()) };
     if payload.last().is_none_or(|claim| claim.offset <= metadata[0].offset) {
@@ -790,9 +795,9 @@ fn load_namespace(
             claims.payload.add(inode.account_extent(key, extent)?)?;
         }
         if verified_extents.is_none() {
-            // With two large checkpoints, geometric vector growth can
-            // hold three maps at once. Count the verified extent records
-            // before allocating so this walk requires only one map.
+            // Geometric growth can keep two large buffers live during the
+            // walk and leaves spare capacity pinned into the first write.
+            // Count verified records before allocating the mount map.
             const COUNT_THRESHOLD: u64 = 4 * 1024 * 1024 * 1024;
             if count_claims && mount.inodes.iter().fold(0u64, |bytes, inode| {
                 bytes.saturating_add(inode.record.allocated)
@@ -860,7 +865,7 @@ fn load_namespace(
                     }
                 }
             })?;
-            sort_indexed_claims(&mut claims.sorted, &mut namespace)?;
+            sort_indexed_claims(sb, &mut claims.sorted, &mut namespace)?;
         }
         // A namespace transaction with a verified predecessor checks every
         // overlap while merging both checkpoints to rebuild free ranges.
@@ -925,12 +930,12 @@ unsafe extern "C" fn cfs_load_indexed(
         }
         let recoverable = |error| !writable && (error == EUCLEAN || error == EIO);
         let (mut mount, claims) = match load_namespace(
-            sb, retained.current, verify, writable, None, None, retained.previous.is_some(), pages,
+            sb, retained.current, verify, writable, None, None, true, pages,
         ) {
             Ok(loaded) => loaded,
             Err(error) if recoverable(error) => {
                 let previous = retained.previous.take().ok_or(error)?;
-                let loaded = load_namespace(sb, previous, verify, false, None, None, false, pages)?;
+                let loaded = load_namespace(sb, previous, verify, false, None, None, true, pages)?;
                 retained.current = previous;
                 retained.degraded = true;
                 loaded
