@@ -678,7 +678,6 @@ unsafe fn finish_indexed(
     scratch: &mut Buffer,
     failure_stage: *mut u32,
 ) -> Result {
-    use crate::paged_wire::PublishFailure;
     let current = mount.checkpoint;
     let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
     let (mut updated, claims) = load_namespace(sb, next, true)?;
@@ -690,6 +689,22 @@ unsafe fn finish_indexed(
     updated.allocator = Some((claims, gaps));
     updated.update_totals();
     updated.roots = 2;
+    // SAFETY: C pins the device and serializes publication.
+    unsafe { publish_indexed_checkpoint(sb, current, next, scratch, failure_stage)? };
+    updated.encoder = core::mem::take(&mut mount.encoder);
+    *mount = updated;
+    Ok(())
+}
+
+// SAFETY: The caller pins the device, owns the failure output, and serializes publication.
+unsafe fn publish_indexed_checkpoint(
+    sb: *mut c_void,
+    current: IndexedCheckpoint,
+    next: IndexedCheckpoint,
+    scratch: &mut Buffer,
+    failure_stage: *mut u32,
+) -> Result {
+    use crate::paged_wire::PublishFailure;
     let page = scratch
         .bytes_mut()
         .as_chunks_mut::<PAGE>()
@@ -724,8 +739,6 @@ unsafe fn finish_indexed(
         }
         return Err(failure.into_error());
     }
-    updated.encoder = core::mem::take(&mut mount.encoder);
-    *mount = updated;
     Ok(())
 }
 
@@ -2112,12 +2125,22 @@ unsafe extern "C" fn cfs_reclaim_indexed(
             sequence: current.sequence.checked_add(1).ok_or(ENOSPC)?,
             ..current
         };
+        let (claims, old_gaps) = mount.allocator.as_mut().ok_or(EROFS)?;
+        let mut gaps = PagedGaps::new();
+        // Both slots will retain the current roots after publication.
+        let space = merge_paged_claims(claims, &[], next.capacity, |gap| {
+            gaps.push(gap, GFP_KERNEL)?;
+            Ok(())
+        })?;
         let mut scratch = Buffer::new(PAGE)?;
-        // SAFETY: C pins the device, serializes publication, and lends the output.
-        unsafe {
-            finish_indexed(sb, mount, next, &mut scratch, failure_stage)?;
-            free_blocks.write(mount.space.free_bytes / PAGE as u64);
-        }
+        // SAFETY: C pins the device and serializes checkpoint publication.
+        unsafe { publish_indexed_checkpoint(sb, current, next, &mut scratch, failure_stage)? };
+        *old_gaps = gaps;
+        mount.checkpoint = next;
+        mount.space = space;
+        mount.roots = 2;
+        // SAFETY: C lends the output slot exclusively.
+        unsafe { free_blocks.write(space.free_bytes / PAGE as u64) };
         Ok(true)
     })();
     result.map_or_else(|error| error.to_errno(), i32::from)

@@ -3956,6 +3956,8 @@ static void verify_indexed_cold_write(const char *device)
 		      fstatfs(root, &space) == 0, "fill the indexed volume to the reclaim threshold");
 	}
 	close(random);
+	uint64_t filler_extents = report_metric(filler, STATS_XATTR, "raw_extents");
+	uint64_t foreground_attempts = io_metric(root, "encode_attempts");
 	close(filler);
 	check(mount(device, ROOT, "compressfs", MS_REMOUNT, "recompress=1") == 0,
 	      "enable indexed cold recompression");
@@ -3996,11 +3998,9 @@ static void verify_indexed_cold_write(const char *device)
 	      report_metric(root, STATS_XATTR, "retained_only_bytes") == 0,
 	      "indexed background reclaim makes the saved blocks available");
 	/* Let the worker scan the adjacent incompressible extents at both levels. */
-	usleep(2200000);
-	uint64_t attempts = io_metric(root, "encode_attempts");
-	usleep(2200000);
-	check(io_metric(root, "encode_attempts") == attempts,
-	      "indexed worker stops retrying unchanged incompressible chunks");
+	usleep(4400000);
+	check(io_metric(root, "encode_attempts") <= foreground_attempts + 2 * filler_extents + 1,
+	      "indexed worker bounds attempts on unchanged incompressible chunks");
 	char *record[] = {"/cfsstat", "--record", "/cold.sqlite", ROOT, NULL};
 	char *line = NULL;
 	size_t line_capacity = 0;

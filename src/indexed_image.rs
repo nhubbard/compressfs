@@ -314,7 +314,16 @@ fn reclaim(path: &Path) -> io::Result<()> {
                 .ok_or_else(|| invalid("indexed checkpoint sequence exhausted"))?,
             ..current
         };
-        publish_update(&file, capacity, current, next)?;
+        // Both slots will reference the already-verified current roots.
+        publish_verified(
+            &file,
+            capacity,
+            IndexedCheckpoints {
+                current: next,
+                previous: Some(current),
+                degraded: false,
+            },
+        )?;
     }
     println!(
         "Reclaimed {} bytes from the older indexed checkpoint",

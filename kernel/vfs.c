@@ -416,7 +416,8 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		cfs_recompress_retry(s->recompress_attempt_count, s->attempts, &candidate);
 		return false;
 	}
-	if (!stored)
+	if (!stored || (indexed && DIV_ROUND_UP(stored, CFS_BLOCK) >=
+				    DIV_ROUND_UP(candidate.stored, CFS_BLOCK)))
 		return true;
 	if (!sb_start_write_trylock(sb)) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);

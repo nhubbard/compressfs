@@ -419,7 +419,8 @@ files from routinely evicting each other's attempt history.
 Indexed recompression normally retains the previous generation.
 When free space falls to two raw chunks or less, the idle worker can
 publish the current roots again to release payload blocks pinned by
-its preceding recompression. It skips the reclaim if another transaction
+its preceding recompression. Reclaim derives the new free ranges
+from the verified current allocation map and skips namespace rereads. It skips the reclaim if another transaction
 has advanced the checkpoint.
 The optional `verify_allocations` mount checks ownership across both
 retained checkpoints and reconciles per-inode allocation totals.
@@ -476,6 +477,7 @@ the resulting pair. The older generation retains its original capacity.
 `mkcompressfs --indexed reclaim SOURCE` verifies both generations and
 publishes the current roots over the older slot with ordered flushes.
 It releases only allocations pinned exclusively by that older slot.
+The unchanged current roots need a single verification pass.
 The operation skips publication when there are no such allocations.
 Use trim separately to discard the resulting free ranges.
 `mkcompressfs --indexed trim-image IMAGE` and
