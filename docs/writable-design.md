@@ -378,7 +378,10 @@ counters with the other mount metrics. The worker copies the decoded candidate u
 snapshot lock and encodes it outside the lock. Before replacing it, the
 worker checks the inode, extent generation, and access age again.
 It publishes only when compression saves at least one allocation block,
-preserving timestamps and logical contents. Indexed access tracking uses
+preserving timestamps and logical contents. The VM regression starts
+with a multiblock level-10 Zstd frame, checks that reads defer the
+level-19 pass, then verifies the smaller allocation and original
+bytes after remount. Indexed access tracking uses
 a bounded hash table. Collisions postpone compression of the affected
 inodes. A separate bounded cache groups recent encoding attempts by inode,
 chunk, and extent generation. Multiple entries per bucket prevent nearby

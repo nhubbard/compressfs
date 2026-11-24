@@ -2225,6 +2225,55 @@ static void verify_paged_level19(void)
 	puts("VM: paged level-19 compression waits for cold data and persists");
 }
 
+static void verify_indexed_level19(void)
+{
+	const char *path = ROOT "/v2-level19";
+	struct stat before, after, reopened;
+	unsigned char *expected = malloc(CHUNK);
+	int loop = attach("indexed-cold-level19", 1);
+	int source = open_file("/fixtures/v2-level19");
+
+	check(expected && read(source, expected, CHUNK) == CHUNK,
+	      "read indexed level-19 source");
+	close(source);
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations,recompress=1") == 0,
+	      "mount indexed level-10 frame for stronger compression");
+	int fd = open_file(path);
+	int root = open_file(ROOT);
+
+	check(fstat(fd, &before) == 0 && before.st_blocks > 8 &&
+	      report_metric(fd, STATS_XATTR, "zstd_extents") == 1,
+	      "indexed fixture starts with a multiblock Zstd frame");
+	for (int attempt = 0; attempt < 16; attempt++) {
+		check_window(fd, expected, CHUNK, attempt, 1);
+		check(!io_metric(root, "level19_commits"), "demand reads keep the indexed frame hot");
+		usleep(100000);
+	}
+	for (int attempt = 0; attempt < 100 && !io_metric(root, "level19_commits"); attempt++)
+		usleep(100000);
+	check(io_metric(root, "level19_commits") == 1 && !io_metric(root, "level10_commits") &&
+	      fstat(fd, &after) == 0 && after.st_blocks < before.st_blocks &&
+	      after.st_size == before.st_size && report_metric(fd, STATS_XATTR, "sequence") == 1,
+	      "level-19 reduces the allocation of an existing indexed Zstd frame");
+	close(fd);
+	close(root);
+	check(umount(ROOT) == 0, "unmount after indexed level-19 checkpoint");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "remount the indexed level-19 checkpoint");
+	fd = open_file(path);
+	check(fstat(fd, &reopened) == 0 && reopened.st_blocks == after.st_blocks,
+	      "reopen the smaller indexed allocation");
+	for (size_t offset = 0; offset < CHUNK; offset += 8192)
+		check_window(fd, expected, CHUNK, offset, 8192);
+	close(fd);
+	free(expected);
+	check(umount(ROOT) == 0, "unmount verified indexed level-19 volume");
+	detach(loop);
+	puts("VM: indexed level-19 recompression saves blocks and survives remount");
+}
+
 static void verify_indexed(void)
 {
 	int loop = attach("indexed", 1);
@@ -3505,6 +3554,7 @@ static void run(void)
 	verify_upgraded_image();
 	verify_paged();
 	verify_indexed();
+	verify_indexed_level19();
 	if (getenv("compressfs_fsck")) {
 		verify_block_fsck();
 		verify_block_format();

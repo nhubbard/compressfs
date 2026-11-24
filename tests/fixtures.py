@@ -582,6 +582,12 @@ paged = bytearray((out / "paged-overwritten").read_bytes())
 paged[4096] ^= 1
 save("paged-overwrite-fallback", paged)
 
+with TemporaryDirectory(dir=out) as directory:
+    tree = pathlib.Path(directory)
+    (tree / "v2-level19").write_bytes(strong_source.read_bytes())
+    subprocess.run([mkfs, "--indexed", "format", out / "indexed-cold-level19",
+                    "524288", paged_uuid, tree], check=True)
+
 # A formatter-generated indexed volume with two distinct files named sample.
 with TemporaryDirectory(dir=out) as directory:
     tree = pathlib.Path(directory)
