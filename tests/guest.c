@@ -4355,6 +4355,8 @@ static void partition_range_copy(void)
 
 static uint64_t monotonic_ns(void);
 
+enum { PARTITION_ARTIFACT_GENERATIONS = 8 };
+
 static void verify_partition_artifact(int fd, unsigned int generation)
 {
 	const size_t length = CHUNK + 8;
@@ -4372,7 +4374,6 @@ static void verify_partition_artifact(int fd, unsigned int generation)
 
 static void partition_artifact_churn(void)
 {
-	enum { GENERATIONS = 8 };
 	const char *published = ROOT "/work/artifact";
 	const char *staged = ROOT "/work/artifact.tmp";
 	unsigned char *data = malloc(CHUNK + 8);
@@ -4385,7 +4386,7 @@ static void partition_artifact_churn(void)
 	uint64_t start = monotonic_ns();
 
 	check(data != NULL, "allocate a multi-chunk build artifact");
-	for (unsigned int generation = 0; generation < GENERATIONS; generation++) {
+	for (unsigned int generation = 0; generation < PARTITION_ARTIFACT_GENERATIONS; generation++) {
 		int fd = open(staged, O_CREAT | O_EXCL | O_RDWR, 0600);
 
 		memset(data, 'A' + generation, CHUNK);
@@ -4414,8 +4415,8 @@ static void partition_artifact_churn(void)
 	printf("VM: published and verified %u build artifact generations in %llu ms, "
 	       "%zu logical bytes, %llu backing write bytes, %llu write windows, "
 	       "max write+fsync %llu ns, max rename+directory fsync %llu ns\n",
-	       GENERATIONS, (unsigned long long)((monotonic_ns() - start) / 1000000),
-	       (size_t)GENERATIONS * (CHUNK + 8),
+	       PARTITION_ARTIFACT_GENERATIONS, (unsigned long long)((monotonic_ns() - start) / 1000000),
+	       (size_t)PARTITION_ARTIFACT_GENERATIONS * (CHUNK + 8),
 	       (unsigned long long)(io_metric(root, "write_bytes") - written_before),
 	       (unsigned long long)(io_metric(root, "write_windows") - windows_before),
 	       (unsigned long long)slowest_file_sync, (unsigned long long)slowest_publish);
@@ -4423,6 +4424,18 @@ static void partition_artifact_churn(void)
 	close(root);
 	close(directory);
 	free(data);
+}
+
+static void verify_final_partition_artifact(void)
+{
+	int fd = open_file(ROOT "/work/artifact");
+	struct stat st;
+
+	verify_partition_artifact(fd, PARTITION_ARTIFACT_GENERATIONS - 1);
+	check(fstat(fd, &st) == 0 && st.st_nlink == 1 &&
+	      lstat(ROOT "/work/artifact.tmp", &st) < 0 && errno == ENOENT,
+	      "only the final published artifact name survives");
+	close(fd);
 }
 
 static void partition_file_commands(void)
@@ -5152,6 +5165,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 		      (root.st_mode & 0777) == (tree.st_mode & 0777),
 		      "recovery restores the earlier root permissions");
 		verify_partition_archive_file();
+		verify_final_partition_artifact();
 		verify_partition_sparse_file();
 		verify_partition_boundary_times();
 		verify_partition_shared_directory(false);
@@ -5413,9 +5427,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	      reopened.st_ctim.tv_sec == after_attrs.st_ctim.tv_sec &&
 	      reopened.st_ctim.tv_nsec == after_attrs.st_ctim.tv_nsec,
 	      "remount preserved ctime from chmod with the existing mode");
-	fd = open_file(ROOT "/work/artifact");
-	verify_partition_artifact(fd, 7);
-	close(fd);
+	verify_final_partition_artifact();
 	verify_indexed_partition_file(0600);
 	verify_live_indexed_symlink();
 	verify_published_tmpfile();
