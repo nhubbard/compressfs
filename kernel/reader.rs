@@ -3,7 +3,7 @@
 //! Rust driver for the CompressFS VFS bridge.
 use core::{ffi::c_void, mem::size_of, ptr::NonNull, slice};
 use kernel::{
-    alloc::{flags::GFP_KERNEL, KBox},
+    alloc::{flags::GFP_KERNEL, KBox, KVec},
     error::code::{EAGAIN, EFBIG, EIO, ENOMEM, ENOSPC, EUCLEAN},
     prelude::*,
 };
@@ -14,6 +14,8 @@ use format::{Header, Image, CHUNK, DIR};
 #[path = "../format/v2.rs"]
 mod disk_v2;
 use disk_v2::{Checkpoint, Range, View};
+
+const MAX_BATCH_CHUNKS: usize = 8;
 
 module! {
     type: CompressFs,
@@ -80,6 +82,7 @@ struct MountInfo {
     subdirs: u32,
     max_stored: usize,
     chunk_size: usize,
+    write_batch: usize,
     name_max: usize,
 }
 
@@ -137,6 +140,7 @@ unsafe extern "C" fn cfs_validate(
             subdirs: image.validate()?,
             max_stored: format::MAX_STORED,
             chunk_size: CHUNK,
+            write_batch: MAX_BATCH_CHUNKS * CHUNK,
             name_max: format::NAME_MAX,
         })
     });
@@ -554,6 +558,7 @@ unsafe extern "C" fn cfs_load_v2(
             subdirs: 0,
             max_stored: format::MAX_STORED,
             chunk_size: CHUNK,
+            write_batch: MAX_BATCH_CHUNKS * CHUNK,
             name_max: format::NAME_MAX,
         };
         let data = core::mem::ManuallyDrop::new(root.data);
@@ -598,35 +603,74 @@ struct WriteResult {
     blocks: u64,
     free_blocks: u64,
     reserved_blocks: u64,
+    accepted: usize,
+}
+
+struct Payload {
+    record: Range,
+    data: Buffer,
+}
+
+type Payloads = KVec<Payload>;
+
+struct Change {
+    snapshot: Buffer,
+    len: usize,
+    size: u64,
+    accepted: usize,
+    payloads: Payloads,
 }
 
 fn build_snapshot(
     bytes: &[u8],
     view: &View<'_>,
     index: usize,
-    slot: usize,
-    replacing: bool,
-    record: Range,
+    payloads: &Payloads,
+    new_extents: usize,
     size: u64,
     mtime_ns: u64,
 ) -> Result<(Buffer, usize)> {
-    let delta = if replacing { 0 } else { disk_v2::EXTENT };
-    let len = bytes.len() + delta;
+    let table = 8 + view.files * disk_v2::FILE;
+    let len = bytes.len() + new_extents * disk_v2::EXTENT;
     let mut snapshot = Buffer::new(disk_v2::blocks(len as u64) as usize)?;
     let out = snapshot.bytes_mut();
-    let row = 8 + view.files * disk_v2::FILE + slot * disk_v2::EXTENT;
-    out[..row].copy_from_slice(&bytes[..row]);
-    let old_end = row + if replacing { disk_v2::EXTENT } else { 0 };
-    let end = row + disk_v2::EXTENT;
-    record.encode(&mut out[row..end]);
-    out[end..len].copy_from_slice(&bytes[old_end..]);
-    disk_v2::put(
-        out,
-        4,
-        ((view.extents + usize::from(!replacing)) as u32).to_le_bytes(),
-    );
+    out[..table].copy_from_slice(&bytes[..table]);
+    disk_v2::put(out, 4, ((view.extents + new_extents) as u32).to_le_bytes());
     disk_v2::put(out, 8 + index * disk_v2::FILE, size.to_le_bytes());
     disk_v2::put(out, 16 + index * disk_v2::FILE, mtime_ns.to_le_bytes());
+
+    let mut staged = payloads.iter().peekable();
+    let mut count = 0;
+    let mut append = |record: &Range| -> Result {
+        let at = table + count * disk_v2::EXTENT;
+        let row = out.get_mut(at..at + disk_v2::EXTENT).ok_or(EUCLEAN)?;
+        record.encode(row);
+        count += 1;
+        Ok(())
+    };
+    for old_index in 0..view.extents {
+        let old = view.extent(old_index).map_err(|_| EUCLEAN)?;
+        while staged
+            .peek()
+            .is_some_and(|payload| payload.record.key < old.key)
+        {
+            append(&staged.next().ok_or(EUCLEAN)?.record)?;
+        }
+        if staged
+            .peek()
+            .is_some_and(|payload| payload.record.key == old.key)
+        {
+            append(&staged.next().ok_or(EUCLEAN)?.record)?;
+        } else {
+            append(&old)?;
+        }
+    }
+    for remaining in staged {
+        append(&remaining.record)?;
+    }
+    if count != view.extents + new_extents {
+        return Err(EUCLEAN);
+    }
     Ok((snapshot, len))
 }
 
@@ -637,7 +681,7 @@ unsafe fn write_blocks(sb: *mut c_void, offset: u64, data: &[u8]) -> Result {
 }
 
 // A NULL input selects a metadata-only resize to offset. Otherwise offset
-// is the start of a single-chunk write and input is its staged payload.
+// starts a bounded batch of adjacent chunks from the staged input.
 #[no_mangle]
 unsafe extern "C" fn cfs_update_file(
     state: *mut ReadState,
@@ -669,26 +713,30 @@ unsafe extern "C" fn cfs_update_file(
         let sequence = commit.sequence.checked_add(1).ok_or(EFBIG)?;
         let view = View::tables(bytes, capacity, commit.sequence).map_err(|_| EUCLEAN)?;
         let (_, old_size, _) = view.file(index).map_err(|_| EUCLEAN)?;
-        let (snapshot, len, size, payload) = if input.is_null() {
+        let change = if input.is_null() {
             if offset > disk_v2::MAX_SIZE {
                 return Err(EFBIG);
             }
             let (snapshot, len) = build_resize(bytes, &view, index, offset, mtime_ns)?;
-            (snapshot, len, offset, None)
+            Change {
+                snapshot,
+                len,
+                size: offset,
+                accepted: 0,
+                payloads: Payloads::new(),
+            }
         } else {
             // SAFETY: C supplies a live initialized input buffer of len bytes.
             let input = unsafe { slice::from_raw_parts(input, len) };
             // SAFETY: The caller holds the mount mutex and the scratch is live.
-            let (snapshot, len, size, payload) = unsafe {
+            unsafe {
                 build_write(
                     state, commit, bytes, &view, index, offset, input, mtime_ns, old_size,
                     sequence, capacity,
                 )?
-            };
-            (snapshot, len, size, Some(payload))
+            }
         };
-        let mut prepared =
-            prepare_snapshot(commit, capacity, &view, index, snapshot, len, size, payload)?;
+        let mut prepared = prepare_snapshot(commit, capacity, &view, index, change)?;
         let written = prepared.written;
         if pending.is_null() {
             // SAFETY: C holds the mount lock throughout publication.
@@ -697,8 +745,6 @@ unsafe extern "C" fn cfs_update_file(
             if input.is_null() {
                 return Err(EIO);
             }
-            let base = offset / CHUNK as u64 * CHUNK as u64;
-            prepared.overlay = Some(Overlay { index, base });
             let boxed = KBox::new(prepared, GFP_KERNEL)?;
             // SAFETY: C assumes ownership of the box and owns the result slot.
             unsafe { pending.write(KBox::into_raw(boxed)) };
@@ -710,18 +756,12 @@ unsafe extern "C" fn cfs_update_file(
     result.map_or_else(|e| e.to_errno(), |()| 0)
 }
 
-struct Overlay {
-    index: usize,
-    base: u64,
-}
-
 struct Prepared {
     checkpoint: Checkpoint,
     block: Buffer,
     snapshot: Option<Buffer>,
-    payload: Option<(u64, Buffer)>,
+    payloads: Payloads,
     written: WriteResult,
-    overlay: Option<Overlay>,
 }
 
 fn prepare_snapshot(
@@ -729,11 +769,15 @@ fn prepare_snapshot(
     capacity: u64,
     view: &View<'_>,
     index: usize,
-    snapshot: Buffer,
-    len: usize,
-    size: u64,
-    payload: Option<(u64, Buffer)>,
+    change: Change,
 ) -> Result<Prepared> {
+    let Change {
+        snapshot,
+        len,
+        size,
+        accepted,
+        payloads,
+    } = change;
     let sequence = commit.sequence.checked_add(1).ok_or(EFBIG)?;
     let checkpoint = Checkpoint {
         uuid: commit.uuid,
@@ -757,21 +801,22 @@ fn prepare_snapshot(
         .map(|entry| disk_v2::blocks(entry.extent.stored as u64) / 512)
         .sum();
 
-    let reserved_blocks = payload
-        .as_ref()
-        .map_or(0, |(_, data)| data.len as u64 / disk_v2::BLOCK);
+    let reserved_blocks = payloads
+        .iter()
+        .map(|payload| payload.data.len as u64 / disk_v2::BLOCK)
+        .sum();
     Ok(Prepared {
         checkpoint,
         block,
         snapshot: Some(snapshot),
-        payload,
+        payloads,
         written: WriteResult {
             size,
             blocks,
             free_blocks,
             reserved_blocks,
+            accepted,
         },
-        overlay: None,
     })
 }
 
@@ -795,8 +840,8 @@ unsafe fn publish_prepared(
     commit.frozen = true;
     // SAFETY: The allocated payload, bank, and checkpoint are block-aligned.
     unsafe {
-        if let Some((physical, payload)) = &prepared.payload {
-            write_blocks(state.sb, *physical, payload.bytes())?;
+        for payload in prepared.payloads.iter() {
+            write_blocks(state.sb, payload.record.extent.offset, payload.data.bytes())?;
         }
         write_blocks(
             state.sb,
@@ -866,28 +911,30 @@ unsafe extern "C" fn cfs_pending_page(
 ) -> isize {
     // SAFETY: The mount lock pins the pending job through the folio copy.
     let pending = unsafe { &*pending };
-    let Some(overlay) = &pending.overlay else {
-        return -1;
-    };
-    if index != overlay.index || offset < overlay.base || offset - overlay.base >= CHUNK as u64 {
+    if offset >= pending.written.size {
         return -1;
     }
-    let Some((_, payload)) = &pending.payload else {
+    let chunk = (offset / CHUNK as u64) as u32;
+    let Some(payload) = pending
+        .payloads
+        .iter()
+        .find(|payload| payload.record.key == (index as u32, chunk))
+    else {
         return -1;
     };
-    let within = (offset - overlay.base) as usize;
-    let visible = (pending.written.size - overlay.base).min(CHUNK as u64) as usize;
+    let within = (offset % CHUNK as u64) as usize;
+    let visible = payload.record.extent.visible as usize;
     let len = page_len.min(visible.saturating_sub(within));
-    // SAFETY: C owns the output slot. Supply a valid pointer even for an
-    // empty result, which the caller handles by zeroing the folio.
+    // SAFETY: C owns the output slot and the mount lock pins the payload.
     unsafe {
         out.write(
             payload
+                .data
                 .bytes()
                 .get(within..)
-                .map_or(payload.base.as_ptr(), |v| v.as_ptr()),
-        )
-    };
+                .map_or(payload.data.base.as_ptr(), |v| v.as_ptr()),
+        );
+    }
     len as isize
 }
 
@@ -904,90 +951,129 @@ unsafe fn build_write(
     old_size: u64,
     sequence: u64,
     capacity: u64,
-) -> Result<(Buffer, usize, u64, (u64, Buffer))> {
-    let len = input.len();
+) -> Result<Change> {
     let end = offset
-        .checked_add(len as u64)
+        .checked_add(input.len() as u64)
         .filter(|&end| end <= disk_v2::MAX_SIZE)
         .ok_or(EFBIG)?;
-    let within = (offset % CHUNK as u64) as usize;
-    if len == 0 || len > CHUNK - within {
+    if end == offset {
         return Err(EIO);
     }
-    let size = old_size.max(end);
-    let key = (index as u32, (offset / CHUNK as u64) as u32);
-    let slot = find_index(view.extents, key, |i| Ok(view.extent(i)?.key)).map_err(|_| EUCLEAN)?;
-    let old = if slot < view.extents {
-        let range = view.extent(slot).map_err(|_| EUCLEAN)?;
-        (range.key == key).then_some(range.extent)
-    } else {
-        None
-    };
-    if old.is_none() && view.extents >= disk_v2::MAX_EXTENTS {
+    // SAFETY: The mount lock protects both retained snapshots.
+    let chunks = (input.len() + (offset % CHUNK as u64) as usize)
+        .div_ceil(CHUNK)
+        .min(MAX_BATCH_CHUNKS);
+    let (mut current, mut previous) = unsafe { allocation_roots(view, commit, capacity, chunks)? };
+    let occupied = current.ranges();
+    let old_extents = previous.ranges();
+    let mut payloads = Payloads::with_capacity(chunks, GFP_KERNEL)?;
+    let mut accepted = 0;
+    let mut occupied_len = view.extents;
+    let mut new_extents = 0;
+    for _ in 0..chunks {
+        if accepted == input.len() {
+            break;
+        }
+        let at = offset + accepted as u64;
+        let within = (at % CHUNK as u64) as usize;
+        let base = at - within as u64;
+        let key = (index as u32, (base / CHUNK as u64) as u32);
+        let count = (input.len() - accepted).min(CHUNK - within);
+        let slot =
+            find_index(view.extents, key, |i| Ok(view.extent(i)?.key)).map_err(|_| EUCLEAN)?;
+        let old = if slot == view.extents {
+            None
+        } else {
+            let record = view.extent(slot).map_err(|_| EUCLEAN)?;
+            (record.key == key).then_some(record.extent)
+        };
+        if old.is_none() && view.extents + new_extents == disk_v2::MAX_EXTENTS {
+            break;
+        }
+        let logical = (old_size.max(at + count as u64) - base).min(CHUNK as u64) as usize;
+        let Some(physical) = disk_v2::allocate(
+            &occupied[..occupied_len],
+            old_extents,
+            capacity,
+            logical as u64,
+        ) else {
+            break;
+        };
+        let mut payload = Buffer::new(disk_v2::blocks(logical as u64) as usize)?;
+        if let Some(ext) = old {
+            if within != 0 || count != CHUNK {
+                let chunk = ChunkRead {
+                    key: slot,
+                    offset: ext.offset,
+                    stored: ext.stored as usize,
+                    logical: ext.logical as usize,
+                    crc: ext.crc,
+                    raw: ext.codec == disk_v2::RAW,
+                };
+                // SAFETY: The lock protects scratch and the old committed root.
+                unsafe { fill_chunk(state, chunk)? };
+                let preserved = (ext.visible as usize).min(logical);
+                // SAFETY: The preceding decode initialized the visible prefix.
+                let decoded = unsafe { slice::from_raw_parts(state.decoded, preserved) };
+                payload.bytes_mut()[..preserved].copy_from_slice(decoded);
+            }
+        }
+        payload.bytes_mut()[within..within + count]
+            .copy_from_slice(&input[accepted..accepted + count]);
+        let record = Range {
+            key,
+            extent: disk_v2::Extent {
+                offset: physical,
+                id: sequence,
+                stored: logical as u32,
+                logical: logical as u32,
+                visible: logical as u32,
+                codec: disk_v2::RAW,
+                crc: format::crc32(&payload.bytes()[..logical]),
+            },
+        };
+        let pos = occupied[..occupied_len].partition_point(|entry| entry.extent.offset < physical);
+        occupied.copy_within(pos..occupied_len, pos + 1);
+        occupied[pos] = record;
+        occupied_len += 1;
+        new_extents += usize::from(old.is_none());
+        payloads
+            .push_within_capacity(Payload {
+                record,
+                data: payload,
+            })
+            .map_err(|_| ENOMEM)?;
+        accepted += count;
+    }
+    if accepted == 0 {
         return Err(ENOSPC);
     }
-    let base = offset - within as u64;
-    let logical = (size - base).min(CHUNK as u64) as usize;
-    // SAFETY: The mount lock protects the retained snapshot.
-    let physical = unsafe { allocate_payload(view, commit, capacity, logical as u64)? };
-    let mut payload = Buffer::new(disk_v2::blocks(logical as u64) as usize)?;
-    if let Some(ext) = old {
-        if within != 0 || len != CHUNK {
-            let chunk = ChunkRead {
-                key: slot,
-                offset: ext.offset,
-                stored: ext.stored as usize,
-                logical: ext.logical as usize,
-                crc: ext.crc,
-                raw: ext.codec == disk_v2::RAW,
-            };
-            // SAFETY: The mount lock protects validated input and scratch.
-            unsafe { fill_chunk(state, chunk)? };
-            let preserved = (ext.visible as usize).min(logical);
-            // SAFETY: The preceding decode initialized the visible bytes.
-            let decoded = unsafe { slice::from_raw_parts(state.decoded, preserved) };
-            payload.bytes_mut()[..preserved].copy_from_slice(decoded);
-        }
-    }
-    payload.bytes_mut()[within..within + len].copy_from_slice(input);
-    let record = Range {
-        key,
-        extent: disk_v2::Extent {
-            offset: physical,
-            id: sequence,
-            stored: logical as u32,
-            logical: logical as u32,
-            visible: logical as u32,
-            codec: disk_v2::RAW,
-            crc: format::crc32(&payload.bytes()[..logical]),
-        },
-    };
-    let (snapshot, len) = build_snapshot(
-        bytes,
-        view,
-        index,
-        slot,
-        old.is_some(),
-        record,
+    let size = old_size.max(offset + accepted as u64);
+    let (snapshot, len) =
+        build_snapshot(bytes, view, index, &payloads, new_extents, size, mtime_ns)?;
+    Ok(Change {
+        snapshot,
+        len,
         size,
-        mtime_ns,
-    )?;
-    Ok((snapshot, len, size, (physical, payload)))
+        accepted,
+        payloads,
+    })
 }
 
 // SAFETY: The retained buffer is live for the locked mount operation.
-unsafe fn allocate_payload(
+unsafe fn allocation_roots(
     view: &View<'_>,
     commit: &CommitState,
     capacity: u64,
-    len: u64,
-) -> Result<u64> {
-    let mut current = Buffer::new(view.extents * size_of::<Range>())?;
-    view.validate(current.ranges()).map_err(|_| EUCLEAN)?;
-    let mut previous = if commit.previous.is_null() {
+    extra: usize,
+) -> Result<(Buffer, Buffer)> {
+    let mut current = Buffer::new((view.extents + extra) * size_of::<Range>())?;
+    view.validate(&mut current.ranges()[..view.extents])
+        .map_err(|_| EUCLEAN)?;
+    let previous = if commit.previous.is_null() {
         Buffer::new(0)?
     } else {
-        // SAFETY: The retained snapshot is owned by the mount and held under its mutex.
+        // SAFETY: The mount mutex pins the previous immutable snapshot.
         let data = unsafe { slice::from_raw_parts(commit.previous, commit.previous_len) };
         let root =
             View::tables(data, capacity, commit.sequence.saturating_sub(1)).map_err(|_| EUCLEAN)?;
@@ -995,7 +1081,7 @@ unsafe fn allocate_payload(
         root.validate(ranges.ranges()).map_err(|_| EUCLEAN)?;
         ranges
     };
-    disk_v2::allocate(current.ranges(), previous.ranges(), capacity, len).ok_or(ENOSPC)
+    Ok((current, previous))
 }
 
 fn build_resize(
@@ -1207,7 +1293,10 @@ unsafe extern "C" fn cfs_recompress_commit(
         }
         let sequence = commit.sequence.checked_add(1).ok_or(EFBIG)?;
         // SAFETY: The mount lock pins both retained roots.
-        let physical = unsafe { allocate_payload(&view, commit, capacity, stored as u64)? };
+        let (mut current, mut previous) = unsafe { allocation_roots(&view, commit, capacity, 0)? };
+        let physical =
+            disk_v2::allocate(current.ranges(), previous.ranges(), capacity, stored as u64)
+                .ok_or(ENOSPC)?;
         let mut payload = Buffer::new(disk_v2::blocks(stored as u64) as usize)?;
         payload.bytes_mut()[..stored].copy_from_slice(encoded);
         let record = Range {
@@ -1222,17 +1311,22 @@ unsafe extern "C" fn cfs_recompress_commit(
                 crc: format::crc32(encoded),
             },
         };
-        let (snapshot, len) = build_snapshot(bytes, &view, index, slot, true, record, size, stamp)?;
-        let mut prepared = prepare_snapshot(
-            commit,
-            capacity,
-            &view,
-            index,
+        let mut payloads = Payloads::with_capacity(1, GFP_KERNEL)?;
+        payloads
+            .push_within_capacity(Payload {
+                record,
+                data: payload,
+            })
+            .map_err(|_| ENOMEM)?;
+        let (snapshot, len) = build_snapshot(bytes, &view, index, &payloads, 0, size, stamp)?;
+        let change = Change {
             snapshot,
             len,
             size,
-            Some((physical, payload)),
-        )?;
+            accepted: 0,
+            payloads,
+        };
+        let mut prepared = prepare_snapshot(commit, capacity, &view, index, change)?;
         // SAFETY: The same checkpoint protocol publishes this encoding-only
         // replacement. Resident page-cache bytes remain valid.
         unsafe { publish_prepared(state, commit, metadata, length, &mut prepared)? };

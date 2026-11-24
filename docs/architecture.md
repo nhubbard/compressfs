@@ -137,9 +137,8 @@ Missing extents and clipped tails are zero-filled. V1 requires a read-only mount
 
 ## Native v2 synchronous writes
 
-The kernel admits writes to existing files and commits at most one affected
-128 KiB chunk per write call. Crossing a chunk boundary can return a short
-write. Partial overwrites preserve the old visible bytes and initialize holes
+The kernel admits writes to existing files and commits up to eight affected
+128 KiB chunks in one checkpoint per write call. Partial overwrites preserve the old visible bytes and initialize holes
 to zero. New payloads are raw, and truncate changes only metadata. Each
 commit protects allocations from both retained checkpoints. Rust publishes a
 new in-memory snapshot only after the final block-device flush has succeeded.
@@ -156,11 +155,12 @@ fixed for the life of the superblock.
 
 ## Bounded asynchronous v2 commits
 
-On a `writeback` mount, Rust stages and validates a block-padded payload,
-complete snapshot, and encoded checkpoint before handing a single owned
+On a `writeback` mount, Rust stages and validates up to eight block-padded
+payloads, a complete snapshot, and an encoded checkpoint before handing a single owned
 transaction to C. The mount mutex protects that slot, the immutable overlay,
 and the retained disk snapshots. The VFS inode write lock covers folio
-invalidation and publication of the staged file size. Pending reads populate
+invalidation and publication of the staged file size. The allocator excludes
+both durable roots and each earlier allocation in the batch. Pending reads populate
 clean folios from the overlay. A worker takes the filesystem's internal
 write guard and commits without the inode lock or user memory. Until the
 worker publishes a new root, competing writers drain the slot and

@@ -108,8 +108,11 @@ failure fails the affected read.
 ## Native writable baseline
 
 A read-write v2 mount supports overwrite, append, sparse extension, shrink,
-and sync of existing files. Writes finish synchronously and may return a short
-count at a chunk boundary. A commit writes raw copy-on-write data, the new
+and sync of existing files. A write can stage up to eight adjacent 128 KiB
+chunks in one checkpoint. The maximum accepted length is 1 MiB less the
+starting offset within the first chunk. Space exhaustion can shorten the
+batch to the prefix that fits. If no chunk fits, the write returns `ENOSPC`.
+A commit writes raw copy-on-write data, the new
 snapshot, and a checkpoint with flushes on both sides of checkpoint
 publication. In-place metadata changes, file creation, directory operations
 that change the namespace, and writable-mount mmap remain outside this baseline. Foreground writes
@@ -120,7 +123,7 @@ commit synchronously by default.
 Pass `writeback` when mounting v2 read-write to enable asynchronous
 commits. Rust prepares the complete replacement payload, metadata, and
 checkpoint, and reserves their space before reporting a successful write.
-The mount accepts one pending chunk at a time. A subsequent write drains
+The mount accepts one pending batch at a time. A subsequent write drains
 the occupied slot before reserving another. A worker ordinarily starts
 the commit after a short delay. `fsync`, `fdatasync`, `syncfs`, freeze, and
 unmount drain it immediately. `O_SYNC`, `O_DSYNC`, and truncate use
@@ -128,13 +131,13 @@ synchronous commits.
 
 A buffered write becomes visible to reads before its checkpoint is durable.
 Reads populate the page cache from a bounded staging buffer while a job is
-pending. The staging buffer holds at most one chunk and the cache holds
-clean pages. A writeback error is reported through the VFS error cursor,
+pending. The staged payloads cover at most eight chunks and the cache
+holds clean pages. A writeback error is reported through the VFS error cursor,
 freezes further mutation, and keeps the accepted bytes visible in RAM
 until unmount. Recovery selects a durable checkpoint. This mode uses the
 same wire format and reserves payload allocation before returning success.
-It does not provide dirty-folio writeback, multi-chunk batching, or writable
-mappings. Background recompression yields while the slot is occupied.
+Dirty-folio writeback, combining separate system calls into one checkpoint,
+and writable mappings are outside this implementation. Background recompression yields while the slot is occupied.
 
 ## Online recompression
 
@@ -166,8 +169,9 @@ complete old or new version of the data. The QEMU suite covers both
 format versions. For v2 it checks raw and Zstd reads, sparse and
 truncate-generated zeros, checkpoint fallback, checksum and UUID errors,
 and conflicting physical allocations across checkpoints. The writable VM case
-covers cache invalidation, short boundary writes, concurrent append, truncate,
-sync, remount, and ENOSPC. The online case verifies that hot reads postpone
+covers cache invalidation, cross-boundary writes, concurrent append, truncate,
+sync, remount, and ENOSPC. The batch case verifies the accepted prefix on a
+copy fault and on ENOSPC, and confirms eight chunks share one checkpoint. The online case verifies that hot reads postpone
 compression, both Zstd passes save blocks, and decoded bytes and modification
 times survive remount. The separate power-cut test kills QEMU after guest
 `fsync` without unmounting and retrieves the expected bytes through the host

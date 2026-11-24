@@ -51,7 +51,7 @@ if [[ -n "$mode" ]]; then
   drive=$work/powercut.cfs
   marker=COMPRESSFS_CUT_AFTER_FSYNC
   guest_mode=1
-  expected='native checkpoint before abrupt VM stop'
+  python3 -c 'import sys; sys.stdout.buffer.write(b"Z" * 131072 + b"native checkpoint before abrupt VM stop")' > "$work/expected"
   pass=COMPRESSFS_POWER_CUT_PASS
   if [[ "$mode" == --writeback-fault ]]; then
     cat > "$work/blkdebug.conf" <<'RULE'
@@ -63,7 +63,7 @@ RULE
     drive=blkdebug:$work/blkdebug.conf:$drive
     marker=COMPRESSFS_CUT_AFTER_WRITEBACK_ERROR
     guest_mode=error
-    expected=''
+    : > "$work/expected"
     pass=COMPRESSFS_WRITEBACK_FAULT_PASS
   fi
   python3 tests/powercut.py "${VM_TIMEOUT:-180}" "$marker" "${qemu_args[@]}" \
@@ -71,7 +71,7 @@ RULE
     -append "$cmdline compressfs_powercut=$guest_mode" 2>&1 | tee "$log"
   if rg -n "$faults" "$log"; then exit 1; fi
   "$mkfs" --v2 read "$work/powercut.cfs" sample > "$work/recovered"
-  printf '%s' "$expected" | cmp - "$work/recovered"
+  cmp "$work/expected" "$work/recovered"
   printf '%s\n' "$pass" | tee -a "$log"
   exit
 fi

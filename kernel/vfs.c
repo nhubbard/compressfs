@@ -368,14 +368,14 @@ static ssize_t cfs_rw_read(struct kiocb *iocb, struct iov_iter *to)
 }
 
 /* i_rwsem is held exclusively by write_iter or the VFS setattr path. */
-static int cfs_update_inode(struct inode *inode, u64 offset, const u8 *input,
+static ssize_t cfs_update_inode(struct inode *inode, u64 offset, const u8 *input,
 			    size_t len, bool allow_async)
 {
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	struct cfs_write_result written;
 	struct timespec64 stamp;
 	unsigned int nofs;
-	int ret;
+	ssize_t ret;
 
 	/*
 	 * Shared RW reads hold i_rwsem. Writable mounts expose neither mmap
@@ -414,6 +414,7 @@ static int cfs_update_inode(struct inode *inode, u64 offset, const u8 *input,
 		}
 		inode_set_mtime_to_ts(inode, stamp);
 		inode_set_ctime_to_ts(inode, stamp);
+		ret = written.accepted;
 	} else if (s->commit.frozen) {
 		mapping_set_error(inode->i_mapping, ret);
 	}
@@ -481,7 +482,7 @@ static ssize_t cfs_rw_write(struct kiocb *iocb, struct iov_iter *from)
 	ret = generic_write_checks(iocb, from);
 	if (ret <= 0)
 		goto unlock;
-	limit = min_t(size_t, ret, s->info.chunk_size - (iocb->ki_pos % s->info.chunk_size));
+	limit = min_t(size_t, ret, s->info.write_batch - (iocb->ki_pos % s->info.chunk_size));
 	input = kvmalloc(limit, GFP_NOFS);
 	if (!input) {
 		ret = -ENOMEM;
@@ -495,14 +496,12 @@ static ssize_t cfs_rw_write(struct kiocb *iocb, struct iov_iter *from)
 
 	ret = cfs_update_inode(inode, iocb->ki_pos, input, copied,
 			       !(iocb->ki_flags & IOCB_DSYNC));
-	if (ret)
-		goto revert;
-	iocb->ki_pos += copied;
-	ret = copied;
-	goto free;
-
-revert:
-	iov_iter_revert(from, copied);
+	if (ret < 0) {
+		iov_iter_revert(from, copied);
+	} else {
+		iov_iter_revert(from, copied - ret);
+		iocb->ki_pos += ret;
+	}
 free:
 	kvfree(input);
 unlock:

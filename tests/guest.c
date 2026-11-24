@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <endian.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/loop.h>
@@ -16,6 +17,7 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -338,9 +340,8 @@ static void verify_v2_writes(const char *image, const char *options)
 	check(mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0) == MAP_FAILED,
 	      "writable mount mmap disabled");
 	check_window(fd, expected, size, patch_at, sizeof(patch));
-	check(pwrite(fd, patch, sizeof(patch), patch_at) == 5, "short write at chunk boundary");
-	check(pwrite(fd, patch + 5, sizeof(patch) - 5, CHUNK) == sizeof(patch) - 5,
-	      "complete boundary write");
+	check(pwrite(fd, patch, sizeof(patch), patch_at) == sizeof(patch),
+	      "single write spans a chunk boundary");
 	memcpy(expected + patch_at, patch, sizeof(patch));
 	check_window(fd, expected, size, patch_at, sizeof(patch));
 
@@ -508,6 +509,103 @@ static void verify_online_recompression(void)
 	puts("VM: hot access delayed online compression, and cold level-10 and level-19 Zstd data persisted");
 }
 
+static uint64_t checkpoint_sequence(int fd)
+{
+	unsigned char block[64];
+	uint64_t highest = 0;
+
+	for (unsigned int slot = 0; slot < 2; slot++) {
+		uint64_t sequence;
+
+		check(pread(fd, block, sizeof(block), slot * 4096) == sizeof(block),
+		      "read checkpoint header");
+		if (!memcmp(block, "CFS2COW", 8)) {
+			memcpy(&sequence, block + 40, sizeof(sequence));
+			sequence = le64toh(sequence);
+			if (sequence > highest)
+				highest = sequence;
+		}
+	}
+	return highest;
+}
+
+static void verify_short_copy(const unsigned char *expected)
+{
+	void *unreadable = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	struct iovec vectors[2] = {
+		{ .iov_base = (void *)expected, .iov_len = 61 },
+		{ .iov_base = unreadable, .iov_len = 4096 },
+	};
+	int fd = open(ROOT "/second", O_RDWR);
+
+	check(fd >= 0 && unreadable != MAP_FAILED, "faulting userspace buffer setup");
+	check(writev(fd, vectors, 2) == 61, "short write on userspace copy fault");
+	check(lseek(fd, 0, SEEK_CUR) == 61, "short copy advances file position");
+	check_window(fd, expected, 61, 0, 80);
+	check(fsync(fd) == 0, "persist accepted copy prefix");
+	check(munmap(unreadable, 4096) == 0, "unmap faulting userspace buffer");
+	close(fd);
+}
+
+static void verify_batch(void)
+{
+	const size_t limit = 8 * CHUNK;
+	const size_t size = 9 * CHUNK + 17;
+	unsigned char *expected = malloc(size);
+	int loop, fd;
+	uint64_t start;
+	struct stat st;
+
+	check(expected != NULL, "batch test allocation");
+	for (size_t i = 0; i < size; i++)
+		expected[i] = (i / CHUNK) * 13 + i % 251;
+
+	loop = attach("v2-batch", 1);
+	start = checkpoint_sequence(loop);
+	check(mount(LOOP, ROOT, "compressfs", 0, "writeback") == 0, "batch mount");
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0, "batch open");
+	check(write(fd, expected, size) == (ssize_t)limit, "eight-chunk write limit");
+	check_window(fd, expected, limit, 5 * CHUNK - 3, 29);
+	check_window(fd, expected, limit, 7 * CHUNK - 3, 29);
+	check(fsync(fd) == 0 && checkpoint_sequence(loop) == start + 1,
+	      "eight chunks share a checkpoint");
+	check(write(fd, expected + limit, size - limit) == (ssize_t)(size - limit),
+	      "batch tail position");
+	check(fdatasync(fd) == 0 && checkpoint_sequence(loop) == start + 2,
+	      "tail shares a second checkpoint");
+	close(fd);
+	verify_short_copy(expected);
+	check(umount(ROOT) == 0, "batch unmount");
+	detach(loop);
+
+	loop = attach("v2-batch", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "batch remount");
+	fd = open_file(ROOT "/sample");
+	check(fstat(fd, &st) == 0 && st.st_size == (off_t)size, "batch durable size");
+	for (size_t offset = 0; offset < size; offset += 4093)
+		check_window(fd, expected, size, offset, 4099);
+	close(fd);
+	check(umount(ROOT) == 0, "batch remount unmount");
+	detach(loop);
+
+	loop = attach("v2-batch-full", 1);
+	check(mount(LOOP, ROOT, "compressfs", 0, "writeback") == 0, "short batch mount");
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0, "short batch open");
+	check(write(fd, expected, 2 * CHUNK) == CHUNK, "batch prefix fits before ENOSPC");
+	check(lseek(fd, 0, SEEK_CUR) == CHUNK && fstat(fd, &st) == 0 &&
+	      st.st_size == CHUNK, "prefix position and size");
+	check(write(fd, expected + CHUNK, 1) < 0 && errno == ENOSPC, "batch tail ENOSPC");
+	check(fsync(fd) == 0, "prefix recovery checkpoint");
+	check_window(fd, expected, CHUNK, CHUNK - 31, 61);
+	close(fd);
+	check(umount(ROOT) == 0, "short batch unmount");
+	detach(loop);
+	free(expected);
+	puts("VM: multi-chunk checkpoint batching, deferred reads and partial ENOSPC verified");
+}
+
 static void run(void)
 {
 	struct stat st;
@@ -574,6 +672,7 @@ static void run(void)
 	verify_v2_writes("v2-writeback", "writeback,recompress=60");
 	verify_v2_space("v2-small-writeback", "writeback");
 	puts("VM: asynchronous v2 visibility, freeze, syncfs, unmount and ENOSPC verified");
+	verify_batch();
 	verify_online_recompression();
 	puts("VM: v2 native writes, append, truncate, fsync, remount and ENOSPC verified");
 	puts("VM: v2 raw, Zstd, sparse and clipped reads, checkpoint fallback and errors verified");
@@ -587,22 +686,26 @@ static void run(void)
 static void powercut(int inject_error)
 {
 	int fd;
-	const char payload[] = "native checkpoint before abrupt VM stop";
+	const char suffix[] = "native checkpoint before abrupt VM stop";
+	const size_t size = CHUNK + sizeof(suffix) - 1;
+	char *payload = malloc(size);
+
+	check(payload != NULL, "durability payload allocation");
+	memset(payload, 0x5a, CHUNK);
+	memcpy(payload + CHUNK, suffix, sizeof(suffix) - 1);
 
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "power-cut devtmpfs");
 	load("/compressfs.ko", "");
 	check(mount("/dev/vda", ROOT, "compressfs", 0, "writeback") == 0, "power-cut drive mount");
 	fd = open(ROOT "/sample", O_RDWR);
 	check(fd >= 0, "power-cut file open");
-	check(write(fd, payload, sizeof(payload) - 1) == sizeof(payload) - 1, "power-cut write");
+	check(write(fd, payload, size) == (ssize_t)size, "multi-chunk power-cut write");
 	if (inject_error) {
-		char observed[sizeof(payload)];
-
 		check(fsync(fd) < 0 && errno == EIO, "async error from checkpoint write");
 		check(fsync(fd) < 0 && errno == EIO, "frozen checkpoint stays failed");
 		check(pwrite(fd, "x", 1, 0) < 0 && errno == EIO, "frozen mount rejects writes");
-		check(pread(fd, observed, sizeof(payload) - 1, 0) == sizeof(payload) - 1 &&
-		      !memcmp(observed, payload, sizeof(payload) - 1), "failed staging remains readable");
+		check_window(fd, (const unsigned char *)payload, size, 0, 4096);
+		check_window(fd, (const unsigned char *)payload, size, CHUNK - 2, 64);
 		close(fd);
 		check(umount(ROOT) == 0, "failed writeback unmount");
 		puts("COMPRESSFS_CUT_AFTER_WRITEBACK_ERROR");

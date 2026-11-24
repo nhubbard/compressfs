@@ -3,10 +3,10 @@
 The [offline v2 image engine and wire format](format-v2.md) implement
 checkpoint recovery, extent allocation, and synchronous transactional image
 operations. The native v2 module now supports synchronous writes and
-truncate, opt-in single-chunk asynchronous commits, and opt-in background
-recompression. The asynchronous path uses a staging buffer and clean page
-cache folios. Dirty-folio writeback, larger batches, and scheduling budgets
-remain future work.
+truncate, opt-in asynchronous commits of up to eight chunks, and opt-in
+background recompression. The asynchronous path stages one batch from a
+single write and keeps clean page-cache folios. Dirty-folio writeback,
+batching across system calls, and scheduling budgets remain future work.
 
 The first writable milestone is buffered append and overwrite of existing
 regular files on disposable v2 images, with sparse extension, shrink, and

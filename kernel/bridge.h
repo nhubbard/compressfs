@@ -26,6 +26,7 @@ struct cfs_mount_info {
 	u32 subdirs;
 	size_t max_stored;
 	size_t chunk_size;
+	size_t write_batch;
 	size_t name_max;
 };
 
@@ -42,6 +43,7 @@ struct cfs_write_result {
 	u64 blocks;
 	u64 free_blocks;
 	u64 reserved_blocks;
+	size_t accepted;
 };
 
 struct cfs_recompress_attempt {
