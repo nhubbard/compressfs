@@ -331,6 +331,9 @@ RULE
   python3 tests/powercut.py "${VM_TIMEOUT:-180}" "$marker" "${qemu_args[@]}" \
     -append "$cmdline compressfs_powercut=$guest_mode" 2>&1 | tee "$log"
   if rg -n "$faults" "$log"; then exit 1; fi
+  if [[ "$mode" == --writeback-fault || "$mode" == --payload-write-fault ]]; then
+    rg -q 'unmount discards pending writes after checkpoint error -5 at stage [1-9]' "$log"
+  fi
   recovered_name=sample
   if [[ "$mode" == --orphan-recovery-fault ]]; then recovered_name=next; fi
   "$mkfs" "$format" read "$work/powercut.cfs" "$recovered_name" > "$work/recovered"

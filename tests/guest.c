@@ -2444,6 +2444,7 @@ static void punch_fault(void)
 static void powercut(int inject_error, int reclaim_error, int failed_flush, bool synchronous)
 {
 	int fd;
+	const char *device;
 	const char suffix[] = "native checkpoint before abrupt VM stop";
 	const size_t size = CHUNK + sizeof(suffix) - 1;
 	char *payload = malloc(size);
@@ -2454,7 +2455,8 @@ static void powercut(int inject_error, int reclaim_error, int failed_flush, bool
 
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "power-cut devtmpfs");
 	load("/compressfs.ko", "");
-	check(mount(probe_device(), ROOT, "compressfs", 0,
+	device = probe_device();
+	check(mount(device, ROOT, "compressfs", 0,
 		    (inject_error || synchronous) ? "writeback" : "writeback,recompress=1") == 0,
 	      "power-cut drive mount");
 	fd = open(ROOT "/sample", O_RDWR | (synchronous ? O_SYNC : 0));
@@ -2526,10 +2528,22 @@ static void powercut(int inject_error, int reclaim_error, int failed_flush, bool
 		      lseek(fd, 0, SEEK_HOLE) == (off_t)size,
 		      "failed writeback retains the same sparse seek view");
 		if (!failed_flush) {
+			char byte;
+
 			close(fd);
 			check(mount(NULL, ROOT, "compressfs", MS_REMOUNT | MS_RDONLY, NULL) < 0 &&
 			      errno == EIO, "read-only remount reports failed writeback");
 			check(umount(ROOT) == 0, "failed writeback unmount");
+			check(syscall(SYS_delete_module, "compressfs", O_NONBLOCK) == 0,
+			      "unload after discarding failed writeback");
+			load("/compressfs.ko", "");
+			check(mount(device, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+			      "reopen previous checkpoint after failed writeback");
+			fd = open_file(ROOT "/sample");
+			check(space_stats(fd).sequence == 0 && pread(fd, &byte, 1, 0) == 0,
+			      "discarded overlay stays absent after reload");
+			close(fd);
+			check(umount(ROOT) == 0, "unmount recovered checkpoint");
 		}
 		puts("COMPRESSFS_CUT_AFTER_WRITEBACK_ERROR");
 	} else {

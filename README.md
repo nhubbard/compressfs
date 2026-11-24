@@ -74,6 +74,11 @@ with a later read-write remount. The read-only transition drains pending
 writeback and suspends maintenance. A mount opened read-only needs a
 fresh mount to acquire writable device access.
 
+If deferred checkpoint publication fails, sync calls report an I/O
+error and the mount stops accepting writes. Unmount discards the
+uncommitted overlay and logs the checkpoint error and stage. The next
+mount selects a checkpoint from the device.
+
 ## Build the module and run the VM tests
 
 Point Kbuild at the prepared build tree for the guest kernel. Use the same

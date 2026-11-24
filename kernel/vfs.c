@@ -2206,6 +2206,8 @@ static void cfs_kill_super(struct super_block *sb)
 		cfs_drain_writeback(s);
 		disable_delayed_work_sync(&s->writeback_work);
 		if (s->pending) {
+			pr_err("compressfs (%s): unmount discards pending writes after checkpoint error %d at stage %u\n",
+			       sb->s_id, s->checkpoint_error, s->checkpoint_error_stage);
 			cfs_drop_pending(s->pending);
 			s->pending = NULL;
 			iput(s->pending_inode);
