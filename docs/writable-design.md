@@ -324,6 +324,9 @@ sequence-zero summary while reporting zero blocks available for writes.
 Later or degraded checkpoint sets need offline inspection for free
 space. Mount validates checkpoint headers. Offline fsck validates the
 entire extent tree and checks the recorded metadata page count.
+The mount retains the decoded checkpoint in memory. Inode lookup and
+reads reuse it for the lifetime of the read-only mount. Extent nodes
+are still checked when read.
 
 `mkcompressfs --paged inspect IMAGE` walks the retained extent trees
 and reports unique metadata and payload allocations. It reports free

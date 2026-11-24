@@ -367,25 +367,32 @@ fn v2_entry(
     }))
 }
 
-fn paged_checkpoint(bytes: &[u8]) -> Result<paged_wire::Checkpoint> {
-    let page: &extent_wire::Page = bytes.try_into().map_err(|_| EUCLEAN)?;
-    let slot = u64::from(page[32] & 1);
-    Ok(paged_wire::Checkpoint::decode_wire(page, slot, u64::MAX)?)
-}
-
-fn paged_entry(bytes: &[u8], selector: usize, query: Option<&[u8]>) -> Result<Option<Entry>> {
-    let Some(inode) = paged_checkpoint(bytes)?.inode else {
-        return Ok(None);
-    };
-    let name = &bytes[57..57 + inode.name().len()];
+fn paged_entry(
+    checkpoint: &paged_wire::Checkpoint,
+    selector: usize,
+    query: Option<&[u8]>,
+) -> Option<Entry> {
+    let inode = checkpoint.inode.as_ref()?;
+    let name = inode.name();
     if query.map_or(selector != 0, |query| query != name) {
-        return Ok(None);
+        return None;
     }
-    Ok(Some(Entry {
-        name: name.as_ptr(), len: name.len(), size: inode.size, blocks: inode.allocated_bytes.unwrap_or(0) / 512,
-        mtime_ns: 0, ctime_ns: 0, atime_ns: 0, index: 0, directory: false,
-        mode: 0o444, uid: 0, gid: 0, parent: 0, subdirs: 0,
-    }))
+    Some(Entry {
+        name: name.as_ptr(),
+        len: name.len(),
+        size: inode.size,
+        blocks: inode.allocated_bytes.unwrap_or(0) / 512,
+        mtime_ns: 0,
+        ctime_ns: 0,
+        atime_ns: 0,
+        index: 0,
+        directory: false,
+        mode: 0o444,
+        uid: 0,
+        gid: 0,
+        parent: 0,
+        subdirs: 0,
+    })
 }
 
 #[no_mangle]
@@ -406,21 +413,16 @@ unsafe extern "C" fn cfs_load_paged(
             paged_wire::Checkpoint::decode_wire(buffer.bytes().try_into().map_err(|_| EUCLEAN)?,
                                                 slot, capacity).map_err(kernel::error::Error::from)
         };
-        let (checkpoint, page) = match (decode(&left, 0), decode(&right, 1)) {
+        let checkpoint = match (decode(&left, 0), decode(&right, 1)) {
             (Ok(a), Ok(b)) => {
-                let ((old, _), (new, page)) = if a.sequence < b.sequence {
-                    ((a, left), (b, right))
-                } else {
-                    ((b, right), (a, left))
-                };
+                let (old, new) = if a.sequence < b.sequence { (a, b) } else { (b, a) };
                 if old.uuid != new.uuid || old.sequence.checked_add(1) != Some(new.sequence)
                     || old.capacity > new.capacity {
                     return Err(EUCLEAN);
                 }
-                (new, page)
+                new
             }
-            (Ok(a), Err(_)) => (a, left),
-            (Err(_), Ok(b)) => (b, right),
+            (Ok(checkpoint), Err(_)) | (Err(_), Ok(checkpoint)) => checkpoint,
             (Err(_), Err(_)) => return Err(EUCLEAN),
         };
         if checkpoint.inode.is_none() && checkpoint.extent_root != 0 {
@@ -432,17 +434,28 @@ unsafe extern "C" fn cfs_load_paged(
         } else {
             0
         };
-        let page = core::mem::ManuallyDrop::new(page);
-        // SAFETY: C owns the output slots and takes ownership of this buffer.
+        let state = Buffer::new(size_of::<paged_wire::Checkpoint>())?;
+        let state = core::mem::ManuallyDrop::new(state);
+        // SAFETY: The buffer is aligned and large enough for Checkpoint. It
+        // holds no owned resources and C releases the allocation with kvfree.
+        // Paged callbacks borrow it as a Checkpoint, never as raw wire bytes.
         unsafe {
+            state.base.as_ptr().cast::<paged_wire::Checkpoint>().write(checkpoint);
             info.write(MountInfo {
-                image_len: checkpoint.capacity, free_blocks,
-                max_file_size: disk_v2::MAX_SIZE, max_extents: 0, entries,
-                file_slots: entries, subdirs: 0, max_stored: format::MAX_STORED,
-                chunk_size: CHUNK, write_batch: 0, name_max: format::NAME_MAX,
+                image_len: checkpoint.capacity,
+                free_blocks,
+                max_file_size: disk_v2::MAX_SIZE,
+                max_extents: 0,
+                entries,
+                file_slots: entries,
+                subdirs: 0,
+                max_stored: format::MAX_STORED,
+                chunk_size: CHUNK,
+                write_batch: 0,
+                name_max: format::NAME_MAX,
             });
-            metadata.write(page.base.as_ptr());
-            length.write(page.len);
+            metadata.write(state.base.as_ptr());
+            length.write(state.len);
         }
         Ok(())
     })();
@@ -460,29 +473,33 @@ unsafe extern "C" fn cfs_entry(
     with_inode_stats: bool,
     out: *mut Entry,
 ) -> i32 {
-    // SAFETY: Metadata is immutable and name, when supplied, is a live qstr
-    // with selector bytes. Neither slice is retained by Rust.
-    let bytes = unsafe { slice::from_raw_parts(bytes, length) };
     let query = if name.is_null() {
         None
     } else {
-        // SAFETY: This is the lookup variant of the callback, described above.
+        // SAFETY: The lookup name is a live qstr with selector bytes.
         Some(unsafe { slice::from_raw_parts(name, selector) })
     };
     let result = if version == PAGED_VERSION {
-        paged_entry(bytes, selector, query)
-    } else if version >= 2 {
-        v2_entry(version, bytes, selector, parent, query, with_inode_stats).map_err(|_| EUCLEAN)
+        // SAFETY: The paged mount published an aligned, immutable Checkpoint.
+        let checkpoint = unsafe { &*bytes.cast::<paged_wire::Checkpoint>() };
+        Ok(paged_entry(checkpoint, selector, query))
     } else {
-        Image::open(bytes, u64::MAX)
-            .and_then(|image| match query {
-                Some(name) => match image.lookup(name)? {
-                    Some(index) => entry(&image, index),
-                    None => Ok(None),
-                },
-                None => entry(&image, selector),
-            })
-            .map_err(|_| EUCLEAN)
+        // SAFETY: For the flat formats, C supplies length live wire bytes.
+        let bytes = unsafe { slice::from_raw_parts(bytes, length) };
+        if version >= 2 {
+            v2_entry(version, bytes, selector, parent, query, with_inode_stats)
+                .map_err(|_| EUCLEAN)
+        } else {
+            Image::open(bytes, u64::MAX)
+                .and_then(|image| match query {
+                    Some(name) => match image.lookup(name)? {
+                        Some(index) => entry(&image, index),
+                        None => Ok(None),
+                    },
+                    None => entry(&image, selector),
+                })
+                .map_err(|_| EUCLEAN)
+        }
     };
     match result {
         Ok(None) => 0,
@@ -508,15 +525,19 @@ unsafe extern "C" fn cfs_read_span(
 ) -> isize {
     // SAFETY: C holds the scratch/cache mutex throughout the call and the
     // subsequent copy. Metadata is immutable and valid for the call.
-    let (state, bytes) = unsafe { (&mut *state, slice::from_raw_parts(bytes, length)) };
+    let state = unsafe { &mut *state };
     // SAFETY: The mount allocated both disjoint scratch buffers using MountInfo.
     let result = unsafe {
         if state.version == PAGED_VERSION {
-            paged_read_span(state, bytes, index, offset, span_len)
-        } else if v2 {
-            v2_read_span(state, bytes, index, offset, span_len)
+            let checkpoint = &*bytes.cast::<paged_wire::Checkpoint>();
+            paged_read_span(state, checkpoint, index, offset, span_len)
         } else {
-            read_span(state, bytes, index, offset, span_len)
+            let bytes = slice::from_raw_parts(bytes, length);
+            if v2 {
+                v2_read_span(state, bytes, index, offset, span_len)
+            } else {
+                read_span(state, bytes, index, offset, span_len)
+            }
         }
     };
     match result {
@@ -538,11 +559,12 @@ unsafe extern "C" fn cfs_prefetch_pair(
     offset: u64,
     physical: *mut u64,
 ) -> usize {
-    // SAFETY: The read-only mount supplies live metadata and a separate result slot.
+    if version == PAGED_VERSION {
+        return 0;
+    }
+    // SAFETY: The flat-format mount supplies live metadata and a separate result slot.
     let bytes = unsafe { slice::from_raw_parts(bytes, length) };
-    let pair = if version == PAGED_VERSION {
-        None
-    } else if version >= 2 {
+    let pair = if version >= 2 {
         checkpoint_prefetch_pair(version, bytes, index, offset)
     } else {
         packed_prefetch_pair(bytes, index, offset)
@@ -674,9 +696,12 @@ unsafe fn v2_read_span(
 }
 
 unsafe fn paged_read_span(
-    state: &mut ReadState, bytes: &[u8], index: usize, offset: u64, span_len: usize,
+    state: &mut ReadState,
+    checkpoint: &paged_wire::Checkpoint,
+    index: usize,
+    offset: u64,
+    span_len: usize,
 ) -> Result<(*const u8, usize)> {
-    let checkpoint = paged_checkpoint(bytes)?;
     if index != 0 || checkpoint.inode.is_none_or(|inode| offset >= inode.size) {
         return Ok((state.decoded, 0));
     }
