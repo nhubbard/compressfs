@@ -1141,14 +1141,14 @@ static void verify_stats_history(void)
 	fclose(output);
 }
 
-static void expect_device_maintenance(const char *operation, int expected)
+static void expect_device_maintenance(const char *device, const char *operation, int expected)
 {
 	int status;
 	pid_t child = fork();
 
 	check(child >= 0, "fork device maintenance tool");
 	if (!child) {
-		execl("/mkcompressfs", "mkcompressfs", "--v3", operation, LOOP,
+		execl("/mkcompressfs", "mkcompressfs", "--v3", operation, device,
 		      !strcmp(operation, "trim-device") ? "--force" : NULL, NULL);
 		perror("exec guest device maintenance tool");
 		_exit(127);
@@ -1184,9 +1184,9 @@ static void verify_block_format(void)
 	expect_fsck_status("-n", 0);
 	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "mount newly formatted device");
 	expect_format_device(1);
-	expect_device_maintenance("grow", 1);
-	expect_device_maintenance("reclaim", 1);
-	expect_device_maintenance("trim-device", 1);
+	expect_device_maintenance(LOOP, "grow", 1);
+	expect_device_maintenance(LOOP, "reclaim", 1);
+	expect_device_maintenance(LOOP, "trim-device", 1);
 	int root = open_file(ROOT);
 
 	check(report_metric(root, STATS_XATTR, "checkpoint_roots") == 1 &&
@@ -1203,10 +1203,10 @@ static void verify_block_format(void)
 	close(root);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount newly formatted device");
-	expect_device_maintenance("trim-device", 0);
+	expect_device_maintenance(LOOP, "trim-device", 0);
 	expect_fsck_status("-n", 0);
-	expect_device_maintenance("reclaim", 0);
-	expect_device_maintenance("trim-device", 0);
+	expect_device_maintenance(LOOP, "reclaim", 0);
+	expect_device_maintenance(LOOP, "trim-device", 0);
 	expect_fsck_status("-n", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "remount formatted device");
 	root = open_file(ROOT);
@@ -1227,7 +1227,7 @@ static void verify_block_format(void)
 	check(statfs(ROOT, &space) == 0 && space.f_blocks == 512, "old geometry remains active");
 	verify_capacity_report(2 * 1024 * 1024, 3 * 1024 * 1024);
 	check(umount(ROOT) == 0, "unmount before offline growth");
-	expect_device_maintenance("grow", 0);
+	expect_device_maintenance(LOOP, "grow", 0);
 	expect_fsck_status("-n", 0);
 	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "mount grown device");
 	check(statfs(ROOT, &space) == 0 && space.f_blocks == 768, "publish grown geometry");
@@ -2644,6 +2644,35 @@ static void checkpoint_read_fault(void)
 	puts("COMPRESSFS_CHECKPOINT_READ_FAULT_PASS");
 }
 
+static void nvme_trim_probe(void)
+{
+	const char *device;
+	int root, fd;
+	unsigned char expected[4096];
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "NVMe trim devtmpfs");
+	load("/compressfs.ko", "");
+	device = probe_device();
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "mount NVMe trim fixture");
+	expect_device_maintenance(device, "trim-device", 1);
+	check(umount(ROOT) == 0, "unmount before NVMe discard");
+	expect_device_maintenance(device, "trim-device", 0);
+	expect_offline_check(device, "-n", NULL, 0);
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "mount after NVMe discard");
+	root = open_file(ROOT);
+	check(space_stats(root).sequence == 3 &&
+	      report_metric(root, STATS_XATTR, "checkpoint_roots") == 2 &&
+	      report_metric(root, STATS_XATTR, "retained_only_bytes") == CHUNK,
+	      "NVMe discard preserves both roots and the older payload allocation");
+	close(root);
+	fd = open_file(ROOT "/sample");
+	memset(expected, 'C', sizeof(expected));
+	check_window(fd, expected, sizeof(expected), 0, sizeof(expected));
+	close(fd);
+	check(umount(ROOT) == 0, "unmount NVMe trim fixture");
+	puts("COMPRESSFS_NVME_TRIM_PASS");
+}
+
 static void io_probe(const char *mode)
 {
 	int writing = !strcmp(mode, "write");
@@ -2746,6 +2775,8 @@ int main(void)
 		}
 		if (probe && (!strcmp(probe, "concurrent") || !strcmp(probe, "concurrent-rw")))
 			concurrent_nvme_probe(!strcmp(probe, "concurrent-rw"));
+		else if (probe && !strcmp(probe, "trim"))
+			nvme_trim_probe();
 		else if (probe && !strcmp(probe, "checkpoint-error"))
 			checkpoint_read_fault();
 		else if (probe)

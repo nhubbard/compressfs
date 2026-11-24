@@ -10,15 +10,16 @@ case "$mode" in
   --nvme-concurrent) nvme=1; mode=--concurrent ;;
   --nvme-concurrent-rw) nvme=1; mode=--concurrent-rw ;;
   --nvme-read) nvme=1; mode=--io-trace ;;
+  --nvme-trim) nvme=1; mode=--trim ;;
   --nvme-write) nvme=1; mode=--write-io-trace ;;
   --nvme-power-cut) nvme=1; mode=--power-cut ;;
 esac
 case "$mode" in
-  ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--flush-fault|--final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault) ;;
+  ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--flush-fault|--final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--trim) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
-if [[ "$mode" == --concurrent* && "$nvme" == 0 ]]; then
-  printf 'Use an --nvme-concurrent variant for the concurrent probe\n' >&2
+if [[ ( "$mode" == --concurrent* || "$mode" == --trim ) && "$nvme" == 0 ]]; then
+  printf 'This probe requires the --nvme variant\n' >&2
   exit 2
 fi
 if [[ -z "$mode" ]]; then
@@ -105,6 +106,15 @@ elif [[ "$mode" == --orphan-recovery-fault ]]; then
   format=--v3
   python3 tests/fixtures.py "$work" "$mkfs" --orphan-rotation
   mv "$work/v3-orphan-rotation" "$work/powercut.cfs"
+elif [[ "$mode" == --trim ]]; then
+  stage_tool "$mkfs" /mkcompressfs
+  stage_tool "$fsck" /fsck.compressfs
+  "$mkfs" --v3 format "$work/powercut.cfs" 2097152 829e2b2fcbcd49d7a1dfbd492dfb4320 sample
+  for byte in A B C; do
+    python3 -c 'import sys; sys.stdout.buffer.write(sys.argv[1].encode() * 131072)' "$byte" > "$work/expected"
+    "$mkfs" --v3 write "$work/powercut.cfs" sample 0 "$work/expected"
+  done
+  before_trim=$(stat -c %b "$work/powercut.cfs")
 elif [[ -n "$mode" ]]; then
   format=--v2
   if [[ "$mode" == --create-fault || "$mode" == --rename-fault ]]; then format=--v3; fi
@@ -165,8 +175,10 @@ qemu_args=(
 )
 cmdline="console=ttyS0 rdinit=/init panic=-1 ${VM_CMDLINE:-}"
 if (( nvme )); then
+  discard=ignore
+  if [[ "$mode" == --trim ]]; then discard=unmap; fi
   qemu_args+=(
-    -drive "if=none,id=cfs,format=raw,cache=writeback,werror=report,rerror=report,file=$work/powercut.cfs"
+    -drive "if=none,id=cfs,format=raw,cache=writeback,werror=report,rerror=report,discard=$discard,file=$work/powercut.cfs"
     -device nvme,drive=cfs,serial=compressfs-test
   )
   cmdline+=" compressfs_nvme=1"
@@ -340,6 +352,9 @@ elif [[ "$mode" == --concurrent ]]; then
 elif [[ "$mode" == --concurrent-rw ]]; then
   cmdline+=" compressfs_io_probe=concurrent-rw"
   probe_marker=COMPRESSFS_CONCURRENT_NVME_PASS
+elif [[ "$mode" == --trim ]]; then
+  cmdline+=" compressfs_io_probe=trim"
+  probe_marker=COMPRESSFS_NVME_TRIM_PASS
 elif [[ "$mode" == --write-io-trace ]]; then
   if (( !nvme )); then
     qemu_args+=(-drive "if=virtio,format=raw,cache=writeback,werror=report,file=$work/powercut.cfs")
@@ -365,6 +380,19 @@ fi
 if [[ -n "$probe_marker" ]] && ! rg -q "^$probe_marker[[:space:]]*$" "$log"; then
   printf 'CompressFS I/O probe did not report a pass. See %s\n' "$log" >&2
   exit 1
+fi
+
+if [[ "$mode" == --trim ]]; then
+  after_trim=$(stat -c %b "$work/powercut.cfs")
+  if (( after_trim >= before_trim )); then
+    printf 'NVMe discard did not reduce backing allocation\n' >&2
+    exit 1
+  fi
+  printf 'NVMe discard reduced backing allocation from %s to %s sectors\n' \
+    "$before_trim" "$after_trim" | tee -a "$log"
+  "$mkfs" --v3 read "$work/powercut.cfs" sample > "$work/recovered"
+  cmp "$work/expected" "$work/recovered"
+  "$fsck" -n "$work/powercut.cfs" | tee -a "$log"
 fi
 
 if [[ "$mode" == --write-io-trace ]]; then

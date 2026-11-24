@@ -151,6 +151,12 @@ checkpointed image, then repeats the four-reader pass with two writers on
 separate files. It tests synchronous writes and deferred writes with `fsync`,
 then remounts the image to verify both files.
 
+`make vm-nvme-trim` runs offline discard on an emulated NVMe namespace.
+It verifies that mounted devices are refused, both checkpoints survive,
+and QEMU releases allocation in the disposable backing file. It also
+needs guest-compatible userspace tools and a backing filesystem that
+supports hole punching.
+
 Run `make check-full` with the same kernel settings to run the complete
 guest regression matrix. It includes the block-device tools, injected
 read and write failures, abrupt shutdown recovery, and virtio and NVMe
