@@ -125,7 +125,7 @@ struct cfs_sb {
 	struct cfs_read_workspace *parallel_reads;
 	u32 read_workspaces;
 	u32 max_folio_order;
-	bool no_pair_readahead;
+	bool pair_readahead;
 	struct rw_semaphore snapshot_lock;
 	wait_queue_head_t checkpoint_wait;
 	bool private_checkpoint;
@@ -167,8 +167,9 @@ struct cfs_mount_options {
 	u32 max_folio_order;
 	bool recompress_set;
 	bool folio_order_set;
-	bool no_pair_readahead;
+	bool pair_readahead;
 	bool writeback;
+	bool pair_readahead_set;
 };
 
 static void cfs_note_access(struct inode *inode)
@@ -1026,7 +1027,7 @@ static void cfs_readahead(struct readahead_control *ractl)
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	loff_t end = readahead_pos(ractl) + readahead_length(ractl);
 	struct folio *folio = readahead_folio(ractl);
-	bool prefetch_pair = !s->mounted_writable && !s->no_pair_readahead;
+	bool prefetch_pair = !s->mounted_writable && s->pair_readahead;
 
 	if (folio)
 		cfs_note_access(inode);
@@ -1902,8 +1903,8 @@ static int cfs_show_options(struct seq_file *seq, struct dentry *root)
 		seq_printf(seq, ",recompress=%u", seconds);
 	seq_printf(seq, ",read_workspaces=%u", s->read_workspaces);
 	seq_printf(seq, ",max_folio_order=%u", s->max_folio_order);
-	if (s->no_pair_readahead)
-		seq_puts(seq, ",no_pair_readahead");
+	if (s->pair_readahead)
+		seq_puts(seq, ",pair_readahead");
 	return 0;
 }
 
@@ -2224,7 +2225,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			     CFS_READ_WORKSPACES_DEFAULT;
 	s->max_folio_order = opts && opts->folio_order_set ? opts->max_folio_order :
 							CFS_MAX_FOLIO_ORDER;
-	s->no_pair_readahead = opts && opts->no_pair_readahead;
+	s->pair_readahead = opts && opts->pair_readahead;
 	s->parallel_reads = kcalloc(s->read_workspaces, sizeof(*s->parallel_reads), GFP_KERNEL);
 	if (!s->parallel_reads)
 		return -ENOMEM;
@@ -2347,7 +2348,7 @@ static int cfs_get_tree(struct fs_context *fc)
 	    (opts->writeback && !s->writeback) ||
 	    (opts->read_workspaces && opts->read_workspaces != s->read_workspaces) ||
 	    (opts->folio_order_set && opts->max_folio_order != s->max_folio_order) ||
-	    (opts->no_pair_readahead && !s->no_pair_readahead))
+	    (opts->pair_readahead_set && opts->pair_readahead != s->pair_readahead))
 		return -EBUSY;
 	return 0;
 }
@@ -2357,6 +2358,7 @@ enum cfs_parameter {
 	Opt_writeback,
 	Opt_read_workspaces,
 	Opt_max_folio_order,
+	Opt_pair_readahead,
 	Opt_no_pair_readahead,
 };
 
@@ -2365,6 +2367,7 @@ static const struct fs_parameter_spec cfs_parameters[] = {
 	fsparam_flag("writeback", Opt_writeback),
 	fsparam_u32("read_workspaces", Opt_read_workspaces),
 	fsparam_u32("max_folio_order", Opt_max_folio_order),
+	fsparam_flag("pair_readahead", Opt_pair_readahead),
 	fsparam_flag("no_pair_readahead", Opt_no_pair_readahead),
 	{}
 };
@@ -2394,8 +2397,9 @@ static int cfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		opts->folio_order_set = true;
 		return 0;
 	}
-	if (ret == Opt_no_pair_readahead) {
-		opts->no_pair_readahead = true;
+	if (ret == Opt_pair_readahead || ret == Opt_no_pair_readahead) {
+		opts->pair_readahead = ret == Opt_pair_readahead;
+		opts->pair_readahead_set = true;
 		return 0;
 	}
 	if (result.uint_32 > CFS_RECOMPRESS_MAX_DELAY)
@@ -2470,7 +2474,7 @@ static int cfs_reconfigure(struct fs_context *fc)
 	if (opts && ((opts->writeback && !s->writeback) ||
 		     (opts->read_workspaces && opts->read_workspaces != s->read_workspaces) ||
 		     (opts->folio_order_set && opts->max_folio_order != s->max_folio_order) ||
-		     (opts->no_pair_readahead && !s->no_pair_readahead)))
+		     (opts->pair_readahead_set && opts->pair_readahead != s->pair_readahead)))
 		return -EOPNOTSUPP;
 	if (opts && opts->recompress_set && opts->cold_seconds != s->cold_seconds) {
 		if (change_ro || sb_rdonly(sb))

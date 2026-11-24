@@ -429,7 +429,7 @@ static void verify_v2(const char *name, const char *fixture, size_t tail_mapped,
 	check(expected != MAP_FAILED, "v2 fixture mmap");
 	close(source);
 
-	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, name);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "pair_readahead") == 0, name);
 	list(ROOT, 23);
 	fd = open_file(ROOT "/sample");
 	check(fstat(fd, &st) == 0 && st.st_size == source_st.st_size &&
@@ -2270,7 +2270,7 @@ static void run(void)
 	      errno == EINVAL, "reject invalid maximum folio order");
 	for (int i = 0; i < 5; i++) {
 		const char *options = i == 0 ? "read_workspaces=1,max_folio_order=0" :
-				      i == 1 ? "read_workspaces=8" : NULL;
+				      i == 1 ? "read_workspaces=8,pair_readahead" : "pair_readahead";
 
 		check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, options) == 0, "valid mount");
 		int root = open_file(ROOT);
@@ -2326,8 +2326,8 @@ static void run(void)
 			close(fd);
 		}
 		verify_readahead(expected, size);
-		check(io_metric(root, "readahead_pairs") > 0,
-		      "v1 cross-chunk readahead submits a backing pair");
+		check((io_metric(root, "readahead_pairs") > 0) == (i != 0),
+		      "v1 cross-chunk readahead submits a backing pair only when enabled");
 		concurrent_reads(expected, size, NULL);
 		if (i != 1)
 			verify_sample(expected, size, crc);
@@ -2945,7 +2945,7 @@ static void compare_sequential_nvme_folios(const char *device)
 		check(ioctl(block, BLKFLSBUF, 0) == 0, "drop detached NVMe cache for folio comparison");
 		close(block);
 		snprintf(options, sizeof(options), "max_folio_order=%u%s", order,
-			 paired ? "" : ",no_pair_readahead");
+			 paired ? ",pair_readahead" : "");
 		check(mount(device, ROOT, "compressfs", MS_RDONLY, options) == 0,
 		      "mount sequential NVMe fixture");
 		int root = open_file(ROOT);
@@ -3403,7 +3403,8 @@ static void io_probe(const char *mode)
 	load("/compressfs.ko", "");
 	device = probe_device();
 	check(stat(device, &st) == 0, "stat I/O probe device");
-	check(mount(device, ROOT, "compressfs", writing ? 0 : MS_RDONLY, NULL) == 0,
+	check(mount(device, ROOT, "compressfs", writing ? 0 : MS_RDONLY,
+		    writing ? NULL : "pair_readahead") == 0,
 	      "I/O probe mount");
 	fd = open(ROOT "/sample", (writing ? O_WRONLY : O_RDONLY) | O_CLOEXEC);
 	check(fd >= 0, "open I/O probe file");
