@@ -1418,3 +1418,124 @@ fn paged_overwrite_allocates_in_separate_free_ranges() {
     assert_eq!(image[12288], b'y');
     assert_eq!(image[payload as usize], b'x');
 }
+
+#[test]
+fn fsck_checks_indexed_namespace_and_extents_together() {
+    use compressfs::{
+        directory_page::{DirectoryLeaf, DirectoryRecord},
+        extent_tree::{self, Extent, PAGE_SIZE},
+        indexed_checkpoint::IndexedCheckpoint,
+        inode_page::{InodeLeaf, InodeRecord},
+    };
+    let scratch = Scratch::create();
+    let image = fs::File::create(scratch.0.join("indexed")).unwrap();
+    let (inode_root, directory_root, extent_root, payload, capacity) =
+        (8192, 12288, 16384, 20480, 24576);
+    image.set_len(capacity).unwrap();
+    let mut page = [0; PAGE_SIZE];
+    let checkpoint = IndexedCheckpoint {
+        uuid: [1; 16],
+        capacity,
+        sequence: 0,
+        inode_root,
+        directory_root,
+        extent_root,
+        next_inode: 5,
+    };
+    checkpoint.encode(&mut page).unwrap();
+    image.write_all_at(&page, 0).unwrap();
+    let root = InodeRecord {
+        number: 1,
+        size: 0,
+        allocated: 0,
+        uid: 0,
+        gid: 0,
+        links: 3,
+        mode: 0o040755,
+    };
+    let subdir = InodeRecord {
+        number: 2,
+        links: 2,
+        ..root
+    };
+    let file = InodeRecord {
+        number: 3,
+        size: 1,
+        allocated: 4096,
+        links: 1,
+        mode: 0o100644,
+        ..root
+    };
+    let empty = InodeRecord {
+        number: 4,
+        size: 0,
+        allocated: 0,
+        ..file
+    };
+    InodeLeaf::encode(
+        &mut page,
+        inode_root,
+        8192,
+        capacity,
+        &[root, subdir, file, empty],
+    )
+    .unwrap();
+    image.write_all_at(&page, inode_root).unwrap();
+    let mut entries = [
+        DirectoryRecord {
+            parent: 1,
+            inode: 2,
+            name: b"dir",
+        },
+        DirectoryRecord {
+            parent: 1,
+            inode: 3,
+            name: b"sample",
+        },
+        DirectoryRecord {
+            parent: 2,
+            inode: 4,
+            name: b"sample",
+        },
+    ];
+    DirectoryLeaf::encode(&mut page, directory_root, 8192, capacity, &entries).unwrap();
+    image.write_all_at(&page, directory_root).unwrap();
+    extent_tree::build(
+        extent_root,
+        payload,
+        8192,
+        capacity,
+        0,
+        [Ok((
+            (3, 0),
+            Extent {
+                offset: payload,
+                generation: 0,
+                stored: 1,
+                logical: 1,
+                visible: 1,
+                codec: 0,
+                crc: 0x8cdc1683,
+            },
+        ))],
+        |offset, page| image.write_all_at(page, offset),
+    )
+    .unwrap();
+    image.write_all_at(b"x", payload).unwrap();
+    let checked = scratch.fsck(&["-n", "indexed"]);
+    assert_eq!(checked.status.code(), Some(0), "{:?}", checked.stderr);
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("4 inode(s), 1 unique payload(s)"));
+
+    image.write_all_at(b"y", payload).unwrap();
+    let damaged = scratch.fsck(&["-n", "indexed"]);
+    assert_eq!(damaged.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&damaged.stderr).contains("payload checksum mismatch"));
+    image.write_all_at(b"x", payload).unwrap();
+
+    entries[2].inode = 5;
+    DirectoryLeaf::encode(&mut page, directory_root, 8192, capacity, &entries).unwrap();
+    image.write_all_at(&page, directory_root).unwrap();
+    let dangling = scratch.fsck(&["-n", "indexed"]);
+    assert_eq!(dangling.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&dangling.stderr).contains("missing inode"));
+}

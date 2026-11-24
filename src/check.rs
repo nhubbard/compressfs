@@ -95,11 +95,21 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         }
     }
     let mut alternate = [0; 8];
-    if header.starts_with(paged_checkpoint::MAGIC)
-        || (!header.starts_with(crate::disk_v2::MAGIC)
-            && file.read_exact_at(&mut alternate, PAGE_SIZE as u64).is_ok()
-            && &alternate == paged_checkpoint::MAGIC)
+    if !header.starts_with(crate::disk_v2::MAGIC)
+        && !header.starts_with(paged_checkpoint::MAGIC)
+        && !header.starts_with(crate::indexed_checkpoint::MAGIC)
     {
+        let _ = file.read_exact_at(&mut alternate, PAGE_SIZE as u64);
+    }
+    if header.starts_with(crate::indexed_checkpoint::MAGIC)
+        || &alternate == crate::indexed_checkpoint::MAGIC
+    {
+        return match repair {
+            Repair::Check => crate::indexed_check::check(&file, capacity),
+            _ => Err(invalid("indexed images currently support read-only checks")),
+        };
+    }
+    if header.starts_with(paged_checkpoint::MAGIC) || &alternate == paged_checkpoint::MAGIC {
         return match repair {
             Repair::Check => check_paged(&file, capacity),
             Repair::Copy(output) => repair_paged_copy(&file, capacity, output),

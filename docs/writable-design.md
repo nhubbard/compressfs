@@ -313,8 +313,11 @@ inode, directory, and extent root addresses. Byte 64 starts the
 generations. A zero root denotes an empty directory or extent index.
 The inode index always contains the root directory. A checkpoint CRC
 covers all three pointers, so fallback selects the complete older
-generation. Index branches and validation across namespace and
-extent indexes are still required before mounting this layout.
+generation. The offline checker supports indexed volumes with
+single-leaf inode and directory indexes and a full extent tree. It
+checks directory reachability, link counts, inode allocation totals,
+overlap across the retained roots, and payload integrity. Namespace
+index branches and kernel mounting are still in progress.
 
 Header selection accepts an older readable slot when its alternate
 has invalid metadata. An I/O error is returned to the caller because

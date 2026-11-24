@@ -13,6 +13,7 @@ mod extent_wire;
 #[cfg_attr(not(test), allow(dead_code, reason = "kernel-only read helpers"))]
 #[path = "../format/v1.rs"]
 mod format;
+mod indexed_check;
 #[path = "../format/indexed_checkpoint.rs"]
 pub mod indexed_checkpoint;
 #[path = "../format/inode_page.rs"]
