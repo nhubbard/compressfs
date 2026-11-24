@@ -4357,28 +4357,34 @@ static uint64_t monotonic_ns(void);
 
 static void verify_partition_artifact(int fd, unsigned int generation)
 {
-	unsigned char bytes[16];
+	const size_t length = CHUNK + 8;
+	unsigned char *bytes = malloc(length);
 	struct stat st;
 
-	check(fstat(fd, &st) == 0 && st.st_size == CHUNK + 8 &&
-	      pread(fd, bytes, sizeof(bytes), CHUNK - 8) == sizeof(bytes),
-	      "read across a published build artifact chunk boundary");
-	for (size_t i = 0; i < sizeof(bytes); i++)
-		check(bytes[i] == (i < 8 ? 'A' : 'a') + generation,
+	check(bytes && fstat(fd, &st) == 0 && st.st_size == (off_t)length &&
+	      pread(fd, bytes, length, 0) == (ssize_t)length,
+	      "read the complete published build artifact across its chunk boundary");
+	for (size_t i = 0; i < length; i++)
+		check(bytes[i] == (i < CHUNK ? 'A' : 'a') + generation,
 		      "verify the expected build artifact generation");
+	free(bytes);
 }
 
 static void partition_artifact_churn(void)
 {
+	enum { GENERATIONS = 8 };
 	const char *published = ROOT "/work/artifact";
 	const char *staged = ROOT "/work/artifact.tmp";
 	unsigned char *data = malloc(CHUNK + 8);
 	int directory = open_file(ROOT "/work");
+	int root = open_file(ROOT);
 	int previous = -1;
+	uint64_t written_before = io_metric(root, "write_bytes");
+	uint64_t windows_before = io_metric(root, "write_windows");
 	uint64_t start = monotonic_ns();
 
 	check(data != NULL, "allocate a multi-chunk build artifact");
-	for (unsigned int generation = 0; generation < 8; generation++) {
+	for (unsigned int generation = 0; generation < GENERATIONS; generation++) {
 		int fd = open(staged, O_CREAT | O_EXCL | O_RDWR, 0600);
 
 		memset(data, 'A' + generation, CHUNK);
@@ -4396,9 +4402,14 @@ static void partition_artifact_churn(void)
 		previous = current;
 		close(fd);
 	}
-	printf("VM: published and verified 8 replacement build artifacts in %llu ms\n",
-	       (unsigned long long)((monotonic_ns() - start) / 1000000));
+	printf("VM: published and verified %u build artifact generations in %llu ms, "
+	       "%zu logical bytes, %llu backing write bytes, %llu write windows\n",
+	       GENERATIONS, (unsigned long long)((monotonic_ns() - start) / 1000000),
+	       (size_t)GENERATIONS * (CHUNK + 8),
+	       (unsigned long long)(io_metric(root, "write_bytes") - written_before),
+	       (unsigned long long)(io_metric(root, "write_windows") - windows_before));
 	close(previous);
+	close(root);
 	close(directory);
 	free(data);
 }

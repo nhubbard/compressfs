@@ -112,8 +112,10 @@ The suite also checks `copy_file_range` over a compression chunk
 boundary, including a cached destination, and `sendfile` to another
 filesystem. A synthetic build-artifact test repeatedly writes and syncs
 a multi-chunk temporary file, renames it over the published artifact,
-and syncs the directory. Open readers verify the replaced generation,
-and a remount verifies the final generation. Indexed writes continue
+and syncs the directory. Open readers verify every byte of the replaced
+generation, and a remount verifies every byte of the final generation.
+The probe reports logical bytes written and filesystem backing write
+bytes and windows. Indexed writes continue
 across chunk boundaries within one syscall. Each chunk has its own
 checkpoint, so a later error can return
 the already committed prefix as a short write.
