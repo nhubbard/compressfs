@@ -445,12 +445,13 @@ readelf -d target/release/mkcompressfs | rg NEEDED
 
 Both binaries use `format/zstd.rs` to check the frame header, block
 envelope, dictionary ID, content size, window limit, and exact frame
-length. The parser uses safe Rust. For checksum-free frames containing
-only nonempty raw and run-length-encoded blocks, Rust validates the
-total output length before decoding directly into the chunk buffer.
-Linux's Zstd decoder handles entropy-coded blocks, zero-length blocks,
-and frames carrying content checksums. The offline checker decodes
-through libzstd. The kernel's
+length. The parser uses safe Rust. For frames containing only nonempty
+raw and run-length-encoded blocks, Rust validates the total output
+length before decoding directly into the chunk buffer. When available,
+Linux's XXH64 function verifies the optional content checksum over the
+initialized output. Linux's Zstd decoder handles entropy-coded blocks,
+zero-length blocks, and checksums on builds without kernel XXH64.
+The offline checker decodes through libzstd. The kernel's
 `kernel/zstd.rs` wrapper owns a reusable decoder workspace and exposes
 bounded Rust slice operations. `kernel/zstd_glue.c` calls Linux's
 Zstd API with a workspace borrowed from Rust. The background worker owns

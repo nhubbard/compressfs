@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 //! The CompressFS subset of the Zstandard frame envelope (RFC 8878).
-//! Entropy-coded blocks and content checksums use the platform codec.
+//! Entropy-coded blocks use the platform codec.
 
 use crate::format::{CHUNK, MAX_STORED};
 use core::mem::MaybeUninit;
@@ -24,12 +24,22 @@ pub(crate) fn valid(input: &[u8], decoded: usize) -> bool {
     frame(input, decoded).is_some()
 }
 
-/// Decode literal and run-length blocks after validating the complete envelope.
-/// `None` means malformed, and `Some(false)` delegates to the full decoder.
 #[allow(dead_code, reason = "used by the native kernel decoder")]
-pub(crate) fn decode_simple(input: &[u8], output: &mut [MaybeUninit<u8>]) -> Option<bool> {
-    let Some(mut blocks) = frame(input, output.len())? else {
-        return Some(false);
+pub(crate) enum SimpleDecode {
+    Fallback,
+    Decoded { checksum: Option<u32> },
+}
+
+/// Decode literal and run-length blocks after validating the complete envelope.
+/// The caller must verify any returned checksum before exposing the output.
+#[allow(dead_code, reason = "used by the native kernel decoder")]
+pub(crate) fn decode_simple(input: &[u8], output: &mut [MaybeUninit<u8>]) -> Option<SimpleDecode> {
+    let Some(SimpleFrame {
+        mut blocks,
+        checksum,
+    }) = frame(input, output.len())?
+    else {
+        return Some(SimpleDecode::Fallback);
     };
     let mut output = output;
     while !blocks.is_empty() {
@@ -46,7 +56,9 @@ pub(crate) fn decode_simple(input: &[u8], output: &mut [MaybeUninit<u8>]) -> Opt
         }
         output = rest;
     }
-    output.is_empty().then_some(true)
+    output
+        .is_empty()
+        .then_some(SimpleDecode::Decoded { checksum })
 }
 
 fn block<'a>(input: &mut &'a [u8]) -> Option<(bool, u64, usize, &'a [u8])> {
@@ -61,7 +73,12 @@ fn block<'a>(input: &mut &'a [u8]) -> Option<(bool, u64, usize, &'a [u8])> {
     Some((header & 1 != 0, kind, size, take(input, physical)?))
 }
 
-fn frame(mut input: &[u8], decoded: usize) -> Option<Option<&[u8]>> {
+struct SimpleFrame<'a> {
+    blocks: &'a [u8],
+    checksum: Option<u32>,
+}
+
+fn frame(mut input: &[u8], decoded: usize) -> Option<Option<SimpleFrame<'_>>> {
     if decoded == 0 || decoded > CHUNK || input.len() > MAX_STORED {
         return None;
     }
@@ -110,7 +127,7 @@ fn frame(mut input: &[u8], decoded: usize) -> Option<Option<&[u8]>> {
     }
 
     let blocks = *input;
-    let mut simple = descriptor & 4 == 0;
+    let mut simple = true;
     let mut logical = 0u64;
     loop {
         let (last, kind, size, _) = block(input)?;
@@ -126,8 +143,12 @@ fn frame(mut input: &[u8], decoded: usize) -> Option<Option<&[u8]>> {
             break;
         }
     }
-    if descriptor & 4 != 0 {
-        take(input, 4)?;
-    }
-    (input.is_empty() && (!simple || logical == decoded)).then_some(simple.then_some(blocks))
+    let blocks = &blocks[..blocks.len() - input.len()];
+    let checksum = if descriptor & 4 != 0 {
+        Some(u32::from_le_bytes(take(input, 4)?.try_into().ok()?))
+    } else {
+        None
+    };
+    (input.is_empty() && (!simple || logical == decoded))
+        .then_some(simple.then_some(SimpleFrame { blocks, checksum }))
 }

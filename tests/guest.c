@@ -1160,8 +1160,8 @@ static void verify_codec(void)
 		check_window(fd, expected, sizeof(expected) - 1, 0, sizeof(expected));
 		int root = open_file(ROOT);
 
-		check(io_metric(root, "decode_workspace_inits") == (i == 1),
-		      "simple frames decode in Rust and checked frames use kernel Zstd");
+		check(io_metric(root, "decode_workspace_inits") == 0,
+		      "simple frames decode without a kernel Zstd workspace");
 		close(root);
 		close(fd);
 		check(umount(ROOT) == 0, accepted[i]);

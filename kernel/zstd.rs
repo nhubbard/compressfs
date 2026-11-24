@@ -11,6 +11,8 @@ use kernel::{
 };
 
 unsafe extern "C" {
+    #[cfg(CONFIG_XXHASH)]
+    fn xxh64(input: *const core::ffi::c_void, len: usize, seed: u64) -> u64;
     fn cfs_zstd_decoder_capacity() -> usize;
     fn cfs_zstd_decode(
         workspace: *mut u8,
@@ -46,8 +48,16 @@ impl Decoder {
     }
 
     pub(crate) fn decode(&mut self, src: &[u8], dst: &mut [MaybeUninit<u8>]) -> Result {
-        if zstd_frame::decode_simple(src, dst).ok_or(EIO)? {
-            return Ok(());
+        match zstd_frame::decode_simple(src, dst).ok_or(EIO)? {
+            zstd_frame::SimpleDecode::Decoded { checksum: None } => return Ok(()),
+            #[cfg(CONFIG_XXHASH)]
+            zstd_frame::SimpleDecode::Decoded { checksum: Some(expected) } => {
+                // SAFETY: Decoded means the entire output was initialized. The
+                // kernel hash reads it synchronously and retains no pointer.
+                let actual = unsafe { xxh64(dst.as_ptr().cast(), dst.len(), 0) } as u32;
+                return if actual == expected { Ok(()) } else { Err(EIO) };
+            }
+            _ => {}
         }
         if self.workspace.is_none() {
             // SAFETY: The C query is a pure calculation and takes no arguments.
