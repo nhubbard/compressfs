@@ -3861,12 +3861,31 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	      unlink(ROOT "/temporary") == 0 &&
 	      stat(ROOT, &dir) == 0 && dir.st_mtim.tv_sec > 0,
 	      "unlink updates the parent directory time");
-	check(chmod(ROOT "/work/output", 0600) == 0,
-	      "chmod on the NVMe partition");
+	struct stat before_attrs, after_attrs, reopened;
+	check(stat(ROOT "/work/output", &before_attrs) == 0, "stat before chmod");
+	usleep(20000);
+	check(chmod(ROOT "/work/output", 0600) == 0, "chmod indexed file");
+	check(stat(ROOT "/work/output", &after_attrs) == 0, "stat after chmod");
+	check((after_attrs.st_ctim.tv_sec > before_attrs.st_ctim.tv_sec ||
+	       (after_attrs.st_ctim.tv_sec == before_attrs.st_ctim.tv_sec &&
+		after_attrs.st_ctim.tv_nsec > before_attrs.st_ctim.tv_nsec)),
+	      "chmod advances indexed ctime");
+	before_attrs = after_attrs;
+	usleep(20000);
+	check(chown(ROOT "/work/output", 1234, 2345) == 0, "chown indexed file");
+	check(stat(ROOT "/work/output", &after_attrs) == 0, "stat after chown");
+	check((after_attrs.st_ctim.tv_sec > before_attrs.st_ctim.tv_sec ||
+	       (after_attrs.st_ctim.tv_sec == before_attrs.st_ctim.tv_sec &&
+		after_attrs.st_ctim.tv_nsec > before_attrs.st_ctim.tv_nsec)),
+	      "chown advances indexed ctime");
 	check(umount(ROOT) == 0, "unmount the written NVMe partition");
 	expect_device_maintenance_format(device, "trim-device", "--indexed", "--force", 0);
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "remount the written NVMe partition");
+	check(stat(ROOT "/work/output", &reopened) == 0 &&
+	      reopened.st_ctim.tv_sec == after_attrs.st_ctim.tv_sec &&
+	      reopened.st_ctim.tv_nsec == after_attrs.st_ctim.tv_nsec,
+	      "remount preserved committed attribute ctime");
 	verify_indexed_partition_file(0600);
 	verify_partition_archive_file();
 	check(umount(ROOT) == 0, "unmount the checked NVMe partition");

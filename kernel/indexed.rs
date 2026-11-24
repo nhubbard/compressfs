@@ -449,14 +449,14 @@ unsafe extern "C" fn cfs_set_indexed_attrs(
         let inode = mounted_inode.record;
         let atime_ns = if set_atime { atime_ns } else { inode.atime_ns };
         let mtime_ns = if set_mtime { mtime_ns } else { inode.mtime_ns };
-        let ctime_ns = if set_atime || set_mtime {
-            ctime_ns
-        } else {
-            inode.ctime_ns
-        };
+        let mode_or_owner_changed =
+            inode.mode & 0o777 != mode || inode.uid != uid || inode.gid != gid;
+        if !mode_or_owner_changed && !set_atime && !set_mtime {
+            return Ok(0);
+        }
         let update_times =
             inode.atime_ns != atime_ns || inode.mtime_ns != mtime_ns || inode.ctime_ns != ctime_ns;
-        if inode.mode & 0o777 == mode && inode.uid == uid && inode.gid == gid && !update_times {
+        if !mode_or_owner_changed && !update_times {
             return Ok(0);
         }
         let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;

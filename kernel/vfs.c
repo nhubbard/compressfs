@@ -1571,8 +1571,7 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 			inode_set_atime_to_ts(inode, atime);
 		if (set_mtime)
 			inode_set_mtime_to_ts(inode, mtime);
-		if (set_atime || set_mtime)
-			inode_set_ctime_to_ts(inode, ctime);
+		inode_set_ctime_to_ts(inode, ctime);
 		ret = 0;
 	} else if (ret < 0 && failure_stage) {
 		cfs_checkpoint_failed(s, ret, failure_stage);

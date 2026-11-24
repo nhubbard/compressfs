@@ -408,7 +408,8 @@ proposed roots, and publishes the new inode root with ordered flushes.
 Mounted permission and ownership changes use the same path-copy
 logic and update the live inode after the final flush. Indexed
 inodes store numeric owners and groups and nine basic mode bits.
-Explicit access and modification time changes are persisted with ctime.
+Mounted permission, ownership, and explicit timestamp changes persist ctime.
+Reapplying the same permissions or ownership skips the checkpoint.
 They copy only the inode leaf and its ancestors when the new rows fit
 on the existing leaf. For a legacy leaf that is too full to expand in
 place, they repack the inode index. Directory entries and file extents
