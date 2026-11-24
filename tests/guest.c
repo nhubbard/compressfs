@@ -4644,6 +4644,10 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 
 	check(ioctl(root_fd, FITRIM, &all) == 0 && all.len > 4096,
 	      "trim the indexed volume after live updates");
+	unsigned long long candidates = report_metric(root_fd, STATS_XATTR, "recompress_candidates");
+
+	check(candidates > 0, "leave multi-block extents for the offline accounting cross-check");
+	printf("VM: indexed mounted recompress_candidates=%llu\n", candidates);
 	close(root_fd);
 	check(umount(ROOT) == 0, "unmount the written NVMe partition");
 	expect_offline_check(device, "-n", NULL, 0);
