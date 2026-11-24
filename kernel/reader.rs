@@ -415,21 +415,50 @@ unsafe extern "C" fn cfs_load_paged(
             paged_wire::Checkpoint::decode_wire(buffer.bytes().try_into().map_err(|_| EUCLEAN)?,
                                                 slot, capacity).map_err(kernel::error::Error::from)
         };
-        let checkpoint = match (decode(&left, 0), decode(&right, 1)) {
+        let (newest, older) = match (decode(&left, 0), decode(&right, 1)) {
             (Ok(a), Ok(b)) => {
                 let (old, new) = if a.sequence < b.sequence { (a, b) } else { (b, a) };
                 if old.uuid != new.uuid || old.sequence.checked_add(1) != Some(new.sequence)
                     || old.capacity > new.capacity {
                     return Err(EUCLEAN);
                 }
-                new
+                (new, Some(old))
             }
-            (Ok(checkpoint), Err(_)) | (Err(_), Ok(checkpoint)) => checkpoint,
+            (Ok(checkpoint), Err(_)) | (Err(_), Ok(checkpoint)) => (checkpoint, None),
             (Err(_), Err(_)) => return Err(EUCLEAN),
         };
-        if checkpoint.inode.is_none() && checkpoint.extent_root != 0 {
-            return Err(EUCLEAN);
-        }
+        let scratch: &mut extent_wire::Page = left.bytes_mut().try_into().map_err(|_| EUCLEAN)?;
+        let mut validate_root = |checkpoint: &paged_wire::Checkpoint| -> Result {
+            if checkpoint.extent_root == 0 {
+                return Ok(());
+            }
+            if checkpoint.inode.is_none() {
+                return Err(EUCLEAN);
+            }
+            let geometry = extent_wire::Geometry::new(
+                paged_wire::DATA_START, checkpoint.capacity, checkpoint.sequence,
+            )?;
+            let reference = extent_wire::NodeRef {
+                offset: checkpoint.extent_root,
+                ..Default::default()
+            };
+            extent_wire::read_node(scratch, reference, geometry, &mut |offset, page| {
+                // SAFETY: Mount owns the live block device and page scratch.
+                kernel::error::to_result(unsafe {
+                    cfs_read_bytes(sb, offset, page.as_mut_ptr(), page.len())
+                })
+            })?;
+            Ok(())
+        };
+        let checkpoint = match validate_root(&newest) {
+            Ok(()) => newest,
+            Err(error) if error == EUCLEAN => {
+                let previous = older.ok_or(error)?;
+                validate_root(&previous)?;
+                previous
+            }
+            Err(error) => return Err(error),
+        };
         let entries = u32::from(checkpoint.inode.is_some());
         let free_blocks = if alternate_blank && checkpoint.sequence == 0 {
             checkpoint.fresh_free_blocks().unwrap_or(0)

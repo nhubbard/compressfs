@@ -322,8 +322,11 @@ Offline fsck reconciles that total with each retained extent tree.
 With a blank alternate slot, `statfs` reports free blocks from the
 sequence-zero summary while reporting zero blocks available for writes.
 Later or degraded checkpoint sets need offline inspection for free
-space. Mount validates checkpoint headers. Offline fsck validates the
-entire extent tree and checks the recorded metadata page count.
+space. Mount checks the checkpoint headers and the selected extent
+root page. If that page is structurally invalid and an older valid
+header survives, mount checks and can use the older root page. This
+path propagates block I/O errors. Offline fsck validates the entire
+extent tree and checks the recorded metadata page count.
 The mount retains the decoded checkpoint in memory. Inode lookup and
 reads reuse it for the lifetime of the read-only mount. Extent nodes
 are still checked when read.

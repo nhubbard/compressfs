@@ -443,3 +443,11 @@ paged[4096:8192] = newer
 save("paged-sparse", paged)
 paged[0] ^= 1
 save("paged-slot-one", paged)
+
+paged = bytearray((out / "paged-sparse").read_bytes())
+# Give the new slot a private, invalid root block in the otherwise free tail.
+struct.pack_into("<Q", paged, 4096 + 40, len(paged) - 4096)
+set32(paged, 8192 - 4, zlib.crc32(paged[4096:8192 - 4]))
+save("paged-bad-root", paged)
+paged[0] ^= 1
+save("paged-no-root", paged)

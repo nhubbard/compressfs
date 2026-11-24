@@ -2171,6 +2171,23 @@ static void verify_paged(void)
 	}
 	puts("VM: paged checkpoint selection, damaged slot fallback, and sparse VFS reads verified");
 
+	loop = attach("paged-bad-root", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+	      "paged mount falls back from invalid newest root page");
+	fd = open_file(ROOT "/sample");
+	check(fstat(fd, &st) == 0 && st.st_size == 84 * CHUNK + 7 &&
+	      report_metric(fd, STATS_XATTR, "sequence") == 0,
+	      "paged fallback reports the surviving older generation");
+	check(pread(fd, cross, sizeof(cross), 84 * CHUNK) == 7 &&
+	      !memcmp(cross, "raw-end", 7), "read payload through the surviving paged root");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount paged fallback");
+	detach(loop);
+	loop = attach("paged-no-root", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) < 0 && errno == EUCLEAN,
+	      "reject paged image with no valid root");
+	detach(loop);
+
 	loop = attach("paged-bad-payload", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "mount paged image with damaged payload");
 	fd = open_file(ROOT "/sample");
