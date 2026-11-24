@@ -5987,6 +5987,19 @@ static void powercut(int inject_error, int reclaim_error, int failed_flush, bool
 		check(report_metric(root, STATS_XATTR, "pending_reserved_bytes") == CHUNK + 4096 &&
 		      !report_metric(root, STATS_XATTR, "retained_only_bytes"),
 		      "frozen pending payloads remain reserved");
+		struct fiemap *map = calloc(1, sizeof(*map) + 2 * sizeof(struct fiemap_extent));
+		check(map != NULL, "allocate deferred FIEMAP test");
+		map->fm_length = UINT64_MAX;
+		map->fm_extent_count = 2;
+		check(ioctl(fd, FS_IOC_FIEMAP, map) == 0 && map->fm_mapped_extents == 2 &&
+		      map->fm_extents[0].fe_physical == 0 && map->fm_extents[1].fe_physical == 0 &&
+		      (map->fm_extents[0].fe_flags & FIEMAP_EXTENT_DELALLOC) &&
+		      (map->fm_extents[1].fe_flags & FIEMAP_EXTENT_UNKNOWN),
+		      "FIEMAP reports frozen deferred mappings without physical addresses");
+		map->fm_flags = FIEMAP_FLAG_SYNC;
+		check(ioctl(fd, FS_IOC_FIEMAP, map) < 0 && errno == EIO,
+		      "FIEMAP sync propagates the frozen publication error");
+		free(map);
 		check(report_metric(root, STATS_XATTR, "free_data_bytes") > 0 &&
 		      !report_metric(root, STATS_XATTR, "allocatable_data_bytes"),
 		      "frozen mount exposes capacity without advertising write space");

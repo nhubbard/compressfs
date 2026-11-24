@@ -1835,14 +1835,17 @@ static int cfs_fiemap(struct inode *inode, struct fiemap_extent_info *info,
 		if (!records)
 			return -ENOMEM;
 	}
-	if (sync && s->writeback)
+	if (sync && s->writeback) {
+		inode_lock_shared(inode);
 		cfs_drain_writeback(s);
+	}
 	down_read(&s->snapshot_lock);
 	if (s->v2) {
 		if (sync && s->commit.frozen)
 			ret = -EIO;
 		else
 			ret = cfs_fiemap_fixed(s->commit.version, s->metadata, s->length,
+					       s->pending_inode == inode ? s->pending : NULL,
 					       inode->i_ino - CFS_FIRST_INO, start, start + length,
 					       records, limit, &count);
 	} else if (!s->commit.version) {
@@ -1861,6 +1864,8 @@ static int cfs_fiemap(struct inode *inode, struct fiemap_extent_info *info,
 				     start + length, records, limit, &count);
 	}
 	up_read(&s->snapshot_lock);
+	if (sync && s->writeback)
+		inode_unlock_shared(inode);
 	if (ret)
 		goto out;
 	if (!limit) {
@@ -1872,6 +1877,8 @@ static int cfs_fiemap(struct inode *inode, struct fiemap_extent_info *info,
 		const struct cfs_fiemap_extent *extent = &records[i];
 		u32 flags = extent->encoded ? FIEMAP_EXTENT_ENCODED : 0;
 
+		if (extent->delalloc)
+			flags |= FIEMAP_EXTENT_DELALLOC | FIEMAP_EXTENT_UNKNOWN;
 		if (extent->last)
 			flags |= FIEMAP_EXTENT_LAST;
 		if ((extent->physical | extent->length) % CFS_BLOCK)

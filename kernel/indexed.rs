@@ -363,6 +363,7 @@ unsafe extern "C" fn cfs_fiemap_v1(
                 length: extent.logical as u64,
                 encoded: true,
                 last: index + 1 == file.count,
+                delalloc: false,
             }) };
         }
         Ok(emitted)
@@ -461,6 +462,7 @@ unsafe extern "C" fn cfs_fiemap_tree(
                         length,
                         encoded: extent.codec == super::disk_v2::ZSTD,
                         last: false,
+                        delalloc: false,
                     });
                 }
                 Ok(())

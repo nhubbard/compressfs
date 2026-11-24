@@ -331,6 +331,7 @@ struct FiemapExtent {
     length: u64,
     encoded: bool,
     last: bool,
+    delalloc: bool,
 }
 
 #[no_mangle]
@@ -338,6 +339,7 @@ unsafe extern "C" fn cfs_fiemap_fixed(
     version: u32,
     metadata: *const u8,
     length: usize,
+    pending: *const Prepared,
     index: usize,
     start: u64,
     end: u64,
@@ -348,6 +350,14 @@ unsafe extern "C" fn cfs_fiemap_fixed(
     let result = (|| -> Result<u32> {
         // SAFETY: C pins the committed metadata under the snapshot lock.
         let bytes = unsafe { slice::from_raw_parts(metadata, length) };
+        // SAFETY: The same snapshot lock pins any pending write and its buffers.
+        let pending = unsafe { pending.as_ref() };
+        let bytes = if let Some(pending) = pending {
+            let snapshot = pending.snapshot.as_ref().ok_or(EIO)?;
+            &snapshot.bytes()[..pending.checkpoint.length]
+        } else {
+            bytes
+        };
         let view = View::tables(bytes, u64::MAX, u64::MAX, version).map_err(|_| EUCLEAN)?;
         let (_, size, _) = view.file(index).map_err(|_| EUCLEAN)?;
         let end = end.min(size);
@@ -370,13 +380,17 @@ unsafe extern "C" fn cfs_fiemap_fixed(
                 continue;
             }
             if limit != 0 {
+                let delalloc = pending.is_some_and(|pending| {
+                    pending.payloads.iter().any(|payload| payload.record.key == mapping.key)
+                });
                 // SAFETY: C lends limit records and emitted is less than limit.
                 unsafe { records.add(emitted as usize).write(FiemapExtent {
                     logical,
-                    physical: mapping.extent.offset,
+                    physical: if delalloc { 0 } else { mapping.extent.offset },
                     length,
-                    encoded: mapping.extent.codec == disk_v2::ZSTD,
+                    encoded: !delalloc && mapping.extent.codec == disk_v2::ZSTD,
                     last: slot + 1 == last,
+                    delalloc,
                 }) };
             }
             emitted += 1;
