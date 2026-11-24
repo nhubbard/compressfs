@@ -2517,6 +2517,7 @@ static void verify_powercut_mount(const char *mode)
 	bool published = !strcmp(mode, "recovered-published");
 	size_t size = published ? CHUNK + sizeof(powercut_suffix) - 1 : 0;
 	unsigned char *expected = malloc(CHUNK + sizeof(powercut_suffix));
+	const char *device;
 	struct stat st;
 
 	check(expected != NULL, "allocate expected restart payload");
@@ -2524,7 +2525,8 @@ static void verify_powercut_mount(const char *mode)
 	memcpy(expected + CHUNK, powercut_suffix, sizeof(powercut_suffix) - 1);
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "restart devtmpfs");
 	load("/compressfs.ko", "");
-	check(mount(probe_device(), ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+	device = probe_device();
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
 	      "mount recovered NVMe checkpoint");
 	int fd = open_file(ROOT "/sample");
 
@@ -2534,6 +2536,23 @@ static void verify_powercut_mount(const char *mode)
 		check_window(fd, expected, size, offset, 4096);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount recovered NVMe checkpoint");
+	check(mount(device, ROOT, "compressfs", 0, "writeback") == 0,
+	      "mount recovered NVMe checkpoint writable");
+	fd = open(ROOT "/sample", O_WRONLY | O_APPEND);
+	check(fd >= 0 && write(fd, "R", 1) == 1 && fsync(fd) == 0,
+	      "publish a deferred append after restarting");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount post-recovery checkpoint");
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+	      "reopen checkpoint after post-recovery append");
+	fd = open_file(ROOT "/sample");
+	expected[size++] = 'R';
+	check(fstat(fd, &st) == 0 && st.st_size == (off_t)size &&
+	      space_stats(fd).sequence == 1U + published, "post-recovery append advances the checkpoint");
+	for (size_t offset = 0; offset < size; offset += 4096)
+		check_window(fd, expected, size, offset, 4096);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount verified post-recovery append");
 	free(expected);
 	puts("COMPRESSFS_NVME_RECOVERY_MOUNT_PASS");
 }

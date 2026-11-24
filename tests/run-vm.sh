@@ -404,6 +404,10 @@ RULE
     rg -q '^COMPRESSFS_NVME_RECOVERY_MOUNT_PASS[[:space:]]*$' "$log"
     rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"
     if rg -n "$faults" "$log"; then exit 1; fi
+    printf R >> "$work/recovered"
+    "$mkfs" "$format" read "$work/powercut.cfs" sample > "$work/after-restart"
+    cmp "$work/recovered" "$work/after-restart"
+    "$fsck" -n "$work/powercut.cfs" | tee -a "$log"
   fi
   printf '%s\n' "$pass" | tee -a "$log"
   exit
