@@ -33,6 +33,7 @@ impl Scratch {
             .unwrap()
     }
 
+    #[track_caller]
     fn expect(&self, args: &[&str]) -> Vec<u8> {
         let output = self.run(args);
         assert!(
@@ -89,8 +90,12 @@ fn writable_image_round_trip_across_processes() {
         .status
         .success());
     assert!(!scratch.run(&["read", "v2.img", "sample"]).status.success());
+    // Model a parallel test child that still has the file open before exec.
+    let inherited = file.try_clone().unwrap();
+    file.unlock().unwrap();
     drop(file);
     assert_eq!(scratch.expect(&["read", "v2.img", "sample"]), wanted);
+    drop(inherited);
 }
 
 #[test]
