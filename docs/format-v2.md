@@ -219,7 +219,9 @@ v2, v3, or v4 selector. Unmount the block device or detach all loop
 devices before growing a regular image by path. The command verifies
 the retained checkpoints and their payloads, then publishes a
 metadata-only checkpoint using the aligned backing capacity. Until that
-publication, the mount uses the old capacity. Both checkpoints can
+publication, the mount uses the old capacity. The tool reopens both
+checkpoints and confirms the new geometry before reporting success.
+Both checkpoints can
 remain valid with different capacities. Readers validate each against
 its own recorded limit and require capacity to be nondecreasing across
 the retained pair. Existing payloads stay in place.

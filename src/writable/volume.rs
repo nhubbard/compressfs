@@ -609,6 +609,11 @@ impl<D: Device> Volume<D> {
     }
 
     pub fn grow(&mut self, capacity: u64) -> io::Result<bool> {
+        if self.frozen {
+            return Err(io::Error::other(
+                "checkpoint outcome unknown; reopen the device",
+            ));
+        }
         if capacity < self.current.capacity || !capacity.is_multiple_of(BLOCK) {
             return Err(bad_input(
                 "backing storage must cover the current capacity and be 4096-byte aligned",
@@ -622,6 +627,16 @@ impl<D: Device> Volume<D> {
         let mut transaction = self.transaction()?;
         transaction.capacity = capacity;
         self.commit(transaction)?;
+        // Read back both roots before reporting that the new geometry is live.
+        // Growth does not move payloads, which were verified before the commit.
+        self.frozen = true;
+        let reopened = Volume::open(&mut self.device, capacity)?;
+        if reopened.current != self.current || reopened.checkpoint_count() != 2 {
+            return Err(corrupt(
+                "growth checkpoint was not recovered from the device",
+            ));
+        }
+        self.frozen = false;
         Ok(true)
     }
 

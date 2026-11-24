@@ -722,6 +722,30 @@ fn interrupted_repair_preserves_the_verified_root() {
 }
 
 #[test]
+fn growth_detects_a_silently_lost_checkpoint_or_snapshot() {
+    let mut seed = volume(260);
+    seed.write(0, 0, b"before growth", 1).unwrap();
+    let old = seed.current.capacity;
+    let new = old + 8 * BLOCK;
+    seed.device.stable.resize(new as usize, 0);
+    let mut next = seed.current.clone();
+    next.sequence += 1;
+
+    for offset in [next.slot() * BLOCK, next.bank()] {
+        let mut disk = seed.device.crash();
+        disk.dropped_write = Some(offset);
+        let mut candidate = Volume::open(disk, new).unwrap();
+        assert!(candidate.grow(new).is_err());
+        assert!(candidate.grow(new).is_err());
+        let mut recovered = Volume::open(candidate.device.crash(), new).unwrap();
+        assert_eq!(recovered.current.capacity, old);
+        assert_eq!(bytes(&recovered, 0), b"before growth");
+        assert!(recovered.grow(new).unwrap());
+        assert_eq!(recovered.current.capacity, new);
+    }
+}
+
+#[test]
 fn interrupted_growth_preserves_the_pre_growth_checkpoint() {
     let mut seed = volume(260);
     seed.write(0, 0, b"durable before growth", 1).unwrap();
