@@ -459,6 +459,9 @@ ownership, block I/O, allocation, and the codec calls.
 
 ## Unsafe boundaries
 
+- `recompress_foreground_deferrals` counts the subset of busy attempts
+  where the scheduler observed foreground I/O before selection, encoding,
+  or publication.
 - FFI callbacks get live kernel-owned pointers with explicit lengths. Only
   initialized, immutable bytes become Rust shared slices. The snapshot remains live
   while the mount mutex is held. Directory iteration copies the name to

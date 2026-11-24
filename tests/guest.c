@@ -4377,6 +4377,7 @@ static void verify_indexed_cold_write(const char *device)
 	check(history && getline(&line, &line_capacity, history) > 0 &&
 	      strstr(line, "\"indexed_raw_deferrals\":\"1\"") &&
 	      strstr(line, "\"indexed_raw_deferred_bytes\":\"131072\"") &&
+	      strstr(line, "\"recompress_foreground_deferrals\":\"") &&
 	      strstr(line, "\"level10_commits\":\"1\"") &&
 	      strstr(line, "\"recompress_reclaims\":\"1\""),
 	      "indexed compression accounting survives SQLite export");

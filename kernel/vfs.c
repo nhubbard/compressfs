@@ -131,6 +131,7 @@ enum cfs_metric {
 	CFS_RECOMPRESS_PUBLISH_NS,
 	CFS_RECOMPRESS_SAVED_BYTES,
 	CFS_RECOMPRESS_BUSY,
+	CFS_RECOMPRESS_FOREGROUND_DEFERRALS,
 	CFS_RECOMPRESS_CPU_YIELDS,
 	CFS_RECOMPRESS_NO_SPACE,
 	CFS_RECOMPRESS_ERRORS,
@@ -352,6 +353,14 @@ static int cfs_match_ino(struct inode *inode, void *key)
 	return inode->i_ino == *(u64 *)key;
 }
 
+static bool cfs_recompress_foreground(struct cfs_sb *s)
+{
+	if (!atomic_read(&s->foreground))
+		return false;
+	atomic64_inc(&s->metrics[CFS_RECOMPRESS_FOREGROUND_DEFERRALS]);
+	return true;
+}
+
 static bool cfs_recompress_one(struct cfs_sb *s)
 {
 	struct super_block *sb = s->read.sb;
@@ -378,7 +387,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	if (!down_read_trylock(&s->snapshot_lock))
 		goto release;
 	picked = 0;
-	if (s->remounting_ro || s->private_checkpoint || s->pending || atomic_read(&s->foreground)) {
+	if (s->remounting_ro || s->private_checkpoint || s->pending || cfs_recompress_foreground(s)) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
 	} else if (!s->commit.frozen && s->info.free_blocks <= (paged ? 2 : 1)) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_NO_SPACE]);
@@ -407,7 +416,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_ERRORS]);
 	if (picked <= 0)
 		return false;
-	if (atomic_read(&s->foreground)) {
+	if (cfs_recompress_foreground(s)) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
 		cfs_recompress_retry(s->recompress_attempt_count, s->attempts, &candidate);
 		return false;
@@ -430,7 +439,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	/* Paged and indexed publication borrow the worker's block-rounded buffer. */
 	if (paged || indexed)
 		memset(s->compress_output + stored, 0, round_up(stored, CFS_BLOCK) - stored);
-	if (atomic_read(&s->foreground) || !sb_start_write_trylock(sb)) {
+	if (cfs_recompress_foreground(s) || !sb_start_write_trylock(sb)) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
 		cfs_recompress_retry(s->recompress_attempt_count, s->attempts, &candidate);
 		return false;
@@ -444,7 +453,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 
 		/* Below one raw chunk, allow reclamation while leaving a data block. */
 		if (s->remounting_ro || s->private_checkpoint || s->pending ||
-		    s->commit.frozen || atomic_read(&s->foreground))
+		    s->commit.frozen || cfs_recompress_foreground(s))
 			picked = -EAGAIN;
 		else if (s->info.free_blocks < reserve + blocks)
 			picked = -ENOSPC;
@@ -3141,6 +3150,7 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_RECOMPRESS_PUBLISH_NS] = "recompress_publish_ns",
 		[CFS_RECOMPRESS_SAVED_BYTES] = "recompress_saved_bytes",
 		[CFS_RECOMPRESS_BUSY] = "recompress_busy",
+		[CFS_RECOMPRESS_FOREGROUND_DEFERRALS] = "recompress_foreground_deferrals",
 		[CFS_RECOMPRESS_CPU_YIELDS] = "recompress_cpu_yields",
 		[CFS_RECOMPRESS_NO_SPACE] = "recompress_no_space",
 		[CFS_RECOMPRESS_ERRORS] = "recompress_errors",
