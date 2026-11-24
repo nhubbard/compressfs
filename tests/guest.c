@@ -1952,7 +1952,7 @@ static void verify_unaligned_punch(void)
 	const off_t start = CHUNK - 23;
 	const off_t end = 2 * CHUNK + 17;
 	struct stat st;
-	int fd;
+	int fd, neighbor;
 
 	check(payload != NULL, "allocate unaligned punch fixture");
 	memset(payload, 'P', 3 * CHUNK);
@@ -1976,6 +1976,12 @@ static void verify_unaligned_punch(void)
 	check_window(fd, payload, 3 * CHUNK, start - 16, 64);
 	check_window(fd, payload, 3 * CHUNK, end - 16, 64);
 	close(fd);
+	neighbor = open_file(ROOT "/before");
+	check_window(neighbor, (const unsigned char *)"before", 6, 0, 6);
+	close(neighbor);
+	neighbor = open_file(ROOT "/z-after");
+	check_window(neighbor, (const unsigned char *)"z-after", 7, 0, 7);
+	close(neighbor);
 	check(umount(ROOT) == 0, "unmount reopened unaligned punch image");
 	detach(loop);
 	free(payload);

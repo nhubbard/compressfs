@@ -319,7 +319,10 @@ v3("format", out / "v3-punch", 794624 + 3 * chunk,
    "f502cb2e6cd0440fbb20bd3feb355cef", "sample")
 
 v3("format", out / "v3-punch-edges", 794624 + 6 * chunk,
-   "663bb1160ef44d168fe56745fa1d5280", "sample")
+   "663bb1160ef44d168fe56745fa1d5280", "before", "sample", "z-after")
+for name in ("before", "z-after"):
+    source.write_bytes(name.encode())
+    v3("write", out / "v3-punch-edges", name, 0, source)
 source.write_bytes(b"P" * (3 * chunk))
 v3("write", out / "v3-punch-edges", "sample", 0, source)
 v3("recompress", out / "v3-punch-edges", "sample", 2, 10)

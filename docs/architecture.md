@@ -199,7 +199,8 @@ already staged in the batch. The write path avoids sorting retained
 checkpoints and copying their extent tables into batch scratch. The
 format still builds a full metadata snapshot per commit. File writes
 and recompression locate changed extent rows by key and copy unchanged
-rows in contiguous spans. V4 can skip
+rows in contiguous spans. Truncate and hole punch also copy unrelated
+files’ extent rows in spans. V4 can skip
 unchanged blocks when publishing to a bank with known contents.
 
 ## Mount-lifetime performance counters

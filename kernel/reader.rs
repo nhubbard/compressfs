@@ -1859,9 +1859,15 @@ fn build_pruned_snapshot(
     mut update: impl FnMut(Range, u64) -> Result<Option<Range>>,
 ) -> Result<(Buffer, usize)> {
     let table = view.file_offset(view.files);
+    let owner = |i| Ok(view.extent(i)?.key.0);
+    let first = find_index(view.extents, index as u32, owner).map_err(|_| EUCLEAN)?;
+    let last = find_index(view.extents, index as u32 + 1, owner).map_err(|_| EUCLEAN)?;
+    let prefix = table + first * disk_v2::EXTENT;
+    let suffix = table + last * disk_v2::EXTENT;
+
     let mut snapshot = Buffer::new(disk_v2::blocks(bytes.len() as u64) as usize)?;
     let out = snapshot.bytes_mut();
-    out[..table].copy_from_slice(&bytes[..table]);
+    out[..prefix].copy_from_slice(&bytes[..prefix]);
     disk_v2::put(out, view.file_offset(index), size.to_le_bytes());
     disk_v2::put(out, view.file_offset(index) + 8, stamp.to_le_bytes());
     if view.file_width >= disk_v2::TIMED_FILE {
@@ -1871,26 +1877,25 @@ fn build_pruned_snapshot(
             stamp.to_le_bytes(),
         );
     }
-    let mut count = 0;
-    for i in 0..view.extents {
-        let mut record = view.extent(i).map_err(|_| EUCLEAN)?;
-        if record.key.0 == index as u32 {
-            let base = u64::from(record.key.1) * CHUNK as u64;
-            let Some(updated) = update(record, base)? else {
-                continue;
-            };
-            record = updated;
+    let mut written = prefix;
+    for i in first..last {
+        let record = view.extent(i).map_err(|_| EUCLEAN)?;
+        let base = u64::from(record.key.1) * CHUNK as u64;
+        if let Some(updated) = update(record, base)? {
+            updated.encode(&mut out[written..written + disk_v2::EXTENT]);
+            written += disk_v2::EXTENT;
         }
-        let at = table + count * disk_v2::EXTENT;
-        record.encode(&mut out[at..at + disk_v2::EXTENT]);
-        count += 1;
     }
+    let untouched = &bytes[suffix..];
+    let len = written + untouched.len();
+    out[written..len].copy_from_slice(untouched);
+    let count = (len - table) / disk_v2::EXTENT;
     disk_v2::put(
         out,
         4,
         disk_v2::extent_count_word(view.file_width, count).to_le_bytes(),
     );
-    Ok((snapshot, table + count * disk_v2::EXTENT))
+    Ok((snapshot, len))
 }
 
 fn build_punch(
