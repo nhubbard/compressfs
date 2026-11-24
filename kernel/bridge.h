@@ -205,6 +205,8 @@ int cfs_overwrite_paged(struct cfs_read_state *read, u8 *state, u64 offset,
 			struct cfs_paged_space *verified_space, u32 *failure_stage);
 int cfs_retire_paged_orphan(struct super_block *sb, u8 *metadata,
 			   struct cfs_paged_space *verified_space, u32 *failure_stage);
+int cfs_unlink_paged(struct super_block *sb, u8 *metadata,
+		    struct cfs_paged_space *verified_space, u32 *failure_stage);
 int cfs_reclaim_paged(struct super_block *sb, u8 *metadata,
 		      struct cfs_paged_space *space, u32 *failure_stage);
 int cfs_name_paged(struct super_block *sb, u8 *state, const u8 *name, size_t length, bool create,

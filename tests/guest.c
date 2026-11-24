@@ -2692,6 +2692,26 @@ static void verify_paged(void)
 		fd = open(ROOT "/replacement", O_CREAT | O_EXCL | O_RDWR, 0644);
 		check(fd >= 0 && fstat(fd, &st) == 0 && st.st_size == 0 && fsync(fd) == 0,
 		      "create an empty replacement inode after offline removal");
+		check(pwrite(fd, "open", 4, 0) == 4 && unlink(ROOT "/replacement") == 0 &&
+		      fstat(fd, &st) == 0 && st.st_nlink == 0 &&
+		      access(ROOT "/replacement", F_OK) < 0 && errno == ENOENT,
+		      "unlink removes the paged name while the inode remains open");
+		check(open(ROOT "/next", O_CREAT | O_EXCL | O_RDWR, 0644) < 0 && errno == ENOSPC,
+		      "paged create cannot reuse the key of an open orphan");
+		check(pread(fd, cross, 4, 0) == 4 && !memcmp(cross, "open", 4) &&
+		      pwrite(fd, "orphan", 6, 0) == 6 && fsync(fd) == 0 &&
+		      pread(fd, cross, 6, 0) == 6 && !memcmp(cross, "orphan", 6),
+		      "open paged orphan supports durable reads and writes");
+		close(fd);
+		for (int attempt = 0; attempt < 100; attempt++) {
+			fd = open(ROOT "/next", O_CREAT | O_EXCL | O_RDWR, 0644);
+			if (fd >= 0)
+				break;
+			check(errno == ENOSPC, "wait only for paged orphan retirement");
+			usleep(20000);
+		}
+		check(fd >= 0 && fstat(fd, &st) == 0 && st.st_size == 0,
+		      "final close allows the paged inode key to be reused");
 		close(fd);
 		close(root);
 		check(umount(ROOT) == 0, "unmount paged volume with replacement inode");

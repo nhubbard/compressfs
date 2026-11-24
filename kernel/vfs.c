@@ -945,6 +945,21 @@ static int cfs_reap_orphans(struct cfs_sb *s, const u8 *ready, size_t count_read
 	return ret;
 }
 
+static int cfs_reap_paged_orphan(struct cfs_sb *s)
+{
+	u32 failure_stage = 0;
+	int ret = cfs_retire_paged_orphan(s->read.sb, s->metadata, &s->paged_space, &failure_stage);
+
+	if (ret > 0) {
+		s->commit.sequence++;
+		s->info.entries = 0;
+		s->info.free_blocks = s->paged_space.free_bytes / CFS_BLOCK;
+	} else if (ret < 0 && failure_stage) {
+		cfs_checkpoint_failed(s, ret, failure_stage);
+	}
+	return min(ret, 0);
+}
+
 static void cfs_orphan_work(struct work_struct *work)
 {
 	struct cfs_sb *s = container_of(to_delayed_work(work), struct cfs_sb, orphan_work);
@@ -970,7 +985,10 @@ static void cfs_orphan_work(struct work_struct *work)
 	memcpy(ready, s->orphan_ready, sizeof(ready));
 	memset(s->orphan_ready, 0, sizeof(s->orphan_ready));
 	spin_unlock(&s->orphan_lock);
-	ret = cfs_reap_orphans(s, ready, ARRAY_SIZE(ready));
+	if (s->commit.version == CFS_PAGED_VERSION)
+		ret = ready[0] ? cfs_reap_paged_orphan(s) : 0;
+	else
+		ret = cfs_reap_orphans(s, ready, ARRAY_SIZE(ready));
 	if (ret == -ENOMEM && !s->commit.frozen) {
 		unsigned int i;
 
@@ -2035,16 +2053,23 @@ static int cfs_remove_name(struct inode *dir, struct dentry *dentry)
 	struct cfs_sb *s = dir->i_sb->s_fs_info;
 	struct cfs_entry entry = { .index = inode->i_ino - CFS_FIRST_INO };
 	unsigned int nofs;
+	u32 failure_stage = 0;
+	bool paged = s->commit.version == CFS_PAGED_VERSION;
 	int ret;
 
-	if (!s->v2 || s->commit.version < 3)
+	if (!paged && (!s->v2 || s->commit.version < 3))
 		return -EOPNOTSUPP;
 	nofs = memalloc_nofs_save();
 	cfs_lock_checkpoint(s);
 	if (s->remounting_ro)
 		ret = -EROFS;
-	else
+	else if (paged) {
+		ret = s->commit.frozen ? -EIO :
+			cfs_unlink_paged(dir->i_sb, s->metadata, &s->paged_space, &failure_stage);
+		cfs_paged_commit_result(inode, ret, failure_stage);
+	} else {
 		ret = cfs_publish_name(s, &entry, SIZE_MAX, false);
+	}
 	if (!ret) {
 		if (S_ISDIR(inode->i_mode)) {
 			clear_nlink(inode);
@@ -2679,29 +2704,15 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			return ret;
 	}
 
-	if (s->mounted_writable && s->commit.version == CFS_PAGED_VERSION) {
-		unsigned int nofs = memalloc_nofs_save();
-		u32 failure_stage = 0;
-
-		down_write(&s->snapshot_lock);
-		ret = cfs_retire_paged_orphan(sb, s->metadata, &s->paged_space, &failure_stage);
-		if (ret > 0) {
-			s->commit.sequence++;
-			s->info.free_blocks = s->paged_space.free_bytes / CFS_BLOCK;
-		} else if (ret < 0 && failure_stage) {
-			cfs_checkpoint_failed(s, ret, failure_stage);
-		}
-		up_write(&s->snapshot_lock);
-		memalloc_nofs_restore(nofs);
-		if (ret < 0)
-			return ret;
-	}
-
-	if (s->mounted_writable && s->v2 && s->commit.version >= 3) {
+	if (s->mounted_writable && (s->commit.version == CFS_PAGED_VERSION ||
+				    (s->v2 && s->commit.version >= 3))) {
 		unsigned int nofs = memalloc_nofs_save();
 
 		down_write(&s->snapshot_lock);
-		ret = cfs_reap_orphans(s, NULL, 0);
+		if (s->commit.version == CFS_PAGED_VERSION)
+			ret = cfs_reap_paged_orphan(s);
+		else
+			ret = cfs_reap_orphans(s, NULL, 0);
 		up_write(&s->snapshot_lock);
 		memalloc_nofs_restore(nofs);
 		if (ret)

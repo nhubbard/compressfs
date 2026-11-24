@@ -401,9 +401,10 @@ Both commands hold an exclusive claim while operating on a block device.
 
 `mkcompressfs --paged remove SOURCE NAME` removes the inline file from
 a detached volume. The previous checkpoint retains the file and its
-allocations until checkpoint rotation. Mounted unlink needs orphan
-tracking so open file descriptors can continue to use the removed inode
-without aliasing a newly created file.
+allocations until checkpoint rotation. Mounted unlink publishes an
+orphan checkpoint and leaves open file descriptors usable. The single
+inline inode remains occupied until eviction and orphan retirement,
+so creation can return ENOSPC in that interval.
 Read-only mounts hide a checkpointed orphan. Verified writable mounts
 retire it before exposing the root directory. Offline `reclaim` can
 perform the same operation. Retirement publishes an empty checkpoint

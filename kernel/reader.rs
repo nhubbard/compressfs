@@ -943,6 +943,33 @@ unsafe extern "C" fn cfs_reclaim_paged(
 }
 
 #[no_mangle]
+unsafe extern "C" fn cfs_unlink_paged(
+    sb: *mut c_void,
+    state: *mut u8,
+    verified_space: *mut PagedSpace,
+    failure_stage: *mut u32,
+) -> i32 {
+    let result = (|| -> Result {
+        // SAFETY: C pins the mount and serializes the namespace change.
+        let mount = unsafe { &mut *state.cast::<PagedMount>() };
+        let mut updated = mount.index.retained.current;
+        let mut inode = updated.linked_inode().copied().ok_or(ENXIO)?;
+        inode.orphan = true;
+        updated.inode = Some(inode);
+        updated.sequence = updated.sequence.checked_add(1).ok_or(ENOSPC)?;
+        updated.extent_pages = None;
+        let mut scratch = Buffer::new(extent_wire::PAGE_SIZE)?;
+        let page = scratch.bytes_mut().try_into().map_err(|_| EUCLEAN)?;
+        // SAFETY: The mount stays pinned and locked through publication.
+        let space = unsafe { finish_paged(sb, &mut mount.index, updated, None, page, failure_stage)? };
+        // SAFETY: C lends the separate accounting slot exclusively.
+        unsafe { verified_space.write(space) };
+        Ok(())
+    })();
+    result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+#[no_mangle]
 unsafe extern "C" fn cfs_retire_paged_orphan(
     sb: *mut c_void,
     state: *mut u8,
