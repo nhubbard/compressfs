@@ -2977,6 +2977,8 @@ static void compare_sequential_nvme_folios(const char *device)
 		       order, io_metric(root, "readahead_pairs"), io_metric(root, "read_windows") - windows_start,
 		       io_metric(root, "read_ns") - read_start, io_metric(root, "payload_crc_ns"),
 		       io_metric(root, "decode_ns"));
+		printf("VM: sequential NVMe order %u, %llu bytes in paired ranges, %llu ns submitting paired reads\n",
+		       order, io_metric(root, "readahead_pair_bytes"), io_metric(root, "readahead_pair_ns"));
 		close(fd);
 		close(root);
 		check(umount(ROOT) == 0, "unmount sequential NVMe fixture");
@@ -3474,6 +3476,8 @@ static void io_probe(const char *mode)
 			      posix_fadvise(fd, CHUNK - 4096, 8192, POSIX_FADV_WILLNEED) == 0,
 			      "prefetch adjacent checkpointed chunks");
 			check(io_metric(root, "readahead_pairs") == 1 &&
+			      io_metric(root, "readahead_pair_bytes") == 2 * CHUNK &&
+			      io_metric(root, "readahead_pair_ns") &&
 			      pread(fd, boundary, sizeof(boundary), CHUNK - 1) == sizeof(boundary) &&
 			      boundary[0] == 'Z' && boundary[1] == 'y',
 			      "paired checkpointed readahead preserves cross-chunk reads");

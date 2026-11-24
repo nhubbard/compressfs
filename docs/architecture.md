@@ -122,9 +122,12 @@ On initially read-only mounts, a readahead request that crosses a
 chunk boundary can submit one physically adjacent pair under a block
 plug before waiting for the first chunk. On checkpointed volumes,
 both logical chunks must have extents and their allocated ranges
-must be adjacent. `readahead_pairs` counts submission attempts. The
-normal read path still checks each payload CRC and decodes each
-compressed frame independently.
+must be adjacent. `readahead_pairs` counts submission attempts.
+`readahead_pair_bytes` sums the candidate byte ranges, including
+checkpointed alignment gaps and any bytes already cached.
+`readahead_pair_ns` measures time spent preparing and submitting the
+block reads after extent lookup. The normal read path still checks
+each payload CRC and decodes each compressed frame independently.
 
 On read-only and writable mounts, the VFS can allocate aligned folios up
 to four base pages, capped by the compression chunk size. The

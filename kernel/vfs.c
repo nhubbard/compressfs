@@ -95,6 +95,8 @@ enum cfs_metric {
 	CFS_DECODE_ERRORS,
 	CFS_READAHEAD_LOCK_SKIPS,
 	CFS_READAHEAD_PAIRS,
+	CFS_READAHEAD_PAIR_BYTES,
+	CFS_READAHEAD_PAIR_NS,
 	CFS_LARGE_READ_FOLIOS,
 	CFS_READ_LOCK_CONTENTIONS,
 	CFS_READ_LOCK_WAIT_NS,
@@ -1028,12 +1030,16 @@ static void cfs_readahead(struct readahead_control *ractl)
 			if (bytes) {
 				u64 first = physical / CFS_BLOCK;
 				u64 last = (physical + bytes - 1) / CFS_BLOCK;
+				u64 submit_start = ktime_get_ns();
 
 				blk_start_plug(&plug);
 				for (u64 block = first; block <= last; block++)
 					sb_breadahead(sb, block);
 				blk_finish_plug(&plug);
 				atomic64_inc(&s->metrics[CFS_READAHEAD_PAIRS]);
+				atomic64_add(bytes, &s->metrics[CFS_READAHEAD_PAIR_BYTES]);
+				atomic64_add(ktime_get_ns() - submit_start,
+					     &s->metrics[CFS_READAHEAD_PAIR_NS]);
 			}
 			prefetch_pair = false;
 		}
@@ -2043,6 +2049,8 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_DECODE_ERRORS] = "decode_errors",
 		[CFS_READAHEAD_LOCK_SKIPS] = "readahead_lock_skips",
 		[CFS_READAHEAD_PAIRS] = "readahead_pairs",
+		[CFS_READAHEAD_PAIR_BYTES] = "readahead_pair_bytes",
+		[CFS_READAHEAD_PAIR_NS] = "readahead_pair_ns",
 		[CFS_LARGE_READ_FOLIOS] = "large_read_folios",
 		[CFS_READ_LOCK_CONTENTIONS] = "read_lock_contentions",
 		[CFS_READ_LOCK_WAIT_NS] = "read_lock_wait_ns",
