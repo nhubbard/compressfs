@@ -2329,6 +2329,49 @@ static void verify_paged(void)
 	check(umount(ROOT) == 0, "unmount paged split readback");
 	detach(loop);
 
+	loop = attach("paged-full-leaf", 1);
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount split tree for paged truncate");
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0, "open paged file for truncate");
+	volatile unsigned char *private = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+					      MAP_PRIVATE, fd, 83 * CHUNK);
+	check(private != MAP_FAILED && private[0] == 's', "map the paged suffix");
+	private[0] = 'x';
+	check(fd >= 0 && pread(fd, cross, 5, 83 * CHUNK) == 5 &&
+	      ftruncate(fd, 42 * CHUNK + 3) == 0 && fsync(fd) == 0 &&
+	      fstat(fd, &st) == 0 && st.st_blocks == 43 * 8 &&
+	      pread(fd, cross, sizeof(cross), 42 * CHUNK) == 3 &&
+	      !memcmp(cross, "QQQ", 3), "truncate prunes suffix leaves and clips the boundary");
+	pid_t probe = fork();
+	int probe_status;
+	check(probe >= 0, "fork paged private-mapping probe");
+	if (!probe)
+		_exit(private[0]);
+	check(waitpid(probe, &probe_status, 0) == probe && WIFSIGNALED(probe_status) &&
+	      WTERMSIG(probe_status) == SIGBUS, "paged truncate revokes private pages past EOF");
+	check(munmap((void *)private, 4096) == 0, "unmap private paged view");
+	check(ftruncate(fd, 84 * CHUNK) == 0 && fsync(fd) == 0 &&
+	      pread(fd, cross, sizeof(cross), 42 * CHUNK) == sizeof(cross) &&
+	      !memcmp(cross, "QQQ\0\0\0\0\0\0\0\0\0\0\0\0\0", sizeof(cross)) &&
+	      pread(fd, cross, 2, 83 * CHUNK) == 2 && !cross[0] && !cross[1],
+	      "growing a truncated paged file does not expose old bytes");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount paged truncation");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "remount paged truncation");
+	fd = open_file(ROOT "/sample");
+	check(fstat(fd, &st) == 0 && st.st_size == 84 * CHUNK &&
+	      lseek(fd, 42 * CHUNK, SEEK_HOLE) == 42 * CHUNK + 3 &&
+	      pread(fd, cross, 2, 83 * CHUNK) == 2 && !cross[0] && !cross[1],
+	      "paged truncate and sparse growth persist across remount");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount paged truncate readback");
+	detach(loop);
+	puts("VM: paged truncate prunes, clips, grows sparsely, and persists");
+
 	loop = attach("paged-overlapping-payloads", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") < 0 &&
 	      errno == EUCLEAN, "reject overlapping payload ownership on verified mount");

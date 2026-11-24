@@ -424,9 +424,12 @@ compression saves a block, updates the in-memory checkpoint after
 the final flush, and freezes further writes if slot durability is
 uncertain. Free-space accounting comes from full tree scans before
 and after replacement. That cost makes this an initial paged writer
-for controlled use. Resizing via `truncate`, namespace changes,
-background writeback and recompression, and a persistent allocation
-index remain pending for the paged format.
+for controlled use. Truncate prunes mappings past EOF and clips the
+boundary extent's visible length. Growing by truncate changes the inode
+size and leaves the added space sparse. Both operations publish through
+the same checkpoint protocol as writes. Namespace changes, background
+writeback and recompression, and a persistent allocation index remain
+pending for the paged format.
 The guest regression mounts a multileaf image after an offline
 overwrite and checks both its new data and its unchanged leaf. It
 then mounts a copy with a damaged newest checkpoint and checks the

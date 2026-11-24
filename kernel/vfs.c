@@ -1331,6 +1331,8 @@ static int cfs_set_file_attrs(struct mnt_idmap *idmap, struct dentry *dentry,
 	return ret;
 }
 
+static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input, size_t len);
+
 static int cfs_rw_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct iattr *attr)
 {
 	const unsigned int allowed = ATTR_SIZE | ATTR_CTIME | ATTR_MTIME | ATTR_FILE | ATTR_OPEN;
@@ -1338,10 +1340,9 @@ static int cfs_rw_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	int ret;
 
-	if (s->commit.version == CFS_PAGED_VERSION)
-		return -EOPNOTSUPP;
 	if (!(attr->ia_valid & ATTR_SIZE))
-		return cfs_set_file_attrs(idmap, dentry, attr);
+		return s->commit.version == CFS_PAGED_VERSION ? -EOPNOTSUPP :
+			cfs_set_file_attrs(idmap, dentry, attr);
 	if (attr->ia_valid & ~allowed)
 		return -EOPNOTSUPP;
 	ret = setattr_prepare(idmap, dentry, attr);
@@ -1349,6 +1350,8 @@ static int cfs_rw_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct
 		return ret;
 	if (attr->ia_size == i_size_read(inode))
 		return 0;
+	if (s->commit.version == CFS_PAGED_VERSION)
+		return cfs_paged_update(inode, attr->ia_size, NULL, 0);
 	return cfs_update_inode(inode, attr->ia_size, NULL, 0, 0, false);
 }
 
@@ -1375,16 +1378,20 @@ static const struct inode_operations cfs_ro_iops = {
 };
 
 /* The caller holds i_rwsem exclusively. Paged writes publish synchronously. */
-static ssize_t cfs_paged_write(struct inode *inode, u64 offset, const u8 *input, size_t len)
+static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input, size_t len)
 {
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
+	loff_t old_size = i_size_read(inode);
 	bool uncertain = false;
 	unsigned int nofs;
 	int ret;
 
 	filemap_invalidate_lock(inode->i_mapping);
-	ret = invalidate_inode_pages2_range(inode->i_mapping, offset >> PAGE_SHIFT,
-					    (offset + len - 1) >> PAGE_SHIFT);
+	if (input)
+		ret = invalidate_inode_pages2_range(inode->i_mapping, offset >> PAGE_SHIFT,
+						    (offset + len - 1) >> PAGE_SHIFT);
+	else
+		ret = invalidate_inode_pages2(inode->i_mapping);
 	if (ret)
 		goto unlock_mapping;
 	nofs = memalloc_nofs_save();
@@ -1393,9 +1400,12 @@ static ssize_t cfs_paged_write(struct inode *inode, u64 offset, const u8 *input,
 		ret = -EROFS;
 	else if (s->commit.frozen)
 		ret = -EIO;
-	else
+	else if (input)
 		ret = cfs_overwrite_paged(&s->read, s->metadata, offset, input, len,
 					  &s->paged_space, &uncertain);
+	else
+		ret = cfs_truncate_paged(inode->i_sb, s->metadata, offset,
+					 &s->paged_space, &uncertain);
 	if (!ret) {
 		u64 logical, allocated;
 
@@ -1410,6 +1420,9 @@ static ssize_t cfs_paged_write(struct inode *inode, u64 offset, const u8 *input,
 	}
 	up_write(&s->snapshot_lock);
 	memalloc_nofs_restore(nofs);
+	/* The initial invalidation leaves anonymous MAP_PRIVATE copies alone. */
+	if (!ret && !input && offset < old_size)
+		truncate_pagecache(inode, offset);
 unlock_mapping:
 	filemap_invalidate_unlock(inode->i_mapping);
 	return ret ? ret : (ssize_t)len;
@@ -1444,7 +1457,7 @@ static ssize_t cfs_rw_write(struct kiocb *iocb, struct iov_iter *from)
 	ret = file_remove_privs(iocb->ki_filp);
 	if (!ret) {
 		if (s->commit.version == CFS_PAGED_VERSION)
-			ret = cfs_paged_write(inode, iocb->ki_pos, input, copied);
+			ret = cfs_paged_update(inode, iocb->ki_pos, input, copied);
 		else
 			ret = cfs_update_inode(inode, iocb->ki_pos, input, copied, 0,
 					       !(iocb->ki_flags & IOCB_DSYNC));

@@ -641,7 +641,7 @@ fn write_children<E: From<ReplaceError>>(
     Ok((key(&page[HEADER..]), address))
 }
 
-fn write_relocated_page<E>(
+pub(crate) fn write_relocated_page<E>(
     page: &mut Page,
     address: u64,
     write: &mut impl FnMut(u64, &Page) -> Result<(), E>,
@@ -729,4 +729,93 @@ impl Reservation {
     pub(crate) fn metadata(&self) -> &[u64] {
         &self.pages[..self.count]
     }
+}
+
+/// Retain keys through the final visible chunk and shorten its visible prefix.
+/// The callback assigns a fresh address to each changed nonempty page.
+#[allow(dead_code, reason = "used by native truncate")]
+pub(crate) fn prune<E: From<Invalid>>(
+    root: u64,
+    geometry: Geometry,
+    size: u64,
+    page: &mut Page,
+    mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+    mut relocate: impl FnMut(u64, &mut Page) -> Result<u64, E>,
+) -> Result<u64, E> {
+    fn descend<E: From<Invalid>>(
+        reference: NodeRef,
+        geometry: Geometry,
+        limit: Key,
+        visible: u32,
+        page: &mut Page,
+        read: &mut impl FnMut(u64, &mut Page) -> Result<(), E>,
+        relocate: &mut impl FnMut(u64, &mut Page) -> Result<u64, E>,
+    ) -> Result<(u64, bool), E> {
+        let node = read_node(page, reference, geometry, read)?;
+        let width = node.width;
+        let count = node.rows.len() / width;
+        let mut keep = node.rows().take_while(|row| key(row) <= limit).count();
+        if keep == 0 {
+            return Ok((0, true));
+        }
+        let mut changed = keep != count;
+        let last = HEADER + (keep - 1) * width;
+        if node.level == 0 {
+            let row = &mut page[last..last + width];
+            if key(row) == limit && u32_at(row, 36) > visible {
+                put32(row, 36, visible);
+                changed = true;
+            }
+        } else {
+            let child = node
+                .children(reference.upper)
+                .nth(keep - 1)
+                .ok_or(Invalid("missing extent child during prune"))?;
+            let (address, child_changed) =
+                descend(child, geometry, limit, visible, page, read, relocate)?;
+            if address == 0 {
+                keep -= 1;
+                if keep == 0 {
+                    return Ok((0, true));
+                }
+            }
+            changed |= child_changed;
+            if changed {
+                read_node(page, reference, geometry, read)?;
+                if address != 0 {
+                    put64(page, last + 16, address);
+                }
+            }
+        }
+        if !changed {
+            return Ok((reference.offset, false));
+        }
+        page[HEADER + keep * width..CRC_OFFSET].fill(0);
+        put32(page, 20, keep as u32);
+        Ok((relocate(reference.offset, page)?, true))
+    }
+
+    if root == 0 || size == 0 {
+        return Ok(0);
+    }
+    let last = size - 1;
+    let limit = (
+        1,
+        u32::try_from(last / CHUNK as u64)
+            .map_err(|_| Invalid("paged prune exceeds maximum file size"))?,
+    );
+    let visible = (last % CHUNK as u64 + 1) as u32;
+    descend(
+        NodeRef {
+            offset: root,
+            ..NodeRef::default()
+        },
+        geometry,
+        limit,
+        visible,
+        page,
+        &mut read,
+        &mut relocate,
+    )
+    .map(|(address, _)| address)
 }

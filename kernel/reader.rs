@@ -433,6 +433,7 @@ struct PagedClaim {
 #[repr(C)]
 #[derive(Default)]
 struct PagedSpace {
+    payload_bytes: u64,
     free_bytes: u64,
     free_ranges: u64,
     largest_free_range: u64,
@@ -460,6 +461,7 @@ fn paged_space(
     let (pages, _) = scratch.bytes_mut().as_chunks_mut::<{ extent_wire::PAGE_SIZE }>();
     // Large volumes can outgrow a physically contiguous allocation.
     let mut claims = KVVec::<PagedClaim>::new();
+    let mut space = PagedSpace::default();
     for (root, checkpoint) in [Some(&retained.current), retained.previous.as_ref()]
         .into_iter().flatten()
         .enumerate()
@@ -504,6 +506,9 @@ fn paged_space(
                 Ok(())
             },
         )?;
+        if root == 0 {
+            space.payload_bytes = payload_bytes;
+        }
         if checkpoint.extent_pages.is_some_and(|pages| pages != nodes)
             || checkpoint.inode.and_then(|inode| inode.allocated_bytes)
                 .is_some_and(|bytes| bytes != payload_bytes)
@@ -513,7 +518,6 @@ fn paged_space(
     }
 
     claims.sort_unstable_by_key(|claim| claim.offset);
-    let mut space = PagedSpace::default();
     let mut cursor = paged_wire::DATA_START;
     let mut last: Option<PagedClaim> = None;
     for &claim in claims.iter() {
@@ -654,20 +658,121 @@ unsafe extern "C" fn cfs_overwrite_paged(
                 + payload_bytes;
         }
         updated.inode = Some(inode);
-        let next = paged_wire::Retained { current: updated, previous: Some(current), degraded: false };
-        let space = paged_space(sb, &next, |_| Ok(()))?;
-        let mut final_flush = false;
-        if let Err(failure) = paged_wire::publish(&updated, page, |offset, page| write(offset, page), || {
-            // SAFETY: The caller pins the block device through publication.
-            let result = kernel::error::to_result(unsafe { cfs_flush(sb, final_flush) });
-            final_flush = true;
-            result
-        }) {
-            // SAFETY: The caller lends the status output exclusively.
-            unsafe { uncertain.write(matches!(failure, paged_wire::PublishFailure::SlotUncertain(_))) };
-            return Err(failure.into_error());
+        // SAFETY: C pins the device and serializes publication, and the
+        // uncertainty output is exclusively borrowed.
+        let space = unsafe { finish_paged(sb, retained, updated, page, uncertain)? };
+        // SAFETY: The caller lends the accounting output exclusively.
+        unsafe { verified_space.write(space) };
+        Ok(())
+    })();
+    result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+// SAFETY: The caller pins the block device and serializes publication.
+unsafe fn finish_paged(
+    sb: *mut c_void,
+    retained: &mut paged_wire::Retained,
+    mut updated: paged_wire::Checkpoint,
+    page: &mut extent_wire::Page,
+    uncertain: *mut bool,
+) -> Result<PagedSpace> {
+    let mut next = paged_wire::Retained {
+        current: updated, previous: Some(retained.current), degraded: false,
+    };
+    let space = paged_space(sb, &next, |_| Ok(()))?;
+    if let Some(inode) = updated.inode.as_mut() {
+        inode.allocated_bytes = Some(space.payload_bytes);
+    }
+    next.current = updated;
+    let mut final_flush = false;
+    if let Err(failure) = paged_wire::publish(&updated, page, |offset, page| {
+        // SAFETY: Publication supplies an aligned checkpoint slot and page.
+        unsafe { write_blocks(sb, offset, page) }
+    }, || {
+        // SAFETY: The caller pins the block device throughout publication.
+        let result = kernel::error::to_result(unsafe { cfs_flush(sb, final_flush) });
+        final_flush = true;
+        result
+    }) {
+        // SAFETY: The caller lends the status output exclusively.
+        unsafe { uncertain.write(matches!(failure, paged_wire::PublishFailure::SlotUncertain(_))) };
+        return Err(failure.into_error());
+    }
+    *retained = next;
+    Ok(space)
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_truncate_paged(
+    sb: *mut c_void,
+    state: *mut u8,
+    size: u64,
+    verified_space: *mut PagedSpace,
+    uncertain: *mut bool,
+) -> i32 {
+    let result = (|| -> Result {
+        if size > disk_v2::MAX_SIZE {
+            return Err(EFBIG);
         }
-        *retained = next;
+        // SAFETY: The caller holds the snapshot lock exclusively.
+        let retained = unsafe { &mut *state.cast::<paged_wire::Retained>() };
+        let current = retained.current;
+        let mut inode = current.inode.ok_or(ENXIO)?;
+        let mut updated = current;
+        updated.sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
+        updated.extent_pages = None;
+        let mut scratch = Buffer::new(extent_wire::PAGE_SIZE)?;
+        let page: &mut extent_wire::Page = scratch.bytes_mut().try_into().map_err(|_| EUCLEAN)?;
+        if size < inode.size {
+            let geometry = extent_wire::Geometry::new(
+                paged_wire::DATA_START, current.capacity, current.sequence,
+            )?;
+            let read = |offset, page: &mut extent_wire::Page| {
+                // SAFETY: The live device and writable page are borrowed for this call.
+                kernel::error::to_result(unsafe {
+                    cfs_read_bytes(sb, offset, page.as_mut_ptr(), page.len())
+                })
+            };
+            let mut needed = 0;
+            let planned_root = extent_wire::prune(
+                current.extent_root, geometry, size, page, read,
+                |old, _| { needed += 1; Ok::<_, kernel::error::Error>(old) },
+            )?;
+            let mut reservations = [0; extent_wire::MAX_LEVEL as usize + 1];
+            if needed == 0 {
+                updated.extent_root = planned_root;
+            } else {
+                let mut reserved = 0;
+                paged_space(sb, retained, |gap| {
+                    let step = extent_wire::PAGE_SIZE;
+                    for address in (gap.start..gap.end).step_by(step).take(needed - reserved) {
+                        reservations[reserved] = address;
+                        reserved += 1;
+                    }
+                    Ok(())
+                })?;
+                if reserved != needed {
+                    return Err(ENOSPC);
+                }
+                let mut addresses = reservations[..needed].iter().copied();
+                updated.extent_root = extent_wire::prune(
+                    current.extent_root, geometry, size, page, read, |_, page| {
+                        let address = addresses.next().ok_or(EUCLEAN)?;
+                        extent_wire::write_relocated_page(page, address, &mut |offset, page| {
+                            // SAFETY: The caller pins the device and the reservation
+                            // points to an aligned page outside both retained roots.
+                            unsafe { write_blocks(sb, offset, page) }
+                        })?;
+                        Ok::<_, kernel::error::Error>(address)
+                    },
+                )?;
+            }
+            inode.allocated_bytes = None;
+        }
+        inode.size = size;
+        updated.inode = Some(inode);
+        // SAFETY: C pins the device and serializes the transaction.
+        let space = unsafe { finish_paged(sb, retained, updated, page, uncertain)? };
         // SAFETY: The caller lends the accounting output exclusively.
         unsafe { verified_space.write(space) };
         Ok(())
