@@ -17,7 +17,7 @@ const USAGE: &str = "Usage: cfsstat PATH | cfsstat --summary PATH | cfsstat --io
                      cfsstat --record DATABASE MOUNT-ROOT | \
                      cfsstat --record-file DATABASE FILE | \
                      cfsstat --record-offline-file DATABASE SOURCE INODE | \
-                     cfsstat --history DATABASE [--after-id ID] [--limit COUNT] [--file UUID:INODE] | \
+                     cfsstat --history DATABASE [--after-id ID] [--limit COUNT] [--file UUID:INODE | --volume UUID] | \
                      cfsstat --delta DATABASE FROM-ID TO-ID";
 const SQLITE_READONLY: c_int = 0x01;
 const SQLITE_READWRITE_CREATE: c_int = 0x02 | 0x04;
@@ -271,6 +271,12 @@ fn save_sample(
              json_extract(space_json, '$.inode_number'),
              id
          ) WHERE {INDEXED_FILE_SAMPLE};
+         CREATE INDEX IF NOT EXISTS compressfs_volume_history_v1
+         ON compressfs_samples_v1 (
+             json_extract(space_json, '$.volume_uuid_hi'),
+             json_extract(space_json, '$.volume_uuid_lo'),
+             id
+         ) WHERE io_json<>'{{}}';
          INSERT INTO compressfs_samples_v1 (captured_ns, mount_path, space_json, io_json)
          VALUES ({captured_ns}, {path}, CAST({space} AS TEXT), CAST({counters} AS TEXT));
          COMMIT;"
@@ -335,23 +341,37 @@ fn write_query_rows(db: &Database, sql: &str, output: &mut dyn Write) -> io::Res
     history.output.flush()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoryFilter {
+    File(u128, u64),
+    Volume(u128),
+}
+
 fn write_history(
     database: &Path,
     after_id: i64,
     limit: Option<i64>,
-    file: Option<(u128, u64)>,
+    filter: Option<HistoryFilter>,
     output: &mut dyn Write,
 ) -> io::Result<()> {
     let db = Database::open(&std::path::absolute(database)?, SQLITE_READONLY)?;
     db.exec("PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF;")?;
     // SQLite validates and compacts the stored JSON objects and escapes the
     // outer fields. Hex retains mount paths that are not valid UTF-8.
-    let filter = file.map_or_else(String::new, |(uuid, inode)| {
+    let filter = filter.map_or_else(String::new, |filter| {
+        let (uuid, scope) = match filter {
+            HistoryFilter::File(uuid, inode) => (
+                uuid,
+                format!(
+                "{INDEXED_FILE_SAMPLE} AND json_extract(space_json, '$.inode_number')='{inode}'"
+            ),
+            ),
+            HistoryFilter::Volume(uuid) => (uuid, "io_json<>'{}'".to_owned()),
+        };
         format!(
-            " AND {INDEXED_FILE_SAMPLE}
+            " AND {scope}
               AND json_extract(space_json, '$.volume_uuid_hi')='{}'
-              AND json_extract(space_json, '$.volume_uuid_lo')='{}'
-              AND json_extract(space_json, '$.inode_number')='{inode}'",
+              AND json_extract(space_json, '$.volume_uuid_lo')='{}'",
             (uuid >> 64) as u64,
             uuid as u64,
         )
@@ -371,14 +391,19 @@ fn write_history(
     write_query_rows(&db, &sql, output)
 }
 
-fn file_identity(value: &str) -> Option<(u128, u64)> {
-    let (uuid, inode) = value.split_once(':')?;
+fn volume_identity(uuid: &str) -> Option<u128> {
     if uuid.len() != 32 || !uuid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     let uuid = u128::from_str_radix(uuid, 16).ok()?;
+    (uuid != 0).then_some(uuid)
+}
+
+fn file_identity(value: &str) -> Option<HistoryFilter> {
+    let (uuid, inode) = value.split_once(':')?;
+    let uuid = volume_identity(uuid)?;
     let inode = inode.parse().ok()?;
-    (uuid != 0 && inode >= 2).then_some((uuid, inode))
+    (inode >= 2).then_some(HistoryFilter::File(uuid, inode))
 }
 
 fn write_delta(database: &Path, from: i64, to: i64, output: &mut dyn Write) -> io::Result<()> {
@@ -517,12 +542,19 @@ fn run() -> io::Result<()> {
         [flag, db, options @ ..] if flag == "--history" => {
             let mut after_id = None;
             let mut limit = None;
-            let mut file = None;
+            let mut filter = None;
             let mut pairs = options.chunks_exact(2);
             for pair in &mut pairs {
-                if pair[0] == "--file" && file.is_none() {
-                    file = pair[1].to_str().and_then(file_identity);
-                    if file.is_some() {
+                if filter.is_none() {
+                    filter = match pair[0].to_str() {
+                        Some("--file") => pair[1].to_str().and_then(file_identity),
+                        Some("--volume") => pair[1]
+                            .to_str()
+                            .and_then(volume_identity)
+                            .map(HistoryFilter::Volume),
+                        _ => None,
+                    };
+                    if filter.is_some() {
                         continue;
                     }
                 }
@@ -544,7 +576,7 @@ fn run() -> io::Result<()> {
                 Path::new(db),
                 after_id.unwrap_or(0),
                 limit,
-                file,
+                filter,
                 &mut io::stdout().lock(),
             )
         }
@@ -740,6 +772,38 @@ mod tests {
     }
 
     #[test]
+    fn volume_history_follows_uuid_across_mounts() {
+        let scratch = scratch();
+        let db = scratch.0.join("history.sqlite");
+        let same = b"volume_uuid_hi=1\nvolume_uuid_lo=2\n";
+        let other = b"volume_uuid_hi=1\nvolume_uuid_lo=3\n";
+        for (id, path, report, io) in [
+            (1, "/old-mount", same, Some(b"mount_id_lo=4\n".as_slice())),
+            (
+                2,
+                "/another-volume",
+                other,
+                Some(b"mount_id_lo=5\n".as_slice()),
+            ),
+            (3, "/file", same, None),
+            (4, "/new-mount", same, Some(b"mount_id_lo=6\n".as_slice())),
+        ] {
+            save_sample(&db, Path::new(path), id, report, io).unwrap();
+        }
+        let uuid = volume_identity("00000000000000010000000000000002").unwrap();
+        let filter = Some(HistoryFilter::Volume(uuid));
+        let mut output = Vec::new();
+        write_history(&db, 0, None, filter, &mut output).unwrap();
+        let rows: Vec<_> = std::str::from_utf8(&output).unwrap().lines().collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].contains(r#""id":"1""#));
+        assert!(rows[1].contains(r#""id":"4""#));
+        let mut paged = Vec::new();
+        write_history(&db, 1, Some(1), filter, &mut paged).unwrap();
+        assert_eq!(std::str::from_utf8(&paged).unwrap().trim_end(), rows[1]);
+    }
+
+    #[test]
     fn file_history_matches_live_and_offline_samples_by_indexed_inode() {
         let scratch = scratch();
         let db = scratch.0.join("history.sqlite");
@@ -760,7 +824,10 @@ mod tests {
             save_sample(&db, Path::new(path), id, report.as_bytes(), None).unwrap();
         }
         let identity = file_identity("0000000000000001ffffffffffffffff:9");
-        assert_eq!(identity, Some(((1u128 << 64) | u128::from(u64::MAX), 9)));
+        assert_eq!(
+            identity,
+            Some(HistoryFilter::File((1u128 << 64) | u128::from(u64::MAX), 9))
+        );
         let mut output = Vec::new();
         write_history(&db, 1, Some(2), identity, &mut output).unwrap();
         let rows: Vec<_> = std::str::from_utf8(&output).unwrap().lines().collect();
