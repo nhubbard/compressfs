@@ -323,15 +323,16 @@ overlap across the retained roots, and payload integrity. The kernel
 mounts the single-leaf namespace read-only, with nested VFS lookup and
 directory iteration. Inode metadata is cached for the mount lifetime.
 File reads traverse the existing paged extent tree and use the shared
-folio and Zstd path. A writable mount is refused. The kernel and
-formatter still use single-leaf namespaces.
+folio and Zstd path. A writable mount is refused. Kernel mounts
+still require single-leaf namespaces.
 
 `mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY`
 builds an offline-testable indexed image from a directory tree.
 It preserves sparse files and compresses independently stored chunks.
 The formatter verifies the unpublished image with the same indexed
-checker used by fsck. This first formatter requires the inode and
-directory records to fit in one leaf each.
+checker used by fsck. It packs inode and directory records across
+leaves and builds as many branch levels as needed within the
+format's depth limit.
 
 Header selection accepts an older readable slot when its alternate
 has invalid metadata. An I/O error is returned to the caller because

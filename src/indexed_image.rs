@@ -3,10 +3,12 @@
 use crate::{
     directory_page::{DirectoryLeaf, DirectoryRecord},
     extent_tree::{self, Extent, PAGE_SIZE},
+    extent_wire::Geometry,
     format::{crc32, CHUNK, MAX_STORED},
     indexed_checkpoint::IndexedCheckpoint,
     inode_page::{InodeLeaf, InodeRecord, MAX_RECORDS},
     invalid,
+    namespace_tree::{Branch, Child, Index, Key, MAX_LEVEL},
     paged_image::{encode_payload, mapped_chunks},
     paged_wire::DATA_START,
     publish, same_source,
@@ -22,7 +24,7 @@ use std::{
         ffi::OsStrExt,
         fs::{FileExt, MetadataExt, OpenOptionsExt},
     },
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY";
@@ -31,13 +33,10 @@ struct Input {
     inode: InodeRecord,
     parent: u64,
     name: OsString,
-    source: Option<(File, Metadata, Vec<Range<u64>>)>,
+    source: Option<(PathBuf, Metadata, Vec<Range<u64>>)>,
 }
 
 fn collect(path: &Path, parent: u64, name: &OsStr, inputs: &mut Vec<Input>) -> io::Result<()> {
-    if inputs.len() == MAX_RECORDS {
-        return Err(invalid("source exceeds one indexed inode leaf"));
-    }
     let metadata = path.symlink_metadata()?;
     let directory = metadata.is_dir();
     if !directory && !metadata.is_file() {
@@ -61,15 +60,9 @@ fn collect(path: &Path, parent: u64, name: &OsStr, inputs: &mut Vec<Input>) -> i
         if inode.size > crate::disk_v2::MAX_SIZE {
             return Err(invalid("input exceeds the indexed file size limit"));
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)?;
-        if !same_source(&metadata, &file.metadata()?) {
-            return Err(invalid("indexed input changed while opening"));
-        }
+        let file = open_file(path, &metadata)?;
         let mapped = mapped_chunks(&file, inode.size)?;
-        Some((file, metadata, mapped))
+        Some((path.to_owned(), metadata, mapped))
     };
     inputs.push(Input {
         inode,
@@ -80,9 +73,6 @@ fn collect(path: &Path, parent: u64, name: &OsStr, inputs: &mut Vec<Input>) -> i
     if directory {
         let mut entries = Vec::new();
         for entry in fs::read_dir(path)? {
-            if entries.len() == MAX_RECORDS - inputs.len() {
-                return Err(invalid("source exceeds one indexed inode leaf"));
-            }
             entries.push(entry?);
         }
         entries.sort_unstable_by_key(|entry| entry.file_name());
@@ -95,6 +85,116 @@ fn collect(path: &Path, parent: u64, name: &OsStr, inputs: &mut Vec<Input>) -> i
         }
     }
     Ok(())
+}
+
+fn open_file(path: &Path, expected: &Metadata) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !same_source(expected, &file.metadata()?) {
+        return Err(invalid("indexed input changed while opening"));
+    }
+    Ok(file)
+}
+
+fn reserve_page(offset: &Cell<u64>, capacity: u64) -> io::Result<u64> {
+    let address = offset.get();
+    let end = address
+        .checked_add(PAGE_SIZE as u64)
+        .filter(|&end| end <= capacity)
+        .ok_or(io::ErrorKind::StorageFull)?;
+    offset.set(end);
+    Ok(address)
+}
+
+fn build_branches(
+    image: &File,
+    page: &mut [u8; PAGE_SIZE],
+    offset: &Cell<u64>,
+    capacity: u64,
+    index: Index,
+    mut children: Vec<Child<'_>>,
+) -> io::Result<u64> {
+    let geometry = Geometry::new(DATA_START, capacity, 0)?;
+    for level in 1..=MAX_LEVEL {
+        if children.len() <= 1 {
+            return Ok(children.first().map_or(0, |child| child.address));
+        }
+        let mut branches = Vec::new();
+        let mut remaining = children.as_slice();
+        while !remaining.is_empty() {
+            let count = Branch::fit(remaining);
+            let (group, rest) = remaining.split_at(count);
+            let address = reserve_page(offset, capacity)?;
+            Branch::encode(page, index, geometry, address, level, group)?;
+            image.write_all_at(page, address)?;
+            branches.push(Child {
+                lower: group[0].lower,
+                address,
+            });
+            remaining = rest;
+        }
+        children = branches;
+    }
+    if children.len() == 1 {
+        return Ok(children[0].address);
+    }
+    Err(invalid("indexed namespace exceeds maximum tree level"))
+}
+
+fn write_namespace(
+    image: &File,
+    inputs: &[Input],
+    offset: &Cell<u64>,
+    capacity: u64,
+    page: &mut [u8; PAGE_SIZE],
+) -> io::Result<(u64, u64)> {
+    let mut children = Vec::new();
+    let inodes: Vec<_> = inputs.iter().map(|input| input.inode).collect();
+    for records in inodes.chunks(MAX_RECORDS) {
+        let address = reserve_page(offset, capacity)?;
+        InodeLeaf::encode(page, address, DATA_START, capacity, records)
+            .map_err(|_| invalid("invalid formatted inode leaf"))?;
+        image.write_all_at(page, address)?;
+        children.push(Child {
+            lower: Key {
+                number: records[0].number,
+                name: &[],
+            },
+            address,
+        });
+    }
+    let inode_root = build_branches(image, page, offset, capacity, Index::Inode, children)?;
+    let mut entries: Vec<_> = inputs[1..]
+        .iter()
+        .map(|input| DirectoryRecord {
+            parent: input.parent,
+            name: input.name.as_bytes(),
+            inode: input.inode.number,
+        })
+        .collect();
+    entries.sort_unstable_by(|a, b| (a.parent, a.name).cmp(&(b.parent, b.name)));
+    let mut children = Vec::new();
+    let mut remaining = entries.as_slice();
+    while !remaining.is_empty() {
+        let count = DirectoryLeaf::fit(remaining);
+        let (records, rest) = remaining.split_at(count);
+        let address = reserve_page(offset, capacity)?;
+        DirectoryLeaf::encode(page, address, DATA_START, capacity, records)
+            .map_err(|_| invalid("invalid formatted directory leaf"))?;
+        image.write_all_at(page, address)?;
+        children.push(Child {
+            lower: Key {
+                number: records[0].parent,
+                name: records[0].name,
+            },
+            address,
+        });
+        remaining = rest;
+    }
+    let directory_root = build_branches(image, page, offset, capacity, Index::Directory, children)?;
+    Ok((inode_root, directory_root))
 }
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
@@ -112,21 +212,13 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let capacity = number(capacity)?;
     let mut inputs = Vec::new();
     collect(Path::new(source), 0, OsStr::new(""), &mut inputs)?;
-    let inode_root = DATA_START;
-    let directory_root = if inputs.len() > 1 {
-        DATA_START + PAGE_SIZE as u64
-    } else {
-        0
-    };
-    let extent_start = inode_root + PAGE_SIZE as u64 * (1 + u64::from(directory_root != 0));
     let chunk_count = inputs
         .iter()
         .filter_map(|input| input.source.as_ref())
         .flat_map(|(_, _, runs)| runs)
         .map(|run| run.end - run.start)
         .sum();
-    let metadata_end =
-        extent_start + extent_tree::pages_for_records(chunk_count) * PAGE_SIZE as u64;
+    let metadata_end = DATA_START + extent_tree::pages_for_records(chunk_count) * PAGE_SIZE as u64;
     if metadata_end > capacity {
         return Err(io::ErrorKind::StorageFull.into());
     }
@@ -134,8 +226,8 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         uuid: uuid(id)?,
         capacity,
         sequence: 0,
-        inode_root,
-        directory_root,
+        inode_root: DATA_START,
+        directory_root: 0,
         extent_root: 0,
         next_inode: inputs.len() as u64 + 1,
     };
@@ -143,26 +235,13 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     checkpoint.encode(&mut page)?;
     publish(Path::new(output), |image| {
         image.set_len(capacity)?;
-        if directory_root != 0 {
-            let mut entries: Vec<_> = inputs[1..]
-                .iter()
-                .map(|input| DirectoryRecord {
-                    parent: input.parent,
-                    name: input.name.as_bytes(),
-                    inode: input.inode.number,
-                })
-                .collect();
-            entries.sort_unstable_by(|a, b| (a.parent, a.name).cmp(&(b.parent, b.name)));
-            DirectoryLeaf::encode(&mut page, directory_root, DATA_START, capacity, &entries)
-                .map_err(|_| invalid("source namespace exceeds one directory leaf"))?;
-            image.write_all_at(&page, directory_root)?;
-        }
+        let offset = Cell::new(metadata_end);
         if chunk_count != 0 {
-            let offset = Cell::new(metadata_end);
             let records = inputs
                 .iter_mut()
                 .filter_map(|input| {
-                    let (source, _, runs) = input.source.as_ref()?;
+                    let (path, expected, runs) = input.source.as_ref()?;
+                    let mut source = None;
                     let inode = &mut input.inode;
                     let offset = &offset;
                     let image = &*image;
@@ -171,7 +250,13 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
                     Some(runs.iter().cloned().flatten().map(move |index| {
                         let base = index * CHUNK as u64;
                         let logical = (inode.size - base).min(CHUNK as u64) as usize;
-                        source.read_exact_at(&mut raw[..logical], base)?;
+                        if source.is_none() {
+                            source = Some(open_file(path, expected)?);
+                        }
+                        source
+                            .as_ref()
+                            .unwrap()
+                            .read_exact_at(&mut raw[..logical], base)?;
                         let (bytes, codec) = encode_payload(&raw[..logical], &mut packed)?;
                         let start = offset.get();
                         let end = start
@@ -197,7 +282,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
                 })
                 .flatten();
             checkpoint.extent_root = extent_tree::build(
-                extent_start,
+                DATA_START,
                 metadata_end,
                 DATA_START,
                 capacity,
@@ -207,16 +292,14 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             )?;
         }
         for input in &inputs {
-            if let Some((file, expected, _)) = &input.source {
-                if !same_source(expected, &file.metadata()?) {
+            if let Some((path, expected, _)) = &input.source {
+                if !same_source(expected, &path.symlink_metadata()?) {
                     return Err(invalid("indexed input changed during format"));
                 }
             }
         }
-        let inodes: Vec<_> = inputs.iter().map(|input| input.inode).collect();
-        InodeLeaf::encode(&mut page, inode_root, DATA_START, capacity, &inodes)
-            .map_err(|_| invalid("invalid formatted inode leaf"))?;
-        image.write_all_at(&page, inode_root)?;
+        (checkpoint.inode_root, checkpoint.directory_root) =
+            write_namespace(image, &inputs, &offset, capacity, &mut page)?;
         image.sync_all()?;
         checkpoint.encode(&mut page)?;
         image.write_all_at(&page, 0)?;

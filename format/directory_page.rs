@@ -130,6 +130,21 @@ impl<'a> DirectoryLeaf<'a> {
         (0..self.count).map(|index| self.entry(index))
     }
 
+    pub(crate) fn fit(records: &[DirectoryRecord<'_>]) -> usize {
+        let mut remaining = CRC - HEADER;
+        records
+            .iter()
+            .take_while(|entry| {
+                let length = SLOT + PREFIX + entry.name.len();
+                if length > remaining {
+                    return false;
+                }
+                remaining -= length;
+                true
+            })
+            .count()
+    }
+
     pub fn encode(
         page: &mut [u8; PAGE_SIZE],
         address: u64,

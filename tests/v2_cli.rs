@@ -1574,3 +1574,56 @@ fn indexed_formatter_builds_deterministic_nested_images() {
     assert!(output.status.success(), "{:?}", output.stderr);
     assert_eq!(scratch.fsck(&["-n", "empty"]).status.code(), Some(0));
 }
+
+#[test]
+fn indexed_formatter_builds_branches_beyond_both_leaf_limits() {
+    let scratch = Scratch::create();
+    let tree = scratch.0.join("wide");
+    fs::create_dir(&tree).unwrap();
+    let suffix = "x".repeat(250);
+    for index in 0..250 {
+        let name = format!("{index:04}-{suffix}");
+        let bytes: &[u8] = if index == 249 {
+            b"far leaf payload"
+        } else {
+            b""
+        };
+        fs::write(tree.join(name), bytes).unwrap();
+    }
+    let output = scratch.run_version(
+        "--indexed",
+        &[
+            "format",
+            "branched",
+            "1048576",
+            "1bfb0449885b9ae2ce530fa87a304326",
+            "wide",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let checked = scratch.fsck(&["-n", "branched"]);
+    assert_eq!(checked.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("251 inode(s), 1 unique payload(s)"));
+    let bytes = fs::read(scratch.0.join("branched")).unwrap();
+    for (field, level) in [(40, 1), (48, 2)] {
+        let offset = u64::from_le_bytes(bytes[field..field + 8].try_into().unwrap()) as usize;
+        assert_eq!(&bytes[offset..offset + 8], b"CFSIDX01");
+        assert_eq!(bytes[offset + 16], level);
+    }
+    let failed = scratch.run_version(
+        "--indexed",
+        &[
+            "format",
+            "too-small",
+            "24576",
+            "1bfb0449885b9ae2ce530fa87a304326",
+            "wide",
+        ],
+    );
+    assert!(!failed.status.success());
+    assert!(!scratch.0.join("too-small").exists());
+}

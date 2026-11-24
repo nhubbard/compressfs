@@ -129,10 +129,21 @@ impl<'a> Branch<'a> {
         })
     }
 
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "reserved for the indexed formatter")
-    )]
+    pub(crate) fn fit(children: &[Child<'_>]) -> usize {
+        let mut remaining = CRC - HEADER;
+        children
+            .iter()
+            .take_while(|child| {
+                let length = PREFIX + child.lower.name.len();
+                if length > remaining {
+                    return false;
+                }
+                remaining -= length;
+                true
+            })
+            .count()
+    }
+
     pub(crate) fn encode(
         page: &mut Page,
         index: Index,
