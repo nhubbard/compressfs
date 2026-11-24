@@ -19,6 +19,9 @@ struct cfs_mount_info {
 	u64 image_len;
 	u32 entries;
 	u32 subdirs;
+	size_t max_stored;
+	size_t chunk_size;
+	size_t name_max;
 };
 
 struct cfs_read_state {
@@ -32,7 +35,8 @@ struct cfs_read_state {
 int cfs_register(void);
 void cfs_unregister(void);
 int cfs_read_bytes(struct super_block *sb, u64 offset, u8 *dst, size_t len);
-int cfs_decode(void *workspace, const u8 *src, size_t src_len, u8 *dst, size_t dst_len);
+int cfs_decode(void *workspace, const u8 *src, size_t src_len, u8 *dst,
+	       size_t dst_len, size_t max_window);
 int cfs_header(const u8 *bytes, size_t length, u64 device, size_t *metadata_len);
 int cfs_validate(const u8 *bytes, size_t length, u64 device,
 		 struct cfs_mount_info *info);

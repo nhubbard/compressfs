@@ -14,14 +14,9 @@
 #include "bridge.h"
 
 #define CFS_BLOCK 4096
-#define CFS_CHUNK (128 * 1024)
-#define CFS_MAX_STORED (CFS_CHUNK + 1024)
 #define CFS_MAGIC 0x5a534643
 #define CFS_ROOT_INO 1
 #define CFS_FIRST_INO 2
-#define CFS_NAME_MAX 63
-
-static_assert(PAGE_SIZE <= CFS_CHUNK && CFS_CHUNK % PAGE_SIZE == 0);
 
 struct cfs_sb {
 	struct cfs_read_state read;
@@ -49,14 +44,15 @@ int cfs_read_bytes(struct super_block *sb, u64 offset, u8 *dst, size_t len)
 	return 0;
 }
 
-int cfs_decode(void *workspace, const u8 *src, size_t src_len, u8 *dst, size_t dst_len)
+int cfs_decode(void *workspace, const u8 *src, size_t src_len, u8 *dst,
+	       size_t dst_len, size_t max_window)
 {
 	zstd_frame_header frame;
 	zstd_dctx *ctx;
 
 	if (zstd_get_frame_header(&frame, src, src_len) ||
 	    frame.frameType != ZSTD_frame || frame.dictID ||
-	    frame.windowSize > CFS_CHUNK || frame.frameContentSize != dst_len ||
+	    frame.windowSize > max_window || frame.frameContentSize != dst_len ||
 	    zstd_find_frame_compressed_size(src, src_len) != src_len)
 		return -EIO;
 
@@ -183,7 +179,7 @@ static int cfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	buf->f_bsize = CFS_BLOCK;
 	buf->f_blocks = s->info.image_len / CFS_BLOCK;
 	buf->f_files = s->info.entries + 1;
-	buf->f_namelen = CFS_NAME_MAX;
+	buf->f_namelen = s->info.name_max;
 	return ret;
 }
 
@@ -223,11 +219,14 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (ret)
 		return ret;
 
+	if (s->info.chunk_size < PAGE_SIZE || s->info.chunk_size % PAGE_SIZE)
+		return -EINVAL;
+
 	mutex_init(&s->lock);
 	s->read.sb = sb;
 	s->read.workspace = vmalloc(zstd_dctx_workspace_bound());
-	s->read.stored = vmalloc(CFS_MAX_STORED);
-	s->read.decoded = vmalloc(CFS_CHUNK);
+	s->read.stored = vmalloc(s->info.max_stored);
+	s->read.decoded = vmalloc(s->info.chunk_size);
 	if (!s->read.workspace || !s->read.stored || !s->read.decoded)
 		return -ENOMEM;
 

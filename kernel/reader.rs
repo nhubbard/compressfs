@@ -46,6 +46,7 @@ unsafe extern "C" {
         src_len: usize,
         dst: *mut u8,
         dst_len: usize,
+        max_window: usize,
     ) -> i32;
 }
 
@@ -64,6 +65,9 @@ struct MountInfo {
     image_len: u64,
     entries: u32,
     subdirs: u32,
+    max_stored: usize,
+    chunk_size: usize,
+    name_max: usize,
 }
 
 #[repr(C)]
@@ -115,6 +119,9 @@ unsafe extern "C" fn cfs_validate(
             image_len: image.header.image_len,
             entries: image.header.entries as u32,
             subdirs: image.validate()?,
+            max_stored: format::MAX_STORED,
+            chunk_size: CHUNK,
+            name_max: format::NAME_MAX,
         })
     });
     match result {
@@ -195,7 +202,8 @@ unsafe extern "C" fn cfs_read_page(
     // SAFETY: C holds the scratch/cache mutex throughout the call and the
     // subsequent copy. Metadata is immutable and valid for the call.
     let (state, bytes) = unsafe { (&mut *state, slice::from_raw_parts(bytes, length)) };
-    match read_page(state, bytes, index, offset, page_len) {
+    // SAFETY: The mount allocated both disjoint scratch buffers using MountInfo.
+    match unsafe { read_page(state, bytes, index, offset, page_len) } {
         Ok((ptr, len)) => {
             // SAFETY: C owns the result slot and consumes the pointer under the mutex.
             unsafe { out.write(ptr) };
@@ -205,7 +213,9 @@ unsafe extern "C" fn cfs_read_page(
     }
 }
 
-fn read_page(
+// SAFETY: The state owns live, disjoint scratch buffers and a Zstd workspace.
+// The caller must hold exclusive access until it has consumed the returned range.
+unsafe fn read_page(
     state: &mut ReadState,
     bytes: &[u8],
     index: usize,
@@ -225,7 +235,7 @@ fn read_page(
     let ext = image.extent(key).map_err(|_| EUCLEAN)?;
     let within = (offset % CHUNK as u64) as usize;
     let len = (page_len as u64).min(record.size - offset) as usize;
-    if within + len > ext.logical {
+    if len > ext.logical.saturating_sub(within) {
         return Err(EIO);
     }
     if state.cached != key + 1 {
@@ -249,6 +259,7 @@ fn read_page(
                 ext.stored,
                 state.decoded,
                 ext.logical,
+                CHUNK,
             )
         })?;
         state.cached = key + 1;

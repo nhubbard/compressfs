@@ -78,15 +78,20 @@ static void reject_mount(const char *name, unsigned long flags, int error)
 	detach(loop);
 }
 
-static void reject_read(const char *name, off_t offset)
+static void reject_read(const char *name, off_t offset, off_t intact)
 {
 	int loop = attach(name, 0);
-	char buf;
-	int fd;
+	char buf, expected;
+	int fd, source;
 
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, name);
 	fd = open_file(ROOT "/sample");
+	source = open_file("/fixtures/expected");
+	check(pread(source, &expected, 1, intact) == 1, "intact fixture offset");
+	close(source);
 	check(pread(fd, &buf, 1, offset) == -1 && errno == EIO, name);
+	check(pread(fd, &buf, 1, intact) == 1 && buf == expected, "intact chunk after EIO");
+	check(pread(fd, &buf, 1, offset) == -1 && errno == EIO, "retry corrupt chunk");
 	close(fd);
 	check(umount(ROOT) == 0, name);
 	detach(loop);
@@ -178,7 +183,9 @@ static void verify_sample(const unsigned char *expected, size_t size, unsigned i
 	ssize_t n;
 	size_t pos = 0;
 	uint32_t calculated = UINT32_MAX;
-	void *map;
+	const unsigned char *map;
+	size_t page_size = sysconf(_SC_PAGESIZE);
+	size_t mapped_size = (size + page_size - 1) / page_size * page_size;
 
 	check(fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
 	      st.st_size == (off_t)size && (st.st_mode & 0777) == 0444 &&
@@ -195,9 +202,11 @@ static void verify_sample(const unsigned char *expected, size_t size, unsigned i
 		pos += n;
 	}
 	check(n == 0 && pos == size && ~calculated == crc, "sequential length and CRC32");
-	map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+	map = mmap(NULL, mapped_size, PROT_READ, MAP_PRIVATE, fd, 0);
 	check(map != MAP_FAILED && !memcmp(map, expected, size), "read-only mmap");
-	check(munmap(map, size) == 0, "munmap");
+	for (size_t i = size; i < mapped_size; i++)
+		check(map[i] == 0, "zero-filled EOF tail");
+	check(munmap((void *)map, mapped_size) == 0, "munmap");
 	close(fd);
 }
 
@@ -249,9 +258,9 @@ static void run(void)
 	reject_mount("bad-extent-offset", MS_RDONLY, EUCLEAN);
 	reject_mount("bad-size", MS_RDONLY, EUCLEAN);
 	reject_mount("short-device", MS_RDONLY, EUCLEAN);
-	reject_read("bad-payload-crc", 0);
-	reject_read("bad-frame", 0);
-	reject_read("short-frame", CHUNK * 2);
+	reject_read("bad-payload-crc", 0, CHUNK);
+	reject_read("bad-frame", 0, CHUNK);
+	reject_read("short-frame", CHUNK * 2, 0);
 	puts("VM: corrupt metadata, device truncation and invalid frames rejected");
 
 	loop = attach("empty-root", 0);

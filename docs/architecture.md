@@ -103,9 +103,10 @@ Explicit readahead and async submission are future work. [VFS folio contracts](h
   and directory name pointers live until the VFS operations that use them
   return. Header, mount info, and entry result slots have exclusive writers.
 - `repr(C)` bridge structures use fixed-width fields and native `size_t`
-  where indicated. The C and Rust sides must agree on the sizes in
-  `bridge.h`, the scratch capacities, and the 128 KiB chunk boundary.
-  `PAGE_SIZE` must divide the chunk size. The mapping uses base-size folios.
+  where indicated. Rust returns the scratch capacities and chunk size from
+  the validated format as part of the mount result. The C adapter rejects
+  mounts when `PAGE_SIZE` does not divide that chunk size. The mapping uses
+  base-size folios.
 - The scratch buffers are disjoint and owned by the mounted filesystem. A
   successful block read initializes the stored slice. A verified frame and a
   successful decode initialize the requested output range. Rust returns a
@@ -141,10 +142,11 @@ Kbuild compiled, ran modpost, linked, and generated module BTF for the matching
 CachyOS kernel. The guest loaded and unloaded both modules. Tests verified
 deterministic images, directory entries and metadata, empty files and roots,
 five valid mount cycles, CRC32 and byte equality, repeated concurrent and
-chunk-boundary reads, and private read-only mmap. Bad magic, bad metadata
+chunk-boundary reads, and private read-only mmap with a zero-filled EOF tail. Bad magic, bad metadata
 CRC, invalid offsets and sizes with repaired checksums, and truncated devices
 failed mount. Corrupt payload CRCs and invalid or truncated Zstd frames with
-repaired metadata checksums failed reads with `EIO`. Mount and remount
+repaired metadata checksums failed reads with `EIO`, including on retry.
+Intact chunks were still readable on the same mount. Mount and remount
 write access was rejected. `make test` also exercises the shared Rust parser
 and image writer in userspace.
 
