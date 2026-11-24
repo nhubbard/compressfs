@@ -293,6 +293,17 @@ the slot, and zero denotes an empty extent tree. Allocations start
 at byte 8192. The experimental inline inode represents key 1. Multiple inodes
 require separate inode and directory indexes.
 
+The inode index leaf codec is implemented separately from the inline
+checkpoint format. A `CFSINO01` page stores its own block address and
+up to 84 fixed-width records sorted by 64-bit inode number. Records
+hold size, allocated bytes, owner, group, link count, and type and
+permissions. Inode 1 is reserved for the root directory. A regular
+inode with zero links can retain data while open. The codec checks
+addresses, record bounds, ordering, reserved bytes, and page CRC.
+Directory records will refer to these numbers by parent and name.
+Checkpoint roots, index branches, and validation across namespace
+and extent indexes are still required before mounting this layout.
+
 Header selection accepts an older readable slot when its alternate
 has invalid metadata. An I/O error is returned to the caller because
 an unreadable slot could hold a newer generation. Two valid headers

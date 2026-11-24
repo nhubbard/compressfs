@@ -11,6 +11,8 @@ mod extent_wire;
 #[cfg_attr(not(test), allow(dead_code, reason = "kernel-only read helpers"))]
 #[path = "../format/v1.rs"]
 mod format;
+#[path = "../format/inode_page.rs"]
+pub mod inode_page;
 pub mod paged_checkpoint;
 mod paged_image;
 #[path = "../format/paged_checkpoint.rs"]
