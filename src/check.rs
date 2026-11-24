@@ -9,7 +9,7 @@ use std::{
     io::{self, Seek, SeekFrom},
     os::unix::{
         ffi::OsStrExt,
-        fs::{FileExt, FileTypeExt, OpenOptionsExt},
+        fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt},
     },
     path::Path,
 };
@@ -394,7 +394,8 @@ pub(super) fn open_source(path: &Path, writable: bool) -> io::Result<(File, u64)
 }
 
 pub(super) fn open_block_device(path: &Path, writable: bool) -> io::Result<(File, u64)> {
-    if !path.metadata()?.file_type().is_block_device() {
+    let expected = path.metadata()?;
+    if !expected.file_type().is_block_device() {
         return Err(invalid("operation requires a block device"));
     }
 
@@ -405,7 +406,8 @@ pub(super) fn open_block_device(path: &Path, writable: bool) -> io::Result<(File
         .write(writable)
         .custom_flags(libc::O_EXCL | libc::O_NONBLOCK)
         .open(path)?;
-    if !file.metadata()?.file_type().is_block_device() {
+    let opened = file.metadata()?;
+    if !opened.file_type().is_block_device() || opened.rdev() != expected.rdev() {
         return Err(invalid("block device changed while opening"));
     }
     let capacity = file.seek(SeekFrom::End(0))?;
