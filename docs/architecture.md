@@ -71,7 +71,9 @@ container-image filesystem with a different metadata and storage model.
 
 1. The Rust module registers the filesystem via C. VFS opens the source block
    device through `get_tree_bdev`. V1 requires a read-only mount. V2
-   accepts a fixed mount mode for the lifetime of its superblock.
+   keeps the initial backing device access mode for the lifetime of its
+   superblock. A mount opened writable can pause in read-only mode and
+   resume writes after a clean transition.
 2. The shim reads a fixed header, Rust verifies it and bounds the metadata
    allocation, and the complete immutable metadata is read and validated
    before root creation. The maximum allocation for metadata is 1,933,376
@@ -403,7 +405,7 @@ remain available. Pipe-to-file splice uses `iter_file_splice_write` to
 route writes through the normal checkpointed iterator. The pipe advances
 by the accepted byte count. The VFS also uses this splice path for
 `copy_file_range` within the same volume. It copies file data into new
-allocations. Mount mode is fixed for the life of the superblock.
+allocations.
 [Linux splice implementation](https://github.com/torvalds/linux/blob/master/fs/splice.c)
 
 ## Checkpoint publication
@@ -486,8 +488,9 @@ cold status before using the same checkpoint protocol as a foreground
 write. It discards candidates that save no allocated block. Between
 candidates, the worker ends its batch early if the scheduler requests
 rescheduling. The `recompress_cpu_yields` counter records these early
-exits. The queue is drained and destroyed on read-only remount or before
-block-device teardown. [Linux workqueues](https://docs.kernel.org/core-api/workqueue.html)
+exits. A read-only remount drains and suspends the queue. A successful
+writable remount resumes it if recompression was enabled. Unmount
+destroys the queue before block-device teardown. [Linux workqueues](https://docs.kernel.org/core-api/workqueue.html)
 
 ## Upstream Rust API candidates
 

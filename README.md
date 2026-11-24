@@ -63,6 +63,11 @@ On a writable mount, a positive delay enables or resumes the worker and
 `recompress=0` pauses it. Edit images with the
 offline tool while unmounted.
 
+An originally writable mount can switch to read-only and resume writes
+with a later read-write remount. The read-only transition drains pending
+writeback and suspends maintenance. A mount opened read-only needs a
+fresh mount to acquire writable device access.
+
 ## Build the module and run the VM tests
 
 Point Kbuild at the prepared build tree for the guest kernel. Use the same

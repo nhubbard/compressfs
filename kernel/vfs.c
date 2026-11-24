@@ -125,6 +125,7 @@ struct cfs_sb {
 	bool mounted_writable;
 	bool remounting_ro;
 	bool writeback;
+	bool recompress_suspended;
 	bool orphan_initialized;
 	bool orphan_stopped;
 	spinlock_t orphan_lock;
@@ -225,7 +226,7 @@ static bool cfs_recompress_can_reclaim(struct cfs_sb *s)
 {
 	return s->cold_seconds && s->recompress_sequence &&
 	       s->recompress_sequence == s->commit.sequence &&
-	       !s->commit.frozen && !s->private_checkpoint && !s->pending &&
+	       !s->remounting_ro && !s->commit.frozen && !s->private_checkpoint && !s->pending &&
 	       !atomic_read(&s->foreground);
 }
 
@@ -264,7 +265,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	int picked;
 
 	/* Foreground operations win both snapshot lock acquisitions. */
-	if (!(READ_ONCE(sb->s_flags) & SB_ACTIVE))
+	if (!(READ_ONCE(sb->s_flags) & SB_ACTIVE) || sb_rdonly(sb))
 		return false;
 	if (!sb_start_write_trylock(sb)) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
@@ -274,7 +275,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	if (!down_read_trylock(&s->snapshot_lock))
 		goto release;
 	picked = 0;
-	if (s->private_checkpoint || s->pending || atomic_read(&s->foreground)) {
+	if (s->remounting_ro || s->private_checkpoint || s->pending || atomic_read(&s->foreground)) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
 	} else if (!s->commit.frozen && s->info.free_blocks <= 1) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_NO_SPACE]);
@@ -327,7 +328,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		u64 reserve = s->info.free_blocks > chunk_blocks ? chunk_blocks : 1;
 
 		/* Below one raw chunk, allow reclamation while leaving a data block. */
-		if (s->private_checkpoint || s->pending)
+		if (s->remounting_ro || s->private_checkpoint || s->pending)
 			picked = -EAGAIN;
 		else if (s->info.free_blocks < reserve + blocks)
 			picked = -ENOSPC;
@@ -806,7 +807,7 @@ static void cfs_orphan_work(struct work_struct *work)
 	ret = 0;
 	if (s->remounting_ro || s->commit.frozen)
 		goto unlock;
-	if (s->pending || s->private_checkpoint) {
+	if (sb_rdonly(sb) || s->pending || s->private_checkpoint) {
 		ret = -EAGAIN;
 		goto unlock;
 	}
@@ -2107,12 +2108,19 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 }
 
 /* Serialized by s_umount during reconfigure and teardown. */
+static void cfs_suspend_recompress(struct cfs_sb *s)
+{
+	if (!s->recompress_wq || !s->cold_seconds || s->recompress_suspended)
+		return;
+	disable_delayed_work_sync(&s->recompress);
+	s->recompress_suspended = true;
+}
+
 static void cfs_stop_recompress(struct cfs_sb *s)
 {
 	if (!s->recompress_wq)
 		return;
-	if (s->cold_seconds)
-		disable_delayed_work_sync(&s->recompress);
+	cfs_suspend_recompress(s);
 	destroy_workqueue(s->recompress_wq);
 	s->recompress_wq = NULL;
 }
@@ -2232,6 +2240,38 @@ static void cfs_retune_recompress(struct cfs_sb *s, u32 seconds)
 	}
 }
 
+static int cfs_resume_writable(struct super_block *sb, struct cfs_sb *s)
+{
+	int ret = 0;
+
+	/* Only mounts that acquired a writable device and inode ops can resume. */
+	if (!s->mounted_writable || !(sb->s_bdev_file->f_mode & FMODE_WRITE) ||
+	    bdev_read_only(sb->s_bdev))
+		return -EROFS;
+	down_write(&s->snapshot_lock);
+	if (s->commit.frozen || s->pending)
+		ret = -EIO;
+	else
+		s->remounting_ro = false;
+	up_write(&s->snapshot_lock);
+	if (ret)
+		return ret;
+
+	/* The VFS clears SB_RDONLY after this hook returns. Workers can retry. */
+	if (s->recompress_suspended) {
+		s->recompress_suspended = false;
+		enable_delayed_work(&s->recompress);
+		queue_delayed_work(s->recompress_wq, &s->recompress, HZ);
+	}
+	if (s->orphan_stopped) {
+		s->orphan_stopped = false;
+		enable_delayed_work(&s->orphan_work);
+		queue_delayed_work(system_freezable_wq, &s->orphan_work,
+				   msecs_to_jiffies(CFS_ORPHAN_DELAY_MS));
+	}
+	return 0;
+}
+
 static int cfs_reconfigure(struct fs_context *fc)
 {
 	const struct cfs_mount_options *opts = fc->fs_private;
@@ -2252,13 +2292,13 @@ static int cfs_reconfigure(struct fs_context *fc)
 	if (!change_ro)
 		return 0;
 	if (!(fc->sb_flags & SB_RDONLY))
-		return -EROFS;
+		return cfs_resume_writable(sb, s);
 
 	/* Also gate existing writers during an emergency forced remount. */
 	down_write(&s->snapshot_lock);
 	s->remounting_ro = true;
 	up_write(&s->snapshot_lock);
-	cfs_stop_recompress(s);
+	cfs_suspend_recompress(s);
 	cfs_stop_orphans(s);
 	/* An EIO here means the commit path is frozen until unmount. */
 	return cfs_sync_fs(sb, 1);

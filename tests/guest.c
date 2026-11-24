@@ -1331,8 +1331,6 @@ static void verify_readonly_remount(void)
 	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT | MS_RDONLY,
 		    "writeback,recompress=2") == 0, "read-only remount drains writes");
 	check(open(ROOT "/sample", O_WRONLY) < 0 && errno == EROFS, "write open after remount");
-	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT, NULL) < 0 && errno == EROFS,
-	      "read-only remount cannot resume writes");
 	sleep(3);
 	fd = open_file(ROOT "/sample");
 	stats = space_stats(fd);
@@ -1340,13 +1338,30 @@ static void verify_readonly_remount(void)
 	      !stats.pending && !stats.frozen, "remount drains writes and stops recompression");
 	check_window(fd, payload, CHUNK, CHUNK - 512, 512);
 	close(fd);
-	check(umount(ROOT) == 0, "read-only transition unmount");
+	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT, NULL) == 0,
+	      "resume writes on an originally writable mount");
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0 && pwrite(fd, "W", 1, 0) == 1 && fsync(fd) == 0,
+	      "publish another checkpoint after resuming");
+	for (int i = 0; i < 80; i++) {
+		stats = space_stats(fd);
+		if (stats.zstd == 1)
+			break;
+		usleep(100000);
+	}
+	check(stats.zstd == 1 && !stats.frozen, "recompression restarts after resuming writes");
+	payload[0] = 'W';
+	close(fd);
+	check(umount(ROOT) == 0, "unmount after resuming writes");
 	detach(loop);
 
-	loop = attach("v2-remount", 0);
+	loop = attach("v2-remount", 1);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
 	      "reopen image after read-only transition");
+	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT, NULL) < 0 &&
+	      (errno == EROFS || errno == EACCES), "initially read-only mount cannot acquire writable state by remount");
 	fd = open_file(ROOT "/sample");
+	check_window(fd, payload, CHUNK, 0, 4096);
 	check_window(fd, payload, CHUNK, CHUNK - 512, 512);
 	close(fd);
 	check(umount(ROOT) == 0, "reopened image unmount");
