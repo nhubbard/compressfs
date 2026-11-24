@@ -2164,6 +2164,9 @@ fn fsck_repairs_indexed_from_either_surviving_checkpoint() {
     .status
     .success());
     assert!(run(&["chmod", "healthy", "2", "600"]).status.success());
+    let file_totals = run(&["inspect-file", "healthy", "2"]);
+    assert!(file_totals.status.success(), "{:?}", file_totals.stderr);
+    let file_totals = String::from_utf8(file_totals.stdout).unwrap();
     let original = scratch.0.join("healthy");
     let refused = scratch.fsck(&["--repair-copy", "unneeded", "healthy"]);
     assert_eq!(refused.status.code(), Some(16));
@@ -2218,6 +2221,20 @@ fn fsck_repairs_indexed_from_either_surviving_checkpoint() {
             .any(|line| line == format!("sequence={}", 1 - damaged_sequence)));
         assert!(report.lines().any(|line| line == "checkpoint_degraded=1"));
         assert!(!report.contains("free_data_bytes="));
+        let file_inspection = run(&["inspect-file", "damaged", "2"]);
+        assert!(
+            file_inspection.status.success(),
+            "{:?}",
+            file_inspection.stderr
+        );
+        assert_eq!(
+            String::from_utf8(file_inspection.stdout).unwrap(),
+            file_totals.replacen(
+                "sequence=1",
+                &format!("sequence={}", 1 - damaged_sequence),
+                1
+            )
+        );
         let strict = run(&["inspect", "damaged", "--require-healthy"]);
         assert!(!strict.status.success() && strict.stdout.is_empty());
         assert!(String::from_utf8_lossy(&strict.stderr).contains(&format!(

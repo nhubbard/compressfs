@@ -4,7 +4,7 @@ use crate::{
     check::read_paged_payload,
     directory_page::{DirectoryLeaf, DirectoryRecord},
     extent_tree::{self, PAGE_SIZE},
-    extent_wire::Geometry,
+    extent_wire::{Geometry, PayloadTotals},
     format::{CHUNK, MAX_STORED},
     indexed_checkpoint::{
         IndexedCheckpoint, IndexedCheckpoints, IndexedFormat, InvalidIndexedCheckpoint,
@@ -217,6 +217,7 @@ fn load_readable(file: &File, capacity: u64) -> io::Result<IndexedCheckpoints> {
 }
 
 pub(crate) struct NamespaceTotals {
+    file: Option<(InodeRecord, PayloadTotals)>,
     pub inodes: usize,
     pub orphan_inodes: usize,
     pub orphan_allocated_bytes: u64,
@@ -260,7 +261,7 @@ pub(crate) fn verify_layout(
     retained: &IndexedCheckpoints,
     verify_payload: impl FnMut(extent_tree::Extent) -> io::Result<()>,
 ) -> io::Result<(NamespaceTotals, extent_tree::AllocationUsage)> {
-    verify_layout_with_link_targets(file, retained, verify_payload, true)
+    verify_layout_with_link_targets(file, retained, verify_payload, true, None)
 }
 
 fn verify_layout_with_link_targets(
@@ -268,6 +269,7 @@ fn verify_layout_with_link_targets(
     retained: &IndexedCheckpoints,
     verify_payload: impl FnMut(extent_tree::Extent) -> io::Result<()>,
     verify_link_targets: bool,
+    file_number: Option<u64>,
 ) -> io::Result<(NamespaceTotals, extent_tree::AllocationUsage)> {
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
     let checkpoints: Vec<_> = retained
@@ -296,6 +298,7 @@ fn verify_layout_with_link_targets(
     }
     let current_index = usize::from(retained.previous.is_some());
     let mut recompress_candidates = 0;
+    let mut file_payload = PayloadTotals::default();
     let mut usage = extent_tree::verify_root_allocations(
         &roots,
         DATA_START,
@@ -320,6 +323,9 @@ fn verify_layout_with_link_targets(
             let allocated = u64::from(extent.stored).next_multiple_of(PAGE_SIZE as u64);
             if index == current_index && inode.record.links != 0 && allocated > PAGE_SIZE as u64 {
                 recompress_candidates += 1;
+            }
+            if index == current_index && file_number == Some(number) {
+                file_payload.add(PayloadTotals::from_extent(extent))?;
             }
             inode.allocated = inode
                 .allocated
@@ -354,6 +360,9 @@ fn verify_layout_with_link_targets(
         .ok_or_else(|| malformed("missing indexed namespace"))?;
     let orphans = current.values().filter(|inode| inode.record.links == 0);
     let totals = NamespaceTotals {
+        file: file_number
+            .and_then(|number| current.get(&number))
+            .map(|inode| (inode.record, file_payload)),
         inodes: current.len(),
         retained_only_bytes,
         recompress_candidates,
@@ -426,13 +435,26 @@ pub(crate) fn readable_layout(
     NamespaceTotals,
     extent_tree::AllocationUsage,
 )> {
-    select_readable_layout(file, capacity, true)
+    select_readable_layout(file, capacity, true, None)
+}
+
+pub(crate) fn readable_file_totals(
+    file: &File,
+    capacity: u64,
+    number: u64,
+) -> io::Result<(IndexedCheckpoints, InodeRecord, PayloadTotals)> {
+    let (retained, totals, _) = select_readable_layout(file, capacity, true, Some(number))?;
+    let (record, payload) = totals
+        .file
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "indexed inode not found"))?;
+    Ok((retained, record, payload))
 }
 
 fn select_readable_layout(
     file: &File,
     capacity: u64,
     verify_link_targets: bool,
+    file_number: Option<u64>,
 ) -> io::Result<(
     IndexedCheckpoints,
     NamespaceTotals,
@@ -440,7 +462,7 @@ fn select_readable_layout(
 )> {
     let retained = load_readable(file, capacity)?;
     let layout = |roots: &IndexedCheckpoints| {
-        verify_layout_with_link_targets(file, roots, |_| Ok(()), verify_link_targets)
+        verify_layout_with_link_targets(file, roots, |_| Ok(()), verify_link_targets, file_number)
     };
     let error = match layout(&retained) {
         Ok((totals, usage)) => return Ok((retained, totals, usage)),
@@ -631,7 +653,7 @@ pub(crate) fn convert_to_extended(
 /// Recover readable payloads from the newest structurally readable generation.
 /// Damaged regular-file extents become holes. Bad link targets lose all names.
 pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> io::Result<u8> {
-    let (retained, _, _) = select_readable_layout(file, capacity, false)?;
+    let (retained, _, _) = select_readable_layout(file, capacity, false, None)?;
     let selected = retained.current;
     let capacity = selected.capacity;
     let mut metadata = BTreeMap::new();

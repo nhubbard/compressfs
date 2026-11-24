@@ -3,7 +3,7 @@
 use crate::{
     directory_page::{DirectoryLeaf, DirectoryRecord},
     extent_tree::{self, Extent, PAGE_SIZE},
-    extent_wire::{Geometry, PayloadTotals},
+    extent_wire::Geometry,
     format::{crc32, CHUNK, MAX_STORED},
     indexed_check,
     indexed_checkpoint::{IndexedCheckpoint, IndexedCheckpoints, IndexedFormat},
@@ -576,25 +576,17 @@ fn find_inode(file: &File, checkpoint: IndexedCheckpoint, inode: u64) -> io::Res
 
 fn inspect_file(source: &Path, inode: u64) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(source, false)?;
-    let checkpoint = select_read_checkpoint(&file, capacity, false)?;
-    let record = find_inode(&file, checkpoint, inode)?;
+    let (retained, record, totals) = indexed_check::readable_file_totals(&file, capacity, inode)?;
+    let checkpoint = retained.current;
+    if retained.degraded {
+        eprintln!(
+            "reading indexed data from surviving checkpoint {}",
+            checkpoint.sequence
+        );
+    }
     if record.mode & 0o170000 != 0o100000 {
         return Err(invalid("indexed inode is not a regular file"));
     }
-    let mut totals = PayloadTotals::default();
-    extent_tree::walk(
-        checkpoint.extent_root,
-        DATA_START,
-        checkpoint.capacity,
-        checkpoint.sequence,
-        |at, page| file.read_exact_at(page, at),
-        |(number, _), extent| {
-            if number == inode {
-                totals.add(PayloadTotals::from_extent(extent))?;
-            }
-            Ok(())
-        },
-    )?;
     println!(
         "sequence={}\nvolume_uuid_hi={}\nvolume_uuid_lo={}\ninode_number={inode}\nlogical_bytes={}\nmapped_bytes={}\nstored_bytes={}\nallocated_bytes={}\nraw_extents={}\nzstd_extents={}",
         checkpoint.sequence,
