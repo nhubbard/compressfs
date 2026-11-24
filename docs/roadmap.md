@@ -68,6 +68,12 @@ The `vm-nvme-indexed-wide` probe mounts an indexed volume with 131,073
 extents by default, appends one more, remounts, and verifies the volume
 offline. Use `VM_INDEXED_WIDE_EXTENTS` to increase the number of mapped
 chunks. For example, 1048577 extents exercise writes beyond 128 GiB.
+To exercise the 700 GB logical address range, run
+`VM_INDEXED_WIDE_EXTENTS=5340577 VM_MEMORY_MIB=2048 VM_TIMEOUT=300 make vm-nvme-indexed-wide`.
+This uses one visible byte per mapped chunk and measures the cost of
+validating millions of extents. In a QEMU run, mount took 31.2 s and an
+append with fsync took 2.37 s, of which 2.28 s was staged validation.
+The append used seven backing read windows.
 In one QEMU run at that size, mount took 6.68 s and an extent insertion
 with fsync took 448 ms. Staged validation accounted for 419 ms, and
 the insertion still used six backing read windows.
