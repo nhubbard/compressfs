@@ -379,11 +379,12 @@ are outside this primitive.
 `mkcompressfs --paged overwrite-chunk IMAGE NAME CHUNK SOURCE` replaces
 one mapped chunk in a detached regular image. The source must match its
 visible length. The command checks allocations across both retained
-roots and reserves one contiguous range for the new payload and tree
-path. It keeps Zstd when it saves a 4 KiB allocation. It syncs both
+roots and reserves separate free ranges for the new payload and tree
+path, placing the larger request first. It keeps Zstd when it saves a
+4 KiB allocation. It syncs both
 before publishing the alternate checkpoint,
 then syncs and checks the result. It refuses degraded images or images
-without enough contiguous free blocks. This offline allocator builds
+without a free run large enough for each reservation. This offline allocator builds
 an in-memory map. Native writable mounts and an on-disk allocation
 index remain pending.
 The guest regression mounts a multileaf image after an offline

@@ -179,19 +179,26 @@ pub(crate) struct AllocationUsage {
 }
 
 impl AllocationUsage {
-    pub(crate) fn first_fit(&self, start: u64, capacity: u64, length: u64) -> io::Result<u64> {
+    pub(crate) fn reserve(&mut self, start: u64, capacity: u64, length: u64) -> io::Result<u64> {
         let mut cursor = start;
         for (&offset, allocation) in &self.occupied {
             if offset - cursor >= length {
-                return Ok(cursor);
+                break;
             }
             cursor = allocation.end;
         }
-        if capacity - cursor >= length {
-            Ok(cursor)
-        } else {
-            Err(io::ErrorKind::StorageFull.into())
+        if capacity - cursor < length {
+            return Err(io::ErrorKind::StorageFull.into());
         }
+        self.occupied.insert(
+            cursor,
+            Allocation {
+                end: cursor + length,
+                root_index: usize::MAX,
+                payload: None,
+            },
+        );
+        Ok(cursor)
     }
 }
 

@@ -1071,3 +1071,73 @@ fn paged_overwrites_rotate_checkpoints_and_reuse_retired_blocks() {
     assert_eq!(read.stdout, vec![b'B'; 131072]);
     assert_eq!(scratch.fsck(&["-n", "tight"]).status.code(), Some(0));
 }
+
+#[test]
+fn paged_overwrite_allocates_in_separate_free_ranges() {
+    use compressfs::{
+        extent_tree::{self, Extent, PAGE_SIZE},
+        paged_checkpoint::{Checkpoint, Inode, DATA_START},
+    };
+
+    let scratch = Scratch::create();
+    let file = fs::File::create(scratch.0.join("fragmented")).unwrap();
+    let capacity = 24576;
+    file.set_len(capacity).unwrap();
+    let payload = 16384;
+    file.write_all_at(b"x", payload).unwrap();
+    let root = extent_tree::build(
+        DATA_START,
+        12288,
+        DATA_START,
+        capacity,
+        0,
+        [Ok((
+            (1, 0),
+            Extent {
+                offset: payload,
+                generation: 0,
+                stored: 1,
+                logical: 1,
+                visible: 1,
+                codec: 0,
+                crc: 0x8cdc1683,
+            },
+        ))],
+        |offset, page| file.write_all_at(page, offset),
+    )
+    .unwrap();
+    let checkpoint = Checkpoint {
+        uuid: [1; 16],
+        sequence: 0,
+        capacity,
+        extent_root: root,
+        inode: Some(Inode::new(b"sample", 1).unwrap()),
+        extent_pages: None,
+    };
+    file.write_all_at(&checkpoint.encode().unwrap(), 0).unwrap();
+    fs::write(scratch.0.join("new"), b"y").unwrap();
+    let updated = Command::new(env!("CARGO_BIN_EXE_mkcompressfs"))
+        .current_dir(&scratch.0)
+        .args([
+            "--paged",
+            "overwrite-chunk",
+            "fragmented",
+            "sample",
+            "0",
+            "new",
+        ])
+        .output()
+        .unwrap();
+    assert!(updated.status.success(), "{:?}", updated.stderr);
+    assert_eq!(scratch.fsck(&["-n", "fragmented"]).status.code(), Some(0));
+    let image = fs::read(scratch.0.join("fragmented")).unwrap();
+    let next = Checkpoint::decode(
+        image[PAGE_SIZE..2 * PAGE_SIZE].try_into().unwrap(),
+        1,
+        capacity,
+    )
+    .unwrap();
+    assert_eq!(next.extent_root, 12288);
+    assert_eq!(image[20480], b'y');
+    assert_eq!(image[payload as usize], b'x');
+}

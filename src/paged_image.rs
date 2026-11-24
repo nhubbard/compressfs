@@ -220,11 +220,18 @@ fn overwrite_chunk(image: &Path, name: &[u8], chunk: u32, input: &Path) -> io::R
         .sequence
         .checked_add(1)
         .ok_or_else(|| invalid("paged checkpoint sequence exhausted"))?;
-    let usage = checkpoints.verify_extents(read, |_| Ok(()))?;
+    let mut usage = checkpoints.verify_extents(read, |_| Ok(()))?;
     let path_bytes = extent_tree::replacement_path_bytes(current, read)?;
     let payload_bytes = crate::disk_v2::blocks(bytes.len() as u64);
-    let start = usage.first_fit(DATA_START, current.capacity, path_bytes + payload_bytes)?;
-    let offset = start + path_bytes;
+    let mut reserve = |length| usage.reserve(DATA_START, current.capacity, length);
+    // Place the larger request first so a small allocation does not consume
+    // the only hole large enough for the other request.
+    let (start, offset) = if path_bytes >= payload_bytes {
+        (reserve(path_bytes)?, reserve(payload_bytes)?)
+    } else {
+        let offset = reserve(payload_bytes)?;
+        (reserve(path_bytes)?, offset)
+    };
     let replacement = Extent {
         offset,
         generation: sequence,
@@ -243,7 +250,7 @@ fn overwrite_chunk(image: &Path, name: &[u8], chunk: u32, input: &Path) -> io::R
         current,
         key,
         replacement,
-        start..offset,
+        start..start + path_bytes,
         read,
         |offset, page| file.write_all_at(page, offset),
     )?;
