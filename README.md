@@ -219,6 +219,8 @@ reports in SQLite. Use `cfsstat --record-file history.sqlite PATH` to
 save a regular file’s compression accounting. File samples carry
 `file_path_hex` and an empty `io` object in the history export.
 The userspace build of `cfsstat` links against SQLite.
+Collectors sharing a database wait up to five seconds for SQLite locks
+before returning an error.
 Run `cfsstat --history history.sqlite` after unmount to export samples as
 newline-delimited JSON in insertion order. The output preserves mount path
 bytes in `mount_path_hex` and uses decimal strings for timestamps and

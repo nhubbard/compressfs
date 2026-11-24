@@ -326,8 +326,15 @@ mod tests {
     use super::*;
     use std::{fs, os::unix::ffi::OsStrExt};
 
-    #[test]
-    fn persists_samples_and_full_unsigned_values() {
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch() -> Scratch {
         let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
         fs::create_dir_all(&target).unwrap();
         let dir = (0..)
@@ -340,13 +347,12 @@ mod tests {
                 }
             })
             .unwrap();
-        struct Scratch(std::path::PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let scratch = Scratch(dir);
+        Scratch(dir)
+    }
+
+    #[test]
+    fn persists_samples_and_full_unsigned_values() {
+        let scratch = scratch();
         let db = scratch.0.join("history.sqlite");
         let label = Path::new(std::ffi::OsStr::from_bytes(b"/mount/quote'\xff"));
         let space = b"version=1\nlogical_bytes=4096\ngrowable_bytes=1048576\n\
@@ -399,5 +405,50 @@ mod tests {
         let missing = scratch.0.join("missing.sqlite");
         assert!(write_history(&missing, &mut Vec::new()).is_err());
         assert!(!missing.exists());
+    }
+
+    #[test]
+    fn simultaneous_collectors_create_one_complete_history() {
+        const COLLECTORS: usize = 8;
+        let scratch = scratch();
+        let db = scratch.0.join("history.sqlite");
+        let start = std::sync::Barrier::new(COLLECTORS);
+
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..COLLECTORS)
+                .map(|sample| {
+                    let (db, start) = (&db, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        save_sample(
+                            db,
+                            Path::new("/volume"),
+                            sample as u128,
+                            b"version=1\nlogical_bytes=4096\n",
+                            Some(b"version=1\nread_buffer_hits=3\n"),
+                        )
+                    })
+                })
+                .collect();
+            for worker in workers {
+                worker.join().unwrap().unwrap();
+            }
+        });
+
+        let mut exported = Vec::new();
+        write_history(&db, &mut exported).unwrap();
+        let rows: Vec<_> = std::str::from_utf8(&exported).unwrap().lines().collect();
+        assert_eq!(rows.len(), COLLECTORS);
+        for (index, row) in rows.iter().enumerate() {
+            assert!(row.starts_with(&format!(r#"{{"id":"{}","#, index + 1)));
+            assert!(row.contains(r#""read_buffer_hits":"3""#));
+        }
+        for sample in 0..COLLECTORS {
+            let timestamp = format!(r#""captured_ns":"{sample}""#);
+            assert_eq!(
+                rows.iter().filter(|row| row.contains(&timestamp)).count(),
+                1
+            );
+        }
     }
 }
