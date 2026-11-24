@@ -2182,6 +2182,24 @@ static void verify_paged(void)
 	}
 	puts("VM: paged checkpoint selection, damaged slot fallback, and sparse VFS reads verified");
 
+	const off_t far = 20LL * 1024 * 1024 * 1024;
+	loop = attach("paged-large-sparse", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+	      "mount formatter-generated 20 GiB sparse paged file");
+	fd = open_file(ROOT "/sample");
+	check(fstat(fd, &st) == 0 && st.st_size == far + 7 && st.st_blocks == 16,
+	      "large sparse paged inode records two payload blocks");
+	check(lseek(fd, 0, SEEK_HOLE) == CHUNK &&
+	      lseek(fd, CHUNK, SEEK_DATA) == far &&
+	      lseek(fd, far, SEEK_HOLE) == far + 7,
+	      "sparse seek skips the large unmapped range");
+	check(pread(fd, cross, sizeof(cross), far - 2) == 9 &&
+	      !memcmp(cross, "\0\0far-end", 9), "pread crosses the last sparse boundary");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount large sparse paged file");
+	detach(loop);
+	puts("VM: mounted formatter-generated 20 GiB sparse file in a 20 KiB paged image");
+
 	loop = attach("paged-bad-root", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
 	      "paged mount falls back from invalid newest root page");

@@ -451,3 +451,15 @@ set32(paged, 8192 - 4, zlib.crc32(paged[4096:8192 - 4]))
 save("paged-bad-root", paged)
 paged[0] ^= 1
 save("paged-no-root", paged)
+
+# The logical size exceeds v4's fully mapped capacity, but only two chunks
+# have data. The temporary source stays sparse and is removed immediately.
+with paged_source.open("wb") as source:
+    source.write(b"start")
+    source.seek(20 * 1024**3)
+    source.write(b"far-end")
+try:
+    subprocess.run([mkfs, "--paged", "format", out / "paged-large-sparse",
+                    "20480", paged_uuid, paged_source], check=True)
+finally:
+    paged_source.unlink()

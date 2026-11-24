@@ -321,6 +321,9 @@ reference inode key 1 and fit in that size.
 The formatter uses `SEEK_DATA` and `SEEK_HOLE` to omit whole source
 chunks in holes. It reads and stores partial chunks that contain data.
 Filesystems without sparse seek support use a dense scan.
+The QEMU regression mounts a 20 KiB image containing a 20 GiB logical
+file with two mapped chunks. The guest checks both the far-offset data
+and sparse seek across the intervening hole.
 `mkcompressfs --paged read-chunk IMAGE INODE CHUNK` writes the visible
 prefix of a mapped chunk to stdout after checking its payload checksum.
 An unmapped chunk returns an error. For images with an inline inode,
