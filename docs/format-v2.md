@@ -226,6 +226,16 @@ Use a kernel module and tools that support this operation before
 enlarging the backing storage. Older builds required each checkpoint
 capacity to equal the device length.
 
+## Reclaim host space from a detached image
+
+`mkcompressfs --v4 trim-image IMAGE` punches holes in data ranges free in
+both retained checkpoints. Use the image’s version selector. The tool
+preserves image length, metadata, and both checkpoints. It rejects
+degraded checkpoint metadata. The host filesystem must support hole
+punching. The output counts the free bytes covered by the operation,
+including ranges that were already holes. Detach the image from any loop
+device before running the command.
+
 ## Grow a detached image by copying
 
 `mkcompressfs --v2 grow-copy IMAGE OUTPUT CAPACITY` creates a new

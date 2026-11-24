@@ -15,6 +15,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{File, OpenOptions},
     io::{self, Read, Write},
+    os::fd::AsRawFd,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
         fs::FileExt,
@@ -68,7 +69,7 @@ fn now() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-const USAGE: &str = "Usage: mkcompressfs <--v2|--v3|--v4> <command>\n  format IMAGE CAPACITY UUID [NAME ...]\n  format-device DEVICE --force UUID [NAME ...]\n  create IMAGE NAME (v3 or v4)\n  mkdir IMAGE PATH (v3 or v4)\n  rename IMAGE OLD NEW (v3 or v4)\n  remove IMAGE NAME (v3 or v4)\n  exchange IMAGE FIRST SECOND (v3 or v4)\n  write IMAGE NAME OFFSET SOURCE\n  truncate IMAGE NAME SIZE\n  read IMAGE NAME [OFFSET LENGTH]\n  verify IMAGE\n  grow DEVICE_OR_ENLARGED_IMAGE\n  reclaim DEVICE_OR_IMAGE\n  grow-copy IMAGE OUTPUT CAPACITY\n  upgrade-v4 IMAGE OUTPUT (v2 or v3)\n  recompress IMAGE NAME CHUNK LEVEL";
+const USAGE: &str = "Usage: mkcompressfs <--v2|--v3|--v4> <command>\n  format IMAGE CAPACITY UUID [NAME ...]\n  format-device DEVICE --force UUID [NAME ...]\n  create IMAGE NAME (v3 or v4)\n  mkdir IMAGE PATH (v3 or v4)\n  rename IMAGE OLD NEW (v3 or v4)\n  remove IMAGE NAME (v3 or v4)\n  exchange IMAGE FIRST SECOND (v3 or v4)\n  write IMAGE NAME OFFSET SOURCE\n  truncate IMAGE NAME SIZE\n  read IMAGE NAME [OFFSET LENGTH]\n  verify IMAGE\n  grow DEVICE_OR_ENLARGED_IMAGE\n  reclaim DEVICE_OR_IMAGE\n  trim-image IMAGE\n  grow-copy IMAGE OUTPUT CAPACITY\n  upgrade-v4 IMAGE OUTPUT (v2 or v3)\n  recompress IMAGE NAME CHUNK LEVEL";
 
 pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
@@ -131,7 +132,7 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
         Some("read" | "verify" | "grow-copy" | "upgrade-v4") => false,
         Some(
             "create" | "exchange" | "mkdir" | "rename" | "remove" | "write" | "truncate"
-            | "recompress",
+            | "recompress" | "trim-image",
         ) => true,
         _ => return Err(invalid(USAGE)),
     };
@@ -139,6 +140,33 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
     let mut volume = Volume::open(ImageFile(&file), capacity)?;
     if volume.current.version != version {
         return Err(invalid("image format does not match the selected version"));
+    }
+    if command == "trim-image" && params.is_empty() {
+        let mut trimmed = 0;
+        volume.visit_free_ranges(|offset, length| {
+            let offset =
+                libc::off_t::try_from(offset).map_err(|_| invalid("image offset too large"))?;
+            let size =
+                libc::off_t::try_from(length).map_err(|_| invalid("image range too large"))?;
+            // SAFETY: The live regular-file descriptor is exclusively locked.
+            // The validated checkpoint ranges exclude metadata and all live payloads.
+            let result = unsafe {
+                libc::fallocate(
+                    file.as_raw_fd(),
+                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    offset,
+                    size,
+                )
+            };
+            if result != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            trimmed += length;
+            Ok(())
+        })?;
+        file.sync_all()?;
+        println!("Trimmed {trimmed} free image bytes");
+        return Ok(());
     }
     if command == "verify" && params.is_empty() {
         let (sequence, roots, payloads) = volume.verify()?;

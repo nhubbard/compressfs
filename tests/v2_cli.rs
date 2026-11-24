@@ -2,7 +2,10 @@
 use std::{
     ffi::OsStr,
     fs::{self, OpenOptions},
-    os::unix::{ffi::OsStrExt, fs::FileExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{FileExt, MetadataExt},
+    },
     path::PathBuf,
     process::{Command, Output},
 };
@@ -269,6 +272,55 @@ fn fsck_repairs_from_whichever_checkpoint_has_complete_payloads() {
     assert_eq!(check.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&check.stderr)
         .contains("no readable checkpoint has a complete payload set"));
+}
+
+#[test]
+fn trim_image_punches_stale_allocations_and_preserves_both_roots() {
+    const BLOCK: u64 = 4096;
+    const FIRST: u64 = 794624;
+    let scratch = Scratch::create();
+    scratch.expect(&[
+        "format",
+        "image",
+        "2097152",
+        "1bfb0449885b9ae2ce530fa87a304326",
+        "sample",
+    ]);
+    for byte in [b'A', b'B', b'C'] {
+        fs::write(scratch.0.join("input"), vec![byte; BLOCK as usize]).unwrap();
+        scratch.expect(&["write", "image", "sample", "0", "input"]);
+    }
+
+    let image_path = scratch.0.join("image");
+    let before = fs::read(&image_path).unwrap();
+    let live_start = (FIRST + BLOCK) as usize;
+    let live_end = (FIRST + 3 * BLOCK) as usize;
+    assert_eq!(before[FIRST as usize], b'A');
+    assert_eq!(before[live_start], b'B');
+    assert_eq!(before[(FIRST + 2 * BLOCK) as usize], b'C');
+
+    let allocated = fs::metadata(&image_path).unwrap().blocks();
+    scratch.expect(&["trim-image", "image"]);
+    let after = fs::read(&image_path).unwrap();
+    assert_eq!(before.len(), after.len());
+    assert_eq!(&before[..FIRST as usize], &after[..FIRST as usize]);
+    assert!(after[FIRST as usize..live_start]
+        .iter()
+        .all(|&byte| byte == 0));
+    assert_eq!(&before[live_start..live_end], &after[live_start..live_end]);
+    assert!(fs::metadata(&image_path).unwrap().blocks() <= allocated);
+    assert_eq!(scratch.fsck(&["-n", "image"]).status.code(), Some(0));
+    assert_eq!(
+        scratch.expect(&["read", "image", "sample"]),
+        vec![b'C'; BLOCK as usize]
+    );
+
+    let mut degraded = before;
+    degraded[BLOCK as usize] ^= 1; // Invalidate the newest checkpoint slot.
+    let path = scratch.0.join("degraded");
+    fs::write(&path, &degraded).unwrap();
+    assert!(!scratch.run(&["trim-image", "degraded"]).status.success());
+    assert_eq!(fs::read(path).unwrap(), degraded);
 }
 
 #[test]

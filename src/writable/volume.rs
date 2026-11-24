@@ -209,7 +209,11 @@ impl<D: Device> Volume<D> {
         Self::open_inner(device, capacity, true)
     }
 
-    fn open_inner(device: D, capacity: u64, allow_unreadable: bool) -> io::Result<(Self, Option<u64>)> {
+    fn open_inner(
+        device: D,
+        capacity: u64,
+        allow_unreadable: bool,
+    ) -> io::Result<(Self, Option<u64>)> {
         // With an unreadable slot, only a separate destination can be written.
         let mut unreadable = None;
         let mut read = |slot| match roots(&device, slot, capacity) {
@@ -714,6 +718,37 @@ impl<D: Device> Volume<D> {
         Ok(())
     }
 
+    fn require_retained_roots(&self) -> io::Result<()> {
+        if self.previous.is_none() {
+            let mut alternate = [0; BLOCK as usize];
+            self.device
+                .read((1 - self.current.slot()) * BLOCK, &mut alternate)?;
+            if self.current.sequence != 0 || alternate.iter().any(|&byte| byte != 0) {
+                return Err(bad_input("repair degraded checkpoints before proceeding"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn visit_free_ranges(
+        &self,
+        mut visit: impl FnMut(u64, u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.require_retained_roots()?;
+        let mut cursor = data_start(self.current.version);
+        let ranges = live_ranges(&self.snapshot, self.previous.as_ref(), cursor)?;
+        for (&start, extent) in &ranges {
+            if start > cursor {
+                visit(cursor, start - cursor)?;
+            }
+            cursor = extent.end;
+        }
+        if cursor < self.current.capacity {
+            visit(cursor, self.current.capacity - cursor)?;
+        }
+        Ok(())
+    }
+
     pub fn copy_retained(&self, mut device: D, capacity: u64, version: u32) -> io::Result<()> {
         let shift = data_start(version)
             .checked_sub(data_start(self.current.version))
@@ -729,16 +764,7 @@ impl<D: Device> Volume<D> {
                 "invalid capacity for the copied checkpoint geometry",
             ));
         }
-        if self.previous.is_none() {
-            let mut alternate = [0; BLOCK as usize];
-            self.device
-                .read((1 - self.current.slot()) * BLOCK, &mut alternate)?;
-            if self.current.sequence != 0 || alternate.iter().any(|&byte| byte != 0) {
-                return Err(bad_input(
-                    "repair degraded checkpoints before copying this image",
-                ));
-            }
-        }
+        self.require_retained_roots()?;
         self.verify()?;
         let ranges = live_ranges(
             &self.snapshot,

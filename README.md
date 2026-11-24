@@ -41,7 +41,10 @@ while unmounted to publish the added capacity. Use the image's version
 selector. [Offline growth and compatibility](docs/format-v2.md#grow-a-detached-volume)
 
 `mkcompressfs --v4 reclaim DEVICE` releases allocations held solely by the
-older checkpoint while the volume is unmounted. [Offline reclaim](docs/format-v2.md#release-older-checkpoint-allocations)
+older checkpoint while the volume is unmounted. Use `trim-image IMAGE` on
+a detached regular image to punch holes in its free data ranges.
+[Offline reclaim](docs/format-v2.md#release-older-checkpoint-allocations) ·
+[Trim detached images](docs/format-v2.md#reclaim-host-space-from-a-detached-image)
 
 The experimental [offline v2 image tool](docs/format-v2.md) supports
 transactional raw writes, truncate, recovery, verification, and manual Zstd
