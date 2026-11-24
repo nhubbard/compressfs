@@ -478,27 +478,40 @@ impl<D: Device> Volume<D> {
         packed: &mut [u8],
         output: &mut [u8],
     ) -> io::Result<()> {
-        let packed = &mut packed[..extent.stored as usize];
-        self.device.read(extent.offset, packed)?;
-        if crc32(packed) != extent.crc {
-            return Err(corrupt("payload checksum mismatch"));
-        }
         let dst = &mut output[..extent.logical as usize];
         if extent.codec == RAW {
-            dst.copy_from_slice(packed);
+            self.read_payload(extent, dst)?;
         } else {
+            let packed = &mut packed[..extent.stored as usize];
+            self.read_payload(extent, packed)?;
             codec::decode(packed, dst)?;
         }
         Ok(())
     }
 
-    fn chunk(&self, file: u32, index: u32, output: &mut [u8]) -> io::Result<()> {
-        output.fill(0);
+    fn read_payload(&self, extent: &Extent, bytes: &mut [u8]) -> io::Result<()> {
+        self.device.read(extent.offset, bytes)?;
+        if crc32(bytes) != extent.crc {
+            return Err(corrupt("payload checksum mismatch"));
+        }
+        Ok(())
+    }
+
+    fn chunk(
+        &self,
+        file: u32,
+        index: u32,
+        packed: &mut Vec<u8>,
+        output: &mut [u8],
+    ) -> io::Result<()> {
         let Some(extent) = self.snapshot.extents.get(&(file, index)) else {
+            output.fill(0);
             return Ok(());
         };
-        let mut packed = vec![0; extent.stored as usize];
-        self.decode_extent(extent, &mut packed, output)?;
+        if extent.codec == ZSTD && packed.len() < extent.stored as usize {
+            packed.resize(extent.stored as usize, 0);
+        }
+        self.decode_extent(extent, packed, output)?;
         output[extent.visible as usize..].fill(0);
         Ok(())
     }
@@ -920,6 +933,7 @@ impl<D: Device> Volume<D> {
         }
         let mut copied = 0;
         let mut scratch = Vec::new();
+        let mut packed = Vec::new();
         while copied < total {
             let at = offset + copied as u64;
             let index = (at / CHUNK as u64) as u32;
@@ -927,10 +941,10 @@ impl<D: Device> Volume<D> {
             let len = (total - copied).min(CHUNK - within);
             let destination = &mut output[copied..copied + len];
             if len == CHUNK {
-                self.chunk(file, index, destination)?;
+                self.chunk(file, index, &mut packed, destination)?;
             } else {
                 scratch.resize(CHUNK, 0);
-                self.chunk(file, index, &mut scratch)?;
+                self.chunk(file, index, &mut packed, &mut scratch)?;
                 destination.copy_from_slice(&scratch[within..within + len]);
             }
             copied += len;
@@ -953,6 +967,7 @@ impl<D: Device> Volume<D> {
         let size = old_size.max(end);
         let mut txn = self.payload_transaction()?;
         let mut copied = 0;
+        let mut packed = Vec::new();
         while copied < input.len() {
             let at = offset + copied as u64;
             let base = at / CHUNK as u64 * CHUNK as u64;
@@ -961,7 +976,7 @@ impl<D: Device> Volume<D> {
             let len = (input.len() - copied).min(CHUNK - within);
             let mut data = vec![0; CHUNK];
             if within != 0 || len != CHUNK {
-                self.chunk(file, index, &mut data)?;
+                self.chunk(file, index, &mut packed, &mut data)?;
             }
             data[within..within + len].copy_from_slice(&input[copied..copied + len]);
             data.truncate((size - base).min(CHUNK as u64) as usize);
@@ -1016,7 +1031,7 @@ impl<D: Device> Volume<D> {
             return Ok(false);
         };
         let mut decoded = vec![0; CHUNK];
-        self.chunk(file, index, &mut decoded)?;
+        self.chunk(file, index, &mut Vec::new(), &mut decoded)?;
         let packed = codec::encode(&decoded[..old.visible as usize], level)?;
         if blocks(packed.len() as u64) >= blocks(old.stored as u64) {
             return Ok(false);
