@@ -266,8 +266,16 @@ pub(crate) fn verify_root_allocations(
                         return Err(invalid("overlapping extent tree allocations"));
                     }
                 }
-                if let Some((_, extent)) = payload {
-                    verify_payload(extent)?;
+                if let Some(((inode, chunk), extent)) = payload {
+                    verify_payload(extent).map_err(|error| match error.kind() {
+                        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => io::Error::new(
+                            error.kind(),
+                            format!(
+                                "checkpoint sequence {sequence}, inode {inode}, chunk {chunk}, byte offset {offset}: {error}"
+                            ),
+                        ),
+                        _ => error,
+                    })?;
                     usage.payloads += 1;
                     usage.payload_bytes += length;
                 } else {

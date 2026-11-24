@@ -2025,6 +2025,10 @@ fn fsck_repairs_indexed_from_either_surviving_checkpoint() {
     let diagnostic = String::from_utf8_lossy(&checked.stderr);
     assert!(diagnostic.contains("neither indexed checkpoint passed verification"));
     assert!(diagnostic.contains("payload checksum mismatch"));
+    assert!(diagnostic.contains(&format!(
+        "checkpoint sequence 0, inode 2, chunk 0, byte offset {}",
+        extent.offset
+    )));
     assert!(!diagnostic.contains("repair can use"));
     let repaired = scratch.fsck(&["--repair-copy", "no-survivor", "shared-damage"]);
     assert_eq!(repaired.status.code(), Some(4));
