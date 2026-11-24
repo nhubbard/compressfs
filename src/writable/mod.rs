@@ -303,7 +303,15 @@ pub(super) fn check_image(file: &File, capacity: u64, repair: Repair<'_>) -> io:
     let verification = if matches!(repair, Repair::Check) {
         let scan = volume.scan_payloads()?;
         if !scan.findings.is_empty() {
+            let newest = volume.current.sequence;
+            let mut newest_complete = true;
+            let mut older_complete = scan.checkpoints == 2;
             for finding in scan.findings {
+                if finding.sequence == newest {
+                    newest_complete = false;
+                } else {
+                    older_complete = false;
+                }
                 let (inode, chunk) = finding.range.key;
                 let offset = u64::from(chunk) * crate::format::CHUNK as u64;
                 let path = display_path(volume.inode_path(finding.sequence, inode));
@@ -314,6 +322,14 @@ pub(super) fn check_image(file: &File, capacity: u64, repair: Repair<'_>) -> io:
                     offset + u64::from(finding.range.extent.visible),
                     finding.reason
                 );
+            }
+            if newest_complete || older_complete {
+                let sequence = if newest_complete { newest } else { newest - 1 };
+                eprintln!(
+                    "fsck.compressfs: newest verified recovery checkpoint is sequence {sequence}"
+                );
+            } else {
+                eprintln!("fsck.compressfs: no readable checkpoint has a complete payload set");
             }
             return Ok(if scan.read_errors || unreadable.is_some() {
                 8

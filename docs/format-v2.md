@@ -145,7 +145,8 @@ unused, zeroed second slot is clean. On payload damage, the read-only
 check reports every affected file and visible range on v1. On checkpointed
 images it reports each affected retained checkpoint, inode slot, and visible
 logical byte range. It resolves the escaped path from that checkpoint's
-namespace. A shared damaged allocation can appear under two paths if the
+namespace. It also identifies the newest checkpoint with a complete
+payload set when one survives. A shared damaged allocation can appear under two paths if the
 file or one of its parent directories was renamed. The scan continues
 after a payload read returns `EIO` and returns status 8 if any such read
 failed, including when checksum or codec failures are also found.

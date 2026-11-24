@@ -245,7 +245,11 @@ fn fsck_repairs_from_whichever_checkpoint_has_complete_payloads() {
         let mut damaged = healthy.clone();
         damaged[offset] ^= 1;
         fs::write(&source, &damaged).unwrap();
-        assert_eq!(scratch.fsck(&["-n", name]).status.code(), Some(4));
+        let check = scratch.fsck(&["-n", name]);
+        assert_eq!(check.status.code(), Some(4));
+        assert!(String::from_utf8_lossy(&check.stderr).contains(&format!(
+            "newest verified recovery checkpoint is sequence {sequence}"
+        )));
         let output = format!("{name}-repaired");
         let repair = scratch.fsck(&["--repair-copy", &output, name]);
         assert_eq!(repair.status.code(), Some(1), "{:?}", repair.stderr);
@@ -256,6 +260,15 @@ fn fsck_repairs_from_whichever_checkpoint_has_complete_payloads() {
         assert_eq!(scratch.fsck(&["-n", &output]).status.code(), Some(0));
         assert_eq!(fs::read(source).unwrap(), damaged);
     }
+
+    let mut damaged = healthy;
+    damaged[794624] ^= 1;
+    damaged[798720] ^= 1;
+    fs::write(scratch.0.join("both-damaged"), damaged).unwrap();
+    let check = scratch.fsck(&["-n", "both-damaged"]);
+    assert_eq!(check.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&check.stderr)
+        .contains("no readable checkpoint has a complete payload set"));
 }
 
 #[test]
