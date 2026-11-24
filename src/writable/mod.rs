@@ -162,8 +162,13 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
         let complete = unreadable.is_none() && volume.has_complete_root_set()?;
         println!("checkpoint_degraded={}", u8::from(!complete));
         if complete {
-            let (retained, free) = volume.retained_and_free_bytes()?;
-            println!("retained_only_bytes={retained}\nfree_data_bytes={free}");
+            let free = volume.free_space()?;
+            let retained =
+                root.capacity - crate::disk_v2::data_start(root.version) - allocated - free.bytes;
+            println!(
+                "retained_only_bytes={retained}\nfree_data_bytes={}\nfree_data_ranges={}\nlargest_free_data_range_bytes={}",
+                free.bytes, free.ranges, free.largest
+            );
         }
         if let Some(slot) = unreadable {
             println!("unreadable_checkpoint_slot={slot}");

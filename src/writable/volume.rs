@@ -43,6 +43,13 @@ pub(super) struct PayloadScan {
     pub read_errors: bool,
 }
 
+#[derive(Default)]
+pub(super) struct FreeSpace {
+    pub bytes: u64,
+    pub ranges: u64,
+    pub largest: u64,
+}
+
 pub(super) struct PayloadFinding {
     pub sequence: u64,
     pub range: Range,
@@ -794,14 +801,15 @@ impl<D: Device> Volume<D> {
             .sum()
     }
 
-    pub(super) fn retained_and_free_bytes(&self) -> io::Result<(u64, u64)> {
-        let start = data_start(self.current.version);
-        let ranges = live_ranges(&self.snapshot, self.previous.as_ref(), start)?;
-        let used: u64 = ranges.iter().map(|(&at, extent)| extent.end - at).sum();
-        Ok((
-            used - self.allocated_bytes(),
-            self.current.capacity - start - used,
-        ))
+    pub(super) fn free_space(&self) -> io::Result<FreeSpace> {
+        let mut stats = FreeSpace::default();
+        self.visit_free_ranges(|_, length| {
+            stats.bytes += length;
+            stats.ranges += 1;
+            stats.largest = stats.largest.max(length);
+            Ok(())
+        })?;
+        Ok(stats)
     }
 
     pub fn visit_free_ranges(
