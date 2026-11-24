@@ -392,10 +392,7 @@ fn write_history(
 }
 
 fn volume_identity(uuid: &str) -> Option<u128> {
-    if uuid.len() != 32 || !uuid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    let uuid = u128::from_str_radix(uuid, 16).ok()?;
+    let uuid = u128::from_be_bytes(compressfs::parse_uuid(std::ffi::OsStr::new(uuid)).ok()?);
     (uuid != 0).then_some(uuid)
 }
 
@@ -790,7 +787,11 @@ mod tests {
         ] {
             save_sample(&db, Path::new(path), id, report, io).unwrap();
         }
-        let uuid = volume_identity("00000000000000010000000000000002").unwrap();
+        let uuid = volume_identity("00000000-0000-0001-0000-000000000002").unwrap();
+        assert_eq!(
+            volume_identity("00000000000000010000000000000002"),
+            Some(uuid)
+        );
         let filter = Some(HistoryFilter::Volume(uuid));
         let mut output = Vec::new();
         write_history(&db, 0, None, filter, &mut output).unwrap();
@@ -824,6 +825,10 @@ mod tests {
             save_sample(&db, Path::new(path), id, report.as_bytes(), None).unwrap();
         }
         let identity = file_identity("0000000000000001ffffffffffffffff:9");
+        assert_eq!(
+            file_identity("00000000-0000-0001-ffff-ffffffffffff:9"),
+            identity
+        );
         assert_eq!(
             identity,
             Some(HistoryFilter::File((1u128 << 64) | u128::from(u64::MAX), 9))
