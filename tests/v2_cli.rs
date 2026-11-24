@@ -980,3 +980,35 @@ fn paged_formatter_produces_deterministic_images_checked_by_fsck() {
     assert!(!format("full", "32768", Some("input")).status.success());
     assert!(!scratch.0.join("full").exists());
 }
+
+#[test]
+fn paged_formatter_preserves_large_sparse_source_holes() {
+    let scratch = Scratch::create();
+    let source = fs::File::create(scratch.0.join("sparse-input")).unwrap();
+    let far = 20 * 1024 * 1024 * 1024u64;
+    source.write_all_at(b"A", 0).unwrap();
+    source.write_all_at(b"tail", far).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_mkcompressfs"))
+            .current_dir(&scratch.0)
+            .arg("--paged")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let formatted = run(&[
+        "format",
+        "tiny",
+        "20480",
+        "1bfb0449885b9ae2ce530fa87a304326",
+        "sparse-input",
+    ]);
+    assert!(formatted.status.success(), "{:?}", formatted.stderr);
+    assert_eq!(fs::metadata(scratch.0.join("tiny")).unwrap().len(), 20480);
+    let checked = scratch.fsck(&["-n", "tiny"]);
+    assert_eq!(checked.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("2 unique payload(s)"));
+    let tail = run(&["read", "tiny", "sparse-input", &(far - 2).to_string(), "20"]);
+    assert!(tail.status.success());
+    assert_eq!(tail.stdout, b"\0\0tail");
+}

@@ -13,10 +13,12 @@ use crate::{
 use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Write},
+    ops::Range,
     os::unix::{
         ffi::OsStrExt,
         fs::{FileExt, OpenOptionsExt},
+        io::AsRawFd,
     },
     path::Path,
 };
@@ -175,7 +177,7 @@ fn write_source(image: &File, path: &Path, capacity: u64) -> io::Result<(u64, In
         .file_name()
         .ok_or_else(|| invalid("source has no filename"))?;
     let mut inode = Inode::new(name.as_bytes(), expected.len())?;
-    let mut source = OpenOptions::new()
+    let source = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)?;
@@ -186,7 +188,9 @@ fn write_source(image: &File, path: &Path, capacity: u64) -> io::Result<(u64, In
     if chunks > u64::from(u32::MAX) + 1 {
         return Err(invalid("input exceeds the paged chunk number range"));
     }
-    let pages = extent_tree::pages_for_records(chunks);
+    let mapped = mapped_chunks(&source, expected.len())?;
+    let mapped_count = mapped.iter().map(|run| run.end - run.start).sum();
+    let pages = extent_tree::pages_for_records(mapped_count);
     let metadata_end = DATA_START + pages * PAGE_SIZE as u64;
     if metadata_end > capacity {
         return Err(io::ErrorKind::StorageFull.into());
@@ -194,10 +198,10 @@ fn write_source(image: &File, path: &Path, capacity: u64) -> io::Result<(u64, In
     let mut offset = metadata_end;
     let mut raw = vec![0; CHUNK];
     let mut packed = vec![0; MAX_STORED];
-    let mut remaining = expected.len();
-    let records = (0..chunks).map(|index| {
-        let logical = remaining.min(CHUNK as u64) as usize;
-        source.read_exact(&mut raw[..logical])?;
+    let records = mapped.into_iter().flatten().map(|index| {
+        let base = index * CHUNK as u64;
+        let logical = (expected.len() - base).min(CHUNK as u64) as usize;
+        source.read_exact_at(&mut raw[..logical], base)?;
         let stored = codec::encode_into(&raw[..logical], &mut packed, LEVEL)?;
         let (bytes, codec) =
             if crate::disk_v2::blocks(stored as u64) < crate::disk_v2::blocks(logical as u64) {
@@ -220,7 +224,6 @@ fn write_source(image: &File, path: &Path, capacity: u64) -> io::Result<(u64, In
             crc: crc32(bytes),
         };
         offset = end;
-        remaining -= logical as u64;
         Ok(((1, index as u32), extent))
     });
     let root = extent_tree::build(
@@ -232,9 +235,48 @@ fn write_source(image: &File, path: &Path, capacity: u64) -> io::Result<(u64, In
         records,
         |offset, page| image.write_all_at(page, offset),
     )?;
-    if source.read(&mut raw[..1])? != 0 || !same_source(&expected, &source.metadata()?) {
+    if source.read_at(&mut raw[..1], expected.len())? != 0
+        || !same_source(&expected, &source.metadata()?)
+    {
         return Err(invalid("input changed while reading"));
     }
     inode.allocated_bytes = Some(offset - metadata_end);
     Ok((root, inode, pages))
+}
+
+fn mapped_chunks(source: &File, size: u64) -> io::Result<Vec<Range<u64>>> {
+    let seek = |offset, mode| {
+        // SAFETY: The descriptor is live and the source size fits a signed offset.
+        let position = unsafe { libc::lseek(source.as_raw_fd(), offset as libc::off_t, mode) };
+        if position < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(position as u64)
+        }
+    };
+    let unsupported =
+        |error: &io::Error| matches!(error.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP));
+    let dense = || std::iter::once(0..size.div_ceil(CHUNK as u64)).collect();
+    let mut runs = Vec::new();
+    let mut position = 0;
+    while position < size {
+        let data = match seek(position, libc::SEEK_DATA) {
+            Ok(data) if data >= size => break,
+            Ok(data) if data >= position => data,
+            Ok(_) => return Err(invalid("source returned a backwards data offset")),
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => break,
+            Err(error) if unsupported(&error) => return Ok(dense()),
+            Err(error) => return Err(error),
+        };
+        let hole = match seek(data, libc::SEEK_HOLE) {
+            Ok(hole) if hole > data => hole.min(size),
+            Ok(_) => return Err(invalid("source returned an empty data range")),
+            Err(error) if unsupported(&error) => return Ok(dense()),
+            Err(error) => return Err(error),
+        };
+        let end = hole.div_ceil(CHUNK as u64);
+        runs.push(data / CHUNK as u64..end);
+        position = end * CHUNK as u64;
+    }
+    Ok(runs)
 }
