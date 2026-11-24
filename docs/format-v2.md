@@ -16,6 +16,7 @@ tool=target/release/mkcompressfs
 "$tool" --v2 truncate build/example-v2.cfs sample 4096
 "$tool" --v2 read build/example-v2.cfs sample 0 16
 "$tool" --v2 recompress build/example-v2.cfs sample 0 10
+"$tool" --v2 verify build/example-v2.cfs
 ```
 
 Use a fresh nonzero 16-byte UUID for each independent image. Formatting
@@ -105,6 +106,15 @@ only one valid root, it can resume from that root. Device read errors
 during root selection are reported as I/O errors. A payload checksum
 failure fails the affected read.
 
+## Offline verification
+
+`mkcompressfs --v2 verify IMAGE` opens an unmounted image read-only with
+a shared advisory lock. It reports the selected sequence and the number
+of valid roots, checks each unique referenced payload by CRC and codec,
+and reports the image offset of a bad payload. Payloads reachable only
+from an older retained root are included. A fresh or recovered image may
+have one valid root. The verifier does not repair the image.
+
 ## Native writable baseline
 
 A read-write v2 mount supports overwrite, append, sparse extension, shrink,
@@ -175,7 +185,7 @@ copy fault and on ENOSPC, and confirms eight chunks share one checkpoint. The on
 compression, both Zstd passes save blocks, and decoded bytes and modification
 times survive remount. The separate power-cut test kills QEMU after guest
 `fsync` without unmounting and retrieves the expected bytes through the host
-image tool. The injected-error VM rejects a block write to the new checkpoint
+image tool, including an extent compressed by the guest kernel. The injected-error VM rejects a block write to the new checkpoint
 and verifies that `fsync` fails, the frozen mount retains staged reads, and
 the offline tool sees the previous checkpoint. The in-memory fault model
 covers intermediate commit boundaries independently.

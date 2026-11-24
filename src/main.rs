@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+mod codec;
 #[path = "../format/v2.rs"]
 mod disk_v2;
 #[cfg_attr(not(test), allow(dead_code, reason = "kernel-only read helpers"))]
 #[path = "../format/v1.rs"]
 mod format;
 mod writable;
+#[path = "../format/zstd.rs"]
+mod zstd_frame;
 
 use format::{aligned, crc32, valid_name, Image, CHUNK, DIR, ENTRY, EXTENT, FILE};
 use std::{
     env,
-    ffi::{c_char, c_int, c_uint, c_void, CString, OsString},
+    ffi::{c_char, c_int, c_uint, CString, OsString},
     fs::{self, DirBuilder, File},
     io::{self, Read, Seek, SeekFrom, Write},
     os::unix::{
@@ -21,37 +24,7 @@ use std::{
     process::ExitCode,
 };
 
-const LEVEL: c_int = 10;
-
-#[link(name = "zstd")]
-extern "C" {
-    fn ZSTD_compress(
-        dst: *mut c_void,
-        dst_capacity: usize,
-        src: *const c_void,
-        src_size: usize,
-        level: c_int,
-    ) -> usize;
-    fn ZSTD_isError(code: usize) -> c_uint;
-}
-
-fn compress(input: &[u8], output: &mut [u8]) -> io::Result<usize> {
-    // SAFETY: Slices are live, disjoint, and provide exactly the passed capacities.
-    let size = unsafe {
-        ZSTD_compress(
-            output.as_mut_ptr().cast(),
-            output.len(),
-            input.as_ptr().cast(),
-            input.len(),
-            LEVEL,
-        )
-    };
-    // SAFETY: ZSTD_isError accepts any size_t.
-    if unsafe { ZSTD_isError(size) } != 0 || size == 0 || size > output.len() {
-        return Err(invalid("Zstd compression failed"));
-    }
-    Ok(size)
-}
+const LEVEL: i32 = 10;
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
@@ -209,7 +182,7 @@ fn write_image(image: &mut File, sources: &[Source], count: u64) -> io::Result<(
             while remaining != 0 {
                 let logical = remaining.min(CHUNK as u64) as usize;
                 file.read_exact(&mut raw[..logical])?;
-                let stored = compress(&raw[..logical], &mut packed)?;
+                let stored = codec::encode_into(&raw[..logical], &mut packed, LEVEL)?;
                 image.write_all(&packed[..stored])?;
                 let at = extent_start + extent_index * EXTENT;
                 let extent = &mut metadata[at..at + EXTENT];

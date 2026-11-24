@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 //! Rust driver for the CompressFS VFS bridge.
-use core::{ffi::c_void, mem::size_of, ptr::NonNull, slice};
+use core::{
+    ffi::c_void,
+    mem::{size_of, MaybeUninit},
+    ptr::NonNull,
+    slice,
+};
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox, KVec},
     error::code::{EAGAIN, EFBIG, EIO, ENOMEM, ENOSPC, EUCLEAN},
@@ -13,6 +18,9 @@ mod format;
 use format::{Header, Image, CHUNK, DIR};
 #[path = "../format/v2.rs"]
 mod disk_v2;
+mod zstd;
+#[path = "../format/zstd.rs"]
+mod zstd_frame;
 use disk_v2::{Checkpoint, Range, View};
 
 const MAX_BATCH_CHUNKS: usize = 8;
@@ -51,14 +59,7 @@ unsafe extern "C" {
     fn cfs_flush(sb: *mut c_void) -> i32;
     fn cfs_recompress_cold(sb: *mut c_void, index: u32, level: u32) -> bool;
     fn cfs_read_bytes(sb: *mut c_void, offset: u64, dst: *mut u8, len: usize) -> i32;
-    fn cfs_decode(
-        workspace: *mut c_void,
-        src: *const u8,
-        src_len: usize,
-        dst: *mut u8,
-        dst_len: usize,
-        max_window: usize,
-    ) -> i32;
+
 }
 
 #[repr(C)]
@@ -89,7 +90,7 @@ struct MountInfo {
 #[repr(C)]
 struct ReadState {
     sb: *mut c_void,
-    workspace: *mut c_void,
+    decoder: *mut zstd::Decoder,
     stored: *mut u8,
     decoded: *mut u8,
     cached: usize,
@@ -411,17 +412,15 @@ unsafe fn fill_chunk(state: &mut ReadState, ext: ChunkRead) -> Result {
         // SAFETY: The scratch buffers are disjoint and large enough.
         unsafe { core::ptr::copy_nonoverlapping(state.stored, state.decoded, ext.logical) };
     } else {
-        // SAFETY: The workspace and both buffers are live and disjoint.
-        kernel::error::to_result(unsafe {
-            cfs_decode(
-                state.workspace,
-                state.stored,
-                ext.stored,
-                state.decoded,
-                ext.logical,
-                CHUNK,
+        // SAFETY: The mount owns the decoder and output scratch, which are
+        // disjoint from stored and exclusively borrowed under the mount mutex.
+        let (decoder, output) = unsafe {
+            (
+                &mut *state.decoder,
+                slice::from_raw_parts_mut(state.decoded.cast::<MaybeUninit<u8>>(), ext.logical),
             )
-        })?;
+        };
+        decoder.decode(stored, output)?;
     }
     state.cached = ext.key + 1;
     Ok(())

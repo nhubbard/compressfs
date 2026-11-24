@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use std::{
     fs::{self, OpenOptions},
+    os::unix::fs::FileExt,
     path::PathBuf,
     process::{Command, Output},
 };
@@ -89,4 +90,34 @@ fn writable_image_round_trip_across_processes() {
     assert!(!scratch.run(&["read", "v2.img", "sample"]).status.success());
     drop(file);
     assert_eq!(scratch.expect(&["read", "v2.img", "sample"]), wanted);
+}
+
+#[test]
+fn verifier_checks_payloads_reachable_only_from_the_older_root() {
+    let scratch = Scratch::create();
+    scratch.expect(&[
+        "format",
+        "v2.img",
+        "2097152",
+        "1bfb0449885b9ae2ce530fa87a304326",
+        "sample",
+    ]);
+    fs::write(scratch.0.join("input"), b"older").unwrap();
+    scratch.expect(&["write", "v2.img", "sample", "0", "input"]);
+    fs::write(scratch.0.join("input"), b"newer").unwrap();
+    scratch.expect(&["write", "v2.img", "sample", "0", "input"]);
+    let report = scratch.expect(&["verify", "v2.img"]);
+    assert!(String::from_utf8_lossy(&report).contains("2 valid checkpoint(s), 2 unique payload(s)"));
+
+    let image = OpenOptions::new()
+        .write(true)
+        .open(scratch.0.join("v2.img"))
+        .unwrap();
+    // The first allocation starts at the documented v2 data offset.
+    image.write_all_at(b"X", 794624).unwrap();
+    assert_eq!(scratch.expect(&["read", "v2.img", "sample"]), b"newer");
+    let output = scratch.run(&["verify", "v2.img"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("offset 794624: payload checksum mismatch"));
 }

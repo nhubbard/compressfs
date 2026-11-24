@@ -6,6 +6,7 @@
 
 struct super_block;
 struct cfs_prepared;
+struct cfs_decoder;
 
 struct cfs_entry {
 	const u8 *name;
@@ -65,7 +66,7 @@ struct cfs_recompress_candidate {
 
 struct cfs_read_state {
 	struct super_block *sb;
-	void *workspace;
+	struct cfs_decoder *decoder;
 	u8 *stored;
 	u8 *decoded;
 	size_t cached;
@@ -90,8 +91,13 @@ void cfs_free(u8 *ptr);
 int cfs_read_bytes(struct super_block *sb, u64 offset, u8 *dst, size_t len);
 int cfs_write_blocks(struct super_block *sb, u64 offset, const u8 *src, size_t len);
 int cfs_flush(struct super_block *sb);
-int cfs_decode(void *workspace, const u8 *src, size_t src_len, u8 *dst,
-	       size_t dst_len, size_t max_window);
+struct cfs_decoder *cfs_decoder_create(void);
+void cfs_decoder_destroy(struct cfs_decoder *decoder);
+size_t cfs_encode_frame(const u8 *src, size_t src_len, u8 *dst, size_t dst_len, u32 level);
+size_t cfs_zstd_decoder_capacity(void);
+int cfs_zstd_decode(void *workspace, size_t workspace_len, const u8 *src,
+		    size_t src_len, u8 *dst, size_t dst_len);
+size_t cfs_zstd_encode(const u8 *src, size_t src_len, u8 *dst, size_t dst_len, u32 level);
 int cfs_header(const u8 *bytes, size_t length, u64 device, size_t *metadata_len);
 int cfs_validate(const u8 *bytes, size_t length, u64 device,
 		 struct cfs_mount_info *info);

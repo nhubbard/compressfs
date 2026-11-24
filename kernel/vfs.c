@@ -16,14 +16,12 @@
 #include <linux/uio.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
-#include <linux/zstd.h>
 #include "bridge.h"
 
 #define CFS_BLOCK 4096
 #define CFS_MAGIC 0x5a534643
 #define CFS_ROOT_INO 1
 #define CFS_FIRST_INO 2
-#define CFS_COMPRESS_MAX_WORKSPACE (32 * 1024 * 1024)
 #define CFS_RECOMPRESS_MAX_DELAY 86400
 #define CFS_WRITEBACK_DELAY_MS 25
 
@@ -75,43 +73,7 @@ bool cfs_recompress_cold(struct super_block *sb, u32 index, u32 level)
 	return time_after_eq64(get_jiffies_64(), touched + (u64)seconds * HZ);
 }
 
-static bool cfs_valid_frame(const u8 *src, size_t src_len, size_t dst_len, size_t max_window)
-{
-	zstd_frame_header frame;
-
-	return !zstd_get_frame_header(&frame, src, src_len) &&
-	       frame.frameType == ZSTD_frame && !frame.dictID &&
-	       frame.windowSize <= max_window && frame.frameContentSize == dst_len &&
-	       zstd_find_frame_compressed_size(src, src_len) == src_len;
-}
-
 #if IS_REACHABLE(CONFIG_ZSTD_COMPRESS)
-static size_t cfs_compress(struct cfs_sb *s, const struct cfs_recompress_candidate *candidate)
-{
-	zstd_parameters params = zstd_get_params(candidate->level, candidate->visible);
-	size_t bound = zstd_cctx_workspace_bound(&params.cParams);
-	size_t stored = 0;
-	void *workspace;
-	zstd_cctx *ctx;
-
-	if (!bound || bound > CFS_COMPRESS_MAX_WORKSPACE)
-		return 0;
-	workspace = vmalloc(bound);
-	if (!workspace)
-		return 0;
-	params.fParams.contentSizeFlag = 1;
-	ctx = zstd_init_cctx(workspace, bound);
-	if (ctx) {
-		stored = zstd_compress_cctx(ctx, s->compress_output, s->info.max_stored,
-					   s->compress_input, candidate->visible, &params);
-		if (zstd_is_error(stored) ||
-		    !cfs_valid_frame(s->compress_output, stored, candidate->visible, s->info.chunk_size))
-			stored = 0;
-	}
-	vfree(workspace);
-	return stored;
-}
-
 static void cfs_recompress_work(struct work_struct *work)
 {
 	struct cfs_sb *s = container_of(to_delayed_work(work), struct cfs_sb, recompress);
@@ -139,7 +101,8 @@ static void cfs_recompress_work(struct work_struct *work)
 		goto reschedule;
 
 	/* No device extent or filesystem lock is pinned during CPU work. */
-	stored = cfs_compress(s, &candidate);
+	stored = cfs_encode_frame(s->compress_input, candidate.visible, s->compress_output,
+				  s->info.max_stored, candidate.level);
 	if (!stored)
 		goto reschedule;
 	if (!sb_start_write_trylock(sb)) {
@@ -255,20 +218,6 @@ int cfs_write_blocks(struct super_block *sb, u64 offset, const u8 *src, size_t l
 int cfs_flush(struct super_block *sb)
 {
 	return blkdev_issue_flush(sb->s_bdev);
-}
-
-int cfs_decode(void *workspace, const u8 *src, size_t src_len, u8 *dst,
-	       size_t dst_len, size_t max_window)
-{
-	zstd_dctx *ctx;
-
-	if (!cfs_valid_frame(src, src_len, dst_len, max_window))
-		return -EIO;
-
-	ctx = zstd_init_dctx(workspace, zstd_dctx_workspace_bound());
-	if (!ctx)
-		return -EIO;
-	return zstd_decompress_dctx(ctx, dst, dst_len, src, src_len) == dst_len ? 0 : -EIO;
 }
 
 static void cfs_writeback_work(struct work_struct *work)
@@ -740,10 +689,10 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		INIT_DELAYED_WORK(&s->writeback_work, cfs_writeback_work);
 		s->writeback = true;
 	}
-	s->read.workspace = vmalloc(zstd_dctx_workspace_bound());
+	s->read.decoder = cfs_decoder_create();
 	s->read.stored = vmalloc(s->info.max_stored);
 	s->read.decoded = vmalloc(s->info.chunk_size);
-	if (!s->read.workspace || !s->read.stored || !s->read.decoded)
+	if (!s->read.decoder || !s->read.stored || !s->read.decoded)
 		return -ENOMEM;
 
 	sb->s_magic = CFS_MAGIC;
@@ -782,7 +731,7 @@ static void cfs_kill_super(struct super_block *sb)
 		kvfree(s->last_touch);
 		vfree(s->read.decoded);
 		vfree(s->read.stored);
-		vfree(s->read.workspace);
+		cfs_decoder_destroy(s->read.decoder);
 		kvfree(s->metadata);
 		kvfree(s->commit.previous);
 		kfree(s);

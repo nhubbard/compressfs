@@ -606,6 +606,40 @@ static void verify_batch(void)
 	puts("VM: multi-chunk checkpoint batching, deferred reads and partial ENOSPC verified");
 }
 
+static void verify_codec(void)
+{
+	const char *const rejected[] = {
+		"codec-window", "codec-dict", "codec-unknown", "codec-reserved",
+		"codec-block-type", "codec-concatenated", "codec-skippable", "codec-checksum",
+	};
+	const unsigned char expected[] = "xxxxxxxxxxxxx";
+	const char *const accepted[] = { "codec-rle", "codec-checked-rle" };
+	int loop, fd;
+
+	for (size_t i = 0; i < sizeof(accepted) / sizeof(accepted[0]); i++) {
+		loop = attach(accepted[i], 0);
+		check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, accepted[i]);
+		fd = open_file(ROOT "/sample");
+		check_window(fd, expected, sizeof(expected) - 1, 0, sizeof(expected));
+		close(fd);
+		check(umount(ROOT) == 0, accepted[i]);
+		detach(loop);
+	}
+
+	for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); i++) {
+		char byte;
+
+		loop = attach(rejected[i], 0);
+		check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, rejected[i]);
+		fd = open_file(ROOT "/sample");
+		check(read(fd, &byte, 1) == -1 && errno == EIO, rejected[i]);
+		close(fd);
+		check(umount(ROOT) == 0, rejected[i]);
+		detach(loop);
+	}
+	puts("VM: Zstd frame conformance and checksum failures verified");
+}
+
 static void run(void)
 {
 	struct stat st;
@@ -635,6 +669,7 @@ static void run(void)
 	reject_read("bad-frame", 0, CHUNK);
 	reject_read("short-frame", CHUNK * 2, 0);
 	puts("VM: corrupt metadata, device truncation and invalid frames rejected");
+	verify_codec();
 
 	loop = attach("empty-root", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "empty root mount");
@@ -696,7 +731,9 @@ static void powercut(int inject_error)
 
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "power-cut devtmpfs");
 	load("/compressfs.ko", "");
-	check(mount("/dev/vda", ROOT, "compressfs", 0, "writeback") == 0, "power-cut drive mount");
+	check(mount("/dev/vda", ROOT, "compressfs", 0,
+		    inject_error ? "writeback" : "writeback,recompress=1") == 0,
+	      "power-cut drive mount");
 	fd = open(ROOT "/sample", O_RDWR);
 	check(fd >= 0, "power-cut file open");
 	check(write(fd, payload, size) == (ssize_t)size, "multi-chunk power-cut write");
@@ -710,7 +747,17 @@ static void powercut(int inject_error)
 		check(umount(ROOT) == 0, "failed writeback unmount");
 		puts("COMPRESSFS_CUT_AFTER_WRITEBACK_ERROR");
 	} else {
+		struct stat st;
+
 		check(fsync(fd) == 0, "power-cut fsync");
+		for (int i = 0; i < 80; i++) {
+			check(fstat(fd, &st) == 0, "poll encoded recovery extent");
+			if (st.st_blocks == 16)
+				break;
+			usleep(100000);
+		}
+		check(st.st_blocks == 16, "kernel encoded the recovery extent");
+		check(fsync(fd) == 0, "power-cut fsync after encoding");
 		puts("COMPRESSFS_CUT_AFTER_FSYNC");
 	}
 	for (;;)

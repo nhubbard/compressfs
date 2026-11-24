@@ -72,6 +72,7 @@ RULE
   if rg -n "$faults" "$log"; then exit 1; fi
   "$mkfs" --v2 read "$work/powercut.cfs" sample > "$work/recovered"
   cmp "$work/expected" "$work/recovered"
+  "$mkfs" --v2 verify "$work/powercut.cfs" | tee -a "$log"
   printf '%s\n' "$pass" | tee -a "$log"
   exit
 fi

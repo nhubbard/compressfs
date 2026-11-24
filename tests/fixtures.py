@@ -199,3 +199,38 @@ v2("format", out / "v2-batch", 4 * 1024 * 1024,
    "da47ca4af6b74446810631435e95ad23", "sample", "second")
 v2("format", out / "v2-batch-full", 794624 + chunk,
    "176508dcea4d4b7dbd13809568ca6df7", "sample")
+
+# Independently construct short frame envelopes. Recompute both filesystem
+# CRCs so these reach the actual codec path instead of failing metadata CRC.
+codec_source = out / "codec-source"
+codec_source.write_bytes(b"x" * 13)
+create("codec-template", "--file", "sample", str(codec_source))
+codec_template = (out / "codec-template").read_bytes()
+codec_source.unlink()
+(out / "codec-template").unlink()
+
+magic_zstd = bytes.fromhex("28 b5 2f fd")
+rle = bytes.fromhex("6b 00 00 78")  # Last, RLE, 13 decoded bytes, value 'x'.
+valid_rle = magic_zstd + bytes([0x20, 13]) + rle
+frames = {
+    "codec-rle": valid_rle,
+    # XXH64 low 32 bits of b"x" * 13, in little-endian order.
+    "codec-checked-rle": magic_zstd + bytes([0x24, 13]) + rle + bytes.fromhex("bc b1 49 a3"),
+    "codec-window": magic_zstd + bytes([0x80, 0x40]) + struct.pack("<I", 13) + rle,
+    "codec-dict": magic_zstd + bytes([0x21, 1, 13]) + rle,
+    "codec-unknown": magic_zstd + bytes([0, 0]) + rle,
+    "codec-reserved": magic_zstd + bytes([0x28, 13]) + rle,
+    "codec-block-type": valid_rle[:6] + bytes.fromhex("6f 00 00 78"),
+    "codec-concatenated": valid_rle + valid_rle,
+    "codec-skippable": bytes.fromhex("50 2a 4d 18 00 00 00 00") + valid_rle,
+    "codec-checksum": magic_zstd + bytes([0x24, 13]) + rle + bytes(4),
+}
+
+for name, frame in frames.items():
+    buf = bytearray(codec_template)
+    extent = 64 + 88
+    buf[4096:] = frame + bytes(len(buf) - 4096 - len(frame))
+    set32(buf, extent + 8, len(frame))
+    set32(buf, extent + 16, zlib.crc32(frame))
+    metadata_crc(buf)
+    save(name, buf)

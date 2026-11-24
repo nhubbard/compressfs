@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use crate::{
+    format::{CHUNK, MAX_STORED},
+    invalid, zstd_frame,
+};
+use std::{
+    ffi::{c_int, c_void},
+    io,
+};
+
+#[link(name = "zstd")]
+extern "C" {
+    fn ZSTD_compress(
+        dst: *mut c_void,
+        cap: usize,
+        src: *const c_void,
+        len: usize,
+        level: c_int,
+    ) -> usize;
+    fn ZSTD_decompress(dst: *mut c_void, cap: usize, src: *const c_void, len: usize) -> usize;
+}
+
+pub(crate) fn encode_into(src: &[u8], output: &mut [u8], level: i32) -> io::Result<usize> {
+    if src.is_empty() || src.len() > CHUNK {
+        return Err(invalid("Zstd input must fit in one chunk"));
+    }
+    // SAFETY: Input and output are live, disjoint, and sized as specified.
+    let size = unsafe {
+        ZSTD_compress(
+            output.as_mut_ptr().cast(),
+            output.len(),
+            src.as_ptr().cast(),
+            src.len(),
+            level,
+        )
+    };
+    let frame = output
+        .get(..size)
+        .ok_or_else(|| invalid("Zstd encoding failed"))?;
+    if !zstd_frame::valid(frame, src.len()) {
+        return Err(invalid("Zstd encoder produced an unsupported frame"));
+    }
+    Ok(size)
+}
+
+pub(crate) fn encode(src: &[u8], level: i32) -> io::Result<Vec<u8>> {
+    let mut result = vec![0; MAX_STORED];
+    let size = encode_into(src, &mut result, level)?;
+    result.truncate(size);
+    Ok(result)
+}
+
+pub(crate) fn decode(src: &[u8], dst: &mut [u8]) -> io::Result<()> {
+    let bad_frame = || io::Error::new(io::ErrorKind::InvalidData, "invalid Zstd frame");
+    if !zstd_frame::valid(src, dst.len()) {
+        return Err(bad_frame());
+    }
+    // SAFETY: The input is readable for the stated length and output is disjoint.
+    let size = unsafe {
+        ZSTD_decompress(
+            dst.as_mut_ptr().cast(),
+            dst.len(),
+            src.as_ptr().cast(),
+            src.len(),
+        )
+    };
+    if size != dst.len() {
+        return Err(bad_frame());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_at_frame_size_boundaries() {
+        for size in [1, 255, 256, 4096, 65_791, 65_792, CHUNK - 1, CHUNK] {
+            let mut state = 19u64;
+            let random: Vec<u8> = (0..size)
+                .map(|_| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    (state >> 56) as u8
+                })
+                .collect();
+            for input in [vec![0x91; size], random] {
+                for level in [10, 19] {
+                    let frame = encode(&input, level).unwrap();
+                    let mut output = vec![0; size];
+                    decode(&frame, &mut output).unwrap();
+                    assert_eq!(output, input);
+                    assert!(!zstd_frame::valid(&frame[..frame.len() - 1], size));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_envelopes() {
+        let frame = encode(b"abc", 10).unwrap();
+        let mut concatenated = frame.clone();
+        concatenated.extend_from_slice(&frame);
+        assert!(!zstd_frame::valid(&concatenated, 3));
+        assert!(!zstd_frame::valid(&frame, 2));
+        for descriptor in [0x28, 0x21, 0, 0x80, 0xe0] {
+            let mut malformed = frame.clone();
+            malformed[4] = descriptor;
+            assert!(
+                !zstd_frame::valid(&malformed, 3),
+                "descriptor {descriptor:#x}"
+            );
+        }
+    }
+}

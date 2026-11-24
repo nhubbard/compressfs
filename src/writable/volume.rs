@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
-use super::{codec, wire::*};
-use crate::format::{crc32, valid_name, CHUNK};
+use super::wire::*;
+use crate::{
+    codec,
+    format::{crc32, valid_name, CHUNK},
+};
 use std::{collections::BTreeMap, io};
 
 pub const MAX_WRITE: usize = 16 * CHUNK;
@@ -189,24 +192,55 @@ impl<D: Device> Volume<D> {
             .ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 
+    fn decode_extent(
+        &self,
+        extent: &Extent,
+        packed: &mut [u8],
+        output: &mut [u8],
+    ) -> io::Result<()> {
+        let packed = &mut packed[..extent.stored as usize];
+        self.device.read(extent.offset, packed)?;
+        if crc32(packed) != extent.crc {
+            return Err(corrupt("payload checksum mismatch"));
+        }
+        let dst = &mut output[..extent.logical as usize];
+        if extent.codec == RAW {
+            dst.copy_from_slice(packed);
+        } else {
+            codec::decode(packed, dst)?;
+        }
+        Ok(())
+    }
+
     fn chunk(&self, file: u32, index: u32, output: &mut [u8]) -> io::Result<()> {
         output.fill(0);
         let Some(extent) = self.snapshot.extents.get(&(file, index)) else {
             return Ok(());
         };
         let mut packed = vec![0; extent.stored as usize];
-        self.device.read(extent.offset, &mut packed)?;
-        if crc32(&packed) != extent.crc {
-            return Err(corrupt("payload checksum mismatch"));
-        }
-        let dst = &mut output[..extent.logical as usize];
-        if extent.codec == RAW {
-            dst.copy_from_slice(&packed);
-        } else {
-            codec::decode(&packed, dst)?;
-        }
+        self.decode_extent(extent, &mut packed, output)?;
         output[extent.visible as usize..].fill(0);
         Ok(())
+    }
+
+    pub fn verify(&self) -> io::Result<(u64, usize, usize)> {
+        let ranges = live_ranges(&self.snapshot, self.previous.as_ref())?;
+        let mut packed = vec![0; MAX_STORED as usize];
+        let mut output = vec![0; CHUNK];
+        for (&offset, entry) in &ranges {
+            self.decode_extent(&entry.payload, &mut packed, &mut output)
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("payload at image offset {offset}: {error}"),
+                    )
+                })?;
+        }
+        Ok((
+            self.current.sequence,
+            1 + usize::from(self.previous.is_some()),
+            ranges.len(),
+        ))
     }
 
     pub fn read(&self, file: u32, offset: u64, output: &mut [u8]) -> io::Result<usize> {

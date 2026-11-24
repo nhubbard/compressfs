@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-mod codec;
 mod volume;
 mod wire;
 
@@ -66,7 +65,7 @@ fn now() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-const USAGE: &str = "Usage: mkcompressfs --v2 <command>\n  format IMAGE CAPACITY UUID [NAME ...]\n  write IMAGE NAME OFFSET SOURCE\n  truncate IMAGE NAME SIZE\n  read IMAGE NAME [OFFSET LENGTH]\n  recompress IMAGE NAME CHUNK LEVEL";
+const USAGE: &str = "Usage: mkcompressfs --v2 <command>\n  format IMAGE CAPACITY UUID [NAME ...]\n  write IMAGE NAME OFFSET SOURCE\n  truncate IMAGE NAME SIZE\n  read IMAGE NAME [OFFSET LENGTH]\n  verify IMAGE\n  recompress IMAGE NAME CHUNK LEVEL";
 
 pub(crate) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
@@ -92,12 +91,9 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     }
 
     let writable = match command.to_str() {
-        Some("read") => false,
+        Some("read" | "verify") => false,
         Some("write" | "truncate" | "recompress") => true,
         _ => return Err(invalid(USAGE)),
-    };
-    let [name, arguments @ ..] = params else {
-        return Err(invalid(USAGE));
     };
     // Reject block devices before opening them and check again on the open file.
     let path = PathBuf::from(path);
@@ -119,6 +115,14 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         file.try_lock_shared()?;
     }
     let mut volume = Volume::open(ImageFile(&file), metadata.len())?;
+    if command == "verify" && params.is_empty() {
+        let (sequence, roots, payloads) = volume.verify()?;
+        println!("Verified sequence {sequence}, {roots} valid checkpoint(s), {payloads} unique payload(s)");
+        return Ok(());
+    }
+    let [name, arguments @ ..] = params else {
+        return Err(invalid(USAGE));
+    };
     let inode = volume.inode(name.as_os_str().as_bytes())?;
 
     match (command.to_str(), arguments) {

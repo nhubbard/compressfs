@@ -58,7 +58,7 @@ between Rust filesystem policy and C integration.
 | Mount and inode | `kernel::fs` exposes `File`, `LocalFile`, and `Kiocb`. Generated metadata has raw `file_system_type` and registration symbols. C headers and exports provide `get_tree_bdev`, `kill_block_super`, `iget_locked`, and VFS operation tables | C provides typed callbacks, constructs VFS objects, and calls Rust for metadata |
 | Page cache | C `include/linux/fs.h`, `pagemap.h`, and `highmem.h` provide `address_space_operations::read_folio`, folio operations, and page copy helpers. Available Rust APIs have no filesystem-facing locked-folio callback contract | C completes folios, Rust resolves and decodes their backing chunk |
 | Block I/O | `kernel::block::mq` exposes driver-side requests, tag sets, and disk registration. Generated metadata includes raw `submit_bio`. `sb_bread` is an inline buffer-head helper over exported functions | C uses the mounted device and buffer heads for 4 KiB reads |
-| Zstd | `include/linux/zstd.h` and `Module.symvers` provide frame inspection and bounded workspace/decompression helpers. There is no Rust Zstd wrapper in this tree | A C adapter owns the context call and checks frame attributes |
+| Zstd | The local `include/linux/zstd.h` and `Module.symvers` expose kernel Zstd operations. The kernel crate has no slice-based Zstd wrapper here | CompressFS validates frame envelopes in Rust and calls the kernel codec through a small C adapter |
 
 The May 2024 VFS RFC demonstrated Rust ext2, tarfs, and PuzzleFS drivers,
 including an interface for block-device-backed filesystems. Those examples
@@ -70,8 +70,8 @@ container-image filesystem with a different metadata and storage model.
 ## Mount and read path
 
 1. The Rust module registers the filesystem via C. VFS opens the source block
-   device through `get_tree_bdev`. The mount callback checks read-only flags
-   before opening it and rejects read-write remounts.
+   device through `get_tree_bdev`. V1 requires a read-only mount. V2
+   accepts a fixed mount mode for the lifetime of its superblock.
 2. The shim reads a fixed header, Rust verifies it and bounds the metadata
    allocation, and the complete immutable metadata is read and validated
    before root creation. The maximum allocation for metadata is 1,933,376
@@ -95,6 +95,45 @@ A one-entry decoded cache amortizes nearby page misses. Cold reads at
 unrelated offsets can each decode an entire chunk, and crossing files or
 chunks can evict that cache entry. A mount-wide mutex serializes this work.
 Explicit readahead and async submission are future work. [VFS folio contracts](https://docs.kernel.org/filesystems/vfs.html)
+
+## Zstd linkage and codec boundary
+
+`compressfs.ko` is a relocatable kernel object. Kbuild's modpost checks
+its imports against kernel exports described in `Module.symvers`. The
+module loader resolves the relocations against the running kernel and
+loaded module exports. For this build, `CONFIG_ZSTD_DECOMPRESS=y` and
+`CONFIG_ZSTD_COMPRESS=y`, so the Zstd calls resolve to built-in kernel
+code. The image utility is an independent userspace executable with a
+dynamic dependency on `libzstd.so.1`. A kernel module uses kernel
+allocators and exported interfaces. It cannot load a userspace shared
+library through the process dynamic loader.
+[Linux external module build and symbol rules](https://docs.kernel.org/kbuild/modules.html)
+
+```sh
+readelf -d kernel/compressfs.ko
+nm -u kernel/compressfs.ko | rg ' zstd_'
+readelf -d target/release/mkcompressfs | rg NEEDED
+```
+
+Both binaries use `format/zstd.rs` to check the frame header, block
+envelope, dictionary ID, content size, window limit, and exact frame
+length. The parser uses safe Rust. The actual codec verifies compressed
+block internals and optional Zstd content checksums. The kernel's
+`kernel/zstd.rs` wrapper owns a reusable decoder workspace and exposes
+bounded Rust slice operations. `kernel/zstd_glue.c` calls Linux's
+Zstd API and holds the encoder's bounded workspace during compression.
+The online encoder stays conditional on kernel Zstd compression support.
+[Zstandard frame specification](https://www.rfc-editor.org/rfc/rfc8878.html)
+
+A Rust codec is a possible replacement behind this interface. Evaluation
+should start outside the kernel with differential vectors and fuzzing
+against the reference implementation, then compare memory, latency,
+throughput, and compression ratio at levels 10 and 19 in the guest. A
+kernel candidate needs fallible workspace management and a build that
+respects kernel code-generation and execution constraints. Retaining the
+kernel codec keeps that work independent of filesystem durability and
+recovery. The module still contains audited unsafe boundaries for VFS
+ownership, block I/O, allocation, and the codec calls.
 
 ## Unsafe boundaries
 
