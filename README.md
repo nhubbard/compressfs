@@ -160,7 +160,9 @@ NVMe needs no `NVME_MODULES` setting.
 `make vm-nvme-concurrent` uses the same setup to compare one reader with four
 readers sampling separate Zstd chunks. It verifies the contents and prints
 elapsed time, p50 and p99 read latency, device bytes read, Zstd decode time,
-and lock wait totals.
+and lock wait totals. After warming the serial pass, it samples the same
+resident pages with ordinary buffered reads and `RWF_NOWAIT`, and checks
+that neither pass submits backing reads.
 `make vm-nvme-concurrent-rw` runs the same read workload on a writable
 checkpointed image, then repeats the four-reader pass with two writers on
 separate files. It tests synchronous writes and deferred writes with `fsync`,

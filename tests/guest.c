@@ -2603,10 +2603,11 @@ static uint64_t monotonic_ns(void)
 
 enum { NVME_FILES = 4, NVME_SAMPLES_PER_FILE = 64 };
 
-static void sample_nvme_file(int file, int first_chunk, uint64_t *latencies)
+static void sample_nvme_file(int file, int first_chunk, uint64_t *latencies, bool nowait)
 {
 	char path[64];
 	unsigned char bytes[4096];
+	struct iovec iov = { .iov_base = bytes, .iov_len = sizeof(bytes) };
 	int fd;
 
 	snprintf(path, sizeof(path), ROOT "/file%d", file);
@@ -2616,10 +2617,12 @@ static void sample_nvme_file(int file, int first_chunk, uint64_t *latencies)
 		int chunk = first_chunk + (i * 17) % NVME_SAMPLES_PER_FILE;
 
 		uint64_t start = monotonic_ns();
-		ssize_t copied = pread(fd, bytes, sizeof(bytes), (off_t)chunk * CHUNK);
+		off_t offset = (off_t)chunk * CHUNK;
+		ssize_t copied = nowait ? preadv2(fd, &iov, 1, offset, RWF_NOWAIT) :
+					  pread(fd, bytes, sizeof(bytes), offset);
 
 		latencies[i] = monotonic_ns() - start;
-		check(copied == sizeof(bytes), "read one cold page per NVMe chunk");
+		check(copied == sizeof(bytes), "read one sampled page per NVMe chunk");
 		for (size_t j = 0; j < sizeof(bytes); j++)
 			check(bytes[j] == file * 32 + chunk, "verify NVMe page");
 	}
@@ -2644,6 +2647,26 @@ static unsigned long long nvme_sectors_read(void)
 	      "read NVMe block statistics");
 	fclose(stats);
 	return sectors;
+}
+
+static void sample_resident_nvme_pages(int root, uint64_t *latencies)
+{
+	const size_t samples = NVME_FILES * NVME_SAMPLES_PER_FILE;
+	unsigned long long read_sectors = nvme_sectors_read();
+	unsigned long long windows = io_metric(root, "read_windows");
+	unsigned long long crc = io_metric(root, "payload_crc_calls");
+
+	for (int nowait = 0; nowait <= 1; nowait++) {
+		for (int i = 0; i < NVME_FILES; i++)
+			sample_nvme_file(i, 0, latencies + i * NVME_SAMPLES_PER_FILE, nowait);
+		qsort(latencies, samples, sizeof(*latencies), compare_latency);
+		printf("VM: %zu resident NVMe pages %s, p50 %llu ns, p99 %llu ns\n",
+		       samples, nowait ? "with RWF_NOWAIT" : "with ordinary buffered reads",
+		       (unsigned long long)latencies[(samples + 1) / 2 - 1],
+		       (unsigned long long)latencies[(99 * samples + 99) / 100 - 1]);
+	}
+	check(nvme_sectors_read() == read_sectors && io_metric(root, "read_windows") == windows &&
+	      io_metric(root, "payload_crc_calls") == crc, "resident samples issue no backing reads");
 }
 
 static void concurrent_nvme_probe(int writable)
@@ -2696,7 +2719,7 @@ static void concurrent_nvme_probe(int writable)
 					check(read(gate[0], &token, 1) == 0, "wait for NVMe start");
 					close(gate[0]);
 					sample_nvme_file(i, NVME_SAMPLES_PER_FILE,
-							 latencies + i * NVME_SAMPLES_PER_FILE);
+							 latencies + i * NVME_SAMPLES_PER_FILE, false);
 					_exit(0);
 				}
 			}
@@ -2736,7 +2759,7 @@ static void concurrent_nvme_probe(int writable)
 			}
 		} else {
 			for (int i = 0; i < NVME_FILES; i++)
-				sample_nvme_file(i, 0, latencies + i * NVME_SAMPLES_PER_FILE);
+				sample_nvme_file(i, 0, latencies + i * NVME_SAMPLES_PER_FILE, false);
 		}
 		elapsed = monotonic_ns() - start;
 		sectors = nvme_sectors_read() - sectors;
@@ -2767,6 +2790,8 @@ static void concurrent_nvme_probe(int writable)
 		       (unsigned long long)latencies[(samples + 1) / 2 - 1],
 		       (unsigned long long)latencies[(99 * samples + 99) / 100 - 1],
 		       sectors * 512, contentions, wait, decode, crc, snapshot_contentions, snapshot_wait);
+		if (!concurrent)
+			sample_resident_nvme_pages(root, latencies);
 		if (mixed) {
 			int status;
 			unsigned char expected[4096];
