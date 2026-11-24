@@ -123,6 +123,12 @@ only one valid root, it can resume from that root. Device read errors
 during root selection are reported as I/O errors. A payload checksum
 failure fails the affected read.
 
+A read-only mount can use a structurally valid checkpoint when an I/O
+error prevents reading the other slot or its metadata bank. The mounted
+statistics report degraded redundancy. A writable mount returns the I/O
+error so a transient device failure cannot silently roll back the volume
+and start a new generation.
+
 ## Offline checking and checkpoint recovery
 
 `fsck.compressfs -n SOURCE` checks v1 through v4 offline. For a regular image,

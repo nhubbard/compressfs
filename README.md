@@ -94,6 +94,9 @@ tracefs block events. It uses `block_rq_issue` to count requests for one
 cold 128 KiB extent. `make vm-read-fault` injects a block read error inside
 that extent and checks that the next extent remains readable. Both use
 disposable guest image files.
+`make vm-checkpoint-read-fault` fails the newest metadata-bank read and
+verifies that a read-only mount can still recover data from the older
+checkpoint.
 
 The optional `make vm-write-io-trace` target counts requests for a raw
 256 KiB write across two chunks and checks the flushes around checkpoint

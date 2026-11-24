@@ -618,14 +618,23 @@ fn load_root(sb: *mut c_void, device: u64, slot: u64, header: &mut Buffer) -> Re
     }))
 }
 
-fn select_v2(sb: *mut c_void, device: u64) -> Result<(Root, Option<Root>, bool)> {
+fn select_v2(sb: *mut c_void, device: u64, readonly: bool) -> Result<(Root, Option<Root>, bool)> {
     if device < disk_v2::DATA + disk_v2::BLOCK {
         return Err(EUCLEAN);
     }
     let mut header = Buffer::new(disk_v2::BLOCK as usize)?;
-    let first = load_root(sb, device, 0, &mut header)?;
-    let second = load_root(sb, device, 1, &mut header)?;
-    let blank_alternate = second.is_none() && header.bytes().iter().all(|&byte| byte == 0);
+    let mut read_error = false;
+    let mut load = |slot, header: &mut Buffer| match load_root(sb, device, slot, header) {
+        Err(error) if readonly && error == EIO => {
+            read_error = true;
+            Ok(None)
+        }
+        result => result,
+    };
+    let first = load(0, &mut header)?;
+    let second = load(1, &mut header)?;
+    let blank_alternate =
+        !read_error && second.is_none() && header.bytes().iter().all(|&byte| byte == 0);
     match (first, second) {
         (Some(mut a), Some(mut b)) => {
             if a.checkpoint.uuid != b.checkpoint.uuid
@@ -671,6 +680,7 @@ fn select_v2(sb: *mut c_void, device: u64) -> Result<(Root, Option<Root>, bool)>
             Ok((root, None, degraded))
         }
         (None, Some(root)) => Ok((root, None, true)),
+        (None, None) if read_error => Err(EIO),
         (None, None) => Err(EUCLEAN),
     }
 }
@@ -679,13 +689,14 @@ fn select_v2(sb: *mut c_void, device: u64) -> Result<(Root, Option<Root>, bool)>
 unsafe extern "C" fn cfs_load_v2(
     sb: *mut c_void,
     device: u64,
+    readonly: bool,
     metadata: *mut *mut u8,
     length: *mut usize,
     info: *mut MountInfo,
     commit: *mut CommitState,
 ) -> i32 {
     let result = (|| -> Result {
-        let (mut root, mut previous, degraded) = select_v2(sb, device)?;
+        let (mut root, mut previous, degraded) = select_v2(sb, device, readonly)?;
         let capacity = root.checkpoint.capacity;
         let view = View::tables(
             root.data.bytes(),

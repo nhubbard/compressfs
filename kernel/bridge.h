@@ -153,7 +153,7 @@ size_t cfs_zstd_encode(void *workspace, size_t workspace_len, const u8 *src,
 int cfs_header(const u8 *bytes, size_t length, u64 device, size_t *metadata_len);
 int cfs_validate(const u8 *bytes, size_t length, u64 device,
 		 struct cfs_mount_info *info);
-int cfs_load_v2(struct super_block *sb, u64 device, u8 **metadata,
+int cfs_load_v2(struct super_block *sb, u64 device, bool readonly, u8 **metadata,
 		size_t *length, struct cfs_mount_info *info,
 		struct cfs_commit_state *commit);
 int cfs_retired_slots(u32 version, const u8 *metadata, size_t length, size_t *first);

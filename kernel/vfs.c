@@ -1675,11 +1675,16 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		atomic64_set(&s->metrics[i], 0);
 
 	ret = cfs_load_v1(sb, s, size);
-	if (ret == -EUCLEAN) {
+	if (ret == -EUCLEAN || (ret == -EIO && sb_rdonly(sb))) {
+		int probe_error = ret;
+
 		kvfree(s->metadata);
 		s->metadata = NULL;
 		/* A damaged slot zero must not hide a valid slot one. */
-		ret = cfs_load_v2(sb, size, &s->metadata, &s->length, &s->info, &s->commit);
+		ret = cfs_load_v2(sb, size, sb_rdonly(sb), &s->metadata, &s->length,
+				  &s->info, &s->commit);
+		if (ret == -EUCLEAN && probe_error == -EIO)
+			ret = -EIO;
 		s->v2 = true;
 	}
 	if (ret)

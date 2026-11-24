@@ -2323,6 +2323,30 @@ static void concurrent_nvme_probe(int writable)
 	puts("COMPRESSFS_CONCURRENT_NVME_PASS");
 }
 
+static void checkpoint_read_fault(void)
+{
+	int fd, root;
+	const char *device;
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "checkpoint probe devtmpfs");
+	load("/compressfs.ko", "");
+	device = probe_device();
+	check(mount(device, ROOT, "compressfs", 0, NULL) < 0 && errno == EIO,
+	      "checkpoint read fault refuses writable fallback");
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+	      "checkpoint read fault permits readonly fallback");
+	root = open_file(ROOT);
+	check(space_stats(root).sequence == 1 &&
+	      report_metric(root, STATS_XATTR, "checkpoint_degraded") == 1 &&
+	      io_metric(root, "read_errors") > 0, "report degraded checkpoint after read fault");
+	fd = open_file(ROOT "/sample");
+	check_window(fd, (const unsigned char *)"old", 3, 0, 3);
+	close(fd);
+	close(root);
+	check(umount(ROOT) == 0, "unmount checkpoint read fault fixture");
+	puts("COMPRESSFS_CHECKPOINT_READ_FAULT_PASS");
+}
+
 static void io_probe(const char *mode)
 {
 	int writing = !strcmp(mode, "write");
@@ -2411,6 +2435,8 @@ int main(void)
 			powercut(!strcmp(mode, "error"), !strcmp(mode, "reclaim-error"));
 		if (probe && (!strcmp(probe, "concurrent") || !strcmp(probe, "concurrent-rw")))
 			concurrent_nvme_probe(!strcmp(probe, "concurrent-rw"));
+		else if (probe && !strcmp(probe, "checkpoint-error"))
+			checkpoint_read_fault();
 		else if (probe)
 			io_probe(probe);
 		else

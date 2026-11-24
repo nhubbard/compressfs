@@ -14,7 +14,7 @@ case "$mode" in
   --nvme-power-cut) nvme=1; mode=--power-cut ;;
 esac
 case "$mode" in
-  ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault) ;;
+  ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
 if [[ "$mode" == --concurrent* && "$nvme" == 0 ]]; then
@@ -108,6 +108,12 @@ elif [[ -n "$mode" ]]; then
   if [[ "$mode" == --punch-fault ]]; then
     python3 -c 'import sys; sys.stdout.buffer.write(b"P" * (3 * 131072))' > "$work/before-punch"
     "$mkfs" "$format" write "$work/powercut.cfs" sample 0 "$work/before-punch"
+  fi
+  if [[ "$mode" == --checkpoint-read-fault ]]; then
+    printf 'old' > "$work/input"
+    "$mkfs" --v2 write "$work/powercut.cfs" sample 0 "$work/input"
+    printf 'new' > "$work/input"
+    "$mkfs" --v2 write "$work/powercut.cfs" sample 0 "$work/input"
   fi
   if [[ "$mode" == --io-trace || "$mode" == --read-fault ]]; then
     python3 -c 'import sys; sys.stdout.buffer.write(b"Z" * 131072 + b"y" * 131072)' > "$work/input"
@@ -243,7 +249,18 @@ RULE
 fi
 
 probe_marker=
-if [[ "$mode" == --io-trace || "$mode" == --read-fault ]]; then
+if [[ "$mode" == --checkpoint-read-fault ]]; then
+  # Sequence 2 uses metadata bank 2, beginning at sector 1040.
+  cat > "$work/blkdebug.conf" <<'RULE'
+[inject-error]
+event = "read_aio"
+sector = "1040"
+errno = "5"
+RULE
+  qemu_args+=(-drive "if=virtio,format=raw,rerror=report,file=blkdebug:$work/blkdebug.conf:$work/powercut.cfs")
+  cmdline+=" compressfs_io_probe=checkpoint-error"
+  probe_marker=COMPRESSFS_CHECKPOINT_READ_FAULT_PASS
+elif [[ "$mode" == --io-trace || "$mode" == --read-fault ]]; then
   drive=$work/powercut.cfs
   probe=trace
   probe_marker=COMPRESSFS_IO_TRACE_PASS
