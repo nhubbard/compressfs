@@ -440,6 +440,12 @@ to identify a volume across mount paths. Compute counter deltas only
 between samples that share both `mount_id_hi` and `mount_id_lo` in
 `io_json`.
 
+`cfsstat --delta DATABASE FROM-ID TO-ID` compares two volume samples
+from the same mount and emits their I/O and compression counter
+increments as decimal strings in JSON. It skips workspace sizes and
+other non-counters, and rejects samples from different mounts or an
+interval in which a counter decreased.
+
 ## Offline filesystem checks
 
 `make tools` builds `target/release/fsck-compressfs`. The

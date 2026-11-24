@@ -1275,7 +1275,7 @@ static void record_volume_sample(const char *database)
 	      WEXITSTATUS(status) == 0, "record volume accounting sample");
 }
 
-static void export_stats_history(const char *database, const char *path)
+static void export_stats(const char *database, const char *path, bool delta)
 {
 	int status;
 	pid_t child = fork();
@@ -1287,7 +1287,10 @@ static void export_stats_history(const char *database, const char *path)
 		check(fd >= 0 && dup2(fd, STDOUT_FILENO) == STDOUT_FILENO,
 		      "capture accounting history");
 		close(fd);
-		execl("/cfsstat", "cfsstat", "--history", database, NULL);
+		if (delta)
+			execl("/cfsstat", "cfsstat", "--delta", database, "1", "2", NULL);
+		else
+			execl("/cfsstat", "cfsstat", "--history", database, NULL);
 		perror("exec cfsstat history");
 		_exit(127);
 	}
@@ -1300,7 +1303,7 @@ static void verify_stats_history(const uint64_t counters[2][HISTORY_METRICS])
 	FILE *output;
 	char *line = NULL;
 	size_t size = 0;
-	export_stats_history("/samples.sqlite", "/samples.jsonl");
+	export_stats("/samples.sqlite", "/samples.jsonl", false);
 	output = fopen("/samples.jsonl", "r");
 	check(output != NULL, "open exported accounting history");
 	for (int sample = 0; sample < 2; sample++) {
@@ -2407,7 +2410,7 @@ static void verify_indexed(void)
 		char *line = NULL;
 		size_t capacity = 0;
 
-		export_stats_history("/indexed.sqlite", "/indexed.jsonl");
+		export_stats("/indexed.sqlite", "/indexed.jsonl", false);
 		FILE *history = fopen("/indexed.jsonl", "r");
 
 		check(history && getline(&line, &capacity, history) > 0 &&
@@ -2702,7 +2705,7 @@ static void verify_indexed(void)
 		char expected[64];
 
 		expect_fsck_status("-n", 0);
-		export_stats_history("/indexed-orphans.sqlite", "/indexed-orphans.jsonl");
+		export_stats("/indexed-orphans.sqlite", "/indexed-orphans.jsonl", false);
 		FILE *history = fopen("/indexed-orphans.jsonl", "r");
 
 		snprintf(expected, sizeof(expected), "\"orphan_allocated_bytes\":\"%llu\"",
@@ -3034,7 +3037,7 @@ static void verify_paged(void)
 		char *line = NULL;
 		size_t capacity = 0;
 
-		export_stats_history("/paged.sqlite", "/paged.jsonl");
+		export_stats("/paged.sqlite", "/paged.jsonl", false);
 		FILE *history = fopen("/paged.jsonl", "r");
 
 		check(history && getline(&line, &capacity, history) > 0 &&
@@ -4343,6 +4346,7 @@ static void verify_indexed_cold_write(const char *device)
 	uint64_t candidates = report_metric(root, STATS_XATTR, "recompress_candidates");
 	uint64_t foreground_attempts = io_metric(root, "encode_attempts");
 	close(filler);
+	record_volume_sample("/cold.sqlite");
 	check(mount(device, ROOT, "compressfs", MS_REMOUNT, "recompress=1") == 0,
 	      "enable indexed cold recompression");
 	memset(data, 'C', CHUNK);
@@ -4409,10 +4413,11 @@ static void verify_indexed_cold_write(const char *device)
 	size_t line_capacity = 0;
 
 	run_partition_command(record);
-	export_stats_history("/cold.sqlite", "/cold.jsonl");
+	export_stats("/cold.sqlite", "/cold.jsonl", false);
 	FILE *history = fopen("/cold.jsonl", "r");
 
 	check(history && getline(&line, &line_capacity, history) > 0 &&
+	      getline(&line, &line_capacity, history) > 0 &&
 	      strstr(line, "\"savings\":{\"payload_bytes\":\"") &&
 	      strstr(line, "\"allocated_bps\":\"") &&
 	      strstr(line, "\"indexed_raw_deferrals\":\"1\"") &&
@@ -4421,6 +4426,14 @@ static void verify_indexed_cold_write(const char *device)
 	      strstr(line, "\"level10_commits\":\"1\"") &&
 	      strstr(line, "\"recompress_reclaims\":\"1\""),
 	      "indexed compression accounting survives SQLite export");
+	fclose(history);
+	export_stats("/cold.sqlite", "/cold-delta.jsonl", true);
+	history = fopen("/cold-delta.jsonl", "r");
+	check(history && getline(&line, &line_capacity, history) > 0 &&
+	      strstr(line, "\"io_delta\":{") && strstr(line, "\"level10_commits\":\"1\"") &&
+	      strstr(line, "\"indexed_raw_deferrals\":\"1\"") &&
+	      strstr(line, "\"recompress_reclaims\":\"1\""),
+	      "SQLite samples give exact cold recompression counter deltas");
 	free(line);
 	fclose(history);
 	for (size_t offset = 0; offset < CHUNK; offset += 8192)

@@ -16,7 +16,8 @@ use std::{
 const USAGE: &str = "Usage: cfsstat PATH | cfsstat --summary PATH | cfsstat --io MOUNT-ROOT | \
                      cfsstat --record DATABASE MOUNT-ROOT | \
                      cfsstat --record-file DATABASE FILE | \
-                     cfsstat --history DATABASE [--after-id ID] [--limit COUNT]";
+                     cfsstat --history DATABASE [--after-id ID] [--limit COUNT] | \
+                     cfsstat --delta DATABASE FROM-ID TO-ID";
 const SQLITE_READONLY: c_int = 0x01;
 const SQLITE_READWRITE_CREATE: c_int = 0x02 | 0x04;
 const SPACE: &CStr = c"system.compressfs.stats";
@@ -252,31 +253,26 @@ fn save_sample(
     Database::open(&std::path::absolute(database)?, SQLITE_READWRITE_CREATE)?.exec(&sql)
 }
 
-fn write_history(
-    database: &Path,
-    after_id: i64,
-    limit: Option<i64>,
-    output: &mut dyn Write,
-) -> io::Result<()> {
-    struct History<'a> {
+fn write_query_rows(db: &Database, sql: &str, output: &mut dyn Write) -> io::Result<()> {
+    struct Rows<'a> {
         output: &'a mut dyn Write,
         error: Option<io::Error>,
     }
 
-    unsafe extern "C" fn write_sample(
+    unsafe extern "C" fn write_row(
         context: *mut c_void,
         count: c_int,
         columns: *mut *mut c_char,
         _names: *mut *mut c_char,
     ) -> c_int {
-        // SAFETY: The synchronous query holds the exclusive borrow of History.
-        let history = unsafe { &mut *context.cast::<History<'_>>() };
+        // SAFETY: The synchronous query holds the exclusive borrow of Rows.
+        let history = unsafe { &mut *context.cast::<Rows<'_>>() };
         let result = (|| -> io::Result<()> {
             // SAFETY: SQLite supplies count column pointers for this callback.
             if count != 1 || unsafe { (*columns).is_null() } {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "missing history row",
+                    "missing query row",
                 ));
             }
             // SAFETY: The non-null value is a SQLite-owned C string valid for the callback.
@@ -291,29 +287,18 @@ fn write_history(
         0
     }
 
-    let db = Database::open(&std::path::absolute(database)?, SQLITE_READONLY)?;
-    db.exec("PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF;")?;
-    let mut history = History {
+    let sql = CString::new(sql)?;
+    let mut history = Rows {
         output,
         error: None,
     };
-    // SQLite validates and compacts the stored JSON objects and escapes the
-    // outer fields. Hex retains mount paths that are not valid UTF-8.
-    let sql = CString::new(format!(
-        "SELECT json_object('id', CAST(id AS TEXT), 'captured_ns', CAST(captured_ns AS TEXT),
-                           CASE WHEN io_json='{{}}' THEN 'file_path_hex' ELSE 'mount_path_hex' END,
-                           lower(hex(mount_path)),
-                           'space', json(space_json), 'io', json(io_json))
-        FROM compressfs_samples_v1 WHERE id > {after_id} ORDER BY id LIMIT {}",
-        limit.unwrap_or(-1)
-    ))?;
-    // SAFETY: SQLite calls write_sample synchronously and borrows the live handle,
+    // SAFETY: SQLite calls write_row synchronously and borrows the live handle,
     // SQL string, and exclusive callback context for this call.
     let code = unsafe {
         sqlite3_exec(
             db.0.as_ptr(),
             sql.as_ptr(),
-            Some(write_sample),
+            Some(write_row),
             std::ptr::from_mut(&mut history).cast(),
             ptr::null_mut(),
         )
@@ -323,6 +308,100 @@ fn write_history(
     }
     db.check(code)?;
     history.output.flush()
+}
+
+fn write_history(
+    database: &Path,
+    after_id: i64,
+    limit: Option<i64>,
+    output: &mut dyn Write,
+) -> io::Result<()> {
+    let db = Database::open(&std::path::absolute(database)?, SQLITE_READONLY)?;
+    db.exec("PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF;")?;
+    // SQLite validates and compacts the stored JSON objects and escapes the
+    // outer fields. Hex retains mount paths that are not valid UTF-8.
+    let sql = format!(
+        "SELECT json_object('id', CAST(id AS TEXT), 'captured_ns', CAST(captured_ns AS TEXT),
+                           CASE WHEN io_json='{{}}' THEN 'file_path_hex' ELSE 'mount_path_hex' END,
+                           lower(hex(mount_path)),
+                           'space', json(space_json), 'io', json(io_json))
+        FROM compressfs_samples_v1 WHERE id > {after_id} ORDER BY id LIMIT {}",
+        limit.unwrap_or(-1)
+    );
+    write_query_rows(&db, &sql, output)
+}
+
+fn write_delta(database: &Path, from: i64, to: i64, output: &mut dyn Write) -> io::Result<()> {
+    use std::collections::BTreeMap;
+
+    let db = Database::open(&std::path::absolute(database)?, SQLITE_READONLY)?;
+    db.exec("PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF;")?;
+    let mut rows = Vec::new();
+    write_query_rows(
+        &db,
+        &format!(
+            "SELECT sample.id || ':' || metric.key || '=' || metric.value
+             FROM compressfs_samples_v1 AS sample, json_each(sample.io_json) AS metric
+             WHERE sample.id IN ({from}, {to}) AND metric.type = 'text'
+               AND metric.key NOT GLOB '*[^a-z0-9_]*'
+               AND metric.value NOT GLOB '*[^0-9]*'
+               AND instr(metric.key, char(0))=0 AND instr(metric.value, char(0))=0"
+        ),
+        &mut rows,
+    )?;
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid stored I/O counter");
+    let rows = std::str::from_utf8(&rows).map_err(|_| invalid())?;
+    let mut counters = [BTreeMap::new(), BTreeMap::new()];
+    for row in rows.lines() {
+        let (id, metric) = row.split_once(':').ok_or_else(invalid)?;
+        let (key, value) = metric.split_once('=').ok_or_else(invalid)?;
+        let slot = usize::from(id.parse::<i64>().map_err(|_| invalid())? != from);
+        let value = value.parse::<u64>().map_err(|_| invalid())?;
+        if key.is_empty() || counters[slot].insert(key, value).is_some() {
+            return Err(invalid());
+        }
+    }
+    let [earlier, later] = counters;
+    if earlier.get("version") != Some(&1)
+        || later.get("version") != Some(&1)
+        || ["mount_id_hi", "mount_id_lo"]
+            .into_iter()
+            .any(|key| earlier.get(key).is_none() || earlier.get(key) != later.get(key))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "delta requires two volume samples from the same mount",
+        ));
+    }
+    let mut delta = String::new();
+    for (key, before) in earlier {
+        if matches!(
+            key,
+            "version"
+                | "mount_id_hi"
+                | "mount_id_lo"
+                | "sequence"
+                | "read_workspaces"
+                | "max_folio_order"
+                | "encode_workspace_bytes"
+        ) {
+            continue;
+        }
+        if let Some(after) = later.get(key) {
+            let increment = after.checked_sub(before).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("I/O counter {key} decreased"),
+                )
+            })?;
+            writeln!(delta, "{key}={increment}").unwrap();
+        }
+    }
+    writeln!(
+        output,
+        "{{\"from_id\":\"{from}\",\"to_id\":\"{to}\",\"io_delta\":{}}}",
+        report_json(delta.as_bytes(), false)?
+    )
 }
 
 fn run() -> io::Result<()> {
@@ -352,6 +431,17 @@ fn run() -> io::Result<()> {
                 &space,
                 io_stats.as_deref(),
             )
+        }
+        [flag, db, from, to] if flag == "--delta" => {
+            let id = |value: &std::ffi::OsStr| {
+                value.to_str().and_then(|value| value.parse::<i64>().ok())
+            };
+            match id(from).zip(id(to)) {
+                Some((from, to)) if from > 0 && from < to => {
+                    write_delta(Path::new(db), from, to, &mut io::stdout().lock())
+                }
+                _ => Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
+            }
         }
         [flag, db, options @ ..] if flag == "--history" => {
             let mut after_id = None;
@@ -391,7 +481,8 @@ fn run() -> io::Result<()> {
                 && path != "--summary"
                 && path != "--record"
                 && path != "--record-file"
-                && path != "--history" =>
+                && path != "--history"
+                && path != "--delta" =>
         {
             io::stdout()
                 .lock()
@@ -524,6 +615,44 @@ mod tests {
         assert!(empty.contains(r#""savings":{"payload_bytes":"0"}"#));
         let unverified = report_json(b"logical_bytes=4096\n", true).unwrap();
         assert!(!unverified.contains("savings"));
+    }
+
+    #[test]
+    fn delta_preserves_unsigned_counters_and_refuses_incompatible_samples() {
+        let scratch = scratch();
+        let db = scratch.0.join("delta.sqlite");
+        let sample = |timestamp, counters: &[u8]| {
+            save_sample(
+                &db,
+                Path::new("/volume"),
+                timestamp,
+                b"version=1\n",
+                Some(counters),
+            )
+            .unwrap();
+        };
+        sample(1, b"version=1\nmount_id_hi=18446744073709551615\nmount_id_lo=8\nread_bytes=1\nencode_workspace_bytes=8192\nsequence=2\n");
+        sample(2, b"version=1\nmount_id_hi=18446744073709551615\nmount_id_lo=8\nread_bytes=18446744073709551615\nencode_workspace_bytes=4096\nsequence=5\n");
+        sample(
+            3,
+            b"version=1\nmount_id_hi=18446744073709551615\nmount_id_lo=9\nread_bytes=2\n",
+        );
+        sample(
+            4,
+            b"version=1\nmount_id_hi=18446744073709551615\nmount_id_lo=8\nread_bytes=0\n",
+        );
+        save_sample(&db, Path::new("/file"), 5, b"version=1\n", None).unwrap();
+        let mut result = Vec::new();
+        write_delta(&db, 1, 2, &mut result).unwrap();
+        assert_eq!(
+            result,
+            b"{\"from_id\":\"1\",\"to_id\":\"2\",\"io_delta\":{\"read_bytes\":\"18446744073709551614\"}}\n"
+        );
+        for to in [3, 4, 5, 6] {
+            let mut result = Vec::new();
+            assert!(write_delta(&db, 1, to, &mut result).is_err());
+            assert!(result.is_empty());
+        }
     }
 
     #[test]
