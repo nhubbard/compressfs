@@ -60,8 +60,9 @@ changes the mode of a file on a reused inode leaf before the final create
 and checks that the mode survives remount. Inode branches still get
 repacked. When the extent root and capacity stay the same, staged namespace
 validation reuses its verified allocation claims instead of reading the
-extent tree again. It rechecks payload ownership, file bounds, accounting,
-and overlaps against the staged namespace. The workflow continues through
+extent tree again. It sorts only the staged namespace claims, then merges
+them with the cached extent claims in physical order. It rechecks payload
+ownership, file bounds, accounting, and overlaps against the staged namespace. The workflow continues through
 unmount, offline verification, and checkpoint recovery
 on the same partition.
 

@@ -441,7 +441,12 @@ fn load_namespace(
     )?;
     mount.verify_namespace()?;
     if verify {
-        let mut record_extent_claim = |claim: PagedClaim| -> Result {
+        let namespace = verified_extents.map(|_| {
+            let mut sorted = core::mem::take(&mut claims.sorted);
+            sort_paged_claims(&mut sorted);
+            sorted
+        });
+        let mut record_claim = |claim: PagedClaim| -> Result {
             if let Some((key, extent)) = claim.payload {
                 let index = mount.inode_index(key.0)?;
                 let inode = &mut mount.inodes[index];
@@ -456,9 +461,18 @@ fn load_namespace(
             claims.sorted.push(claim, GFP_KERNEL)?;
             Ok(())
         };
-        if let Some(verified) = verified_extents {
-            for claim in verified.sorted.iter().filter(|claim| claim.kind == 0) {
-                record_extent_claim(*claim)?;
+        if let Some((verified, namespace)) = verified_extents.zip(namespace) {
+            // Both inputs are ordered by physical address. Keep equal offsets
+            // in the output so overlap validation can reject conflicting claims.
+            let mut metadata = namespace.iter().peekable();
+            for extent in verified.sorted.iter().filter(|claim| claim.kind == 0) {
+                while let Some(claim) = metadata.next_if(|claim| claim.offset <= extent.offset) {
+                    record_claim(*claim)?;
+                }
+                record_claim(*extent)?;
+            }
+            for claim in metadata {
+                record_claim(*claim)?;
             }
         } else {
             extent_wire::walk_items(checkpoint.extent_root, geometry, pages, read, |item| {
@@ -466,10 +480,10 @@ fn load_namespace(
                     extent_wire::Item::Node(address) => PagedClaim::node(address),
                     extent_wire::Item::Payload(key, extent) => PagedClaim::payload(key, extent),
                 };
-                record_extent_claim(claim)
+                record_claim(claim)
             })?;
+            sort_paged_claims(&mut claims.sorted);
         }
-        sort_paged_claims(&mut claims.sorted);
         if claims
             .sorted
             .windows(2)
