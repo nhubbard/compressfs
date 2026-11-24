@@ -2322,7 +2322,8 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 				  &s->info, &s->commit);
 		s->v2 = !ret;
 		if (ret == -EUCLEAN && size >= 3 * CFS_BLOCK) {
-			ret = cfs_load_paged(sb, size, &s->metadata, &s->length, &s->info);
+			ret = cfs_load_paged(sb, size, &s->metadata, &s->length, &s->info,
+					     s->commit.uuid);
 			if (!ret)
 				s->commit.version = CFS_PAGED_VERSION;
 		}
@@ -2334,7 +2335,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 
 	if (!s->v2 && !sb_rdonly(sb))
 		return -EROFS;
-	if (s->v2)
+	if (s->v2 || s->commit.version == CFS_PAGED_VERSION)
 		super_set_uuid(sb, s->commit.uuid, sizeof(s->commit.uuid));
 	if (opts && (opts->cold_seconds || opts->writeback) && (!s->v2 || sb_rdonly(sb)))
 		return -EROFS;

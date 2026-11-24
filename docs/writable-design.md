@@ -329,6 +329,8 @@ reads reuse it for the lifetime of the read-only mount. Extent nodes
 are still checked when read.
 
 `mkcompressfs --paged inspect IMAGE` walks the retained extent trees
-and reports unique metadata and payload allocations. It reports free
+and reports the volume UUID and unique metadata and payload allocations.
+The mounted volume exposes the same UUID through `FS_IOC_GETFSUUID`.
+Inspect reports free
 bytes only with a complete checkpoint set. Inspect checks metadata
 and allocation ownership. Fsck also reads and verifies the payloads.

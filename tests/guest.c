@@ -2086,16 +2086,24 @@ static void verify_grown_image(void)
 
 static void verify_paged(void)
 {
+	static const unsigned char expected_uuid[] = {
+		0x1b, 0xfb, 0x04, 0x49, 0x88, 0x5b, 0x9a, 0xe2,
+		0xce, 0x53, 0x0f, 0xa8, 0x7a, 0x30, 0x43, 0x26,
+	};
 	int loop = attach("paged", 1);
 	unsigned char cross[16];
 	struct stat st;
 	struct statfs space;
+	struct fsuuid2 uuid;
 
 	check(mount(LOOP, ROOT, "compressfs", 0, NULL) < 0 && errno == EROFS,
 	      "paged images refuse writable mounts");
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "mount paged image");
 	list(ROOT, 1 | 2 | 16);
 	int fd = open_file(ROOT "/sample");
+	check(ioctl(fd, FS_IOC_GETFSUUID, &uuid) == 0 &&
+	      uuid.len == sizeof(expected_uuid) && !memcmp(uuid.uuid, expected_uuid, sizeof(expected_uuid)),
+	      "paged mount exposes the checkpoint UUID");
 	check(fstat(fd, &st) == 0 && st.st_size == 84 * CHUNK + 7, "paged file size");
 	check(st.st_blocks == 85 * (4096 / 512), "paged inode reports allocated payload blocks");
 	check(fstatfs(fd, &space) == 0 && space.f_bfree == 38 && !space.f_bavail,

@@ -895,6 +895,7 @@ fn paged_formatter_produces_deterministic_images_checked_by_fsck() {
         .unwrap();
     assert!(inspect.status.success());
     let report = String::from_utf8(inspect.stdout).unwrap();
+    assert!(report.contains("volume_uuid=1bfb0449885b9ae2ce530fa87a304326\n"));
     assert!(report.contains("extent_metadata_bytes=12288\n"));
     assert!(report.contains("retained_payload_bytes=348160\n"));
     assert!(report.contains("free_data_bytes=155648\n"));

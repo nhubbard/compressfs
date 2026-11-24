@@ -101,9 +101,14 @@ fn inspect(image: &Path) -> io::Result<()> {
     let checkpoints = CheckpointSet::open(capacity, read)?;
     let usage = checkpoints.verify_extents(read, |_| Ok(()))?;
     let current = checkpoints.current();
+    let uuid: String = current
+        .uuid
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     let metadata_bytes = usage.nodes * PAGE_SIZE as u64;
     println!(
-        "sequence={}\ncheckpoint_roots={}\ncheckpoint_degraded={}\nfilesystem_bytes={}\nextent_metadata_bytes={metadata_bytes}\nretained_payload_bytes={}",
+        "volume_uuid={uuid}\nsequence={}\ncheckpoint_roots={}\ncheckpoint_degraded={}\nfilesystem_bytes={}\nextent_metadata_bytes={metadata_bytes}\nretained_payload_bytes={}",
         current.sequence,
         1 + u8::from(checkpoints.previous().is_some()),
         u8::from(checkpoints.degraded()),

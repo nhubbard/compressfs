@@ -402,6 +402,7 @@ unsafe extern "C" fn cfs_load_paged(
     metadata: *mut *mut u8,
     length: *mut usize,
     info: *mut MountInfo,
+    uuid: *mut [u8; 16],
 ) -> i32 {
     let result = (|| -> Result {
         let mut left = Buffer::new(extent_wire::PAGE_SIZE)?;
@@ -456,6 +457,7 @@ unsafe extern "C" fn cfs_load_paged(
             });
             metadata.write(state.base.as_ptr());
             length.write(state.len);
+            uuid.write(checkpoint.uuid);
         }
         Ok(())
     })();
