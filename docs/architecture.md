@@ -340,13 +340,16 @@ A failed submission or flush freezes further mutations until recovery.
 Writable mounts use the page cache for reads. An inode write lock excludes
 read entry points during cache invalidation and publication. The mapping
 invalidation lock also excludes explicit prefetch requests issued outside
-the read path. An overwrite invalidates the affected pages only. The mount
-mutex protects metadata, scratch, and commit ordering. The C shim submits
+the read path. An overwrite invalidates the affected pages only. The snapshot
+lock protects metadata and commit ordering. The C shim submits
 whole blocks and asks the block layer to flush before and after the
 checkpoint write. Writes return after durable completion, so `fsync`
-waits for in-progress work and reports any recorded error. The current
-writable file operations omit mmap and page-cache splice. Mount mode is
-fixed for the life of the superblock.
+waits for in-progress work and reports any recorded error. Writable mounts support private mappings and use the kernel's
+`copy_splice_read` helper for splice and sendfile reads. The helper calls
+the normal read iterator and queues independent pipe pages, so writes
+can invalidate the filesystem page cache while previously queued bytes
+remain available. Mount mode is fixed for the life of the superblock.
+[Linux splice implementation](https://github.com/torvalds/linux/blob/master/fs/splice.c)
 
 ## Bounded asynchronous v2 commits
 

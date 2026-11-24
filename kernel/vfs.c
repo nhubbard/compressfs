@@ -1062,6 +1062,7 @@ static struct file_operations cfs_ro_fops;
 static const struct file_operations cfs_rw_fops = {
 	.llseek = cfs_file_llseek,
 	.read_iter = cfs_rw_read,
+	.splice_read = copy_splice_read,
 	.mmap_prepare = generic_file_readonly_mmap_prepare,
 	.write_iter = cfs_rw_write,
 	.fallocate = cfs_fallocate,

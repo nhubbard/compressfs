@@ -15,6 +15,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
+#include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
@@ -541,10 +542,33 @@ static void verify_v2_writes(const char *image, const char *options)
 	      "shared writable mapping refused");
 	check(mapped[patch_at] == expected[patch_at], "read original mapped data");
 	private[2 * CHUNK] = 'C';
+	int queued[2];
+	off_t splice_offset = patch_at;
+	unsigned char before[sizeof(patch)], received[sizeof(patch)];
+
+	memcpy(before, expected + patch_at, sizeof(before));
+	check(pipe(queued) == 0, "create file splice pipe");
+	check(splice(fd, &splice_offset, queued[1], NULL, sizeof(before), 0) == sizeof(before) &&
+	      splice_offset == patch_at + sizeof(before), "splice across a compression chunk boundary");
 	check_window(fd, expected, size, patch_at, sizeof(patch));
 	check(pwrite(fd, patch, sizeof(patch), patch_at) == sizeof(patch),
 	      "single write spans a chunk boundary");
 	memcpy(expected + patch_at, patch, sizeof(patch));
+	check(read(queued[0], received, sizeof(received)) == sizeof(received) &&
+	      !memcmp(received, before, sizeof(before)), "queued splice bytes survive an overwrite");
+	close(queued[0]);
+	close(queued[1]);
+
+	int output = memfd_create("sendfile-output", MFD_CLOEXEC);
+	off_t send_offset = patch_at;
+
+	check(output >= 0 && sendfile(output, fd, &send_offset, sizeof(patch)) == sizeof(patch) &&
+	      send_offset == patch_at + sizeof(patch), "sendfile reads the updated view");
+	check_window(output, expected + patch_at, sizeof(patch), 0, sizeof(patch));
+	send_offset = size;
+	check(sendfile(output, fd, &send_offset, sizeof(patch)) == 0 && send_offset == (off_t)size,
+	      "sendfile stops at logical EOF");
+	close(output);
 	check(mapped[patch_at] == expected[patch_at] &&
 	      mapped[CHUNK] == expected[CHUNK], "mapped reads see committed or staged overwrite");
 	check(private[2 * CHUNK] == 'C' && mapped[2 * CHUNK] == expected[2 * CHUNK],
