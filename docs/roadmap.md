@@ -96,6 +96,12 @@ the same fixture took 983 ms for insertion with fsync, including
 113 ms for the retained merge. Claim staging also varied from 814 ms
 to 59 ms between the two runs, so this comparison does not isolate the
 effect of the merge change.
+An old/new/new/old comparison at 1,048,577 permuted extents measured
+retained merge times of 28, 22, 20, and 267 ms. Full validation took
+111, 114, 127, and 583 ms. All four runs used six backing read windows
+and passed remount and offline verification. The final old-module run
+was an outlier, and the other three show a smaller merge-stage
+difference without an improvement in full validation time.
 The append used seven backing read windows.
 In a separate run at the same scale, validation took 3.41 s, including
 411 ms to merge the retained allocation claims and rebuild free-space
