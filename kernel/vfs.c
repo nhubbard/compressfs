@@ -33,6 +33,7 @@
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <linux/xattr.h>
+#include <linux/fiemap.h>
 #include "bridge.h"
 
 #define CFS_BLOCK 4096
@@ -1640,7 +1641,56 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	return ret;
 }
 
+static int cfs_indexed_fiemap(struct inode *inode, struct fiemap_extent_info *info,
+			       u64 start, u64 length)
+{
+	struct cfs_sb *s = inode->i_sb->s_fs_info;
+	struct cfs_fiemap_extent *records = NULL;
+	u32 limit = min_t(u32, info->fi_extents_max, 1024);
+	u32 count = 0;
+	int ret = fiemap_prep(inode, info, start, &length, 0);
+
+	if (ret)
+		return ret;
+	if (limit) {
+		records = kvmalloc_array(limit, sizeof(*records), GFP_KERNEL);
+		if (!records)
+			return -ENOMEM;
+	}
+	down_read(&s->snapshot_lock);
+	ret = cfs_fiemap_indexed(inode->i_sb, s->metadata, inode->i_ino, start,
+				 start + length, records, limit, &count);
+	up_read(&s->snapshot_lock);
+	if (ret)
+		goto out;
+	if (!limit) {
+		info->fi_extents_mapped = count;
+		goto out;
+	}
+	/* User copies may fault. The mapping snapshot is already staged. */
+	for (u32 i = 0; i < count; ++i) {
+		const struct cfs_fiemap_extent *extent = &records[i];
+		u32 flags = extent->encoded ? FIEMAP_EXTENT_ENCODED : 0;
+
+		if (extent->last)
+			flags |= FIEMAP_EXTENT_LAST;
+		if (extent->length % CFS_BLOCK)
+			flags |= FIEMAP_EXTENT_NOT_ALIGNED;
+		ret = fiemap_fill_next_extent(info, extent->logical, extent->physical,
+					      extent->length, flags);
+		if (ret) {
+			if (ret > 0)
+				ret = 0;
+			break;
+		}
+	}
+out:
+	kvfree(records);
+	return ret;
+}
+
 static const struct inode_operations cfs_indexed_file_iops = {
+	.fiemap = cfs_indexed_fiemap,
 	.getattr = cfs_rw_getattr,
 	.setattr = cfs_indexed_setattr,
 	.listxattr = generic_listxattr,

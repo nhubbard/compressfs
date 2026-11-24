@@ -406,11 +406,11 @@ pub(crate) fn walk_inode<E: From<Invalid>>(
     number: u64,
     scratch: &mut [Page],
     read: impl FnMut(u64, &mut Page) -> Result<(), E>,
-    mut visit: impl FnMut(Extent) -> Result<(), E>,
+    mut visit: impl FnMut(Key, Extent) -> Result<(), E>,
 ) -> Result<(), E> {
     walk_range(root, geometry, Some(number), scratch, read, |item| {
-        if let Item::Payload(_, extent) = item {
-            visit(extent)?;
+        if let Item::Payload(key, extent) = item {
+            visit(key, extent)?;
         }
         Ok(())
     })

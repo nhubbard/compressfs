@@ -567,7 +567,7 @@ mod tests {
                 *output = disk[&offset];
                 Ok(())
             },
-            |extent| {
+            |_, extent| {
                 payloads.push(extent.offset);
                 Ok(())
             },

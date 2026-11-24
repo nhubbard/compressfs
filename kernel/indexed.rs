@@ -227,6 +227,100 @@ unsafe extern "C" fn cfs_seek_indexed(
     result.map_or_else(|error| error.to_errno() as i64, |offset| offset as i64)
 }
 
+#[repr(C)]
+struct FiemapExtent {
+    logical: u64,
+    physical: u64,
+    length: u64,
+    encoded: bool,
+    last: bool,
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_fiemap_indexed(
+    sb: *mut c_void,
+    metadata: *const u8,
+    number: u64,
+    start: u64,
+    end: u64,
+    records: *mut FiemapExtent,
+    limit: u32,
+    count: *mut u32,
+) -> i32 {
+    use kernel::error::code::EINTR;
+    let result = (|| -> Result<u32> {
+        // SAFETY: The caller holds the snapshot lock and pins metadata and device.
+        let mount = unsafe { &*metadata.cast::<IndexedMount>() };
+        let inode = mount.inode(number)?;
+        let checkpoint = mount.checkpoint;
+        let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
+        let mut scratch = Buffer::new(PAGE * (usize::from(extent_wire::MAX_LEVEL) + 1))?;
+        let mut pending: Option<FiemapExtent> = None;
+        let mut emitted = 0u32;
+        let emit = |emitted: &mut u32, record: FiemapExtent| -> Result {
+            if limit != 0 {
+                // SAFETY: C lends limit entries. The walker stops on reaching that limit.
+                unsafe { records.add(*emitted as usize).write(record) };
+            }
+            *emitted = emitted.checked_add(1).ok_or(EOVERFLOW)?;
+            Ok(())
+        };
+        let mut stopped = false;
+        let walked = extent_wire::walk_inode(
+            checkpoint.extent_root,
+            geometry,
+            number,
+            scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
+            |offset, page| {
+                // SAFETY: C keeps the block device live and the walker owns scratch.
+                kernel::error::to_result(unsafe {
+                    cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE)
+                })
+            },
+            |(_, chunk), extent| {
+                let logical = u64::from(chunk) * format::CHUNK as u64;
+                let length = u64::from(extent.visible);
+                if logical + length > inode.size {
+                    return Err(EUCLEAN);
+                }
+                if let Some(previous) = pending.take() {
+                    emit(&mut emitted, previous)?;
+                }
+                if logical >= end || (limit != 0 && emitted == limit) {
+                    stopped = true;
+                    return Err(EINTR);
+                }
+                if logical + length > start {
+                    pending = Some(FiemapExtent {
+                        logical,
+                        physical: extent.offset,
+                        length,
+                        encoded: extent.codec == super::disk_v2::ZSTD,
+                        last: false,
+                    });
+                }
+                Ok(())
+            },
+        );
+        if !stopped {
+            walked?;
+            if let Some(mut record) = pending {
+                record.last = true;
+                emit(&mut emitted, record)?;
+            }
+        }
+        Ok(emitted)
+    })();
+    match result {
+        Ok(value) => {
+            // SAFETY: C lends an exclusive result slot.
+            unsafe { count.write(value) };
+            0
+        }
+        Err(error) => error.to_errno(),
+    }
+}
+
 fn load_namespace(
     sb: *mut c_void,
     checkpoint: IndexedCheckpoint,
@@ -980,7 +1074,7 @@ unsafe extern "C" fn cfs_resize_indexed(
                     number,
                     pages,
                     read,
-                    |extent| {
+                    |_, extent| {
                         total = total
                             .checked_add(crate::disk_v2::blocks(u64::from(extent.stored)))
                             .ok_or(EUCLEAN)?;

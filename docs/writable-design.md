@@ -334,7 +334,11 @@ exposing it. Mount memory scales with the number of inodes, directory
 entries, and bytes in names.
 File reads traverse the existing paged extent tree and use the shared
 folio and Zstd path. `SEEK_DATA` and `SEEK_HOLE` traverse that tree
-within the requested inode's logical size. Indexed mounts opened
+within the requested inode's logical size. Indexed files expose FIEMAP
+records for visible extents. A Zstd record carries `FIEMAP_EXTENT_ENCODED`.
+The kernel stages at most 1024 records per call before releasing its
+snapshot lock and copying results to userspace. Count-only requests
+count the whole requested range. Indexed mounts opened
 writable require `verify_allocations` and currently support permission
 changes and synchronous buffered writes to existing regular files.
 Each write commits up to one logical chunk, with partial overwrites

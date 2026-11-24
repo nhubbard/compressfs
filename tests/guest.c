@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <linux/loop.h>
 #include <linux/fs.h>
+#include <linux/fiemap.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -2274,6 +2275,36 @@ static void verify_indexed_level19(void)
 	puts("VM: indexed level-19 recompression saves blocks and survives remount");
 }
 
+static void verify_indexed_fiemap(int fd)
+{
+	struct fiemap *map = calloc(1, sizeof(*map) + 3 * sizeof(struct fiemap_extent));
+
+	check(map != NULL, "allocate indexed FIEMAP result");
+	map->fm_length = UINT64_MAX;
+	map->fm_flags = FIEMAP_FLAG_SYNC;
+	check(ioctl(fd, FS_IOC_FIEMAP, map) == 0 && map->fm_mapped_extents == 3,
+	      "indexed FIEMAP counts mapped chunks across a sparse file");
+
+	map->fm_extent_count = 1;
+	check(ioctl(fd, FS_IOC_FIEMAP, map) == 0 && map->fm_mapped_extents == 1 &&
+	      map->fm_extents[0].fe_logical == 0 && map->fm_extents[0].fe_length == CHUNK &&
+	      (map->fm_extents[0].fe_flags & FIEMAP_EXTENT_ENCODED) &&
+	      !(map->fm_extents[0].fe_flags & FIEMAP_EXTENT_LAST),
+	      "bounded indexed FIEMAP reports encoding and preserves continuation");
+
+	map->fm_start = CHUNK;
+	map->fm_extent_count = 3;
+	check(ioctl(fd, FS_IOC_FIEMAP, map) == 0 && map->fm_mapped_extents == 2 &&
+	      map->fm_extents[0].fe_logical == CHUNK && map->fm_extents[0].fe_length == CHUNK &&
+	      (map->fm_extents[0].fe_flags & FIEMAP_EXTENT_ENCODED) &&
+	      map->fm_extents[1].fe_logical == 3 * CHUNK && map->fm_extents[1].fe_length == 3 &&
+	      (map->fm_extents[1].fe_flags & FIEMAP_EXTENT_NOT_ALIGNED) &&
+	      !(map->fm_extents[1].fe_flags & FIEMAP_EXTENT_ENCODED) &&
+	      (map->fm_extents[1].fe_flags & FIEMAP_EXTENT_LAST),
+	      "indexed FIEMAP skips holes and marks the final visible extent");
+	free(map);
+}
+
 static void verify_indexed(void)
 {
 	int loop = attach("indexed", 1);
@@ -2291,6 +2322,7 @@ static void verify_indexed(void)
 	list(ROOT, 27);
 	list(ROOT "/empty-dir", 19);
 	fd = open_file(ROOT "/sample");
+	verify_indexed_fiemap(fd);
 	int sparse_root = open_file(ROOT);
 	check(posix_fadvise(fd, 2 * CHUNK - 4096, 8192, POSIX_FADV_WILLNEED) == 0 &&
 	      !io_metric(sparse_root, "readahead_pairs"),

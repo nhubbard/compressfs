@@ -46,6 +46,16 @@ int cfs_load_indexed(struct super_block *sb, u64 capacity, bool writable, bool v
 void cfs_drop_indexed(u8 *metadata);
 int cfs_indexed_entry(const u8 *metadata, u64 parent, size_t selector,
 		      const u8 *name, struct cfs_entry *out);
+struct cfs_fiemap_extent {
+	u64 logical;
+	u64 physical;
+	u64 length;
+	bool encoded;
+	bool last;
+};
+int cfs_fiemap_indexed(struct super_block *sb, const u8 *metadata, u64 number,
+			u64 start, u64 end, struct cfs_fiemap_extent *records,
+			u32 limit, u32 *count);
 s64 cfs_seek_indexed(struct super_block *sb, const u8 *metadata, u64 number,
 		      u64 offset, bool data);
 int cfs_set_indexed_attrs(struct super_block *sb, u8 *metadata, u64 number,
