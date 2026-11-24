@@ -78,13 +78,13 @@ check-full: test vm-fsck-block vm-powercut vm-writeback-fault vm-flush-fault vm-
 	vm-io-trace vm-write-io-trace vm-read-fault vm-checkpoint-read-fault \
 	vm-payload-write-fault vm-punch-fault vm-reclaim-fault \
 	vm-orphan-recovery-fault vm-create-fault vm-rename-fault \
-	vm-nvme vm-nvme-concurrent vm-nvme-concurrent-rw vm-nvme-trim vm-nvme-fitrim
+	vm-nvme vm-nvme-concurrent vm-nvme-wide vm-nvme-concurrent-rw vm-nvme-trim vm-nvme-fitrim
 
 clean:
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" clean
 	$(CARGO) clean
 
-.PHONY: vm-nvme vm-nvme-concurrent vm-nvme-concurrent-rw vm-nvme-trim vm-nvme-fitrim
+.PHONY: vm-nvme vm-nvme-concurrent vm-nvme-wide vm-nvme-concurrent-rw vm-nvme-trim vm-nvme-fitrim
 vm-nvme: tools module
 	VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme}-read.log" ./tests/run-vm.sh --nvme-read
 	VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme}-write.log" ./tests/run-vm.sh --nvme-write
@@ -92,6 +92,9 @@ vm-nvme: tools module
 
 vm-nvme-concurrent: tools module
 	VM_LOG="$${VM_LOG:-build/vm-nvme-concurrent.log}" ./tests/run-vm.sh --nvme-concurrent
+
+vm-nvme-wide: tools module
+	VM_NVME_PAYLOAD=wide VM_VCPUS="$${VM_VCPUS:-4}" VM_LOG="$${VM_LOG:-build/vm-nvme-wide.log}" ./tests/run-vm.sh --nvme-concurrent
 
 vm-nvme-concurrent-rw: tools module
 	VM_LOG="$${VM_LOG:-build/vm-nvme-concurrent-rw.log}" ./tests/run-vm.sh --nvme-concurrent-rw

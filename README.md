@@ -172,13 +172,13 @@ concurrency target to measure a specific workspace count. Each pass
 reports the count observed on the mount.
 Set `VM_VCPUS=4` to run the four-reader probe on four guest CPUs. The
 runner defaults to two vCPUs and NVMe modes require at least two.
-Set `VM_NVME_PAYLOAD=wide` with `make vm-nvme-concurrent` to sample
+Run `make vm-nvme-wide` to sample
 larger Zstd extents. Each cold pass verifies at least 16 MiB of
 backing reads for 1 MiB returned to the readers. The wide probe requires
 tracefs block request issue and completion events and the NVMe command
 setup event. It reconciles traced sectors with device statistics,
 verifies that concurrent reads overlap, and reports read commands per
-NVMe submission queue.
+NVMe submission queue. This target defaults to four guest CPUs.
 
 `make vm-nvme-trim` runs offline discard on an emulated NVMe namespace.
 It verifies that mounted devices are refused, both checkpoints survive,
@@ -194,7 +194,7 @@ Run `make check-full` with the same kernel settings to run the complete
 guest regression matrix. It includes the block-device tools, injected
 read and write failures, abrupt shutdown recovery, and virtio and NVMe
 I/O probes. It needs GNU Make 4.4 or later and guest support for loop,
-virtio block, NVMe, and block tracepoints. It enables the guest fsck
+virtio block, NVMe, and block and NVMe tracepoints. It enables the guest fsck
 checks on the read-fault images and uses separate logs under `build/`.
 
 The mount option `read_workspaces=N` sets the decode workspace count.
