@@ -3887,6 +3887,14 @@ static const char *probe_device(void)
 	for (unsigned int i = 0; i < 100 && access(device, F_OK) < 0; i++)
 		usleep(50000);
 	check(access(device, F_OK) == 0, "enumerate NVMe namespace");
+	const char *expected_sector = getenv("compressfs_nvme_sector");
+	int namespace = open_file(device);
+	int sector = 0;
+
+	check(expected_sector && ioctl(namespace, BLKSSZGET, &sector) == 0 &&
+	      sector == atoi(expected_sector) && close(namespace) == 0,
+	      "confirm the NVMe namespace logical sector size");
+	printf("VM: NVMe namespace uses %d-byte logical sectors\n", sector);
 
 	check(mkdir("/sys", 0700) == 0, "create sysfs mount point");
 	check(mount("sysfs", "/sys", "sysfs", 0, NULL) == 0, "mount sysfs");

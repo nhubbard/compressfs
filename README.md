@@ -416,6 +416,8 @@ offline reclaim, and growth followed by a verified remount.
 `make vm-nvme-indexed-powercut` checks the indexed cold-write lifecycle.
 It cuts power after an `O_DSYNC` write returns, before any separate
 sync or close, then checks the raw checkpoint and later recompression.
+Both the indexed and paged raw-write power-cut tests accept
+`VM_NVME_LOGICAL_SECTOR=4096`.
 It abruptly stops QEMU after a raw write is synced, checks the bytes
 offline, then boots a fresh guest to recompress the recovered chunk.
 The runner compares the full chunk again and checks both checkpoints.

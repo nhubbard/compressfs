@@ -62,10 +62,10 @@ if [[ -n "${VM_READ_WORKSPACES:-}" ]]; then
 fi
 nvme_payload=${VM_NVME_PAYLOAD:-packed}
 nvme_sector=${VM_NVME_LOGICAL_SECTOR:-512}
-if [[ "$nvme_sector" != 512 && ( "$nvme_sector" != 4096 || "$mode" != --indexed-format ) ]]; then
-  printf 'VM_NVME_LOGICAL_SECTOR=4096 is supported by the indexed partition test\n' >&2
-  exit 2
-fi
+case "$nvme_sector:$mode" in
+  512:*|4096:--indexed-format|4096:--indexed-power-cut|4096:--paged-power-cut) ;;
+  *) printf 'VM_NVME_LOGICAL_SECTOR=4096 requires the indexed partition test or an NVMe raw-write power-cut test\n' >&2; exit 2 ;;
+esac
 nvme_cache=${VM_NVME_CACHE:-writeback}
 case "$nvme_cache" in
   writeback) ;;
