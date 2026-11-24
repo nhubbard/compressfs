@@ -408,7 +408,9 @@ and maximum latency.
 Run `make check-full` with the same kernel settings to run the complete
 guest regression matrix. It includes the block-device tools, injected
 read and write failures, abrupt shutdown recovery, and virtio and NVMe
-I/O probes. It also mounts a v4 checkpoint at the 131,072-extent limit
+I/O probes. It runs mixed readers and writers on both v2 and indexed
+NVMe volumes and injects flush failures into indexed overwrites.
+It also mounts a v4 checkpoint at the 131,072-extent limit
 and verifies reads, extent-table exhaustion, and an overwrite that
 persists across remount. It needs GNU Make 4.4 or later and guest support for loop,
 virtio block, NVMe, and block and NVMe tracepoints. It enables the guest fsck
