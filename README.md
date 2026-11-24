@@ -185,6 +185,11 @@ I/O probes. It needs GNU Make 4.4 or later and guest support for loop,
 virtio block, NVMe, and block tracepoints. It enables the guest fsck
 checks on the read-fault images and uses separate logs under `build/`.
 
+The mount option `read_workspaces=N` sets the decode workspace count.
+Use a power of two from 1 to 32. The default is 4 and a fresh mount is
+required to change it. Each workspace adds about 257 KiB of scratch
+space plus its Zstd decoder workspace.
+
 ## Compression accounting
 
 Run `cfsstat /path/to/mount` for volume totals or

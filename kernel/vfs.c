@@ -49,7 +49,8 @@
 #define CFS_WRITEBACK_DELAY_MS 25
 #define CFS_ORPHAN_DELAY_MS 100
 #define CFS_ORPHAN_SLOTS 256
-#define CFS_READ_WORKSPACES 4
+#define CFS_READ_WORKSPACES_DEFAULT 4
+#define CFS_READ_WORKSPACES_MAX 32
 
 enum cfs_metric {
 	CFS_READ_WINDOWS,
@@ -114,6 +115,7 @@ struct cfs_sb {
 	u64 mount_id[2];
 	struct cfs_read_state read;
 	struct cfs_read_workspace *parallel_reads;
+	u32 read_workspaces;
 	struct rw_semaphore snapshot_lock;
 	wait_queue_head_t checkpoint_wait;
 	bool private_checkpoint;
@@ -151,6 +153,7 @@ struct cfs_sb {
 
 struct cfs_mount_options {
 	u32 cold_seconds;
+	u32 read_workspaces;
 	bool recompress_set;
 	bool writeback;
 };
@@ -914,9 +917,9 @@ static struct cfs_read_workspace *cfs_begin_read(struct cfs_sb *s, struct inode 
 						  loff_t offset, bool readahead)
 {
 	u64 chunk = div_u64(offset, s->info.chunk_size);
-	/* Fold in the next chunk bits so a four-chunk stride spreads across slots. */
-	u64 key = inode->i_ino + (chunk ^ (chunk >> ilog2(CFS_READ_WORKSPACES)));
-	struct cfs_read_workspace *workspace = &s->parallel_reads[key % CFS_READ_WORKSPACES];
+	/* Fold higher bits into the index so regular strides spread across slots. */
+	u64 key = inode->i_ino + (chunk ^ (chunk >> ilog2(s->read_workspaces)));
+	struct cfs_read_workspace *workspace = &s->parallel_reads[key & (s->read_workspaces - 1)];
 
 	if (readahead) {
 		if (s->mounted_writable && !down_read_trylock(&s->snapshot_lock))
@@ -1821,6 +1824,7 @@ static int cfs_show_options(struct seq_file *seq, struct dentry *root)
 		seq_puts(seq, ",writeback");
 	if (READ_ONCE(s->last_touch))
 		seq_printf(seq, ",recompress=%u", seconds);
+	seq_printf(seq, ",read_workspaces=%u", s->read_workspaces);
 	return 0;
 }
 
@@ -1967,13 +1971,13 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_SNAPSHOT_READ_WAIT_NS] = "snapshot_read_wait_ns",
 	};
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
-	char header[96];
+	char header[128];
 	size_t len;
 
 	if (inode->i_ino != CFS_ROOT_INO)
 		return -ENODATA;
-	len = scnprintf(header, sizeof(header), "version=1\nmount_id_hi=%llu\nmount_id_lo=%llu\n",
-			s->mount_id[0], s->mount_id[1]);
+	len = scnprintf(header, sizeof(header), "version=1\nmount_id_hi=%llu\nmount_id_lo=%llu\nread_workspaces=%u\n",
+			s->mount_id[0], s->mount_id[1], s->read_workspaces);
 	if (buffer) {
 		if (size < len)
 			return -ERANGE;
@@ -2108,10 +2112,12 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		if (ret)
 			return ret;
 	}
-	s->parallel_reads = kcalloc(CFS_READ_WORKSPACES, sizeof(*s->parallel_reads), GFP_KERNEL);
+	s->read_workspaces = opts && opts->read_workspaces ? opts->read_workspaces :
+			     CFS_READ_WORKSPACES_DEFAULT;
+	s->parallel_reads = kcalloc(s->read_workspaces, sizeof(*s->parallel_reads), GFP_KERNEL);
 	if (!s->parallel_reads)
 		return -ENOMEM;
-	for (unsigned int i = 0; i < CFS_READ_WORKSPACES; i++) {
+	for (unsigned int i = 0; i < s->read_workspaces; i++) {
 		struct cfs_read_workspace *workspace = &s->parallel_reads[i];
 
 		mutex_init(&workspace->lock);
@@ -2201,7 +2207,7 @@ static void cfs_kill_super(struct super_block *sb)
 		kvfree(s->attempts);
 		kvfree(s->last_touch);
 		if (s->parallel_reads) {
-			for (unsigned int i = 0; i < CFS_READ_WORKSPACES; i++)
+			for (unsigned int i = 0; i < s->read_workspaces; i++)
 				cfs_free_read_state(&s->parallel_reads[i].state);
 			kfree(s->parallel_reads);
 		}
@@ -2225,7 +2231,8 @@ static int cfs_get_tree(struct fs_context *fc)
 		return ret;
 	s = fc->root->d_sb->s_fs_info;
 	if ((opts->recompress_set && READ_ONCE(s->cold_seconds) != opts->cold_seconds) ||
-	    (opts->writeback && !s->writeback))
+	    (opts->writeback && !s->writeback) ||
+	    (opts->read_workspaces && opts->read_workspaces != s->read_workspaces))
 		return -EBUSY;
 	return 0;
 }
@@ -2233,11 +2240,13 @@ static int cfs_get_tree(struct fs_context *fc)
 enum cfs_parameter {
 	Opt_recompress,
 	Opt_writeback,
+	Opt_read_workspaces,
 };
 
 static const struct fs_parameter_spec cfs_parameters[] = {
 	fsparam_u32("recompress", Opt_recompress),
 	fsparam_flag("writeback", Opt_writeback),
+	fsparam_u32("read_workspaces", Opt_read_workspaces),
 	{}
 };
 
@@ -2251,6 +2260,12 @@ static int cfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		return ret;
 	if (ret == Opt_writeback) {
 		opts->writeback = true;
+		return 0;
+	}
+	if (ret == Opt_read_workspaces) {
+		if (!is_power_of_2(result.uint_32) || result.uint_32 > CFS_READ_WORKSPACES_MAX)
+			return -EINVAL;
+		opts->read_workspaces = result.uint_32;
 		return 0;
 	}
 	if (result.uint_32 > CFS_RECOMPRESS_MAX_DELAY)
@@ -2322,7 +2337,8 @@ static int cfs_reconfigure(struct fs_context *fc)
 	bool change_ro = (fc->sb_flags_mask & SB_RDONLY) &&
 			 !!(fc->sb_flags & SB_RDONLY) != sb_rdonly(sb);
 
-	if (opts && opts->writeback && !s->writeback)
+	if (opts && ((opts->writeback && !s->writeback) ||
+		     (opts->read_workspaces && opts->read_workspaces != s->read_workspaces)))
 		return -EOPNOTSUPP;
 	if (opts && opts->recompress_set && opts->cold_seconds != s->cold_seconds) {
 		if (change_ro || sb_rdonly(sb))

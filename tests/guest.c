@@ -2184,12 +2184,22 @@ static void run(void)
 	uint64_t prior_hi = 0, prior_lo = 0;
 
 	loop = attach("valid", 1);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "read_workspaces=3") < 0 &&
+	      errno == EINVAL, "reject a non-power-of-two workspace count");
 	for (int i = 0; i < 5; i++) {
-		check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "valid mount");
+		const char *options = i == 0 ? "read_workspaces=1" : i == 1 ? "read_workspaces=8" : NULL;
+
+		check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, options) == 0, "valid mount");
 		int root = open_file(ROOT);
 		uint64_t mount_hi = io_metric(root, "mount_id_hi");
 		uint64_t mount_lo = io_metric(root, "mount_id_lo");
 
+		check(io_metric(root, "read_workspaces") == (i == 0 ? 1U : i == 1 ? 8U : 4U),
+		      "report the mounted decode workspace count");
+		if (i == 0)
+			check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT | MS_RDONLY,
+				    "read_workspaces=8") < 0 && errno == EOPNOTSUPP,
+			      "workspace count remains fixed across remount");
 		check(mount_hi != prior_hi || mount_lo != prior_lo,
 		      "mount lifetime ID changes after unmount");
 		prior_hi = mount_hi;
