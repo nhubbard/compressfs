@@ -2313,11 +2313,7 @@ static int cfs_remove_name(struct inode *dir, struct dentry *dentry)
 {
 	struct inode *inode = d_inode(dentry);
 	struct cfs_sb *s = dir->i_sb->s_fs_info;
-	struct cfs_entry entry = {
-		.index = inode->i_ino - CFS_FIRST_INO,
-		.name = dentry->d_name.name,
-		.len = dentry->d_name.len,
-	};
+	struct cfs_entry entry = { .index = inode->i_ino - CFS_FIRST_INO };
 	unsigned int nofs;
 	u32 failure_stage = 0;
 	bool paged = s->commit.version == CFS_PAGED_VERSION;
@@ -2335,6 +2331,8 @@ static int cfs_remove_name(struct inode *dir, struct dentry *dentry)
 			cfs_unlink_paged(dir->i_sb, s->metadata, &s->paged_space, &failure_stage);
 		cfs_paged_commit_result(inode, ret, failure_stage);
 	} else if (indexed) {
+		entry.name = dentry->d_name.name;
+		entry.len = dentry->d_name.len;
 		ret = s->commit.frozen ? -EIO :
 			cfs_remove_indexed(dir->i_sb, s->metadata, dir->i_ino, &entry,
 					   &s->info.free_blocks, &failure_stage);
