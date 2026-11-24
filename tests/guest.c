@@ -2734,7 +2734,7 @@ static void verify_read_overlap(dev_t device, unsigned long long sectors, bool c
 {
 	FILE *trace = fopen("/trace/trace", "r");
 	unsigned long long issued = 0, completed = 0, peak = 0;
-	unsigned int requests = 0, overlapping = 0;
+	unsigned int requests = 0, overlapping = 0, largest = 0;
 	unsigned int commands = 0, queues = 0;
 	unsigned int *queue_reads = calloc(UINT16_MAX + 1U, sizeof(*queue_reads));
 	size_t capacity = 0;
@@ -2778,6 +2778,8 @@ static void verify_read_overlap(dev_t device, unsigned long long sectors, bool c
 		/* A completion event can cover only part of a request. */
 		if (issue) {
 			requests++;
+			if (count > largest)
+				largest = count;
 			overlapping += issued > completed;
 			issued += count;
 			if (issued - completed > peak)
@@ -2803,8 +2805,9 @@ static void verify_read_overlap(dev_t device, unsigned long long sectors, bool c
 	}
 	free(queue_reads);
 	printf("VM: %u NVMe submission queues carried reads\n", queues);
-	printf("VM: %u NVMe read requests, %u issued before earlier reads drained, %llu peak bytes in flight\n",
-	       requests, overlapping, peak * 512);
+	printf("VM: %u NVMe read requests, %u issued before earlier reads drained, "
+	       "%llu peak bytes in flight, %llu bytes in largest request\n",
+	       requests, overlapping, peak * 512, (unsigned long long)largest * 512);
 }
 
 enum { NVME_FILES = 4, NVME_SAMPLES_PER_FILE = 64 };
@@ -2927,7 +2930,7 @@ static void verify_contended_nvme_readahead(int root, int stride)
 	       stride, skips);
 }
 
-static void compare_sequential_nvme_folios(const char *device)
+static void compare_sequential_nvme_folios(const char *device, dev_t dev)
 {
 	const size_t size = 128 * CHUNK;
 	const struct {
@@ -2962,10 +2965,13 @@ static void compare_sequential_nvme_folios(const char *device)
 		unsigned long long windows_start = io_metric(root, "read_windows");
 
 		sectors = nvme_sectors_read();
+		trace_setting("/trace/trace", "\n");
+		trace_setting("/trace/tracing_on", "1");
 		start = monotonic_ns();
 		for (size_t offset = 0; offset < size; offset += 16384)
 			check(read(fd, data + offset, 16384) == 16384, "sequential NVMe file read");
 		elapsed = monotonic_ns() - start;
+		trace_setting("/trace/tracing_on", "0");
 		sectors = nvme_sectors_read() - sectors;
 		for (unsigned int chunk = 0; chunk < 128; chunk++) {
 			const unsigned char *bytes = data + chunk * CHUNK;
@@ -2984,6 +2990,7 @@ static void compare_sequential_nvme_folios(const char *device)
 		      "disabled paired readahead submits no pairs");
 		printf("VM: sequential NVMe order %u, pairs %s, %llu large folios, %llu device bytes, %llu ns elapsed\n",
 		       order, paired ? "on" : "off", large_folios, sectors * 512, (unsigned long long)elapsed);
+		verify_read_overlap(dev, sectors, false);
 		printf("VM: sequential NVMe order %u, %llu backing pairs, %llu backing windows, %llu ns backing reads, "
 		       "%llu ns payload checksums, %llu ns decoding\n",
 		       order, io_metric(root, "readahead_pairs"), io_metric(root, "read_windows") - windows_start,
@@ -3016,7 +3023,6 @@ static void concurrent_nvme_probe(int writable)
 	device = probe_device();
 	check(mount("sysfs", "/sys", "sysfs", 0, NULL) == 0, "mount sysfs for NVMe stats");
 	if (wide_payload) {
-		compare_sequential_nvme_folios(device);
 		check(stat(device, &device_stat) == 0, "stat traced NVMe namespace");
 		check(mkdir("/trace", 0700) == 0, "create tracefs mount point");
 		check(mount("tracefs", "/trace", "tracefs", 0, NULL) == 0, "mount NVMe tracefs");
@@ -3026,6 +3032,7 @@ static void concurrent_nvme_probe(int writable)
 		trace_setting("/trace/events/block/block_rq_issue/enable", "1");
 		trace_setting("/trace/events/block/block_rq_complete/enable", "1");
 		trace_setting("/trace/events/nvme/nvme_setup_cmd/enable", "1");
+		compare_sequential_nvme_folios(device, device_stat.st_rdev);
 	}
 
 	for (int pass = 0; pass < (writable ? 4 : 2); pass++) {

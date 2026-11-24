@@ -184,6 +184,12 @@ different allocation and metadata costs.
   and 139–160 ms unpaired, with identical device traffic. That run
   did not reproduce the earlier separation. With writeback caching,
   the paired range was 214–280 ms and the unpaired range was 223–565 ms.
+  Block tracing with `cache=none` measured 66 requests for each
+  order-two paired pass and 128 for each unpaired pass, with the same
+  device bytes. The largest request grew from 68 KiB to 132 KiB.
+  Both order-zero paired passes still issued 128 requests despite
+  recording 64 pair attempts. The trace reconciles commands and sectors
+  with the device counters for each pass.
 - Evaluate direct multi-page bios and bounded in-flight chunks against the
   existing plugged read batches. Preserve buffer-cache coherence and use
   multiple bios for parallelism when the underlying queue can use them. Keep sleeping decode
