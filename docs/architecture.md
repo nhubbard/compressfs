@@ -101,9 +101,10 @@ pins the metadata, referenced blocks and any pending write payload. The
 cache keys decoded data by physical offset and immutable extent ID. Metadata
 commits and visible-prefix changes can reuse a cached allocation. A reused
 physical offset receives a new extent ID.
-Writers take the snapshot lock exclusively and use separate scratch buffers.
-Namespace lookup and enumeration, sparse seeks, file and filesystem statistics, and
-post-writeback status checks also acquire the snapshot lock in shared mode.
+Writers prepare and install snapshots under the exclusive lock and use
+separate scratch buffers. Namespace lookup and enumeration, sparse seeks,
+file and filesystem statistics, and per-file fsync status checks acquire
+the snapshot lock in shared mode.
 Readahead holds the selected lock for one logical chunk at a time, resolves
 the span once, and copies into each requested folio in order. It uses the
 pending write overlay when applicable. A failed prefetch leaves its folio
@@ -366,6 +367,16 @@ by the accepted byte count. The VFS also uses this splice path for
 allocations. Mount mode is fixed for the life of the superblock.
 [Linux splice implementation](https://github.com/torvalds/linux/blob/master/fs/splice.c)
 
+## File data checkpoint publication
+
+Synchronous writes, truncation, and hole punching prepare a private update
+under the exclusive snapshot lock. During device I/O, a mount-wide
+checkpoint gate pins the retained roots and serializes other publishers.
+Readers of unrelated files can continue using the committed snapshot.
+The modified inode stays locked against reads and cache fills until both
+device flushes complete and the new snapshot is installed. An I/O failure
+freezes further commits and leaves the current in-memory snapshot intact.
+
 ## Bounded asynchronous v2 commits
 
 The writeback worker keeps the installed job and both retained roots
@@ -377,7 +388,7 @@ or record an I/O failure.
 
 On a `writeback` mount, Rust stages and validates up to eight block-padded
 payloads, a complete snapshot, and an encoded checkpoint before handing a single owned
-transaction to C. The mount mutex protects that slot, the immutable overlay,
+transaction to C. The snapshot lock protects that slot, the immutable overlay,
 and the retained disk snapshots. The VFS inode write lock covers folio
 invalidation and publication of the staged file size. The allocator excludes
 both durable roots and each earlier allocation in the batch. Pending reads populate

@@ -21,6 +21,7 @@
 #include <linux/statfs.h>
 #include <linux/uio.h>
 #include <linux/vmalloc.h>
+#include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <linux/xattr.h>
 #include "bridge.h"
@@ -86,6 +87,8 @@ struct cfs_sb {
 	struct cfs_read_state read;
 	struct cfs_read_workspace *parallel_reads;
 	struct rw_semaphore snapshot_lock;
+	wait_queue_head_t checkpoint_wait;
+	bool sync_checkpoint;
 	u8 *metadata;
 	size_t length;
 	struct cfs_mount_info info;
@@ -224,7 +227,9 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		u64 reserve = s->info.free_blocks > chunk_blocks ? chunk_blocks : 1;
 
 		/* Below one raw chunk, allow reclamation while leaving a data block. */
-		if (s->info.free_blocks < reserve + blocks)
+		if (s->sync_checkpoint || s->pending)
+			picked = -EAGAIN;
+		else if (s->info.free_blocks < reserve + blocks)
 			picked = -ENOSPC;
 		else
 			picked = cfs_recompress_commit(&s->read, &s->commit, s->info.image_len,
@@ -583,6 +588,22 @@ static void cfs_drain_writeback(struct cfs_sb *s)
 		flush_delayed_work(&s->writeback_work);
 }
 
+/* Return with the snapshot lock held and no checkpoint publisher active. */
+static void cfs_lock_checkpoint(struct cfs_sb *s)
+{
+	down_write(&s->snapshot_lock);
+	while (s->sync_checkpoint || (s->pending && !s->commit.frozen)) {
+		bool sync = s->sync_checkpoint;
+
+		up_write(&s->snapshot_lock);
+		if (sync)
+			wait_event(s->checkpoint_wait, !READ_ONCE(s->sync_checkpoint));
+		else
+			cfs_drain_writeback(s);
+		down_write(&s->snapshot_lock);
+	}
+}
+
 static void cfs_orphan_work(struct work_struct *work)
 {
 	struct cfs_sb *s = container_of(to_delayed_work(work), struct cfs_sb, orphan_work);
@@ -600,7 +621,7 @@ static void cfs_orphan_work(struct work_struct *work)
 	ret = 0;
 	if (s->remounting_ro || s->commit.frozen)
 		goto unlock;
-	if (s->pending) {
+	if (s->pending || s->sync_checkpoint) {
 		ret = -EAGAIN;
 		goto unlock;
 	}
@@ -655,10 +676,9 @@ static int cfs_sync_fs(struct super_block *sb, int wait)
 
 	if (!wait || sb_rdonly(sb))
 		return 0;
-	cfs_drain_writeback(s);
-	down_read(&s->snapshot_lock);
+	cfs_lock_checkpoint(s);
 	ret = s->commit.frozen ? -EIO : 0;
-	up_read(&s->snapshot_lock);
+	up_write(&s->snapshot_lock);
 	return ret;
 }
 
@@ -807,12 +827,34 @@ static ssize_t cfs_rw_read(struct kiocb *iocb, struct iov_iter *to)
 	return ret;
 }
 
+/* Keep the prepared update private until both flushes have completed. */
+static int cfs_commit_file(struct cfs_sb *s, struct cfs_prepared *prepared)
+{
+	int ret;
+
+	WRITE_ONCE(s->sync_checkpoint, true);
+	up_write(&s->snapshot_lock);
+	ret = cfs_write_pending(s->read.sb, &s->commit, prepared);
+	down_write(&s->snapshot_lock);
+	if (!ret)
+		ret = cfs_apply_pending(&s->commit, &s->metadata, &s->length, prepared,
+					&s->info.free_blocks);
+	if (ret)
+		s->commit.frozen = true;
+	WRITE_ONCE(s->sync_checkpoint, false);
+	wake_up_all(&s->checkpoint_wait);
+	cfs_drop_pending(prepared);
+	return ret;
+}
+
 /* i_rwsem is held exclusively by write_iter, fallocate or the VFS setattr path. */
 static ssize_t cfs_update_inode(struct inode *inode, u64 offset, const u8 *input,
 			    size_t len, u64 hole_end, bool allow_async)
 {
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	struct cfs_write_result written;
+	struct cfs_prepared *prepared;
+	bool deferred = s->writeback && allow_async;
 	struct timespec64 stamp;
 	loff_t old_size = i_size_read(inode);
 	unsigned int nofs;
@@ -837,31 +879,27 @@ static ssize_t cfs_update_inode(struct inode *inode, u64 offset, const u8 *input
 
 	stamp = current_time(inode);
 	nofs = memalloc_nofs_save();
-	down_write(&s->snapshot_lock);
-	while (s->pending && !s->commit.frozen) {
-		up_write(&s->snapshot_lock);
-		cfs_drain_writeback(s);
-		down_write(&s->snapshot_lock);
-	}
+	cfs_lock_checkpoint(s);
 	if (s->remounting_ro && !s->commit.frozen) {
 		ret = -EROFS;
 		goto unlock_commit;
 	}
-	ret = cfs_update_file(&s->read, &s->commit, s->info.image_len,
-			      &s->metadata, &s->length, inode->i_ino - CFS_FIRST_INO,
-			      offset, input, len, hole_end, timespec64_to_ns(&stamp), &written,
-			      s->writeback && allow_async ? &s->pending : NULL);
+	ret = cfs_prepare_file(&s->read, &s->commit, s->info.image_len,
+			       s->metadata, s->length, inode->i_ino - CFS_FIRST_INO,
+			       offset, input, len, hole_end, timespec64_to_ns(&stamp), &written,
+			       &prepared);
+	if (!ret && !deferred)
+		ret = cfs_commit_file(s, prepared);
 	if (!ret) {
 		i_size_write(inode, written.size);
 		inode->i_blocks = written.blocks;
-		if (s->pending) {
+		if (deferred) {
+			s->pending = prepared;
 			s->info.free_blocks -= min(s->info.free_blocks, written.reserved_blocks);
 			ihold(inode);
 			s->pending_inode = inode;
 			schedule_delayed_work(&s->writeback_work,
 					      msecs_to_jiffies(CFS_WRITEBACK_DELAY_MS));
-		} else {
-			s->info.free_blocks = written.free_blocks;
 		}
 		inode_set_mtime_to_ts(inode, stamp);
 		inode_set_ctime_to_ts(inode, stamp);
@@ -881,17 +919,6 @@ unlock_mapping:
 	filemap_invalidate_unlock(inode->i_mapping);
 	atomic_dec(&s->foreground);
 	return ret;
-}
-
-/* Return with the mount lock held after any earlier staged write finishes. */
-static void cfs_lock_namespace(struct cfs_sb *s)
-{
-	down_write(&s->snapshot_lock);
-	while (s->pending && !s->commit.frozen) {
-		up_write(&s->snapshot_lock);
-		cfs_drain_writeback(s);
-		down_write(&s->snapshot_lock);
-	}
 }
 
 static int cfs_set_file_attrs(struct mnt_idmap *idmap, struct dentry *dentry,
@@ -941,7 +968,7 @@ static int cfs_set_file_attrs(struct mnt_idmap *idmap, struct dentry *dentry,
 		return -EOVERFLOW;
 
 	nofs = memalloc_nofs_save();
-	cfs_lock_namespace(s);
+	cfs_lock_checkpoint(s);
 	if (s->remounting_ro)
 		ret = -EROFS;
 	else
@@ -1262,7 +1289,7 @@ static int cfs_create_node(struct mnt_idmap *idmap, struct inode *dir,
 	entry.mtime_ns = timespec64_to_ns(&now);
 	entry.ctime_ns = entry.mtime_ns;
 	nofs = memalloc_nofs_save();
-	cfs_lock_namespace(s);
+	cfs_lock_checkpoint(s);
 	if (s->remounting_ro || s->commit.frozen) {
 		ret = s->commit.frozen ? -EIO : -EROFS;
 		goto out;
@@ -1359,7 +1386,7 @@ static int cfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 		return -ENAMETOOLONG;
 
 	nofs = memalloc_nofs_save();
-	cfs_lock_namespace(s);
+	cfs_lock_checkpoint(s);
 	if (s->remounting_ro)
 		ret = -EROFS;
 	else
@@ -1403,7 +1430,7 @@ static int cfs_remove_name(struct inode *dir, struct dentry *dentry)
 	if (s->commit.version < 3)
 		return -EOPNOTSUPP;
 	nofs = memalloc_nofs_save();
-	cfs_lock_namespace(s);
+	cfs_lock_checkpoint(s);
 	if (s->remounting_ro)
 		ret = -EROFS;
 	else
@@ -1485,7 +1512,7 @@ static int cfs_freeze_fs(struct super_block *sb)
 
 	/* sync_fs has already drained accepted work before this freeze level. */
 	down_read(&s->snapshot_lock);
-	ret = s->pending || s->commit.frozen ? -EIO : 0;
+	ret = s->sync_checkpoint || s->pending || s->commit.frozen ? -EIO : 0;
 	up_read(&s->snapshot_lock);
 	return ret;
 }
@@ -1714,6 +1741,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		return -EINVAL;
 
 	init_rwsem(&s->snapshot_lock);
+	init_waitqueue_head(&s->checkpoint_wait);
 	s->mounted_writable = !sb_rdonly(sb);
 	atomic_set(&s->foreground, 0);
 	s->read.sb = sb;

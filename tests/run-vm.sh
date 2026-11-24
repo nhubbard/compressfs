@@ -88,7 +88,7 @@ for chunk in range(128):
   done
   if [[ "$mode" == --concurrent-rw ]]; then
     "$mkfs" --v2 format "$work/powercut.cfs" $((72 * 1024 * 1024)) \
-      1f43bf7fc46843c0a82cfca781a438cc file{0..3} writer
+      1f43bf7fc46843c0a82cfca781a438cc file{0..3} writer writer2
     for i in {0..3}; do
       for start in {0..112..16}; do
         dd if="$work/file$i" of="$work/batch" bs=131072 skip="$start" count=16 status=none

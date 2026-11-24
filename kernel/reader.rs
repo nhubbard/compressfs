@@ -925,12 +925,12 @@ unsafe fn write_blocks(sb: *mut c_void, offset: u64, data: &[u8]) -> Result {
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_update_file(
+unsafe extern "C" fn cfs_prepare_file(
     state: *mut ReadState,
-    commit: *mut CommitState,
+    commit: *const CommitState,
     capacity: u64,
-    metadata: *mut *mut u8,
-    length: *mut usize,
+    metadata: *const u8,
+    length: usize,
     index: usize,
     offset: u64,
     input: *const u8,
@@ -945,8 +945,8 @@ unsafe extern "C" fn cfs_update_file(
     let (state, commit, bytes) = unsafe {
         (
             &mut *state,
-            &mut *commit,
-            slice::from_raw_parts(*metadata, *length),
+            &*commit,
+            slice::from_raw_parts(metadata, length),
         )
     };
     let result = (|| -> Result {
@@ -1007,19 +1007,11 @@ unsafe extern "C" fn cfs_update_file(
                 )?
             }
         };
-        let mut prepared = prepare_snapshot(commit, capacity, index, change)?;
+        let prepared = prepare_snapshot(commit, capacity, index, change)?;
         let written = prepared.written;
-        if pending.is_null() {
-            // SAFETY: C holds the mount lock throughout publication.
-            unsafe { publish_prepared(state, commit, metadata, length, &mut prepared)? };
-        } else {
-            if input.is_null() {
-                return Err(EIO);
-            }
-            let boxed = KBox::new(prepared, GFP_KERNEL)?;
-            // SAFETY: C assumes ownership of the box and owns the result slot.
-            unsafe { pending.write(KBox::into_raw(boxed)) };
-        }
+        let boxed = KBox::new(prepared, GFP_KERNEL)?;
+        // SAFETY: C assumes ownership of the box and owns the result slot.
+        unsafe { pending.write(KBox::into_raw(boxed)) };
         // SAFETY: C exclusively lends this write result slot.
         unsafe { output.write(written) };
         Ok(())
@@ -1677,7 +1669,7 @@ unsafe extern "C" fn cfs_write_pending(
     commit: *const CommitState,
     pending: *const Prepared,
 ) -> i32 {
-    // SAFETY: C keeps the pending job installed and gates every publisher
+    // SAFETY: C keeps the prepared job alive and gates every publisher
     // until this worker returns. Readers only borrow these objects.
     let (commit, pending) = unsafe { (&*commit, &*pending) };
     if commit.frozen || commit.sequence.checked_add(1) != Some(pending.checkpoint.sequence) {

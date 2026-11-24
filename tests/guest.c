@@ -2304,7 +2304,8 @@ static void concurrent_nvme_probe(int writable)
 		int concurrent = pass != 0;
 		int mixed = pass >= 2;
 		int deferred = pass == 3;
-		pid_t writer = 0;
+		pid_t writers[2];
+		const char *paths[] = { ROOT "/writer", ROOT "/writer2" };
 		unsigned long long sequence;
 		pid_t readers[NVME_FILES];
 		int gate[2], root;
@@ -2338,25 +2339,25 @@ static void concurrent_nvme_probe(int writable)
 					_exit(0);
 				}
 			}
-			if (mixed) {
-				writer = fork();
-				check(writer >= 0, "fork checkpoint writer");
-				if (!writer) {
+			for (int w = 0; mixed && w < 2; w++) {
+				writers[w] = fork();
+				check(writers[w] >= 0, "fork checkpoint writer");
+				if (!writers[w]) {
 					unsigned char payload[4096];
 					char token;
-					int fd = open(ROOT "/writer", O_WRONLY | (deferred ? 0 : O_SYNC));
+					int fd = open(paths[w], O_WRONLY | (deferred ? 0 : O_SYNC));
 
 					check(fd >= 0, "open mixed workload writer");
 					close(gate[1]);
 					check(read(gate[0], &token, 1) == 0, "wait for writer start");
 					close(gate[0]);
 					for (int i = 0; i < 32; i++) {
-						memset(payload, i, sizeof(payload));
+						memset(payload, i + 32 * w, sizeof(payload));
 						check(pwrite(fd, payload, sizeof(payload), 0) == sizeof(payload),
 						      "publish mixed workload checkpoint");
 						if (deferred)
 							check(fsync(fd) == 0, "drain mixed workload writeback");
-						if (!i)
+						if (!w && !i)
 							latencies[samples] = monotonic_ns();
 					}
 					close(fd);
@@ -2396,7 +2397,7 @@ static void concurrent_nvme_probe(int writable)
 		       "%llu lock contentions, %llu ns waiting, %llu ns decoding, "
 		       "%llu snapshot contentions, %llu ns snapshot wait\n",
 		       writable ? "writable" : "read-only", concurrent ? NVME_FILES : 1,
-		       deferred ? " with writeback and fsync" : mixed ? " with checkpoint writer" : "",
+		       deferred ? " with writeback and fsync" : mixed ? " with synchronous checkpoint writers" : "",
 		       samples,
 		       (unsigned long long)elapsed,
 		       (unsigned long long)latencies[(samples + 1) / 2 - 1],
@@ -2407,20 +2408,23 @@ static void concurrent_nvme_probe(int writable)
 			unsigned char expected[4096];
 			int fd;
 
-			check(waitpid(writer, &status, 0) == writer &&
-			      WIFEXITED(status) && !WEXITSTATUS(status), "join checkpoint writer");
+			for (int w = 0; w < 2; w++)
+				check(waitpid(writers[w], &status, 0) == writers[w] &&
+				      WIFEXITED(status) && !WEXITSTATUS(status), "join checkpoint writer");
 			check(latencies[samples] >= start && latencies[samples] <= start + elapsed,
 			      "first checkpoint completed during the read workload");
-			check(space_stats(root).sequence == sequence + 32,
-			      "mixed workload published 32 checkpoints");
+			check(space_stats(root).sequence == sequence + 64,
+			      "mixed workload published 64 checkpoints");
 			close(root);
 			check(umount(ROOT) == 0, "unmount mixed NVMe image");
 			check(mount(device, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
 			      "reopen mixed NVMe image read-only");
-			fd = open_file(ROOT "/writer");
-			memset(expected, 31, sizeof(expected));
-			check_window(fd, expected, sizeof(expected), 0, sizeof(expected));
-			close(fd);
+			for (int w = 0; w < 2; w++) {
+				fd = open_file(paths[w]);
+				memset(expected, 31 + 32 * w, sizeof(expected));
+				check_window(fd, expected, sizeof(expected), 0, sizeof(expected));
+				close(fd);
+			}
 		} else {
 			close(root);
 		}

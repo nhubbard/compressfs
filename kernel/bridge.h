@@ -167,8 +167,8 @@ int cfs_reap_orphans(struct cfs_read_state *state, struct cfs_commit_state *comm
 int cfs_commit_attrs(struct cfs_read_state *state, struct cfs_commit_state *commit,
 		     u64 capacity, u8 **metadata, size_t *length, const struct cfs_entry *entry,
 		     u64 *free_blocks);
-int cfs_update_file(struct cfs_read_state *state, struct cfs_commit_state *commit,
-		    u64 capacity, u8 **metadata, size_t *length, size_t index,
+int cfs_prepare_file(struct cfs_read_state *state, const struct cfs_commit_state *commit,
+		     u64 capacity, const u8 *metadata, size_t length, size_t index,
 		    u64 offset, const u8 *input, size_t len, u64 hole_end, u64 mtime_ns,
 		    struct cfs_write_result *output, struct cfs_prepared **pending);
 int cfs_write_pending(struct super_block *sb, const struct cfs_commit_state *commit,
