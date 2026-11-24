@@ -4279,6 +4279,13 @@ static void verify_indexed_cold_write(const char *device)
 	check(fstatfs(root, &space) == 0 && space.f_bavail <= 64,
 	      "hot raw extent takes the volume below the background reclaim threshold");
 	raw_free = space.f_bavail;
+	int read_fd = open_file(ROOT "/work/cold");
+	unsigned char *mapped = mmap(NULL, 4096, PROT_READ, MAP_SHARED, read_fd, 0);
+	unsigned char resident;
+
+	check(mapped != MAP_FAILED && close(read_fd) == 0 && mapped[0] == 'C' &&
+	      mincore(mapped, 4096, &resident) == 0 && (resident & 1),
+	      "cache a mapped page before indexed recompression");
 	for (unsigned int attempt = 0; attempt < 15; attempt++) {
 		check_window(fd, data, CHUNK, 0, 4096);
 		usleep(100000);
@@ -4298,6 +4305,9 @@ static void verify_indexed_cold_write(const char *device)
 	      after.st_ctim.tv_nsec == before.st_ctim.tv_nsec,
 	      "indexed cold recompression saves blocks and preserves inode timestamps");
 	verify_indexed_compression_attribute(fd, true);
+	check(mincore(mapped, 4096, &resident) == 0 && (resident & 1) &&
+	      !memcmp(mapped, data, 4096) && munmap(mapped, 4096) == 0,
+	      "cold recompression preserves the resident mapped data");
 	for (unsigned int attempt = 0; attempt < 100 && !io_metric(root, "recompress_reclaims"); attempt++)
 		usleep(100000);
 	check(io_metric(root, "recompress_reclaims") == 1 &&
