@@ -2031,6 +2031,26 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 	if (!root && !S_ISREG(inode->i_mode))
 		return -ENODATA;
 	seq_buf_init(&report, value, sizeof(value));
+	if (s->commit.version == CFS_PAGED_VERSION) {
+		u64 logical, allocated;
+
+		cfs_paged_totals(s->metadata, &logical, &allocated);
+		seq_buf_printf(&report,
+			       "version=1\nformat=%u\nsequence=%llu\nlogical_bytes=%llu\n"
+			       "mount_id_hi=%llu\nmount_id_lo=%llu\n"
+			       "volume_uuid_hi=%llu\nvolume_uuid_lo=%llu\n",
+			       CFS_PAGED_VERSION, s->commit.sequence, logical,
+			       s->mount_id[0], s->mount_id[1],
+			       get_unaligned_be64(s->commit.uuid), get_unaligned_be64(s->commit.uuid + 8));
+		if (allocated != U64_MAX)
+			seq_buf_printf(&report, "allocated_bytes=%llu\n", allocated);
+		if (root)
+			seq_buf_printf(&report, "filesystem_bytes=%llu\nbacking_device_bytes=%llu\n",
+				       s->info.image_len, bdev_nr_bytes(inode->i_sb->s_bdev));
+		else
+			seq_buf_printf(&report, "inode_number=%llu\n", (u64)inode->i_ino);
+		goto copy_report;
+	}
 	if (root)
 		mutex_lock(&s->space_stats_lock);
 	down_read(&s->snapshot_lock);
@@ -2108,6 +2128,7 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 		mutex_unlock(&s->space_stats_lock);
 	if (ret)
 		return ret;
+copy_report:
 	if (seq_buf_has_overflowed(&report))
 		return -EOVERFLOW;
 	ret = seq_buf_used(&report);
@@ -2241,11 +2262,6 @@ static const struct xattr_handler * const cfs_xattrs[] = {
 	NULL,
 };
 
-static const struct xattr_handler * const cfs_paged_xattrs[] = {
-	&cfs_io_stats_xattr,
-	NULL,
-};
-
 static const struct super_operations cfs_super_ops = {
 	.statfs = cfs_statfs,
 	.sync_fs = cfs_sync_fs,
@@ -2323,7 +2339,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		s->v2 = !ret;
 		if (ret == -EUCLEAN && size >= 3 * CFS_BLOCK) {
 			ret = cfs_load_paged(sb, size, &s->metadata, &s->length, &s->info,
-					     s->commit.uuid);
+					     s->commit.uuid, &s->commit.sequence);
 			if (!ret)
 				s->commit.version = CFS_PAGED_VERSION;
 		}
@@ -2392,7 +2408,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 
 	sb->s_magic = CFS_MAGIC;
 	sb->s_op = &cfs_super_ops;
-	sb->s_xattr = s->commit.version == CFS_PAGED_VERSION ? cfs_paged_xattrs : cfs_xattrs;
+	sb->s_xattr = cfs_xattrs;
 	sb->s_maxbytes = s->commit.version >= 2 ? s->info.max_file_size : MAX_LFS_FILESIZE;
 	sb->s_time_gran = 1;
 	sb->s_flags |= SB_NOATIME;

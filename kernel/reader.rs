@@ -403,6 +403,7 @@ unsafe extern "C" fn cfs_load_paged(
     length: *mut usize,
     info: *mut MountInfo,
     uuid: *mut [u8; 16],
+    sequence: *mut u64,
 ) -> i32 {
     let result = (|| -> Result {
         let mut left = Buffer::new(extent_wire::PAGE_SIZE)?;
@@ -458,10 +459,24 @@ unsafe extern "C" fn cfs_load_paged(
             metadata.write(state.base.as_ptr());
             length.write(state.len);
             uuid.write(checkpoint.uuid);
+            sequence.write(checkpoint.sequence);
         }
         Ok(())
     })();
     result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_paged_totals(state: *const u8, logical: *mut u64, allocated: *mut u64) {
+    // SAFETY: The read-only mount pins the decoded checkpoint and the caller
+    // supplies distinct writable result slots.
+    unsafe {
+        let checkpoint = &*state.cast::<paged_wire::Checkpoint>();
+        logical.write(checkpoint.inode.map_or(0, |inode| inode.size));
+        allocated.write(checkpoint.inode.map_or(0, |inode| {
+            inode.allocated_bytes.unwrap_or(u64::MAX)
+        }));
+    }
 }
 
 #[no_mangle]

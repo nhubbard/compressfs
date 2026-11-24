@@ -2108,6 +2108,26 @@ static void verify_paged(void)
 	check(st.st_blocks == 85 * (4096 / 512), "paged inode reports allocated payload blocks");
 	check(fstatfs(fd, &space) == 0 && space.f_bfree == 38 && !space.f_bavail,
 	      "paged statfs reports formatted free blocks on a read-only mount");
+	int root = open_file(ROOT);
+	check(report_metric(root, STATS_XATTR, "format") == 5 &&
+	      report_metric(root, STATS_XATTR, "volume_uuid_hi") == UINT64_C(0x1bfb0449885b9ae2) &&
+	      report_metric(root, STATS_XATTR, "logical_bytes") == 84 * CHUNK + 7 &&
+	      report_metric(fd, STATS_XATTR, "allocated_bytes") == 85 * 4096 &&
+	      report_metric(root, STATS_XATTR, "mount_id_lo") == io_metric(root, "mount_id_lo"),
+	      "paged volume and file accounting expose known totals and identities");
+	close(root);
+	if (getenv("compressfs_fsck")) {
+		int status;
+		pid_t child = fork();
+
+		check(child >= 0, "fork paged stats collector");
+		if (!child) {
+			execl("/cfsstat", "cfsstat", "--record", "/paged.sqlite", ROOT, NULL);
+			_exit(127);
+		}
+		check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+		      WEXITSTATUS(status) == 0, "record paged accounting in SQLite");
+	}
 	check(pread(fd, cross, sizeof(cross), 83 * CHUNK - 8) == sizeof(cross),
 	      "read across paged extent leaves");
 	for (size_t i = 0; i < sizeof(cross); i++)

@@ -331,6 +331,11 @@ are still checked when read.
 `mkcompressfs --paged inspect IMAGE` walks the retained extent trees
 and reports the volume UUID and unique metadata and payload allocations.
 The mounted volume exposes the same UUID through `FS_IOC_GETFSUUID`.
+Mounted paged images expose their known logical and allocated totals
+in `system.compressfs.stats`, with format value 5. The report includes
+the checkpoint sequence, volume UUID, and mount ID, so `cfsstat --record`
+can save it alongside the I/O counters. Fields that require a full
+extent walk are omitted.
 Inspect reports free
 bytes only with a complete checkpoint set. Inspect checks metadata
 and allocation ownership. Fsck also reads and verifies the payloads.
