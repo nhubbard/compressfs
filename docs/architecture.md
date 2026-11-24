@@ -180,7 +180,24 @@ operations can contain values from slightly different instants.
   replacements by level.
 
 Counters start at each mount and include the mount's own metadata reads.
-They reset on unmount. Store samples externally to retain history.
+They reset on unmount. `cfsstat --record DATABASE MOUNT` reads both reports
+through one opened mount directory and inserts a sample in a single
+userspace SQLite transaction. It records the Unix timestamp in
+nanoseconds and the path as supplied, in raw bytes. Use a consistent
+mount path when collecting a history. The two reports are sampled
+sequentially, so readers should allow for activity between them.
+
+The schema stores count values as decimal JSON strings to preserve the
+unsigned 64-bit range. For example, this query displays the sampled
+logical size and cumulative backing writes.
+
+```sql
+SELECT captured_ns,
+       json_extract(space_json, '$.logical_bytes') AS logical_bytes,
+       json_extract(io_json, '$.write_bytes') AS write_bytes
+FROM compressfs_samples_v1
+ORDER BY captured_ns, id;
+```
 
 ## Zstd linkage and codec boundary
 

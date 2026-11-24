@@ -11,7 +11,7 @@ empty directories. Its 8 GiB logical image limit is for the prototype.
 
 ## Build an image
 
-Install a userspace Rust toolchain, Cargo, and the libzstd development files.
+Install a userspace Rust toolchain, Cargo, and the libzstd and SQLite development files.
 Inputs must be regular files and should stay stable while the image is built.
 
 ```sh
@@ -106,6 +106,10 @@ remain available after remount. [Accounting fields](docs/architecture.md#compres
 
 Run `cfsstat --io /path/to/mount` for mount-lifetime I/O and compression
 counters. [Counter definitions](docs/architecture.md#mount-lifetime-performance-counters)
+
+Run `cfsstat --record history.sqlite /path/to/mount` to persist both
+reports in SQLite. The userspace build of `cfsstat` links against SQLite.
+The database can be queried after the filesystem is unmounted.
 
 ## Offline filesystem checks
 

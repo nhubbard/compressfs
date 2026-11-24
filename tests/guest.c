@@ -803,6 +803,31 @@ static void expect_fsck_status(int expected)
 	      "block-device checker exit status");
 }
 
+static void verify_stats_recorder(void)
+{
+	static const char magic[] = "SQLite format 3";
+	char header[sizeof(magic)];
+	int status, fd;
+	pid_t child;
+
+	for (int sample = 0; sample < 2; sample++) {
+		child = fork();
+		check(child >= 0, "fork accounting recorder");
+		if (!child) {
+			execl("/cfsstat", "cfsstat", "--record", "/samples.sqlite", ROOT, NULL);
+			perror("exec cfsstat");
+			_exit(127);
+		}
+		check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+		      WEXITSTATUS(status) == 0, "record accounting sample from mounted volume");
+	}
+	fd = open_file("/samples.sqlite");
+	check(read(fd, header, sizeof(header)) == sizeof(header) &&
+	      !memcmp(header, magic, sizeof(magic)), "accounting database is SQLite");
+	close(fd);
+	puts("VM: cfsstat records mounted filesystem samples in SQLite");
+}
+
 static void verify_block_fsck(void)
 {
 	int loop = attach("v2", 0);
@@ -811,6 +836,7 @@ static void verify_block_fsck(void)
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
 	      "mount device for checker exclusion");
 	expect_fsck_status(8);
+	verify_stats_recorder();
 	check(umount(ROOT) == 0, "unmount device for checker");
 	expect_fsck_status(0);
 	detach(loop);

@@ -40,6 +40,29 @@ stage_module() {
   esac
 }
 
+stage_tool() {
+  install -Dm755 -- "$1" "$work/root$2"
+  local interpreter libraries path source
+  local -a paths
+  # The host supplies a userspace runtime compatible with the guest CPU.
+  interpreter=$(LC_ALL=C readelf -lW "$1" | sed -n 's/.*Requesting program interpreter: \([^]]*\)].*/\1/p')
+  if [[ -n "$interpreter" ]]; then
+    libraries=$(LC_ALL=C ldd "$1")
+    if [[ "$libraries" == *"not found"* ]]; then
+      printf '%s\n' "$libraries" >&2
+      exit 1
+    fi
+    mapfile -t paths < <(awk '$2 == "=>" && $3 ~ /^\// {print $3}' <<< "$libraries")
+    for path in "$interpreter" "${paths[@]}"; do
+      source=$path
+      if [[ -n "${GUEST_FSCK_RUNTIME:-}" ]]; then
+        source=$GUEST_FSCK_RUNTIME/${path##*/}
+      fi
+      install -Dm755 -- "$source" "$work/root$path"
+    done
+  fi
+}
+
 if (( nvme )) && [[ -n "${NVME_MODULES:-}" ]]; then
   IFS=: read -ra nvme_modules <<< "$NVME_MODULES"
   mkdir "$work/root/modules"
@@ -59,24 +82,8 @@ if [[ -n "$mode" ]]; then
 else
   stage_module "$LOOP_MODULE" "$work/root/loop.ko"
   if [[ "${GUEST_FSCK:-0}" == 1 ]]; then
-    cp -- "$fsck" "$work/root/fsck.compressfs"
-    # The host supplies a userspace runtime compatible with the guest CPU.
-    interpreter=$(LC_ALL=C readelf -lW "$fsck" | sed -n 's/.*Requesting program interpreter: \([^]]*\)].*/\1/p')
-    if [[ -n "$interpreter" ]]; then
-      libraries=$(LC_ALL=C ldd "$fsck")
-      if [[ "$libraries" == *"not found"* ]]; then
-        printf '%s\n' "$libraries" >&2
-        exit 1
-      fi
-      mapfile -t paths < <(awk '$2 == "=>" && $3 ~ /^\// {print $3}' <<< "$libraries")
-      for path in "$interpreter" "${paths[@]}"; do
-        source=$path
-        if [[ -n "${GUEST_FSCK_RUNTIME:-}" ]]; then
-          source=$GUEST_FSCK_RUNTIME/${path##*/}
-        fi
-        install -Dm755 -- "$source" "$work/root$path"
-      done
-    fi
+    stage_tool "$fsck" /fsck.compressfs
+    stage_tool "${CFSSTAT:-target/release/cfsstat}" /cfsstat
   fi
   python3 tests/fixtures.py "$work/root/fixtures" "$mkfs"
   "$fsck" -n "$work/root/fixtures/v3-appended" >> "$log"
