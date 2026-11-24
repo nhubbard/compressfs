@@ -23,7 +23,7 @@ use std::{
     path::Path,
 };
 
-const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged inspect IMAGE\n       mkcompressfs --paged grow SOURCE\n       mkcompressfs --paged reclaim SOURCE\n       mkcompressfs --paged trim-image IMAGE\n       mkcompressfs --paged trim-device DEVICE --force\n       mkcompressfs --paged grow-copy IMAGE OUTPUT CAPACITY\n       mkcompressfs --paged read IMAGE NAME OFFSET LENGTH\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK\n       mkcompressfs --paged overwrite-chunk IMAGE NAME CHUNK SOURCE\n       mkcompressfs --paged recompress IMAGE NAME CHUNK LEVEL";
+const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged format-device DEVICE --force UUID [SOURCE]\n       mkcompressfs --paged inspect IMAGE\n       mkcompressfs --paged grow SOURCE\n       mkcompressfs --paged reclaim SOURCE\n       mkcompressfs --paged trim-image IMAGE\n       mkcompressfs --paged trim-device DEVICE --force\n       mkcompressfs --paged grow-copy IMAGE OUTPUT CAPACITY\n       mkcompressfs --paged read IMAGE NAME OFFSET LENGTH\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK\n       mkcompressfs --paged overwrite-chunk IMAGE NAME CHUNK SOURCE\n       mkcompressfs --paged recompress IMAGE NAME CHUNK LEVEL";
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
@@ -89,48 +89,69 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             return read_chunk(Path::new(image), (inode, chunk));
         }
     }
-    let [command, image, capacity, id, source @ ..] = args.as_slice() else {
+    let [command, target, capacity_or_force, id, source @ ..] = args.as_slice() else {
         return Err(invalid(USAGE));
     };
-    if command != "format" || source.len() > 1 {
+    if source.len() > 1 {
         return Err(invalid(USAGE));
     }
-    let checkpoint = Checkpoint {
-        uuid: uuid(id)?,
-        capacity: number(capacity)?,
+    let target = Path::new(target);
+    let source = source.first().map(Path::new);
+    let id = uuid(id)?;
+    match command.to_str() {
+        Some("format") => {
+            let capacity = number(capacity_or_force)?;
+            publish(target, |file| {
+                file.set_len(capacity)?;
+                format(file, capacity, id, source)
+            })
+        }
+        Some("format-device") if capacity_or_force == "--force" => {
+            let (file, capacity) = crate::check::open_block_device(target, true)?;
+            let mut slots = [0; DATA_START as usize];
+            file.read_exact_at(&mut slots, 0)?;
+            if slots.iter().any(|&byte| byte != 0) {
+                return Err(invalid("paged format-device requires zeroed checkpoint slots"));
+            }
+            format(&file, capacity, id, source)
+        }
+        _ => Err(invalid(USAGE)),
+    }
+}
+
+fn format(file: &File, capacity: u64, uuid: [u8; 16], source: Option<&Path>) -> io::Result<()> {
+    let mut checkpoint = Checkpoint {
+        uuid,
+        capacity,
         sequence: 0,
         extent_root: 0,
         inode: None,
         extent_pages: Some(0),
     };
-    checkpoint.encode()?;
-    publish(Path::new(image), |file| {
-        let mut checkpoint = checkpoint;
-        file.set_len(checkpoint.capacity)?;
-        if let Some(source) = source.first() {
-            let (root, inode, pages) = write_source(file, Path::new(source), checkpoint.capacity)?;
-            checkpoint.extent_root = root;
-            checkpoint.inode = Some(inode);
-            checkpoint.extent_pages = Some(pages);
-        }
-        file.sync_all()?;
-        file.write_all_at(&checkpoint.encode()?, 0)?;
-        file.sync_all()?;
-        let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
-        let opened = CheckpointSet::open(checkpoint.capacity, read)?;
-        if opened.current() != &checkpoint || opened.previous().is_some() || opened.degraded() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unexpected paged checkpoint after format",
-            ));
-        }
-        let mut packed = vec![0; MAX_STORED];
-        let mut decoded = vec![0; CHUNK];
-        extent_tree::verify_formatted(opened.current(), read, |extent| {
-            crate::check::read_paged_payload(file, extent, &mut packed, &mut decoded)
-        })?;
-        Ok(())
-    })
+    checkpoint.validate(capacity)?;
+    if let Some(source) = source {
+        let (root, inode, pages) = write_source(file, source, capacity)?;
+        checkpoint.extent_root = root;
+        checkpoint.inode = Some(inode);
+        checkpoint.extent_pages = Some(pages);
+    }
+    let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
+    let mut packed = vec![0; MAX_STORED];
+    let mut decoded = vec![0; CHUNK];
+    file.sync_all()?;
+    extent_tree::verify_formatted(&checkpoint, read, |extent| {
+        crate::check::read_paged_payload(file, extent, &mut packed, &mut decoded)
+    })?;
+    file.write_all_at(&checkpoint.encode()?, 0)?;
+    file.sync_all()?;
+    let opened = CheckpointSet::open(capacity, read)?;
+    if opened.current() != &checkpoint || opened.previous().is_some() || opened.degraded() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected paged checkpoint after format",
+        ));
+    }
+    Ok(())
 }
 
 fn grow(path: &Path) -> io::Result<()> {

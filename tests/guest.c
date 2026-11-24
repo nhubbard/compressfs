@@ -1332,20 +1332,26 @@ static void expect_device_maintenance(const char *device, const char *operation,
 	expect_device_maintenance_format(device, operation, "--v3", expected);
 }
 
-static void expect_format_device(int expected)
+static void expect_format_device_at(const char *device, const char *format,
+				    const char *source, int expected)
 {
 	int status;
 	pid_t child = fork();
 
 	check(child >= 0, "fork device formatter");
 	if (!child) {
-		execl("/mkcompressfs", "mkcompressfs", "--v3", "format-device", LOOP,
-		      "--force", "82a67fe781144c36aa19f4817be3dd3b", "sample", NULL);
+		execl("/mkcompressfs", "mkcompressfs", format, "format-device", device,
+		      "--force", "82a67fe781144c36aa19f4817be3dd3b", source, NULL);
 		perror("exec guest device formatter");
 		_exit(127);
 	}
 	check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
 	      WEXITSTATUS(status) == expected, "device formatter exit status");
+}
+
+static void expect_format_device(int expected)
+{
+	expect_format_device_at(LOOP, "--v3", "sample", expected);
 }
 
 static void inspect_device(char *report, size_t capacity)
@@ -3298,6 +3304,10 @@ static void paged_raw_powercut(bool recovered)
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "paged power-cut devtmpfs");
 	load("/compressfs.ko", "");
 	device = probe_device();
+	if (!recovered) {
+		expect_format_device_at(device, "--paged", "/sample", 0);
+		expect_format_device_at(device, "--paged", "/sample", 1);
+	}
 	check(mount(device, ROOT, "compressfs", 0,
 		    recovered ? "verify_allocations,recompress=1" : "verify_allocations,recompress=60") == 0,
 	      "mount paged NVMe power-cut fixture");
@@ -3305,6 +3315,7 @@ static void paged_raw_powercut(bool recovered)
 	fd = open(ROOT "/sample", O_RDWR);
 	check(fd >= 0, "open paged NVMe power-cut inode");
 	if (!recovered) {
+		check_window(fd, (const unsigned char *)"seed", 4, 0, 4);
 		check(pwrite(fd, expected, CHUNK, 0) == CHUNK && fsync(fd) == 0 &&
 		      report_metric(fd, STATS_XATTR, "sequence") == 1 &&
 		      report_metric(fd, STATS_XATTR, "raw_extents") == 1 &&

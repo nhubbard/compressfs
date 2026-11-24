@@ -334,6 +334,14 @@ Filesystems without sparse seek support use a dense scan.
 The QEMU regression mounts a 20 KiB image containing a 20 GiB logical
 file with two mapped chunks. The guest checks both the far-offset data
 and sparse seek across the intervening hole.
+
+`mkcompressfs --paged format-device DEVICE --force UUID [SOURCE]`
+initializes an unmounted block device at its full capacity. It claims
+the device exclusively and requires both checkpoint pages at its start
+to contain zeros. It can overwrite bytes beyond those pages when
+populating the optional source file. It verifies the staged tree and
+payloads before publishing the initial checkpoint.
+
 `mkcompressfs --paged read-chunk IMAGE INODE CHUNK` writes the visible
 prefix of a mapped chunk to stdout after checking its payload checksum.
 An unmapped chunk returns an error. For images with an inline inode,

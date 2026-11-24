@@ -195,8 +195,9 @@ elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
   done
   before_trim=$(stat -c %b "$work/powercut.cfs")
 elif [[ "$mode" == --paged-power-cut ]]; then
-  : > "$work/sample"
-  "$mkfs" --paged format "$work/powercut.cfs" 524288 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/sample"
+  stage_tool "$mkfs" /mkcompressfs
+  printf 'seed' > "$work/root/sample"
+  truncate -s 524288 "$work/powercut.cfs"
 elif (( paged_flush )); then
   source=()
   if [[ "$mode" != --paged-create-final-flush-fault ]]; then
