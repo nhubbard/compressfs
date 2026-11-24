@@ -220,13 +220,16 @@ fn overwrite_chunk(image: &Path, name: &[u8], chunk: u32, input: &Path) -> io::R
         .sequence
         .checked_add(1)
         .ok_or_else(|| invalid("paged checkpoint sequence exhausted"))?;
-    let mut usage = checkpoints.verify_extents(read, |_| Ok(()))?;
+    let usage = checkpoints.verify_extents(read, |_| Ok(()))?;
     let path_pages = extent_tree::replacement_path_pages(current, read)?;
     let payload_bytes = crate::disk_v2::blocks(bytes.len() as u64);
-    let offset = usage.reserve(DATA_START, current.capacity, payload_bytes)?;
-    let metadata: Vec<u64> = (0..path_pages)
-        .map(|_| usage.reserve(DATA_START, current.capacity, PAGE_SIZE as u64))
-        .collect::<io::Result<_>>()?;
+    let reservation = crate::extent_wire::Reservation::plan(
+        usage.free_ranges(DATA_START, current.capacity),
+        payload_bytes,
+        path_pages,
+    )
+    .ok_or(io::ErrorKind::StorageFull)?;
+    let offset = reservation.payload;
     let replacement = Extent {
         offset,
         generation: sequence,
@@ -245,7 +248,7 @@ fn overwrite_chunk(image: &Path, name: &[u8], chunk: u32, input: &Path) -> io::R
         current,
         key,
         replacement,
-        &metadata,
+        reservation.metadata(),
         read,
         |offset, page| file.write_all_at(page, offset),
     )?;

@@ -392,7 +392,9 @@ are outside this primitive.
 one mapped chunk in a detached regular image. The source must match its
 visible length. The command checks allocations across both retained
 roots and reserves a contiguous range for the payload, then one free
-block per metadata page. Tree pages can occupy different gaps.
+block per metadata page. Tree pages can occupy different gaps. The
+shared reservation planner returns a complete plan before any writes
+and needs no heap allocation of its own.
 It keeps Zstd when it saves a
 4 KiB allocation. It syncs both
 before publishing the alternate checkpoint,

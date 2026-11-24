@@ -504,3 +504,58 @@ fn put_key(row: &mut [u8], key: Key) {
     put64(row, 0, key.0);
     put32(row, 8, key.1);
 }
+
+/// A detached reservation for a payload and its replacement metadata path.
+#[allow(dead_code, reason = "used by offline overwrite")]
+pub(crate) struct Reservation {
+    pub(crate) payload: u64,
+    pages: [u64; MAX_LEVEL as usize + 1],
+    count: usize,
+}
+
+#[allow(dead_code, reason = "used by offline overwrite")]
+impl Reservation {
+    /// Free ranges must be ordered, disjoint, and page aligned.
+    /// The plan leaves the caller's allocation map untouched.
+    pub(crate) fn plan(
+        gaps: impl IntoIterator<Item = core::ops::Range<u64>>,
+        payload_bytes: u64,
+        count: usize,
+    ) -> Option<Self> {
+        let block = PAGE_SIZE as u64;
+        if payload_bytes == 0
+            || !payload_bytes.is_multiple_of(block)
+            || !(1..=MAX_LEVEL as usize + 1).contains(&count)
+        {
+            return None;
+        }
+        let mut pages = [0; MAX_LEVEL as usize + 1];
+        let mut filled = 0;
+        let mut payload = None;
+        for mut gap in gaps {
+            if payload.is_none() && gap.end - gap.start >= payload_bytes {
+                payload = Some(gap.start);
+                gap.start += payload_bytes;
+            }
+            while filled < count && gap.start < gap.end {
+                pages[filled] = gap.start;
+                filled += 1;
+                gap.start += block;
+            }
+            if filled == count {
+                if let Some(payload) = payload {
+                    return Some(Self {
+                        payload,
+                        pages,
+                        count,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn metadata(&self) -> &[u64] {
+        &self.pages[..self.count]
+    }
+}

@@ -147,33 +147,28 @@ pub(crate) struct AllocationUsage {
 }
 
 impl AllocationUsage {
-    pub(crate) fn reserve(&mut self, start: u64, capacity: u64, length: u64) -> io::Result<u64> {
-        let mut cursor = start;
-        for (&offset, allocation) in &self.occupied {
-            if offset - cursor >= length {
-                break;
-            }
-            cursor = allocation.end;
-        }
-        if capacity - cursor < length {
-            return Err(io::ErrorKind::StorageFull.into());
-        }
-        self.occupied.insert(
-            cursor,
-            Allocation {
-                end: cursor + length,
-                root_index: usize::MAX,
-                payload: None,
-            },
-        );
-        Ok(cursor)
+    pub(crate) fn free_ranges(
+        &self,
+        start: u64,
+        capacity: u64,
+    ) -> impl Iterator<Item = core::ops::Range<u64>> + '_ {
+        self.occupied
+            .iter()
+            .map(|(&offset, allocation)| (offset, allocation.end))
+            .chain(core::iter::once((capacity, capacity)))
+            .scan(start, |cursor, (offset, end)| {
+                let gap = *cursor..offset;
+                *cursor = end;
+                Some(gap)
+            })
+            .filter(|gap| !gap.is_empty())
     }
 }
 
 pub(crate) fn replacement_path_pages(
     checkpoint: &crate::paged_checkpoint::Checkpoint,
     mut read: impl FnMut(u64, &mut Page) -> io::Result<()>,
-) -> io::Result<u64> {
+) -> io::Result<usize> {
     let geometry = Geometry::new(
         crate::paged_checkpoint::DATA_START,
         checkpoint.capacity,
@@ -185,7 +180,7 @@ pub(crate) fn replacement_path_pages(
     };
     let mut page = [0; PAGE_SIZE];
     let root = read_node(&mut page, reference, geometry, &mut read)?;
-    Ok(u64::from(root.level) + 1)
+    Ok(usize::from(root.level) + 1)
 }
 
 pub(crate) fn verify_root_allocations(
@@ -497,6 +492,16 @@ fn put_key(row: &mut [u8], key: Key) {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn reservation_keeps_short_gaps_available_for_metadata() {
+        let gaps = || [4096..8192, 12288..24576, 32768..36864];
+        let plan = crate::extent_wire::Reservation::plan(gaps(), 12288, 2).unwrap();
+        assert_eq!(plan.payload, 12288);
+        assert_eq!(plan.metadata(), &[4096, 32768]);
+        assert!(crate::extent_wire::Reservation::plan(gaps(), 12288, 3).is_none());
+        assert!(crate::extent_wire::Reservation::plan(gaps(), 16384, 1).is_none());
+    }
 
     #[test]
     fn replacement_copies_only_the_leaf_and_its_ancestors() {
