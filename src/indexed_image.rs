@@ -6,12 +6,12 @@ use crate::{
     extent_wire::Geometry,
     format::{crc32, CHUNK, MAX_STORED},
     indexed_check,
-    indexed_checkpoint::IndexedCheckpoint,
+    indexed_checkpoint::{IndexedCheckpoint, IndexedCheckpoints},
     inode_page::{InodeLeaf, InodeRecord, MAX_RECORDS},
     invalid,
     namespace_tree::{Branch, Child, Index, Key, MAX_LEVEL},
     paged_image::{encode_payload, mapped_chunks},
-    paged_wire::{PublishFailure, DATA_START},
+    paged_wire::{publish_slot, PublishFailure, DATA_START},
     publish, same_source,
     writable::{number, uuid},
 };
@@ -28,7 +28,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed grow SOURCE";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed grow SOURCE";
 
 struct Input {
     inode: InodeRecord,
@@ -258,15 +258,34 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             return grow(Path::new(target));
         }
     }
-    let [command, output, capacity, id, source] = args.as_slice() else {
+    let [command, target, capacity_or_force, id, source] = args.as_slice() else {
         return Err(invalid(USAGE));
     };
-    if command != "format" || !Path::new(source).symlink_metadata()?.is_dir() {
-        return Err(invalid(USAGE));
+    let target = Path::new(target);
+    let source = Path::new(source);
+    if !source.symlink_metadata()?.is_dir() {
+        return Err(invalid("indexed source must be a directory"));
     }
-    let capacity = number(capacity)?;
+    let id = uuid(id)?;
+    match command.to_str() {
+        Some("format") => {
+            let capacity = number(capacity_or_force)?;
+            publish(target, |image| {
+                image.set_len(capacity)?;
+                format(image, capacity, id, source)
+            })
+        }
+        Some("format-device") if capacity_or_force == "--force" => {
+            let (device, capacity) = crate::check::open_blank_paged_device(target)?;
+            format(&device, capacity, id, source)
+        }
+        _ => Err(invalid(USAGE)),
+    }
+}
+
+fn format(image: &File, capacity: u64, id: [u8; 16], source: &Path) -> io::Result<()> {
     let mut inputs = Vec::new();
-    collect(Path::new(source), 0, OsStr::new(""), &mut inputs)?;
+    collect(source, 0, OsStr::new(""), &mut inputs)?;
     let chunk_count = inputs
         .iter()
         .filter_map(|input| input.source.as_ref())
@@ -278,7 +297,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         return Err(io::ErrorKind::StorageFull.into());
     }
     let mut checkpoint = IndexedCheckpoint {
-        uuid: uuid(id)?,
+        uuid: id,
         capacity,
         sequence: 0,
         inode_root: DATA_START,
@@ -288,83 +307,89 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     };
     let mut page = [0; PAGE_SIZE];
     checkpoint.encode(&mut page)?;
-    publish(Path::new(output), |image| {
-        image.set_len(capacity)?;
-        let offset = Cell::new(metadata_end);
-        if chunk_count != 0 {
-            let records = inputs
-                .iter_mut()
-                .filter_map(|input| {
-                    let (path, expected, runs) = input.source.as_ref()?;
-                    let mut source = None;
-                    let inode = &mut input.inode;
-                    let offset = &offset;
-                    let image = &*image;
-                    let mut raw = vec![0; CHUNK];
-                    let mut packed = vec![0; MAX_STORED];
-                    Some(runs.iter().cloned().flatten().map(move |index| {
-                        let base = index * CHUNK as u64;
-                        let logical = (inode.size - base).min(CHUNK as u64) as usize;
-                        if source.is_none() {
-                            source = Some(open_file(path, expected)?);
-                        }
-                        source
-                            .as_ref()
-                            .unwrap()
-                            .read_exact_at(&mut raw[..logical], base)?;
-                        let (bytes, codec) = encode_payload(&raw[..logical], &mut packed)?;
-                        let start = offset.get();
-                        let end = start
-                            .checked_add(crate::disk_v2::blocks(bytes.len() as u64))
-                            .filter(|&end| end <= capacity)
-                            .ok_or(io::ErrorKind::StorageFull)?;
-                        image.write_all_at(bytes, start)?;
-                        offset.set(end);
-                        inode.allocated += end - start;
-                        Ok((
-                            (inode.number, index as u32),
-                            Extent {
-                                offset: start,
-                                generation: 0,
-                                stored: bytes.len() as u32,
-                                logical: logical as u32,
-                                visible: logical as u32,
-                                codec,
-                                crc: crc32(bytes),
-                            },
-                        ))
-                    }))
-                })
-                .flatten();
-            checkpoint.extent_root = extent_tree::build(
-                DATA_START,
-                metadata_end,
-                DATA_START,
-                capacity,
-                0,
-                records,
-                |address, page| image.write_all_at(page, address),
-            )?;
-        }
-        for input in &inputs {
-            if let Some((path, expected, _)) = &input.source {
-                if !same_source(expected, &path.symlink_metadata()?) {
-                    return Err(invalid("indexed input changed during format"));
-                }
+    let offset = Cell::new(metadata_end);
+    if chunk_count != 0 {
+        let records = inputs
+            .iter_mut()
+            .filter_map(|input| {
+                let (path, expected, runs) = input.source.as_ref()?;
+                let mut source = None;
+                let inode = &mut input.inode;
+                let offset = &offset;
+                let mut raw = vec![0; CHUNK];
+                let mut packed = vec![0; MAX_STORED];
+                Some(runs.iter().cloned().flatten().map(move |index| {
+                    let base = index * CHUNK as u64;
+                    let logical = (inode.size - base).min(CHUNK as u64) as usize;
+                    if source.is_none() {
+                        source = Some(open_file(path, expected)?);
+                    }
+                    source
+                        .as_ref()
+                        .unwrap()
+                        .read_exact_at(&mut raw[..logical], base)?;
+                    let (bytes, codec) = encode_payload(&raw[..logical], &mut packed)?;
+                    let start = offset.get();
+                    let end = start
+                        .checked_add(crate::disk_v2::blocks(bytes.len() as u64))
+                        .filter(|&end| end <= capacity)
+                        .ok_or(io::ErrorKind::StorageFull)?;
+                    image.write_all_at(bytes, start)?;
+                    offset.set(end);
+                    inode.allocated += end - start;
+                    Ok((
+                        (inode.number, index as u32),
+                        Extent {
+                            offset: start,
+                            generation: 0,
+                            stored: bytes.len() as u32,
+                            logical: logical as u32,
+                            visible: logical as u32,
+                            codec,
+                            crc: crc32(bytes),
+                        },
+                    ))
+                }))
+            })
+            .flatten();
+        checkpoint.extent_root = extent_tree::build(
+            DATA_START,
+            metadata_end,
+            DATA_START,
+            capacity,
+            0,
+            records,
+            |address, page| image.write_all_at(page, address),
+        )?;
+    }
+    for input in &inputs {
+        if let Some((path, expected, _)) = &input.source {
+            if !same_source(expected, &path.symlink_metadata()?) {
+                return Err(invalid("indexed input changed during format"));
             }
         }
-        (checkpoint.inode_root, checkpoint.directory_root) =
-            write_namespace(image, &inputs, &offset, capacity, &mut page)?;
-        image.sync_all()?;
-        checkpoint.encode(&mut page)?;
-        image.write_all_at(&page, 0)?;
-        image.sync_all()?;
-        if crate::indexed_check::check(image, capacity)? != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "formatted checkpoint failed verification",
-            ));
-        }
-        Ok(())
-    })
+    }
+    (checkpoint.inode_root, checkpoint.directory_root) =
+        write_namespace(image, &inputs, &offset, capacity, &mut page)?;
+    let expected = IndexedCheckpoints {
+        current: checkpoint,
+        previous: None,
+        degraded: false,
+    };
+    checkpoint.encode(&mut page)?;
+    indexed_check::verify(image, &expected)?;
+    publish_slot(
+        0,
+        &page,
+        |offset, page| image.write_all_at(page, offset),
+        || image.sync_all(),
+    )
+    .map_err(PublishFailure::into_error)?;
+    if indexed_check::load(image, capacity)? != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "formatted checkpoint readback mismatch",
+        ));
+    }
+    Ok(())
 }

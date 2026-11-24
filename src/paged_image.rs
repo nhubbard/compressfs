@@ -111,14 +111,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             })
         }
         Some("format-device") if capacity_or_force == "--force" => {
-            let (file, capacity) = crate::check::open_block_device(target, true)?;
-            let mut slots = [0; DATA_START as usize];
-            file.read_exact_at(&mut slots, 0)?;
-            if slots.iter().any(|&byte| byte != 0) {
-                return Err(invalid(
-                    "paged format-device requires zeroed checkpoint slots",
-                ));
-            }
+            let (file, capacity) = crate::check::open_blank_paged_device(target)?;
             format(&file, capacity, id, source)
         }
         _ => Err(invalid(USAGE)),

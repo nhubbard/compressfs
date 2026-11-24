@@ -340,6 +340,11 @@ The formatter verifies the unpublished image with the same indexed
 checker used by fsck. It packs inode and directory records across
 leaves and builds as many branch levels as needed within the
 format's depth limit.
+`mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY`
+uses the same formatter on an exclusively claimed, unmounted block
+device. It requires both checkpoint slots to be zero, verifies the
+staged trees and payloads, and flushes before publishing the first
+checkpoint. It can overwrite bytes beyond the checkpoint slots.
 `mkcompressfs --indexed grow SOURCE` adopts an aligned increase in
 the backing image or unmounted device's size. It verifies both roots,
 flushes before and after publishing the alternate slot, and verifies

@@ -337,6 +337,16 @@ pub(super) fn open_block_device(path: &Path, writable: bool) -> io::Result<(File
     Ok((file, capacity))
 }
 
+pub(super) fn open_blank_paged_device(path: &Path) -> io::Result<(File, u64)> {
+    let (file, capacity) = open_block_device(path, true)?;
+    let mut slots = [0; paged_checkpoint::DATA_START as usize];
+    file.read_exact_at(&mut slots, 0)?;
+    if slots.iter().any(|&byte| byte != 0) {
+        return Err(invalid("format-device requires zeroed checkpoint slots"));
+    }
+    Ok((file, capacity))
+}
+
 fn invalid_v1(_: format::Invalid) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid v1 metadata")
 }

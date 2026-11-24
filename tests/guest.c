@@ -3449,6 +3449,33 @@ static void punch_fault(void)
 		pause();
 }
 
+static void indexed_format_device(void)
+{
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed format devtmpfs");
+	load("/compressfs.ko", "");
+	const char *device = probe_device();
+
+	expect_format_device_at(device, "--indexed", "/tree", 0);
+	expect_format_device_at(device, "--indexed", "/tree", 1);
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "mount an indexed volume formatted directly on NVMe");
+	struct statfs space;
+	check(statfs(ROOT, &space) == 0 && space.f_blocks == 256 && !space.f_bavail,
+	      "indexed direct formatter uses the namespace capacity");
+	int fd = open_file(ROOT "/sample");
+	unsigned char data[8];
+	check(pread(fd, data, sizeof(data), CHUNK - 4) == sizeof(data) &&
+	      !memcmp(data, "IIIItail", sizeof(data)),
+	      "read compressed indexed source from NVMe");
+	close(fd);
+	fd = open_file(ROOT "/inside/sample");
+	check(pread(fd, data, sizeof(data), 0) == 6 && !memcmp(data, "nested", 6),
+	      "read indexed nested source from NVMe");
+	close(fd);
+	expect_format_device_at(device, "--indexed", "/tree", 1);
+	check(umount(ROOT) == 0, "unmount indexed NVMe namespace");
+}
+
 static void paged_unlink_powercut(bool recovered)
 {
 	const char *device;
@@ -5083,6 +5110,8 @@ int main(void)
 			paged_raw_powercut(true);
 		else if (probe && !strcmp(probe, "paged-unlink-recovered"))
 			paged_unlink_powercut(true);
+		else if (probe && !strcmp(probe, "indexed-format"))
+			indexed_format_device();
 		else if (probe && !strcmp(probe, "paged-fitrim"))
 			paged_fitrim_probe();
 		else if (probe && (!strcmp(probe, "trim") || !strcmp(probe, "fitrim")))
