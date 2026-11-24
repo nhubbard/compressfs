@@ -491,7 +491,7 @@ impl IndexedExtentEdit {
             // an insertion belongs inside an unchanged physical range.
             let prefix_len = namespace_end.clamp(start, stop) - start;
             let (prefix, extents) = prior[start..stop].split_at(prefix_len);
-            for mut run in prefix.split(|claim| claim.kind != 0).chain(core::iter::once(extents)) {
+            for mut run in prefix.split(|claim| claim.node_kind() != 0).chain(core::iter::once(extents)) {
                 if run.is_empty() {
                     continue;
                 }
@@ -675,10 +675,7 @@ fn load_namespace(
             if verify {
                 mount.last_inode_page = mount.last_inode_page.max(address);
                 claims.sorted.push(
-                    PagedClaim {
-                        kind: Index::Inode as u8,
-                        ..PagedClaim::node(address)
-                    },
+                    PagedClaim::metadata(address, Index::Inode as u32),
                     GFP_KERNEL,
                 )?;
             }
@@ -721,10 +718,7 @@ fn load_namespace(
             if verify {
                 mount.last_directory_page = mount.last_directory_page.max(address);
                 claims.sorted.push(
-                    PagedClaim {
-                        kind: Index::Directory as u8,
-                        ..PagedClaim::node(address)
-                    },
+                    PagedClaim::metadata(address, Index::Directory as u32),
                     GFP_KERNEL,
                 )?;
             }
@@ -875,7 +869,7 @@ fn load_namespace(
             unsafe { super::cfs_account_indexed_claims(sb, started, false) };
             staged?;
         } else if let Some(verified) = verified_extents {
-            let extents = verified.sorted.iter().filter(|claim| claim.kind == 0);
+            let extents = verified.sorted.iter().filter(|claim| claim.node_kind() == 0);
             for claim in merge_indexed_claims(namespace.iter(), extents) {
                 record_claims(core::slice::from_ref(claim))?;
             }
@@ -1192,10 +1186,7 @@ unsafe fn finish_indexed_attrs(
             },
             |address, page| {
                 inode_pages.push(
-                    PagedClaim {
-                        kind: Index::Inode as u8,
-                        ..PagedClaim::node(address)
-                    },
+                    PagedClaim::metadata(address, Index::Inode as u32),
                     GFP_KERNEL,
                 )?;
                 if let Some(page) = page {
@@ -1232,7 +1223,7 @@ unsafe fn finish_indexed_attrs(
         let unchanged = current_claims
             .sorted
             .iter()
-            .filter(|claim| claim.kind != Index::Inode as u8);
+            .filter(|claim| claim.node_kind() != Index::Inode as u32);
         let mut claims = PagedClaims {
             sorted: KVVec::with_capacity(
                 current_claims.sorted.len().checked_add(inode_pages.len()).ok_or(EOVERFLOW)?,

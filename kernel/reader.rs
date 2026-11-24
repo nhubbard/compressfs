@@ -461,18 +461,21 @@ struct PagedClaim {
     stored: u32,
     logical: u32,
     visible: u32,
-    codec: u32,
+    codec_or_node_kind: u32,
     crc: u32,
-    kind: u8,
 }
 
-const _: () = assert!(size_of::<PagedClaim>() <= 56);
+const _: () = assert!(size_of::<PagedClaim>() <= 48);
 
 impl PagedClaim {
     fn node(offset: u64) -> Self {
+        Self::metadata(offset, 0)
+    }
+
+    fn metadata(offset: u64, kind: u32) -> Self {
         Self {
             offset, generation: 0, inode: 0, chunk: 0, stored: 0,
-            logical: 0, visible: 0, codec: 0, crc: 0, kind: 0,
+            logical: 0, visible: 0, codec_or_node_kind: kind, crc: 0,
         }
     }
 
@@ -485,9 +488,8 @@ impl PagedClaim {
             stored: extent.stored,
             logical: extent.logical,
             visible: extent.visible,
-            codec: extent.codec,
+            codec_or_node_kind: extent.codec,
             crc: extent.crc,
-            kind: 0,
         }
     }
 
@@ -497,6 +499,12 @@ impl PagedClaim {
         self.stored != 0
     }
 
+    // The same word stores either the codec or the metadata node kind.
+    // Payloads and extent-tree nodes both belong to the extent index.
+    fn node_kind(&self) -> u32 {
+        if self.is_payload() { 0 } else { self.codec_or_node_kind }
+    }
+
     fn as_payload(&self) -> Option<(extent_wire::Key, extent_wire::Extent)> {
         self.is_payload().then(|| ((self.inode, self.chunk), extent_wire::Extent {
             offset: self.offset,
@@ -504,7 +512,7 @@ impl PagedClaim {
             stored: self.stored,
             logical: self.logical,
             visible: self.visible,
-            codec: self.codec,
+            codec: self.codec_or_node_kind,
             crc: self.crc,
         }))
     }
@@ -519,10 +527,10 @@ impl PagedClaim {
 
     fn same_allocation(&self, other: &Self) -> bool {
         // Truncate can clip visibility without changing the stored frame.
-        self.offset == other.offset && self.kind == other.kind && self.inode == other.inode
+        self.offset == other.offset && self.inode == other.inode
             && self.chunk == other.chunk && self.generation == other.generation
             && self.stored == other.stored && self.logical == other.logical
-            && self.codec == other.codec && self.crc == other.crc
+            && self.codec_or_node_kind == other.codec_or_node_kind && self.crc == other.crc
     }
 }
 

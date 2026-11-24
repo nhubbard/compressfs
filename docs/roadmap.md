@@ -173,6 +173,10 @@ the fixture and synced the append, but the guest killed its test process
 under memory pressure later in the probe. The 1.5 and 2 GiB guests
 completed all mutations and the remount, and both images passed offline
 verification.
+Metadata claims have no payload codec, so the in-memory record now
+uses the same word for the codec or the metadata node kind. This
+reduces the record from 56 to 48 bytes and saves about 82 MiB across
+the two verified maps in the 5.34-million-extent remount.
 When an indexed checkpoint reports at least 4 GiB of inode allocations,
 verified mount counts the claims from the decoded tree before
 allocating that checkpoint's map. The inode total
@@ -193,8 +197,9 @@ its first append. After exact sizing was extended to the initial
 single-checkpoint mount, the same guest completed the probe and offline
 verification. It used compact sorting on all three maps.
 At 768 MiB, the guest synced its mutations but ran out of memory during
-remount. The packed scratch version also hit that limit. Those runs
-did not establish whether the optional sort fell back.
+remount with 56-byte claims, even after packing the sort scratch. With
+48-byte claims, a repeat at 768 MiB completed the remount and offline
+check. This run used packed sorting on all three maps.
 Single-extent edits also carry forward verified per-inode totals and
 apply the replacement's accounting delta. Edits confined to one-block
 extents can retain the recompression candidate list when the orphan
