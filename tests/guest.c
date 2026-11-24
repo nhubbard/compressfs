@@ -4924,6 +4924,14 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed format devtmpfs");
 	probe_device();
 	const char *device = "/dev/nvme0n1p1";
+	const char *expected_sector = getenv("compressfs_nvme_sector");
+	int partition = open_file(device);
+	int sector = 0;
+
+	check(expected_sector && ioctl(partition, BLKSSZGET, &sector) == 0 &&
+	      sector == atoi(expected_sector) && close(partition) == 0,
+	      "confirm the NVMe partition logical sector size");
+	printf("VM: indexed NVMe partition uses %d-byte logical sectors\n", sector);
 
 	if (recovered) {
 		if (repair_in_place)

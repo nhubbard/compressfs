@@ -61,6 +61,11 @@ if [[ -n "${VM_READ_WORKSPACES:-}" ]]; then
   esac
 fi
 nvme_payload=${VM_NVME_PAYLOAD:-packed}
+nvme_sector=${VM_NVME_LOGICAL_SECTOR:-512}
+if [[ "$nvme_sector" != 512 && ( "$nvme_sector" != 4096 || "$mode" != --indexed-format ) ]]; then
+  printf 'VM_NVME_LOGICAL_SECTOR=4096 is supported by the indexed partition test\n' >&2
+  exit 2
+fi
 nvme_cache=${VM_NVME_CACHE:-writeback}
 case "$nvme_cache" in
   writeback) ;;
@@ -233,13 +238,14 @@ elif [[ "$mode" == --indexed-format ]]; then
   printf 'nested' > "$work/root/tree/inside/sample"
   # The partition occupies MiB 1 through 2. Leave guard space on both sides.
   truncate -s 3M "$work/powercut.cfs"
-  python3 - "$work/powercut.cfs" <<'PARTITION'
+  python3 - "$work/powercut.cfs" "$nvme_sector" <<'PARTITION'
 import struct
 import sys
 
 mbr = bytearray(512)
 struct.pack_into("<I", mbr, 440, 0x53c0f501)
-struct.pack_into("<B3xB3xII", mbr, 446, 0, 0x83, 2048, 2048)
+partition_sectors = (1024 * 1024) // int(sys.argv[2])
+struct.pack_into("<B3xB3xII", mbr, 446, 0, 0x83, partition_sectors, partition_sectors)
 mbr[510:] = b"\x55\xaa"
 with open(sys.argv[1], "r+b") as disk:
     disk.write(mbr)
@@ -474,9 +480,9 @@ attach_nvme() {
   if [[ "$mode" == --trim || "$mode" == --fitrim || "$mode" == --paged-fitrim || "$mode" == --indexed-format ]]; then discard=unmap; fi
   qemu_args+=(
     -drive "if=none,id=cfs,format=raw,cache=$nvme_cache,werror=report,rerror=report,discard=$discard,file=$backing"
-    -device nvme,drive=cfs,serial=compressfs-test
+    -device "nvme,drive=cfs,serial=compressfs-test,logical_block_size=$nvme_sector,physical_block_size=$nvme_sector"
   )
-  cmdline+=" compressfs_nvme=1"
+  cmdline+=" compressfs_nvme=1 compressfs_nvme_sector=$nvme_sector"
 }
 if [[ ( -z "$mode" || "$mode" == --checkpoint-read-fault || "$mode" == --read-fault ) && "${GUEST_FSCK:-0}" == 1 ]]; then
   cmdline+=" compressfs_fsck=1"

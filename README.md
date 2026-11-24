@@ -80,6 +80,8 @@ directory modification times. It also expands the guest partition
 mapping and verifies the available growth. It runs
 `mkcompressfs --indexed grow` offline before exercising the expanded
 filesystem.
+Set `VM_NVME_LOGICAL_SECTOR=4096` to run the partition suite on an
+emulated 4 KiB logical-sector namespace.
 It reads compressed data, writes and syncs
 a new file, renames it,
 changes its permissions, remounts, and checks it offline. The runner also
