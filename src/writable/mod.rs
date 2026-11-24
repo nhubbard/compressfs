@@ -65,7 +65,7 @@ fn now() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-const USAGE: &str = "Usage: mkcompressfs <--v2|--v3> <command>\n  format IMAGE CAPACITY UUID [NAME ...]\n  create IMAGE NAME (v3)\n  write IMAGE NAME OFFSET SOURCE\n  truncate IMAGE NAME SIZE\n  read IMAGE NAME [OFFSET LENGTH]\n  verify IMAGE\n  recompress IMAGE NAME CHUNK LEVEL";
+const USAGE: &str = "Usage: mkcompressfs <--v2|--v3> <command>\n  format IMAGE CAPACITY UUID [NAME ...]\n  create IMAGE NAME (v3)\n  rename IMAGE OLD NEW (v3)\n  write IMAGE NAME OFFSET SOURCE\n  truncate IMAGE NAME SIZE\n  read IMAGE NAME [OFFSET LENGTH]\n  verify IMAGE\n  recompress IMAGE NAME CHUNK LEVEL";
 
 pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
@@ -92,7 +92,7 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
 
     let writable = match command.to_str() {
         Some("read" | "verify") => false,
-        Some("create" | "write" | "truncate" | "recompress") => true,
+        Some("create" | "rename" | "write" | "truncate" | "recompress") => true,
         _ => return Err(invalid(USAGE)),
     };
     let (file, capacity) = open_image(Path::new(path), writable)?;
@@ -114,6 +114,7 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
     let inode = volume.inode(name.as_os_str().as_bytes())?;
 
     match (command.to_str(), arguments) {
+        (Some("rename"), [new]) => volume.rename(inode, new.as_os_str().as_bytes()),
         (Some("write"), [offset, source]) => {
             let mut bytes = Vec::new();
             File::open(source)?

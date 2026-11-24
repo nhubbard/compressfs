@@ -9,8 +9,10 @@ File records are in inode-key order. A new record is appended, and
 its zero-based record index is its permanent extent key. VFS inode
 numbers are this index plus two. Names are unique byte strings and
 may appear in any lexical order. Readdir follows inode-key order.
-Recovery accepts a larger namespace in the newer checkpoint when
-the older namespace is an exact prefix of names in the same order.
+Recovery requires the newer checkpoint to retain at least as many
+inode keys as the older one. Names can differ at the same key after
+rename. Earlier development builds that required identical names in
+both checkpoints cannot mount every image containing a rename.
 The shared extent validator continues to check payload ownership and
 overlaps across both roots.
 
@@ -38,6 +40,13 @@ files retain the mode and owner assigned at creation. A root-directory
 fsync also drains queued writes. The `vm-create-fault` probe verifies
 recovery after a failed checkpoint write.
 
-Unlink, rename, nested directories, and changes to ownership and
-permissions remain pending. The snapshot is limited to 256 files and
-4096 extents.
+A v3 file can be renamed within the root directory to an unused name.
+The rename commits before the VFS moves the directory entry. Existing
+descriptors keep the original inode. The offline tool supports the
+same operation with `--v3 rename IMAGE OLD NEW`. The
+`vm-rename-fault` probe checks that a failed checkpoint write leaves
+the old name intact.
+
+Replacement and exchange rename, unlink, nested directories, and
+changes to ownership and permissions remain pending. The snapshot
+is limited to 256 files and 4096 extents.

@@ -758,6 +758,17 @@ static int cfs_dir_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struc
 	return -EOPNOTSUPP;
 }
 
+/* Return with the mount lock held after any earlier staged write finishes. */
+static void cfs_lock_namespace(struct cfs_sb *s)
+{
+	mutex_lock(&s->lock);
+	while (s->pending && !s->commit.frozen) {
+		mutex_unlock(&s->lock);
+		cfs_drain_writeback(s);
+		mutex_lock(&s->lock);
+	}
+}
+
 static int cfs_create(struct mnt_idmap *idmap, struct inode *dir,
 		      struct dentry *dentry, umode_t mode)
 {
@@ -779,12 +790,7 @@ static int cfs_create(struct mnt_idmap *idmap, struct inode *dir,
 		return -ENAMETOOLONG;
 	entry.mtime_ns = timespec64_to_ns(&now);
 	nofs = memalloc_nofs_save();
-	mutex_lock(&s->lock);
-	while (s->pending && !s->commit.frozen) {
-		mutex_unlock(&s->lock);
-		cfs_drain_writeback(s);
-		mutex_lock(&s->lock);
-	}
+	cfs_lock_namespace(s);
 	if (s->remounting_ro || s->commit.frozen) {
 		ret = s->commit.frozen ? -EIO : -EROFS;
 		goto out;
@@ -805,7 +811,7 @@ static int cfs_create(struct mnt_idmap *idmap, struct inode *dir,
 	entry.mode = inode->i_mode & S_IALLUGO;
 	entry.uid = i_uid_read(inode);
 	entry.gid = i_gid_read(inode);
-	ret = cfs_create_file(&s->read, &s->commit, s->info.image_len,
+	ret = cfs_commit_name(&s->read, &s->commit, s->info.image_len,
 			      &s->metadata, &s->length, &entry, &s->info.free_blocks);
 	if (!ret) {
 		s->info.entries++;
@@ -821,8 +827,43 @@ out:
 	return ret;
 }
 
+static int cfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
+		      struct dentry *old, struct inode *new_dir, struct dentry *new,
+		      unsigned int flags)
+{
+	struct super_block *sb = old_dir->i_sb;
+	struct cfs_sb *s = sb->s_fs_info;
+	struct cfs_entry entry = {
+		.name = new->d_name.name,
+		.len = new->d_name.len,
+		.index = d_inode(old)->i_ino - CFS_FIRST_INO,
+	};
+	unsigned int nofs;
+	int ret;
+
+	if (s->commit.version != 3 || old_dir != new_dir || flags & ~RENAME_NOREPLACE)
+		return -EOPNOTSUPP;
+	if (d_really_is_positive(new))
+		return flags & RENAME_NOREPLACE ? -EEXIST : -EOPNOTSUPP;
+	if (entry.len > s->info.name_max)
+		return -ENAMETOOLONG;
+
+	nofs = memalloc_nofs_save();
+	cfs_lock_namespace(s);
+	if (s->remounting_ro)
+		ret = -EROFS;
+	else
+		ret = cfs_commit_name(&s->read, &s->commit, s->info.image_len,
+				      &s->metadata, &s->length, &entry, &s->info.free_blocks);
+	mutex_unlock(&s->lock);
+	memalloc_nofs_restore(nofs);
+	/* VFS moves the dentry after this callback succeeds. */
+	return ret;
+}
+
 static const struct inode_operations cfs_root_iops = {
 	.create = cfs_create,
+	.rename = cfs_rename,
 	.setattr = cfs_dir_setattr,
 	.lookup = cfs_lookup,
 };

@@ -355,28 +355,30 @@ fn v3_namespace_creation_preserves_inode_keys_through_interrupted_commits() {
 
     let mut invalid = initial.snapshot.clone();
     invalid.files[1].name = b"z".to_vec();
-    let bytes = invalid.encode();
+    let metadata = invalid.encode();
     let checkpoint = Checkpoint {
-        snapshot_crc: crc32(&bytes),
+        snapshot_crc: crc32(&metadata),
         ..initial.current.clone()
     };
-    assert!(Snapshot::decode(&bytes, &checkpoint).is_err());
+    assert!(Snapshot::decode(&metadata, &checkpoint).is_err());
 
-    let mut renamed = initial.snapshot.clone();
-    renamed.files[0].name = b"y".to_vec();
-    let bytes = renamed.encode();
-    let checkpoint = Checkpoint {
-        snapshot_crc: crc32(&bytes),
-        ..initial.current
-    };
-    Snapshot::decode(&bytes, &checkpoint).unwrap();
-    initial.device.write(checkpoint.bank(), &bytes).unwrap();
-    initial
-        .device
-        .write(checkpoint.slot() * BLOCK, &checkpoint.encode())
-        .unwrap();
-    assert_eq!(
-        Volume::open(initial.device, capacity).err().unwrap().kind(),
-        io::ErrorKind::InvalidData
-    );
+    for at in 1..=4 {
+        for failure in [Failure::Before, Failure::After, Failure::Tear] {
+            let mut volume = Volume::open(initial.device.crash(), capacity).unwrap();
+            volume.device.fail = Some((at, failure));
+            assert!(volume.rename(0, b"y").is_err());
+            let recovered = Volume::open(volume.device.crash(), capacity).unwrap();
+            assert_ne!(recovered.inode(b"z").is_ok(), recovered.inode(b"y").is_ok());
+            assert_eq!(
+                recovered
+                    .inode(b"z")
+                    .or_else(|_| recovered.inode(b"y"))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(bytes(&recovered, 0), b"stable payload");
+            assert_eq!(recovered.inode(b"a").unwrap(), 1);
+            recovered.verify().unwrap();
+        }
+    }
 }

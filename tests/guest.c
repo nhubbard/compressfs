@@ -855,7 +855,7 @@ static void verify_v3(void)
 	int loop = attach("v3-appended", 1);
 	struct stat original, appended;
 	struct space_stats stats;
-	int fd, old, dir;
+	int fd, old, dir, renamed;
 	struct statfs capacity;
 
 	check(mount(LOOP, ROOT, "compressfs", 0, "writeback,recompress=60") == 0,
@@ -891,6 +891,15 @@ static void verify_v3(void)
 	check(fsync(dir) == 0, "root directory fsync drains staged data");
 	close(dir);
 	check(statfs(ROOT, &capacity) == 0 && capacity.f_ffree == 253, "updated v3 inode count");
+	check(rename(ROOT "/z", ROOT "/first") < 0 && errno == EOPNOTSUPP,
+	      "replacement rename remains unavailable");
+	check(syscall(SYS_renameat2, AT_FDCWD, ROOT "/z", AT_FDCWD, ROOT "/first",
+		      RENAME_NOREPLACE) < 0 && errno == EEXIST, "no-replace collision");
+	check(rename(ROOT "/z", ROOT "/renamed") == 0, "rename to unused name");
+	check(open(ROOT "/z", O_RDONLY) < 0 && errno == ENOENT, "old name is absent");
+	renamed = open_file(ROOT "/renamed");
+	check(fstat(renamed, &original) == 0 && original.st_ino == 2, "rename keeps inode key");
+	close(renamed);
 	check_window(old, (const unsigned char *)"original inode", 14, 0, 14);
 	close(old);
 	check(umount(ROOT) == 0, "unmount v3");
@@ -901,6 +910,10 @@ static void verify_v3(void)
 	fd = open_file(ROOT "/a");
 	check_window(fd, (const unsigned char *)"new payload", 11, 0, 11);
 	close(fd);
+	renamed = open_file(ROOT "/renamed");
+	check_window(renamed, (const unsigned char *)"original inode", 14, 0, 14);
+	close(renamed);
+	check(open(ROOT "/z", O_RDONLY) < 0 && errno == ENOENT, "rename persists on disk");
 	fd = open_file(ROOT "/first");
 	check(fstat(fd, &appended) == 0 && appended.st_ino == 4 &&
 	      (appended.st_mode & 0777) == 0640 && appended.st_gid == 1234,
@@ -915,7 +928,7 @@ static void verify_v3(void)
 	      "full v3 namespace reports ENOSPC");
 	check(umount(ROOT) == 0, "unmount full v3 namespace");
 	detach(loop);
-	puts("VM: v3 live create, stable inode keys, permissions, directory fsync and ENOSPC verified");
+	puts("VM: v3 live create and rename, stable inode keys, permissions, directory fsync and ENOSPC verified");
 }
 
 static void run(void)
@@ -1050,21 +1063,27 @@ static const char *probe_device(void)
 	return device;
 }
 
-static void create_fault(void)
+static void namespace_fault(int renaming)
 {
 	int dir;
 
-	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "create-fault devtmpfs");
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "namespace-fault devtmpfs");
 	load("/compressfs.ko", "");
-	check(mount(probe_device(), ROOT, "compressfs", 0, NULL) == 0, "create-fault mount");
-	check(open(ROOT "/fail-create", O_CREAT | O_EXCL | O_RDWR, 0600) < 0 &&
-	      errno == EIO, "failed checkpoint reports create EIO");
-	check(open(ROOT "/fail-create", O_RDONLY) < 0 && errno == ENOENT,
-	      "failed create stays invisible");
+	check(mount(probe_device(), ROOT, "compressfs", 0, NULL) == 0, "namespace-fault mount");
+	if (renaming) {
+		check(rename(ROOT "/sample", ROOT "/failed-name") < 0 && errno == EIO,
+		      "failed checkpoint reports rename EIO");
+		close(open_file(ROOT "/sample"));
+	} else {
+		check(open(ROOT "/failed-name", O_CREAT | O_EXCL | O_RDWR, 0600) < 0 &&
+		      errno == EIO, "failed checkpoint reports create EIO");
+	}
+	check(open(ROOT "/failed-name", O_RDONLY) < 0 && errno == ENOENT,
+	      "failed namespace mutation stays invisible");
 	dir = open_file(ROOT);
-	check(fsync(dir) < 0 && errno == EIO, "directory fsync reports failed create");
+	check(fsync(dir) < 0 && errno == EIO, "directory fsync reports failed transaction");
 	close(dir);
-	puts("COMPRESSFS_CUT_AFTER_CREATE_ERROR");
+	puts("COMPRESSFS_CUT_AFTER_NAMESPACE_ERROR");
 	for (;;)
 		pause();
 }
@@ -1240,8 +1259,8 @@ int main(void)
 		const char *mode = getenv("compressfs_powercut");
 		const char *probe = getenv("compressfs_io_probe");
 
-		if (mode && !strcmp(mode, "create-error"))
-			create_fault();
+		if (mode && (!strcmp(mode, "create-error") || !strcmp(mode, "rename-error")))
+			namespace_fault(!strcmp(mode, "rename-error"));
 		if (mode)
 			powercut(strcmp(mode, "error") == 0);
 		if (probe)

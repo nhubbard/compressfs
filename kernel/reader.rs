@@ -962,8 +962,36 @@ fn append_file(bytes: &[u8], view: &View<'_>, name: &[u8], entry: &Entry) -> Res
     })
 }
 
+fn rename_file(bytes: &[u8], view: &View<'_>, name: &[u8], index: usize) -> Result<Change> {
+    if !format::valid_name(name) || index >= view.files {
+        return Err(EINVAL);
+    }
+    for i in 0..view.files {
+        if i != index && view.file(i).map_err(|_| EUCLEAN)?.0 == name {
+            return Err(EEXIST);
+        }
+    }
+    let (_, size, _) = view.file(index).map_err(|_| EUCLEAN)?;
+    let len = bytes.len();
+    let mut snapshot = Buffer::new(disk_v2::blocks(len as u64) as usize)?;
+    let out = snapshot.bytes_mut();
+    out[..len].copy_from_slice(bytes);
+    let at = view.file_offset(index);
+    out[at + 16] = name.len() as u8;
+    let field = &mut out[at + 24..at + disk_v2::FILE];
+    field.fill(0);
+    field[..name.len()].copy_from_slice(name);
+    Ok(Change {
+        snapshot,
+        len,
+        size,
+        accepted: 0,
+        payloads: Payloads::new(),
+    })
+}
+
 #[no_mangle]
-unsafe extern "C" fn cfs_create_file(
+unsafe extern "C" fn cfs_commit_name(
     state: *mut ReadState,
     commit: *mut CommitState,
     capacity: u64,
@@ -989,7 +1017,11 @@ unsafe extern "C" fn cfs_create_file(
         let view = View::tables(bytes, capacity, commit.sequence).map_err(|_| EUCLEAN)?;
         // SAFETY: The dentry name remains immutable under the VFS directory lock.
         let name = unsafe { slice::from_raw_parts(entry.name, entry.len) };
-        let change = append_file(bytes, &view, name, entry)?;
+        let change = if entry.index == view.files {
+            append_file(bytes, &view, name, entry)?
+        } else {
+            rename_file(bytes, &view, name, entry.index)?
+        };
         let mut prepared = prepare_snapshot(commit, capacity, &view, entry.index, change)?;
         // SAFETY: The mount mutex protects all slots and the result counter.
         unsafe {

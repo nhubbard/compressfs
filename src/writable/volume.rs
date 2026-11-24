@@ -160,15 +160,12 @@ impl<D: Device> Volume<D> {
                     || latest.0.version != old.0.version
                     || latest.0.sequence - old.0.sequence != 1
                     || old.1.files.len() > latest.1.files.len()
-                    || (latest.0.version == 2 && old.1.files.len() != latest.1.files.len())
-                    || !old
-                        .1
-                        .files
-                        .iter()
-                        .map(|file| &file.name)
-                        .eq(latest.1.files[..old.1.files.len()]
+                    || (latest.0.version == 2
+                        && !old.1.files.iter().map(|file| &file.name).eq(latest
+                            .1
+                            .files
                             .iter()
-                            .map(|file| &file.name))
+                            .map(|file| &file.name)))
                 {
                     return Err(corrupt("conflicting checkpoints"));
                 }
@@ -214,6 +211,22 @@ impl<D: Device> Volume<D> {
             mtime_ns,
             attrs: FileAttrs::default(),
         });
+        self.commit(transaction)
+    }
+
+    pub fn rename(&mut self, file: u32, name: &[u8]) -> io::Result<()> {
+        if self.current.version != 3 || !valid_name(name) {
+            return Err(bad_input("rename requires a v3 image and a valid name"));
+        }
+        if let Ok(existing) = self.inode(name) {
+            return if existing == file {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::AlreadyExists.into())
+            };
+        }
+        let mut transaction = self.transaction()?;
+        transaction.snapshot.files[file as usize].name = name.to_vec();
         self.commit(transaction)
     }
 

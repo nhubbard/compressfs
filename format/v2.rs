@@ -385,7 +385,7 @@ pub(crate) fn validate_retained(
         return Err(Invalid("conflicting namespaces"));
     }
     for i in 0..older.files {
-        if older.file(i)?.0 != newer.file(i)?.0 {
+        if version == 2 && older.file(i)?.0 != newer.file(i)?.0 {
             return Err(Invalid("conflicting namespaces"));
         }
     }

@@ -63,3 +63,7 @@ vm-fsck-block: tools module
 .PHONY: vm-create-fault
 vm-create-fault: tools module
 	VM_LOG="$${VM_LOG:-build/vm-create-fault.log}" ./tests/run-vm.sh --create-fault
+
+.PHONY: vm-rename-fault
+vm-rename-fault: tools module
+	VM_LOG="$${VM_LOG:-build/vm-rename-fault.log}" ./tests/run-vm.sh --rename-fault
