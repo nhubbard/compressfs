@@ -319,3 +319,8 @@ It reports the recorded file size and payload allocation in VFS stat.
 Offline fsck reconciles that total with each retained extent tree.
 Volume space accounting still requires additional metadata. Mount validates
 checkpoint headers. Use offline fsck to validate the entire extent tree.
+
+`mkcompressfs --paged inspect IMAGE` walks the retained extent trees
+and reports unique metadata and payload allocations. It reports free
+bytes only with a complete checkpoint set. Inspect checks metadata
+and allocation ownership. Fsck also reads and verifies the payloads.

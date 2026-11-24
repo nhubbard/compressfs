@@ -21,13 +21,18 @@ use std::{
     path::Path,
 };
 
-const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged read IMAGE NAME OFFSET LENGTH\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK";
+const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged inspect IMAGE\n       mkcompressfs --paged read IMAGE NAME OFFSET LENGTH\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK";
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
     if args.as_slice() == ["--help"] {
         println!("{USAGE}");
         return Ok(());
+    }
+    if let [command, image] = args.as_slice() {
+        if command == "inspect" {
+            return inspect(Path::new(image));
+        }
     }
     if let [command, image, name, offset, length] = args.as_slice() {
         if command == "read" {
@@ -86,6 +91,28 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         crate::check::verify_paged(file, &opened)?;
         Ok(())
     })
+}
+
+fn inspect(image: &Path) -> io::Result<()> {
+    let (file, capacity) = crate::check::open_source(image, false)?;
+    let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
+    let checkpoints = CheckpointSet::open(capacity, read)?;
+    let usage = checkpoints.verify_extents(read, |_| Ok(()))?;
+    let current = checkpoints.current();
+    let metadata_bytes = usage.nodes * PAGE_SIZE as u64;
+    println!(
+        "sequence={}\ncheckpoint_roots={}\ncheckpoint_degraded={}\nfilesystem_bytes={}\nextent_metadata_bytes={metadata_bytes}\nretained_payload_bytes={}",
+        current.sequence,
+        1 + u8::from(checkpoints.previous().is_some()),
+        u8::from(checkpoints.degraded()),
+        current.capacity,
+        usage.payload_bytes,
+    );
+    if !checkpoints.degraded() {
+        let free = current.capacity - DATA_START - metadata_bytes - usage.payload_bytes;
+        println!("free_data_bytes={free}");
+    }
+    Ok(())
 }
 
 fn read_chunk(image: &Path, key: extent_tree::Key) -> io::Result<()> {

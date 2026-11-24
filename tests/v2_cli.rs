@@ -873,6 +873,16 @@ fn paged_formatter_produces_deterministic_images_checked_by_fsck() {
         String::from_utf8_lossy(&checked.stdout).contains("3 extent node(s), 85 unique payload(s)")
     );
     assert!(format("empty", "12288", None).status.success());
+    let inspect = Command::new(env!("CARGO_BIN_EXE_mkcompressfs"))
+        .current_dir(&scratch.0)
+        .args(["--paged", "inspect", "first"])
+        .output()
+        .unwrap();
+    assert!(inspect.status.success());
+    let report = String::from_utf8(inspect.stdout).unwrap();
+    assert!(report.contains("extent_metadata_bytes=12288\n"));
+    assert!(report.contains("retained_payload_bytes=348160\n"));
+    assert!(report.contains("free_data_bytes=155648\n"));
     assert_eq!(scratch.fsck(&["-n", "empty"]).status.code(), Some(0));
     let read_chunk = |index| {
         Command::new(env!("CARGO_BIN_EXE_mkcompressfs"))

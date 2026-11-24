@@ -136,6 +136,7 @@ pub fn verify_allocations(
         |_, _, _| Ok(()),
         |_| Ok(()),
     )
+    .map(|usage| (usage.nodes, usage.payloads))
 }
 
 /// Verify both retained roots on a stable backing image. Each tuple contains
@@ -157,6 +158,7 @@ pub fn verify_retained_allocations(
         |_, _, _| Ok(()),
         |_| Ok(()),
     )
+    .map(|usage| (usage.nodes, usage.payloads))
 }
 
 struct Allocation {
@@ -165,15 +167,22 @@ struct Allocation {
     payload: Option<(Key, Extent)>,
 }
 
+#[derive(Default)]
+pub(crate) struct AllocationUsage {
+    pub nodes: u64,
+    pub payloads: u64,
+    pub payload_bytes: u64,
+}
+
 pub(crate) fn verify_root_allocations(
     roots: &[(u64, u64, u64)],
     start: u64,
     mut read: impl FnMut(u64, &mut Page) -> io::Result<()>,
     mut verify_record: impl FnMut(usize, Key, Extent) -> io::Result<()>,
     mut verify_payload: impl FnMut(Extent) -> io::Result<()>,
-) -> io::Result<(u64, u64)> {
+) -> io::Result<AllocationUsage> {
     let mut occupied: BTreeMap<u64, Allocation> = BTreeMap::new();
-    let (mut nodes, mut payloads) = (0, 0);
+    let mut usage = AllocationUsage::default();
     for (root_index, &(root, sequence, capacity)) in roots.iter().enumerate() {
         walk_items(
             root,
@@ -214,9 +223,10 @@ pub(crate) fn verify_root_allocations(
                 }
                 if let Some((_, extent)) = payload {
                     verify_payload(extent)?;
-                    payloads += 1;
+                    usage.payloads += 1;
+                    usage.payload_bytes += length;
                 } else {
-                    nodes += 1;
+                    usage.nodes += 1;
                 }
                 occupied.insert(
                     offset,
@@ -230,7 +240,7 @@ pub(crate) fn verify_root_allocations(
             },
         )?;
     }
-    Ok((nodes, payloads))
+    Ok(usage)
 }
 
 pub(crate) fn pages_for_records(records: u64) -> u64 {

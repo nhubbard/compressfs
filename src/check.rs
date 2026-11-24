@@ -126,9 +126,11 @@ pub(super) fn verify_paged(
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
     let mut packed = vec![0; format::MAX_STORED];
     let mut output = vec![0; format::CHUNK];
-    checkpoints.verify_extents(read, |extent| {
-        read_paged_payload(file, extent, &mut packed, &mut output)
-    })
+    checkpoints
+        .verify_extents(read, |extent| {
+            read_paged_payload(file, extent, &mut packed, &mut output)
+        })
+        .map(|usage| (usage.nodes, usage.payloads))
 }
 
 pub(super) fn read_paged_payload(

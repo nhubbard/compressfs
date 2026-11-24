@@ -131,13 +131,14 @@ impl CheckpointSet {
         read: impl FnMut(u64, &mut [u8; PAGE_SIZE]) -> io::Result<()>,
     ) -> io::Result<(u64, u64)> {
         self.verify_extents(read, |_| Ok(()))
+            .map(|usage| (usage.nodes, usage.payloads))
     }
 
     pub(crate) fn verify_extents(
         &self,
         read: impl FnMut(u64, &mut [u8; PAGE_SIZE]) -> io::Result<()>,
         verify_payload: impl FnMut(Extent) -> io::Result<()>,
-    ) -> io::Result<(u64, u64)> {
+    ) -> io::Result<extent_tree::AllocationUsage> {
         let root = |checkpoint: Checkpoint| {
             (
                 checkpoint.extent_root,
