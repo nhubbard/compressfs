@@ -52,6 +52,14 @@ lowest elapsed time and p99 in this sample. The default stays at four.
 Repeat the sweep on physical NVMe with representative chunk sizes and
 reader counts before using these results to size production mounts.
 
+With four vCPUs, the guest enumerated four blk-mq hardware queues.
+Four readers finished in 16.50 ms with four workspaces and 16.18 ms
+with eight workspaces. The respective p99 latencies were 2.08 ms and
+1.67 ms, with 84 and 30 lock contentions. Both runs still read 12 KiB
+from the emulated device, so this fixture primarily exercises decode
+and locking under concurrent reads. Queue enumeration confirms the
+guest configuration. It leaves concurrent queue utilization unmeasured.
+
 On a writable checkpointed v2 image, `vm-nvme-concurrent-rw` measured
 38.7 ms with one reader and 39.2 ms with four readers. The four readers
 recorded 103 contended acquisitions and 36.6 ms of cumulative wait.

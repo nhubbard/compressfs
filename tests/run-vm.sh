@@ -37,6 +37,15 @@ if [[ -n "${VM_READ_WORKSPACES:-}" ]]; then
   esac
 fi
 qemu=${QEMU:-qemu-system-x86_64}
+vcpus=${VM_VCPUS:-2}
+if [[ ! "$vcpus" =~ ^[1-9][0-9]*$ ]]; then
+  printf 'VM_VCPUS must be a positive integer\n' >&2
+  exit 2
+fi
+if (( nvme )) && [[ "$vcpus" == 1 ]]; then
+  printf 'NVMe tests require at least two vCPUs for blk-mq queue verification\n' >&2
+  exit 2
+fi
 cc=${GUEST_CC:-cc}
 log=${VM_LOG:-build/vm.log}
 module=${MODULE:-kernel/compressfs.ko}
@@ -183,7 +192,7 @@ fi
 qemu_args=(
   "$qemu" -no-user-config -nodefaults
   -machine "${QEMU_MACHINE:-q35}" -accel "${QEMU_ACCEL:-tcg}" -cpu "${QEMU_CPU:-max}"
-  -m 768M -smp 2 -display none -serial stdio -monitor none -nic none -no-reboot
+  -m 768M -smp "$vcpus" -display none -serial stdio -monitor none -nic none -no-reboot
   -kernel "$KERNEL_IMAGE" -initrd "$work/initramfs.gz"
 )
 cmdline="console=ttyS0 rdinit=/init panic=-1 ${VM_CMDLINE:-}"
