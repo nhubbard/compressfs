@@ -101,7 +101,6 @@ work=$(mktemp -d "$PWD/build/vm.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/root/"{dev,mnt,fixtures}
 TMPDIR="$work" "$cc" -static -O2 -Wall -Wextra -Werror tests/guest.c -o "$work/root/init"
-cp "$module" "$work/root/compressfs.ko"
 stage_module() {
   case "$1" in
     *.zst) zstd -qdc -- "$1" > "$2" ;;
@@ -110,6 +109,7 @@ stage_module() {
     *) cp -- "$1" "$2" ;;
   esac
 }
+stage_module "$module" "$work/root/compressfs.ko"
 
 stage_tool() {
   install -Dm755 -- "$1" "$work/root$2"

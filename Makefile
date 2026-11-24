@@ -21,6 +21,12 @@ install-tools: tools
 module:
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" LLVM="$(LLVM)" RUSTC="$(KERNEL_RUSTC)" modules
 
+.PHONY: install-module
+install-module: module
+	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" LLVM="$(LLVM)" RUSTC="$(KERNEL_RUSTC)" \
+		INSTALL_MOD_PATH="$(if $(DESTDIR),$(abspath $(DESTDIR)))" INSTALL_MOD_DIR=updates/compressfs \
+		$(if $(DESTDIR),DEPMOD=true) modules_install
+
 test:
 	$(CARGO) test
 
