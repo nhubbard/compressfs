@@ -132,6 +132,11 @@ struct IndexedMount {
 }
 
 impl IndexedMount {
+    fn free_offsets(&self) -> Result<impl Iterator<Item = u64> + '_> {
+        let (_, gaps) = self.allocator.as_ref().ok_or(EROFS)?;
+        Ok(gaps.iter().cloned().flat_map(|range| range.step_by(PAGE)))
+    }
+
     fn update_totals(&mut self) {
         self.totals = self
             .inodes
@@ -1963,15 +1968,16 @@ impl IndexedMount {
 }
 
 // SAFETY: The caller pins sb and serializes the free-space reservations.
+// `free` must yield unique blocks outside both retained checkpoints and any
+// pages already staged by the transaction.
 unsafe fn stage_namespace(
     sb: *mut c_void,
     mount: &IndexedMount,
     inodes: &[InodeRecord],
     entries: &[DirectoryRecord<'_>],
     scratch: &mut Buffer,
+    free: &mut impl Iterator<Item = u64>,
 ) -> Result<(u64, u64)> {
-    let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
-    let mut free = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
     let [page, staging @ ..] = scratch.bytes_mut().as_chunks_mut::<PAGE>().0 else {
         return Err(EUCLEAN);
     };
@@ -2114,8 +2120,9 @@ unsafe extern "C" fn cfs_add_indexed_name(
             entries.push(row, GFP_KERNEL)?;
         }
         // SAFETY: The snapshot lock serializes reservations and sb is pinned.
-        let (inode_root, directory_root) =
-            unsafe { stage_namespace(sb, mount, &inodes, &entries, scratch)? };
+        let (inode_root, directory_root) = unsafe {
+            stage_namespace(sb, mount, &inodes, &entries, scratch, &mut mount.free_offsets()?)?
+        };
         let next = IndexedCheckpoint {
             sequence,
             next_inode,
@@ -2253,8 +2260,9 @@ unsafe extern "C" fn cfs_rename_indexed(
             entries.push(moved, GFP_KERNEL)?;
         }
         // SAFETY: The snapshot lock serializes reservations and sb is pinned.
-        let (inode_root, directory_root) =
-            unsafe { stage_namespace(sb, mount, &inodes, &entries, scratch)? };
+        let (inode_root, directory_root) = unsafe {
+            stage_namespace(sb, mount, &inodes, &entries, scratch, &mut mount.free_offsets()?)?
+        };
         drop(entries);
         let next = IndexedCheckpoint {
             sequence,
@@ -2326,8 +2334,9 @@ unsafe extern "C" fn cfs_remove_indexed(
             }
         }
         // SAFETY: The device is pinned and reservations are serialized.
-        let (inode_root, directory_root) =
-            unsafe { stage_namespace(sb, mount, &inodes, &entries, scratch)? };
+        let (inode_root, directory_root) = unsafe {
+            stage_namespace(sb, mount, &inodes, &entries, scratch, &mut mount.free_offsets()?)?
+        };
         drop(entries);
         let next = IndexedCheckpoint {
             sequence,
@@ -2379,8 +2388,7 @@ unsafe extern "C" fn cfs_reap_indexed(
         let current = mount.checkpoint;
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
         let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
-        let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
-        let mut offsets = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
+        let mut offsets = mount.free_offsets()?;
         let mut reserve = || offsets.next().ok_or(ENOSPC);
         let (pages, staging) = scratch.bytes_mut().as_chunks_mut::<PAGE>().0.split_at_mut(WALK_PAGES);
         let mut batch = IndexedWriteBatch::from_storage(IndexedBatchStorage::Borrowed(&mut staging[..INDEXED_METADATA_BATCH_PAGES]), None)?;
@@ -2428,6 +2436,7 @@ unsafe extern "C" fn cfs_reap_indexed(
             &mut reserve,
             put,
         )?;
+        drop(offsets);
         // SAFETY: All staged pages remain reserved and the device is pinned.
         unsafe { batch.submit(sb)? };
         let next = IndexedCheckpoint {

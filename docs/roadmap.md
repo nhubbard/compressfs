@@ -31,6 +31,13 @@ that header as damaged and repair from a recognized peer. A rollout
 must account for older tools at every intermediate state, including
 after interrupted conversion.
 
+Start with an opt-in format for newly created volumes, with a distinct
+checkpoint magic in every populated slot. For existing volumes, use
+offline copy conversion to a separate destination, verify the result
+with the new checker, then publish the completed conversion. An in-place
+transition that leaves one slot readable by older repair tools requires
+a separate recovery design.
+
 ## NVMe and multiqueue I/O
 
 The filesystem is a client of the Linux block layer. Backing reads
