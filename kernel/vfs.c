@@ -1463,6 +1463,15 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	u32 failure_stage = 0;
 	int ret;
 
+	if (attr->ia_valid & ATTR_SIZE) {
+		if (!S_ISREG(inode->i_mode) ||
+		    (attr->ia_valid & ~(ATTR_SIZE | ATTR_CTIME | ATTR_MTIME | ATTR_FILE | ATTR_OPEN)))
+			return -EOPNOTSUPP;
+		ret = setattr_prepare(idmap, dentry, attr);
+		if (ret || attr->ia_size == i_size_read(inode))
+			return ret;
+		return cfs_paged_update(inode, attr->ia_size, NULL, 0);
+	}
 	if (!(attr->ia_valid & ATTR_MODE) || (attr->ia_valid & ~(ATTR_MODE | ATTR_CTIME)) ||
 	    (attr->ia_mode & (S_ISUID | S_ISGID | S_ISVTX)))
 		return -EOPNOTSUPP;
@@ -1538,11 +1547,17 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 		ret = -EROFS;
 	else if (s->commit.frozen)
 		ret = -EIO;
-	else if (indexed)
-		ret = input ? cfs_write_indexed(&s->read, s->metadata, inode->i_ino, offset,
+	else if (indexed) {
+		if (input) {
+			ret = cfs_write_indexed(&s->read, s->metadata, inode->i_ino, offset,
 						input, len, &s->info.free_blocks,
-						&logical, &allocated, &failure_stage) : -EOPNOTSUPP;
-	else if (input) {
+						&logical, &allocated, &failure_stage);
+		} else {
+			logical = offset;
+			ret = cfs_truncate_indexed(inode->i_sb, s->metadata, inode->i_ino, offset,
+						   &s->info.free_blocks, &allocated, &failure_stage);
+		}
+	} else if (input) {
 		u64 reserve = s->info.chunk_size / CFS_BLOCK + 1;
 		u64 raw_budget = s->cold_seconds && s->info.free_blocks > reserve ?
 				 s->info.free_blocks - reserve : 0;

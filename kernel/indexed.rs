@@ -713,6 +713,107 @@ unsafe extern "C" fn cfs_write_indexed(
 }
 
 #[no_mangle]
+unsafe extern "C" fn cfs_truncate_indexed(
+    sb: *mut c_void,
+    metadata: *mut u8,
+    number: u64,
+    size: u64,
+    free_blocks: *mut u64,
+    allocated: *mut u64,
+    failure_stage: *mut u32,
+) -> i32 {
+    let result = (|| -> Result {
+        if size > crate::disk_v2::MAX_SIZE {
+            return Err(EFBIG);
+        }
+        // SAFETY: C pins the device and holds the snapshot lock exclusively.
+        let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
+        let current = mount.checkpoint;
+        let inode = mount.inode(number)?;
+        if directory(inode) {
+            return Err(EINVAL);
+        }
+        let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
+        let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+        let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
+        let mut free = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
+        let mut scratch = Buffer::new(PAGE * (usize::from(extent_wire::MAX_LEVEL) + 1))?;
+        let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
+        let read = |offset, page: &mut extent_wire::Page| {
+            // SAFETY: C pins sb and the walker lends one writable page at a time.
+            kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
+        };
+        let put = |offset, page: &extent_wire::Page| {
+            // SAFETY: All replacement pages are reserved outside the retained roots.
+            unsafe { super::write_blocks(sb, offset, page) }
+        };
+        let mut extent_root = current.extent_root;
+        let mut total = inode.allocated;
+        if size < inode.size {
+            extent_root = extent_wire::prune_inode(
+                extent_root,
+                geometry,
+                number,
+                size,
+                pages,
+                read,
+                |page| {
+                    let address = free.next().ok_or(ENOSPC)?;
+                    extent_wire::write_relocated_page(page, address, &mut |offset, page| {
+                        put(offset, page)
+                    })?;
+                    Ok::<_, kernel::error::Error>(address)
+                },
+            )?;
+            if extent_root != current.extent_root {
+                total = 0;
+                extent_wire::walk_items(extent_root, geometry, pages, read, |item| {
+                    if let extent_wire::Item::Payload(key, extent) = item {
+                        if key.0 == number {
+                            total = total
+                                .checked_add(crate::disk_v2::blocks(u64::from(extent.stored)))
+                                .ok_or(EUCLEAN)?;
+                        }
+                    }
+                    Ok::<_, kernel::error::Error>(())
+                })?;
+            }
+        }
+        let inode_root = namespace_tree::update_inode(
+            current.inode_root,
+            geometry,
+            number,
+            |inode| {
+                inode.size = size;
+                inode.allocated = total;
+            },
+            pages,
+            read,
+            || free.next().ok_or(ENOSPC),
+            put,
+        )?
+        .ok_or(ENXIO)?;
+        let next = IndexedCheckpoint {
+            sequence,
+            inode_root,
+            extent_root,
+            ..current
+        };
+        // SAFETY: C pins sb and the transaction is serialized.
+        unsafe {
+            finish_indexed(sb, mount, next, &mut scratch, failure_stage)?;
+        }
+        // SAFETY: C lends distinct writable output slots.
+        unsafe {
+            allocated.write(total);
+            free_blocks.write(mount.space.free_bytes / PAGE as u64);
+        }
+        Ok(())
+    })();
+    result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+#[no_mangle]
 unsafe extern "C" fn cfs_indexed_totals(
     bytes: *const u8,
     number: u64,

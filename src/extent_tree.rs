@@ -1064,4 +1064,46 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn indexed_prune_drops_middle_subtree_without_losing_neighbors() {
+        use std::cell::RefCell;
+        let disk = RefCell::new(BTreeMap::from([
+            (
+                4096,
+                page(4096, 1, &[((2, 0), 8192), ((3, 0), 12288), ((4, 0), 16384)]),
+            ),
+            (8192, page(8192, 0, &[((2, 0), 20480)])),
+            (12288, page(12288, 0, &[((3, 0), 24576)])),
+            (16384, page(16384, 0, &[((4, 0), 28672)])),
+        ]));
+        let read = |offset, out: &mut Page| -> io::Result<()> {
+            *out = disk.borrow()[&offset];
+            Ok(())
+        };
+        let new = crate::extent_wire::prune_inode(
+            4096,
+            Geometry::new(4096, 65536, 0).unwrap(),
+            3,
+            0,
+            &mut [[0; PAGE_SIZE]; 2],
+            read,
+            |page| {
+                crate::extent_wire::write_relocated_page(page, 32768, &mut |offset, page| {
+                    assert!(disk.borrow_mut().insert(offset, *page).is_none());
+                    Ok::<_, io::Error>(())
+                })?;
+                Ok(32768)
+            },
+        )
+        .unwrap();
+        let mut keys = Vec::new();
+        walk(new, 4096, 65536, 0, read, |key, _| {
+            keys.push(key);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(keys, [(2, 0), (4, 0)]);
+        assert_eq!(disk.borrow().len(), 5);
+    }
 }

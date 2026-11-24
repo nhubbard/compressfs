@@ -2390,6 +2390,32 @@ static void verify_indexed(void)
 	close(other_fd);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount after verifying indexed chmod persistence");
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount indexed volume for truncate");
+	fd = open(path, O_RDWR);
+	other_fd = open(other_path, O_RDWR);
+	check(fd >= 0 && other_fd >= 0 && ftruncate(other_fd, 0) == 0 &&
+	      fstat(other_fd, &right) == 0 && !right.st_size && !right.st_blocks &&
+	      pread(fd, bytes, 3, 3 * CHUNK) == 3 && !memcmp(bytes, "far", 3),
+	      "truncate the lower inode without disturbing a following inode");
+	check(ftruncate(fd, CHUNK + 2) == 0 && fstat(fd, &left) == 0 &&
+	      left.st_size == CHUNK + 2 && left.st_blocks == 16 &&
+	      ftruncate(fd, 4 * CHUNK) == 0 && fsync(fd) == 0,
+	      "indexed truncate drops later extents and can regrow sparsely");
+	close(fd);
+	close(other_fd);
+	check(umount(ROOT) == 0, "unmount after indexed truncate");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "remount indexed truncate");
+	fd = open_file(path);
+	check(pread(fd, bytes, sizeof(bytes), CHUNK - 4) == sizeof(bytes) &&
+	      !memcmp(bytes, "WWXXla\0\0", sizeof(bytes)) &&
+	      lseek(fd, 3 * CHUNK, SEEK_DATA) < 0 && errno == ENXIO,
+	      "indexed sparse growth cannot reveal truncated bytes after remount");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount indexed truncate readback");
 	detach(loop);
 	puts("VM: branched indexed directory and compressed reads verified");
 }

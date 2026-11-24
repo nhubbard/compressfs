@@ -919,3 +919,151 @@ pub(crate) fn prune<E: From<Invalid>>(
     )
     .map(|(address, _)| address)
 }
+
+/// Clip one inode at EOF while preserving every neighbor in the extent index.
+#[allow(dead_code, reason = "used by the indexed kernel writer")]
+pub(crate) fn prune_inode<E: From<Invalid>>(
+    root: u64,
+    geometry: Geometry,
+    inode: u64,
+    size: u64,
+    scratch: &mut [Page],
+    mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+    mut relocate: impl FnMut(&mut Page) -> Result<u64, E>,
+) -> Result<u64, E> {
+    struct Cut {
+        geometry: Geometry,
+        boundary: Key,
+        remove: Key,
+        end: Key,
+        visible: u32,
+    }
+
+    fn descend<E: From<Invalid>>(
+        reference: NodeRef,
+        cut: &Cut,
+        scratch: &mut [Page],
+        read: &mut impl FnMut(u64, &mut Page) -> Result<(), E>,
+        relocate: &mut impl FnMut(&mut Page) -> Result<u64, E>,
+    ) -> Result<Option<(u64, Key)>, E> {
+        let (page, deeper) = scratch
+            .split_first_mut()
+            .ok_or(Invalid("inode prune scratch exhausted"))?;
+        let node = read_node(page, reference, cut.geometry, read)?;
+        let width = row_width(node.level);
+        let count = node.rows.len() / width;
+        let level = node.level;
+        let mut kept = 0;
+        let mut changed = false;
+        for index in 0..count {
+            let offset = HEADER + index * width;
+            let first = key(&page[offset..offset + width]);
+            let kept_offset = HEADER + kept * width;
+            if level == 0 {
+                if first >= cut.remove && first < cut.end {
+                    changed = true;
+                    continue;
+                }
+                page.copy_within(offset..offset + width, kept_offset);
+                let row = &mut page[kept_offset..kept_offset + width];
+                if cut.visible != 0 && first == cut.boundary && u32_at(row, 36) > cut.visible {
+                    put32(row, 36, cut.visible);
+                    changed = true;
+                }
+            } else {
+                let upper = if index + 1 < count {
+                    Some(key(&page[offset + width..offset + 2 * width]))
+                } else {
+                    reference.upper
+                };
+                if first >= cut.remove && upper.is_some_and(|bound| bound <= cut.end) {
+                    changed = true;
+                    continue;
+                }
+                let address = u64_at(page, offset + 16);
+                let (new_address, new_first) =
+                    if first < cut.end && upper.is_none_or(|bound| bound > cut.boundary) {
+                        let Some(updated) = descend(
+                            NodeRef {
+                                offset: address,
+                                level: Some(level - 1),
+                                lower: Some(first),
+                                upper,
+                            },
+                            cut,
+                            deeper,
+                            read,
+                            relocate,
+                        )?
+                        else {
+                            changed = true;
+                            continue;
+                        };
+                        updated
+                    } else {
+                        (address, first)
+                    };
+                page.copy_within(offset..offset + width, kept_offset);
+                if new_address != address {
+                    let row = &mut page[kept_offset..kept_offset + width];
+                    put_key(row, new_first);
+                    put64(row, 16, new_address);
+                    changed = true;
+                }
+            }
+            kept += 1;
+        }
+        if kept == 0 {
+            return Ok(None);
+        }
+        let first = key(&page[HEADER..HEADER + width]);
+        if !changed {
+            return Ok(Some((reference.offset, first)));
+        }
+        page[HEADER + kept * width..CRC_OFFSET].fill(0);
+        put32(page, 20, kept as u32);
+        Ok(Some((relocate(page)?, first)))
+    }
+
+    if root == 0 {
+        return Ok(0);
+    }
+    let end = (
+        inode
+            .checked_add(1)
+            .ok_or(Invalid("invalid inode for prune"))?,
+        0,
+    );
+    let visible = (size % CHUNK as u64) as u32;
+    let chunk = size / CHUNK as u64;
+    let boundary = (
+        inode,
+        u32::try_from(chunk).map_err(|_| Invalid("inode prune offset exceeds extent keys"))?,
+    );
+    let remove = if visible == 0 {
+        boundary
+    } else {
+        boundary
+            .1
+            .checked_add(1)
+            .map_or(end, |index| (inode, index))
+    };
+    let cut = Cut {
+        geometry,
+        boundary,
+        remove,
+        end,
+        visible,
+    };
+    Ok(descend(
+        NodeRef {
+            offset: root,
+            ..NodeRef::default()
+        },
+        &cut,
+        scratch,
+        &mut read,
+        &mut relocate,
+    )?
+    .map_or(0, |(address, _)| address))
+}
