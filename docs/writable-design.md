@@ -348,7 +348,9 @@ and inode changes publish together without changing file size. Sparse
 seek reports holes for removed extents. A punch covering the visible
 suffix of a boundary chunk clips the extent without writing a new
 payload. Sparse seek reports the hole starting at that clipped offset.
-Interior zeroed bytes remain inside the mapped extent.
+If the range covers every visible byte of a short extent, hole punching
+removes that extent entirely. Interior zeroed bytes remain inside the
+mapped extent.
 Indexed mounts support regular-file
 creation and `mkdir` under existing directories. Creation stores a
 fresh inode number and publishes both namespace roots together.

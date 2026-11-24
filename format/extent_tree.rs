@@ -966,6 +966,12 @@ pub(crate) fn prune_inode<E: From<Invalid>>(
     cut_inode(root, cut, scratch, read, relocate)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct BoundaryEdit {
+    pub key: Key,
+    pub extent: Option<Extent>,
+}
+
 /// Remove covered chunks and install up to two staged boundary replacements.
 #[allow(dead_code, reason = "used by the indexed kernel writer")]
 pub(crate) fn punch_inode<E: From<Invalid>>(
@@ -975,7 +981,7 @@ pub(crate) fn punch_inode<E: From<Invalid>>(
     start: u64,
     end: u64,
     eof: bool,
-    replacements: [Option<(Key, Extent)>; 2],
+    replacements: [Option<BoundaryEdit>; 2],
     scratch: &mut [Page],
     read: impl FnMut(u64, &mut Page) -> Result<(), E>,
     relocate: impl FnMut(&mut Page) -> Result<u64, E>,
@@ -1016,7 +1022,7 @@ struct Cut {
     end: Key,
     walk_end: Key,
     visible: u32,
-    replacements: [Option<(Key, Extent)>; 2],
+    replacements: [Option<BoundaryEdit>; 2],
 }
 
 fn cut_inode<E: From<Invalid>>(
@@ -1054,15 +1060,19 @@ fn cut_inode<E: From<Invalid>>(
                     changed = true;
                     continue;
                 }
-                page.copy_within(offset..offset + width, kept_offset);
-                let row = &mut page[kept_offset..kept_offset + width];
-                if let Some((_, extent)) = cut
+                let edit = cut
                     .replacements
                     .iter()
                     .flatten()
-                    .find(|(key, _)| *key == first)
-                {
-                    put_extent(row, first, *extent);
+                    .find(|edit| edit.key == first);
+                if edit.is_some_and(|edit| edit.extent.is_none()) {
+                    changed = true;
+                    continue;
+                }
+                page.copy_within(offset..offset + width, kept_offset);
+                let row = &mut page[kept_offset..kept_offset + width];
+                if let Some(extent) = edit.and_then(|edit| edit.extent) {
+                    put_extent(row, first, extent);
                     changed = true;
                 } else if cut.visible != 0 && first == cut.boundary && u32_at(row, 36) > cut.visible
                 {

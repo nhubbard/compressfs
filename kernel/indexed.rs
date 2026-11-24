@@ -925,11 +925,15 @@ unsafe extern "C" fn cfs_resize_indexed(
             .cloned()
             .flat_map(|range| range.step_by(PAGE))
             .filter(|address| {
-                !replacements.iter().flatten().any(|(_, extent)| {
-                    (extent.offset
-                        ..extent.offset + super::disk_v2::blocks(u64::from(extent.stored)))
-                        .contains(address)
-                })
+                !replacements
+                    .iter()
+                    .flatten()
+                    .filter_map(|edit| edit.extent)
+                    .any(|extent| {
+                        (extent.offset
+                            ..extent.offset + super::disk_v2::blocks(u64::from(extent.stored)))
+                            .contains(address)
+                    })
             });
         let mut extent_root = current.extent_root;
         let mut total = inode.allocated;
@@ -1030,12 +1034,12 @@ unsafe fn stage_punch_boundaries(
     end: u64,
     size: u64,
     sequence: u64,
-) -> Result<[Option<(extent_wire::Key, extent_wire::Extent)>; 2]> {
+) -> Result<[Option<extent_wire::BoundaryEdit>; 2]> {
     use super::disk_v2;
     let chunk_size = format::CHUNK as u64;
     let first = start / chunk_size;
     let last = (end - 1) / chunk_size;
-    let mut replacements: [Option<(extent_wire::Key, extent_wire::Extent)>; 2] = [None; 2];
+    let mut replacements: [Option<extent_wire::BoundaryEdit>; 2] = [None; 2];
     let mut page = Buffer::new(PAGE)?;
     for (slot, chunk) in [first, last].into_iter().enumerate() {
         if slot == 1 && last == first {
@@ -1069,15 +1073,14 @@ unsafe fn stage_punch_boundaries(
         if lo >= visible {
             continue;
         }
-        if lo != 0 && hi >= visible {
-            // Retain the verified frame and expose only the untouched prefix.
-            replacements[slot] = Some((
+        if hi >= visible {
+            replacements[slot] = Some(extent_wire::BoundaryEdit {
                 key,
-                extent_wire::Extent {
+                extent: (lo != 0).then_some(extent_wire::Extent {
                     visible: lo as u32,
                     ..old
-                },
-            ));
+                }),
+            });
             continue;
         }
         // SAFETY: The verified extent fits the caller's exclusive decode workspace.
@@ -1119,15 +1122,17 @@ unsafe fn stage_punch_boundaries(
                 payload.bytes_mut()[..visible].copy_from_slice(raw.bytes());
                 (visible, raw_blocks, disk_v2::RAW)
             };
-        let prior_end = replacements[0].map_or(0, |(_, extent)| {
-            extent.offset + disk_v2::blocks(u64::from(extent.stored))
-        });
+        let prior_end = replacements[0]
+            .and_then(|edit| edit.extent)
+            .map_or(0, |extent| {
+                extent.offset + disk_v2::blocks(u64::from(extent.stored))
+            });
         // The second replacement uses space after the first or a disjoint earlier gap.
         let offset = gaps
             .iter()
             .find_map(|gap| {
                 let mut start = gap.start;
-                if let Some((_, prior)) = replacements[0] {
+                if let Some(prior) = replacements[0].and_then(|edit| edit.extent) {
                     if start < prior_end && start.checked_add(blocks)? > prior.offset {
                         start = prior_end;
                     }
@@ -1138,9 +1143,9 @@ unsafe fn stage_punch_boundaries(
         payload.bytes_mut()[stored..blocks as usize].fill(0);
         // SAFETY: The reservation excludes both retained roots and any earlier staged payload.
         unsafe { super::write_blocks(state.sb, offset, &payload.bytes()[..blocks as usize])? };
-        replacements[slot] = Some((
+        replacements[slot] = Some(extent_wire::BoundaryEdit {
             key,
-            extent_wire::Extent {
+            extent: Some(extent_wire::Extent {
                 offset,
                 generation: sequence,
                 stored: stored as u32,
@@ -1148,8 +1153,8 @@ unsafe fn stage_punch_boundaries(
                 visible: old.visible,
                 codec,
                 crc: super::kernel_crc32(&payload.bytes()[..stored]),
-            },
-        ));
+            }),
+        });
     }
     Ok(replacements)
 }

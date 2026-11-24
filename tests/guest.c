@@ -4052,7 +4052,7 @@ static void verify_indexed_punched_file(void)
 	struct stat info;
 	int fd = open_file(ROOT "/work/punched");
 
-	check(fstat(fd, &info) == 0 && info.st_size == 2 * CHUNK + 4 &&
+	check(fstat(fd, &info) == 0 && info.st_size == 2 * CHUNK + 8 &&
 	      info.st_blocks == 8 && lseek(fd, 0, SEEK_HOLE) == CHUNK - 4 &&
 	      lseek(fd, CHUNK, SEEK_DATA) < 0 && errno == ENXIO &&
 	      pread(fd, bytes, sizeof(bytes), CHUNK - 8) == sizeof(bytes) &&
@@ -4071,7 +4071,8 @@ static void punch_indexed_fixture(void)
 	memset(data, 'A', CHUNK);
 	check(write(fd, data, CHUNK) == CHUNK, "write indexed punch prefix");
 	memset(data, 'B', CHUNK);
-	check(write(fd, data, CHUNK) == CHUNK && write(fd, "last", 4) == 4,
+	check(write(fd, data, CHUNK) == CHUNK && write(fd, "last", 4) == 4 &&
+	      ftruncate(fd, 2 * CHUNK + 8) == 0,
 	      "write indexed punch range and short tail");
 	check(pread(fd, edge, sizeof(edge), CHUNK - 8) == sizeof(edge),
 	      "cache the indexed punch boundary before replacement");
@@ -4087,7 +4088,7 @@ static void punch_indexed_fixture(void)
 	      !memcmp(edge, "AAAA\0\0\0\0", sizeof(edge)),
 	      "indexed punch within one chunk zeros only the requested bytes");
 	check(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 2 * CHUNK, 4) == 0 &&
-	      fsync(fd) == 0, "indexed aligned punch can remove a short extent at EOF");
+	      fsync(fd) == 0, "indexed punch removes a fully covered short extent before EOF");
 	close(fd);
 	free(data);
 	verify_indexed_punched_file();
