@@ -392,16 +392,52 @@ pub(crate) fn walk_items<E: From<Invalid>>(
     root: u64,
     geometry: Geometry,
     scratch: &mut [Page],
+    read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+    visit: impl FnMut(Item) -> Result<(), E>,
+) -> Result<(), E> {
+    walk_range(root, geometry, None, scratch, read, visit)
+}
+
+/// Visit mapped chunks for one inode without reading disjoint subtrees.
+#[allow(dead_code, reason = "used by the indexed kernel writer")]
+pub(crate) fn walk_inode<E: From<Invalid>>(
+    root: u64,
+    geometry: Geometry,
+    number: u64,
+    scratch: &mut [Page],
+    read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+    mut visit: impl FnMut(Extent) -> Result<(), E>,
+) -> Result<(), E> {
+    walk_range(root, geometry, Some(number), scratch, read, |item| {
+        if let Item::Payload(_, extent) = item {
+            visit(extent)?;
+        }
+        Ok(())
+    })
+}
+
+fn walk_range<E: From<Invalid>>(
+    root: u64,
+    geometry: Geometry,
+    inode: Option<u64>,
+    scratch: &mut [Page],
     mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
     mut visit: impl FnMut(Item) -> Result<(), E>,
 ) -> Result<(), E> {
     fn descend<E: From<Invalid>>(
         reference: NodeRef,
         geometry: Geometry,
+        inode: Option<u64>,
         scratch: &mut [Page],
         read: &mut impl FnMut(u64, &mut Page) -> Result<(), E>,
         visit: &mut impl FnMut(Item) -> Result<(), E>,
     ) -> Result<(), E> {
+        if inode.is_some_and(|number| {
+            reference.lower.is_some_and(|key| key.0 > number)
+                || reference.upper.is_some_and(|key| key <= (number, 0))
+        }) {
+            return Ok(());
+        }
         if !geometry.contains_page(reference.offset) {
             return Err(Invalid("extent node outside volume").into());
         }
@@ -412,14 +448,18 @@ pub(crate) fn walk_items<E: From<Invalid>>(
         let node = read_node(page, reference, geometry, read)?;
         if node.level == 0 {
             for row in node.rows() {
+                let key = key(row);
+                if inode.is_some_and(|number| key.0 != number) {
+                    continue;
+                }
                 visit(Item::Payload(
-                    key(row),
+                    key,
                     extent(row, geometry.start, geometry.capacity, geometry.sequence)?,
                 ))?;
             }
         } else {
             for child in node.children(reference.upper) {
-                descend(child, geometry, remaining, read, visit)?;
+                descend(child, geometry, inode, remaining, read, visit)?;
             }
         }
         Ok(())
@@ -432,6 +472,7 @@ pub(crate) fn walk_items<E: From<Invalid>>(
                 ..NodeRef::default()
             },
             geometry,
+            inode,
             scratch,
             &mut read,
             &mut visit,

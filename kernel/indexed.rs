@@ -974,16 +974,19 @@ unsafe extern "C" fn cfs_resize_indexed(
                 total = 0;
                 let updated_geometry =
                     extent_wire::Geometry::new(START, current.capacity, sequence)?;
-                extent_wire::walk_items(extent_root, updated_geometry, pages, read, |item| {
-                    if let extent_wire::Item::Payload(key, extent) = item {
-                        if key.0 == number {
-                            total = total
-                                .checked_add(crate::disk_v2::blocks(u64::from(extent.stored)))
-                                .ok_or(EUCLEAN)?;
-                        }
-                    }
-                    Ok::<_, kernel::error::Error>(())
-                })?;
+                extent_wire::walk_inode(
+                    extent_root,
+                    updated_geometry,
+                    number,
+                    pages,
+                    read,
+                    |extent| {
+                        total = total
+                            .checked_add(crate::disk_v2::blocks(u64::from(extent.stored)))
+                            .ok_or(EUCLEAN)?;
+                        Ok::<_, kernel::error::Error>(())
+                    },
+                )?;
             }
         }
         let inode_root = edit_inode_tree(

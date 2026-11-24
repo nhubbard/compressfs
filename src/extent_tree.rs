@@ -535,6 +535,49 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn inode_extent_walk_skips_disjoint_leaves() {
+        let disk = BTreeMap::from([
+            (
+                8192,
+                page(
+                    8192,
+                    1,
+                    &[
+                        ((1, 0), 12288),
+                        ((2, 0), 16384),
+                        ((2, 1), 20480),
+                        ((3, 0), 24576),
+                    ],
+                ),
+            ),
+            (12288, page(12288, 0, &[((1, 0), 28672)])),
+            (16384, page(16384, 0, &[((2, 0), 32768)])),
+            (20480, page(20480, 0, &[((2, 1), 36864)])),
+            (24576, page(24576, 0, &[((3, 0), 40960)])),
+        ]);
+        let mut reads = Vec::new();
+        let mut payloads = Vec::new();
+        crate::extent_wire::walk_inode(
+            8192,
+            Geometry::new(8192, 65536, 0).unwrap(),
+            2,
+            &mut [[0; PAGE_SIZE]; 2],
+            |offset, output| -> io::Result<()> {
+                reads.push(offset);
+                *output = disk[&offset];
+                Ok(())
+            },
+            |extent| {
+                payloads.push(extent.offset);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(reads, [8192, 16384, 20480]);
+        assert_eq!(payloads, [32768, 36864]);
+    }
+
+    #[test]
     fn reservation_keeps_short_gaps_available_for_metadata() {
         let gaps = || [4096..8192, 12288..24576, 32768..36864];
         let plan = crate::extent_wire::Reservation::plan(gaps(), 12288, 2).unwrap();

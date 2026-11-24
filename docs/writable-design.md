@@ -350,7 +350,9 @@ suffix of a boundary chunk clips the extent without writing a new
 payload. Sparse seek reports the hole starting at that clipped offset.
 If the range covers every visible byte of a short extent, hole punching
 removes that extent entirely. Interior zeroed bytes remain inside the
-mapped extent.
+mapped extent. Truncate and punch recount the affected inode using
+its key range. Checkpoint publication still verifies the staged
+namespace and allocation layout.
 Indexed mounts support regular-file
 creation and `mkdir` under existing directories. Creation stores a
 fresh inode number and publishes both namespace roots together.
