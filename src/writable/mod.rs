@@ -18,7 +18,7 @@ use std::{
     os::fd::AsRawFd,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
-        fs::FileExt,
+        fs::{FileExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -335,9 +335,12 @@ pub(super) fn open_image(path: &Path, writable: bool) -> io::Result<(File, u64)>
     if !path.metadata()?.is_file() {
         return Err(invalid("operation requires a regular image file"));
     }
-    let file = OpenOptions::new().read(true).write(writable).open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(writable)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
         return Err(invalid("operation requires a regular image file"));
     }
     if writable {
@@ -345,7 +348,9 @@ pub(super) fn open_image(path: &Path, writable: bool) -> io::Result<(File, u64)>
     } else {
         file.try_lock_shared()?;
     }
-    Ok((file, metadata.len()))
+    // A cooperating grow operation can finish between open and locking.
+    let capacity = file.metadata()?.len();
+    Ok((file, capacity))
 }
 
 fn display_path(path: Option<Vec<u8>>) -> String {

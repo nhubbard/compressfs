@@ -93,11 +93,17 @@ fn writable_image_round_trip_across_processes() {
         .status
         .success());
     assert!(!scratch.run(&["read", "v2.img", "sample"]).status.success());
+    assert_eq!(scratch.fsck(&["-n", "v2.img"]).status.code(), Some(8));
+    assert_eq!(
+        scratch.fsck(&["--repair-in-place", "v2.img"]).status.code(),
+        Some(8)
+    );
     // Model a parallel test child that still has the file open before exec.
     let inherited = file.try_clone().unwrap();
     file.unlock().unwrap();
     drop(file);
     assert_eq!(scratch.expect(&["read", "v2.img", "sample"]), wanted);
+    assert_eq!(scratch.fsck(&["-n", "v2.img"]).status.code(), Some(0));
     drop(inherited);
 }
 
