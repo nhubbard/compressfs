@@ -1607,32 +1607,66 @@ static const struct inode_operations cfs_root_iops = {
 	.lookup = cfs_lookup,
 };
 
-int cfs_discard_range(struct super_block *sb, u64 offset, u64 length)
+static int cfs_discard_range(struct cfs_sb *s, u64 offset, u64 length)
 {
-	struct cfs_sb *s = sb->s_fs_info;
+	u64 start = ktime_get_ns();
+	int ret;
 
-	while (length) {
-		u64 batch = min(length, CFS_DISCARD_BATCH_BYTES);
-		u64 start;
-		int ret;
+	ret = blkdev_issue_discard(s->read.sb->s_bdev, offset >> SECTOR_SHIFT,
+				    length >> SECTOR_SHIFT, GFP_NOFS);
+	atomic64_inc(&s->metrics[CFS_DISCARD_CALLS]);
+	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_DISCARD_NS]);
+	if (ret)
+		atomic64_inc(&s->metrics[CFS_DISCARD_ERRORS]);
+	else
+		atomic64_add(length, &s->metrics[CFS_DISCARD_BYTES]);
+	return ret;
+}
+
+static int cfs_trim(struct cfs_sb *s, struct fstrim_range *range)
+{
+	u64 cursor = range->start;
+	u64 discarded = 0;
+	int ret;
+
+	for (;;) {
+		u64 length = 0;
+		u64 offset;
 
 		if (fatal_signal_pending(current))
 			return -EINTR;
-		start = ktime_get_ns();
-		ret = blkdev_issue_discard(sb->s_bdev, offset >> SECTOR_SHIFT,
-					    batch >> SECTOR_SHIFT, GFP_NOFS);
-		atomic64_inc(&s->metrics[CFS_DISCARD_CALLS]);
-		atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_DISCARD_NS]);
-		if (ret) {
-			atomic64_inc(&s->metrics[CFS_DISCARD_ERRORS]);
-			return ret;
+		cfs_lock_checkpoint(s);
+		ret = 0;
+		if (s->commit.frozen || s->commit.degraded)
+			ret = -EIO;
+		else if (s->remounting_ro)
+			ret = -EROFS;
+		else
+			length = cfs_find_trim_range(&s->commit, s->info.image_len,
+						     range->start, range->len, range->minlen,
+						     cursor, &offset);
+		if (ret || !length) {
+			up_write(&s->snapshot_lock);
+			break;
 		}
-		atomic64_add(batch, &s->metrics[CFS_DISCARD_BYTES]);
-		offset += batch;
-		length -= batch;
+
+		/* Keep the selected range free until this submission completes. */
+		length = min(length, CFS_DISCARD_BATCH_BYTES);
+		WRITE_ONCE(s->private_checkpoint, true);
+		up_write(&s->snapshot_lock);
+		ret = cfs_discard_range(s, offset, length);
+		down_write(&s->snapshot_lock);
+		WRITE_ONCE(s->private_checkpoint, false);
+		wake_up_all(&s->checkpoint_wait);
+		up_write(&s->snapshot_lock);
+		if (ret)
+			break;
+		discarded += length;
+		cursor = offset + length;
 		cond_resched();
 	}
-	return 0;
+	range->len = discarded;
+	return ret;
 }
 
 static long cfs_dir_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -1661,22 +1695,7 @@ static long cfs_dir_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		return ret;
 
 	nofs = memalloc_nofs_save();
-	cfs_lock_checkpoint(s);
-	if (s->commit.frozen || s->commit.degraded) {
-		ret = -EIO;
-	} else if (s->remounting_ro) {
-		ret = -EROFS;
-	} else {
-		/* Readers may use both roots while the gate excludes publishers. */
-		WRITE_ONCE(s->private_checkpoint, true);
-		up_write(&s->snapshot_lock);
-		ret = cfs_trim_free(sb, &s->commit, s->info.image_len, range.start,
-				   range.len, range.minlen, &range.len);
-		down_write(&s->snapshot_lock);
-		WRITE_ONCE(s->private_checkpoint, false);
-		wake_up_all(&s->checkpoint_wait);
-	}
-	up_write(&s->snapshot_lock);
+	ret = cfs_trim(s, &range);
 	memalloc_nofs_restore(nofs);
 	mnt_drop_write_file(file);
 	if (!ret && copy_to_user(user, &range, sizeof(range)))

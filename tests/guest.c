@@ -2663,6 +2663,11 @@ static void nvme_trim_probe(int mounted)
 	if (mounted) {
 		struct fstrim_range trim = { .len = UINT64_MAX, .minlen = CHUNK };
 		struct fstrim_range live = { .start = 794624 + CHUNK, .len = 2 * CHUNK };
+		struct fstrim_range tail = {
+			.start = 794624 + 3 * CHUNK,
+			.len = UINT64_MAX,
+			.minlen = 64 * 1024 * 1024,
+		};
 
 		root = open_file(ROOT);
 		check(ioctl(root, FITRIM, &trim) < 0 && errno == EROFS,
@@ -2679,6 +2684,10 @@ static void nvme_trim_probe(int mounted)
 		      io_metric(root, "discard_bytes") == trim.len &&
 		      io_metric(root, "discard_ns") > 0 && !io_metric(root, "discard_errors"),
 		      "account for completed discard windows");
+		check(ioctl(root, FITRIM, &tail) == 0 &&
+		      tail.len == 72 * 1024 * 1024 - tail.start &&
+		      io_metric(root, "discard_calls") == 5,
+		      "minimum length applies to the full gap across batches");
 		close(root);
 		check(umount(ROOT) == 0, "unmount after mounted discard");
 	} else {

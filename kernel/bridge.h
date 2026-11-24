@@ -127,9 +127,8 @@ int cfs_register(void);
 void cfs_unregister(void);
 u8 *cfs_alloc_zeroed(size_t len);
 void cfs_free(u8 *ptr);
-int cfs_discard_range(struct super_block *sb, u64 offset, u64 length);
-int cfs_trim_free(struct super_block *sb, const struct cfs_commit_state *commit,
-		  u64 capacity, u64 start, u64 length, u64 minlen, u64 *trimmed);
+u64 cfs_find_trim_range(const struct cfs_commit_state *commit, u64 capacity,
+			u64 start, u64 length, u64 minlen, u64 resume, u64 *offset);
 int cfs_read_bytes(struct super_block *sb, u64 offset, u8 *dst, size_t len);
 void cfs_account_chunk_cache(struct super_block *sb, bool hit);
 u64 cfs_decode_start(void);

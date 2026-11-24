@@ -406,15 +406,16 @@ publisher can reuse the retired inode slot.
 
 `FITRIM` on a directory of a writable checkpointed volume requires
 `CAP_SYS_ADMIN` and a discard-capable device. It drains deferred
-writeback, then pins both retained allocation indexes behind the
-checkpoint gate. Readers can continue while the block layer processes
-discard requests. New publishers wait so they cannot allocate a range
-until discard finishes. The ioctl intersects the requested byte range
+writeback and checks both retained allocation indexes for each batch.
+Readers can continue during discard. The checkpoint gate prevents a
+selected range from being allocated until its batch completes. Publishers
+can run between batches. Each batch uses the latest committed indexes. The ioctl intersects the requested byte range
 with whole filesystem blocks and uses the device discard granularity
 as a lower bound for the minimum length. Frozen or degraded checkpoint state
 prevents trimming. The block adapter submits at most 64 MiB at a time
-and checks for a fatal signal between submissions. The checkpoint gate
-remains held for the full operation. `cfsstat --io` reports discard call
+and checks for a fatal signal between submissions. The minimum length
+applies to the whole free gap within the requested range.
+`cfsstat --io` reports discard call
 counts, completed bytes, elapsed nanoseconds, and failed submissions.
 
 ## Bounded asynchronous v2 commits
