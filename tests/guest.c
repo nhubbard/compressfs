@@ -4588,10 +4588,19 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	check(stat(ROOT "/inside/alias", &alias) == 0 && alias.st_ino == source.st_ino &&
 	      alias.st_nlink == 2 && alias.st_mtim.tv_nsec == 123,
 	      "timestamp update preserves the imported alias");
+	root_fd = open_file(ROOT);
+	unsigned long long windows = io_metric(root_fd, "write_windows");
+
 	check(pwrite(fd, "TAIL", 4, CHUNK) == 4 &&
 	      pread(fd, data, sizeof(data), CHUNK - 4) == sizeof(data) &&
 	      !memcmp(data, "IIIITAIL", sizeof(data)),
 	      "overwrite invalidates the prefetched indexed tail");
+	/* Payload and extent leaf share one window. The inode leaf and slot
+	 * each use a separate window.
+	 */
+	check(io_metric(root_fd, "write_windows") - windows <= 3,
+	      "indexed overwrite batches the extent leaf with its payload");
+	close(root_fd);
 	check(pwrite(fd, "tail", 4, CHUNK) == 4 && fsync(fd) == 0,
 	      "restore the source after testing writable paired readahead");
 	close(fd);

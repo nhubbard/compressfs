@@ -1233,6 +1233,11 @@ unsafe fn stage_indexed_extent(
         extent_wire::Reservation::plan(gaps.iter().cloned(), payload.len() as u64, path.required())
             .ok_or(ENOSPC)?;
     extent.offset = plan.payload;
+    let mut staged = Buffer::new(plan.metadata().len() * PAGE)?;
+    let mut pages = staged.bytes_mut().as_chunks_mut::<PAGE>().0.iter_mut();
+    let mut segments =
+        [super::WriteSegment::new(plan.payload, payload); extent_wire::MAX_UPDATE_PAGES + 1];
+    let mut count = 1;
     let root = path.replace(
         extent,
         plan.metadata(),
@@ -1242,13 +1247,20 @@ unsafe fn stage_indexed_extent(
             kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
         },
         |offset, page| {
-            // SAFETY: The replacement path writes only reserved metadata pages.
-            unsafe { super::write_blocks(sb, offset, page) }
+            let buffer = pages.next().ok_or(EUCLEAN)?;
+            buffer.copy_from_slice(page);
+            segments[count] = super::WriteSegment::new(offset, buffer);
+            count += 1;
+            Ok::<_, kernel::error::Error>(())
         },
         |_| {},
     )?;
-    // SAFETY: The aligned reservation covers the entire padded payload.
-    unsafe { super::write_blocks(sb, plan.payload, payload)? };
+    if count != plan.metadata().len() + 1 {
+        return Err(EUCLEAN);
+    }
+    // SAFETY: The pinned device and buffers remain live through synchronous I/O.
+    // Every segment is aligned and reserved outside both retained checkpoints.
+    kernel::error::to_result(unsafe { super::cfs_write_segments(sb, segments.as_ptr(), count) })?;
     Ok((root, plan))
 }
 

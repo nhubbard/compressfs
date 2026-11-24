@@ -79,6 +79,11 @@ through those candidates, skipping metadata, one-block extents, and
 orphans. Publication still checks that the candidate's generation and
 size match the live checkpoint.
 
+Indexed writes and recompression submit the replacement extent pages
+and payload together. The NVMe partition test checks that overwriting a
+short chunk takes at most three write windows for the batched extent
+and payload, inode leaf, and checkpoint slot.
+
 The `vm-nvme-concurrent` probe measures 256 cold file-cache pages on two
 QEMU vCPUs. Each page comes from a different 128 KiB Zstd chunk, with
 readahead disabled. With the original mount-wide lock, a single reader took 32.3 ms with no
