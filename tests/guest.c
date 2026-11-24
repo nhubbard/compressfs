@@ -4250,6 +4250,29 @@ static void verify_partition_archive_file(void)
 static void expect_offline_check(const char *device, const char *option,
 				 const char *output, int expected);
 
+static void verify_indexed_recompress_padding(int fd, const char *device)
+{
+	const size_t block = 4096;
+	struct fiemap *map = calloc(1, sizeof(*map) + sizeof(struct fiemap_extent));
+	void *physical = NULL;
+	uint64_t stored = report_metric(fd, STATS_XATTR, "stored_bytes");
+	int raw = open(device, O_RDONLY | O_DIRECT);
+
+	check(raw >= 0 && map && posix_memalign(&physical, block, block) == 0,
+	      "allocate aligned readback for indexed recompression padding");
+	map->fm_length = CHUNK;
+	map->fm_extent_count = 1;
+	check(stored > 0 && stored < block && ioctl(fd, FS_IOC_FIEMAP, map) == 0 &&
+	      map->fm_mapped_extents == 1 && (map->fm_extents[0].fe_flags & FIEMAP_EXTENT_ENCODED) &&
+	      pread(raw, physical, block, map->fm_extents[0].fe_physical) == (ssize_t)block,
+	      "read the recompressed payload block on NVMe");
+	for (size_t i = stored; i < block; i++)
+		check(((unsigned char *)physical)[i] == 0, "verify zero padding after the recompressed Zstd frame");
+	check(close(raw) == 0, "close raw recompression readback");
+	free(physical);
+	free(map);
+}
+
 static void verify_indexed_cold_write(const char *device)
 {
 	unsigned char *data = malloc(CHUNK);
@@ -4361,6 +4384,7 @@ static void verify_indexed_cold_write(const char *device)
 		check_window(fd, data, CHUNK, offset, 8192);
 	check(mount(device, ROOT, "compressfs", MS_REMOUNT, "recompress=0") == 0,
 	      "pause indexed cold recompression");
+	verify_indexed_recompress_padding(fd, device);
 	candidates = report_metric(root, STATS_XATTR, "recompress_candidates");
 	random = open_file("/dev/urandom");
 	int orphan = open(ROOT "/work/candidate", O_CREAT | O_EXCL | O_WRONLY, 0600);
