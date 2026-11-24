@@ -275,8 +275,13 @@ struct cfs_indexed_orphans {
 	u64 allocated_bytes;
 };
 
+struct cfs_indexed_report {
+	struct cfs_indexed_orphans orphans;
+	u64 recompress_candidates;
+};
+
 int cfs_indexed_totals(const u8 *state, u64 number, u64 *logical, u64 *allocated,
-		       struct cfs_paged_space *space, struct cfs_indexed_orphans *orphans);
+		       struct cfs_paged_space *space, struct cfs_indexed_report *report);
 s64 cfs_seek_paged(struct super_block *sb, const u8 *state, u64 offset, bool data);
 int cfs_retired_slots(u32 version, const u8 *metadata, size_t length, size_t *first);
 int cfs_prepare_name(const struct cfs_commit_state *commit, u64 capacity,

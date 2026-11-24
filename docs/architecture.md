@@ -221,7 +221,10 @@ Verified indexed reports with a complete checkpoint set also break out
 `metadata_allocated_bytes` for the current namespace and extent trees and
 `checkpoint_slot_bytes` for the two reserved slots. Adding these fields
 to `allocated_bytes`, `retained_only_bytes`, and `free_data_bytes`
-reconciles the committed filesystem capacity.
+reconciles the committed filesystem capacity. Volumes mounted writable
+also report `recompress_candidates`, the number of linked extents that
+occupy more than one block. The count includes warm extents and is
+independent of whether the worker is enabled.
 
 The root directory exposes a volume report through
 `system.compressfs.stats`. A regular file exposes its own extent counts and byte totals. One query

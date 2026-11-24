@@ -4233,6 +4233,7 @@ static void verify_indexed_cold_write(const char *device)
 	}
 	close(random);
 	uint64_t filler_extents = report_metric(filler, STATS_XATTR, "raw_extents");
+	uint64_t candidates = report_metric(root, STATS_XATTR, "recompress_candidates");
 	uint64_t foreground_attempts = io_metric(root, "encode_attempts");
 	close(filler);
 	check(mount(device, ROOT, "compressfs", MS_REMOUNT, "recompress=1") == 0,
@@ -4243,7 +4244,8 @@ static void verify_indexed_cold_write(const char *device)
 	check(fstat(fd, &before) == 0 && before.st_blocks == CHUNK / 512 &&
 	      report_metric(fd, STATS_XATTR, "raw_extents") == 1 &&
 	      io_metric(root, "indexed_raw_deferrals") == 1 &&
-	      io_metric(root, "indexed_raw_deferred_bytes") == CHUNK,
+	      io_metric(root, "indexed_raw_deferred_bytes") == CHUNK &&
+	      report_metric(root, STATS_XATTR, "recompress_candidates") == candidates + 1,
 	      "indexed hot write accounts for one committed raw deferral");
 	verify_indexed_compression_attribute(fd, false);
 	check(fstatfs(root, &space) == 0 && space.f_bavail <= 64,
@@ -4261,6 +4263,7 @@ static void verify_indexed_cold_write(const char *device)
 	check(io_metric(root, "level10_commits") == 1 &&
 	      report_metric(fd, STATS_XATTR, "zstd_extents") == 1 &&
 	      fstat(fd, &after) == 0 && after.st_blocks == 8 &&
+	      report_metric(root, STATS_XATTR, "recompress_candidates") == candidates &&
 	      after.st_mtim.tv_sec == before.st_mtim.tv_sec &&
 	      after.st_mtim.tv_nsec == before.st_mtim.tv_nsec &&
 	      after.st_ctim.tv_sec == before.st_ctim.tv_sec &&

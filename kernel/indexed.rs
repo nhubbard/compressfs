@@ -100,6 +100,12 @@ struct IndexedOrphans {
     allocated_bytes: u64,
 }
 
+#[repr(C)]
+struct IndexedReport {
+    orphans: IndexedOrphans,
+    recompress_candidates: u64,
+}
+
 struct IndexedMount {
     checkpoint: IndexedCheckpoint,
     inodes: KVVec<MountedInode>,
@@ -2213,7 +2219,7 @@ unsafe extern "C" fn cfs_indexed_totals(
     logical: *mut u64,
     allocated: *mut u64,
     stats: *mut PagedSpace,
-    orphans: *mut IndexedOrphans,
+    report: *mut IndexedReport,
 ) -> i32 {
     let result = (|| -> Result<u32> {
         // SAFETY: The caller pins the immutable indexed mount state.
@@ -2237,7 +2243,10 @@ unsafe extern "C" fn cfs_indexed_totals(
             logical.write(size);
             allocated.write(blocks);
             stats.write(space);
-            orphans.write(if number == 1 { mount.orphans } else { IndexedOrphans::default() });
+            report.write(IndexedReport {
+                orphans: if number == 1 { mount.orphans } else { IndexedOrphans::default() },
+                recompress_candidates: mount.recompressible_offsets.len() as u64,
+            });
         }
         Ok(mount.roots)
     })();

@@ -2902,7 +2902,7 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 	seq_buf_init(&report, value, sizeof(value));
 	if (s->commit.version == CFS_PAGED_VERSION || s->commit.version == CFS_INDEXED_VERSION) {
 		u64 logical, allocated;
-		struct cfs_indexed_orphans orphans;
+		struct cfs_indexed_report indexed;
 		int roots;
 		struct cfs_paged_space indexed_space;
 		const struct cfs_paged_space *space = &s->paged_space;
@@ -2910,7 +2910,7 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 		down_read(&s->snapshot_lock);
 		if (s->commit.version == CFS_INDEXED_VERSION) {
 			roots = cfs_indexed_totals(s->metadata, inode->i_ino, &logical,
-						  &allocated, &indexed_space, &orphans);
+						  &allocated, &indexed_space, &indexed);
 			if (roots < 0) {
 				up_read(&s->snapshot_lock);
 				return roots;
@@ -2939,10 +2939,13 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 			cfs_report_capacity(&report, inode);
 			if (s->commit.version == CFS_INDEXED_VERSION) {
 				seq_buf_printf(&report, "inodes=%llu\norphan_inodes=%llu\n",
-					       (u64)s->info.entries + 1, orphans.inodes);
+					       (u64)s->info.entries + 1, indexed.orphans.inodes);
 				if (s->verify_allocations)
 					seq_buf_printf(&report, "orphan_allocated_bytes=%llu\n",
-						       orphans.allocated_bytes);
+						       indexed.orphans.allocated_bytes);
+				if (s->mounted_writable)
+					seq_buf_printf(&report, "recompress_candidates=%llu\n",
+						       indexed.recompress_candidates);
 			}
 			seq_buf_printf(&report,
 				       "checkpoint_roots=%u\ncheckpoint_degraded=%u\n"
