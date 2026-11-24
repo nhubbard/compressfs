@@ -128,6 +128,7 @@ struct IndexedMount {
     allocator: Option<(PagedClaims, PagedGaps)>,
     encoder: super::zstd::Encoder,
     encode_output: Option<Buffer>,
+    write_scratch: Option<Buffer>,
 }
 
 impl IndexedMount {
@@ -419,6 +420,7 @@ fn load_namespace(
         allocator: None,
         encoder: super::zstd::Encoder::default(),
         encode_output: None,
+        write_scratch: None,
     };
     let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
     let read = |offset, page: &mut extent_wire::Page| {
@@ -974,6 +976,7 @@ unsafe fn finish_indexed(
     unsafe { publish_indexed_checkpoint(sb, current, next, scratch, failure_stage)? };
     updated.encoder = core::mem::take(&mut mount.encoder);
     updated.encode_output = mount.encode_output.take();
+    updated.write_scratch = mount.write_scratch.take();
     if updated.recompressible_offsets.is_none() {
         updated.recompressible_offsets = mount.recompressible_offsets.take();
     }
@@ -1050,19 +1053,16 @@ unsafe extern "C" fn cfs_write_indexed(
     use super::{disk_v2, kernel_crc32};
     const CHUNK: usize = format::CHUNK;
 
+    // SAFETY: C holds the exclusive snapshot lock for the entire call.
+    let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
+    let mut write_scratch = mount.write_scratch.take();
     let result = (|| -> Result {
         let within = (offset % CHUNK as u64) as usize;
         if length == 0 || length > CHUNK - within {
             return Err(EINVAL);
         }
-        // SAFETY: C lends exclusive mount state, decoder workspace and live input.
-        let (mount, state, input) = unsafe {
-            (
-                &mut *metadata.cast::<IndexedMount>(),
-                &mut *read_state,
-                slice::from_raw_parts(input, length),
-            )
-        };
+        // SAFETY: C lends the exclusive decoder workspace and initialized input.
+        let (state, input) = unsafe { (&mut *read_state, slice::from_raw_parts(input, length)) };
         let sb = state.sb;
         let current = mount.checkpoint;
         let mounted_inode = &mount.inodes[mount.inode_index(number)?];
@@ -1082,7 +1082,12 @@ unsafe extern "C" fn cfs_write_indexed(
             kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
         };
         let key = (number, (offset / CHUNK as u64) as u32);
-        let mut scratch = Buffer::new(PAGE * WALK_PAGES.max(2 + usize::from(extent_wire::MAX_LEVEL)))?;
+        if write_scratch.is_none() {
+            write_scratch = Some(Buffer::new(
+                PAGE * WALK_PAGES.max(2 + usize::from(extent_wire::MAX_LEVEL)),
+            )?);
+        }
+        let scratch = write_scratch.as_mut().ok_or(EUCLEAN)?;
         let [page, sibling, ancestors @ ..] = scratch.bytes_mut().as_chunks_mut::<PAGE>().0 else {
             return Err(EUCLEAN);
         };
@@ -1218,7 +1223,7 @@ unsafe extern "C" fn cfs_write_indexed(
         };
         // SAFETY: C pins the device and serializes the live transaction.
         unsafe {
-            finish_indexed(sb, mount, next, &mut scratch, failure_stage)?;
+            finish_indexed(sb, mount, next, scratch, failure_stage)?;
         }
         if defer {
             // SAFETY: C pins sb. Account only durable publications.
@@ -1232,6 +1237,7 @@ unsafe extern "C" fn cfs_write_indexed(
         }
         Ok(())
     })();
+    mount.write_scratch = write_scratch;
     result.map_or_else(|error| error.to_errno(), |()| 0)
 }
 
