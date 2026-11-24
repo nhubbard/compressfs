@@ -3915,7 +3915,7 @@ static void verify_indexed_cold_write(const char *device)
 
 static void trace_setting(const char *path, const char *value);
 
-static void verify_indexed_pair_request(void)
+static void verify_indexed_pair_request(bool paired)
 {
 	/* The disposable partition starts at sector 2048. Its extent leaf
 	 * precedes the first two payload blocks at partition byte 12288.
@@ -3945,9 +3945,39 @@ static void verify_indexed_pair_request(void)
 	}
 	check(!ferror(trace) && fclose(trace) == 0, "read indexed NVMe block trace");
 	free(line);
-	printf("VM: indexed readahead issued %u payload request(s) for %u NVMe sectors\n",
-	       requests, sectors);
-	check(requests == 1 && sectors == 16, "indexed readahead merges two NVMe payload blocks");
+	printf("VM: indexed readahead pairs %s, %u payload request(s) for %u NVMe sectors\n",
+	       paired ? "enabled" : "disabled", requests, sectors);
+	check(requests == (paired ? 1 : 2) && sectors == 16,
+	      "indexed NVMe requests match the readahead mode");
+}
+
+static void indexed_readahead_probe(const char *device, bool paired)
+{
+	int cache = open(device, O_RDONLY);
+	unsigned char data[8];
+
+	check(cache >= 0 && ioctl(cache, BLKFLSBUF, 0) == 0, "cold indexed partition backing cache");
+	close(cache);
+	check(mount(device, ROOT, "compressfs", MS_RDONLY,
+		    paired ? "verify_allocations,pair_readahead" : "verify_allocations") == 0,
+	      "mount indexed NVMe readahead fixture");
+	int fd = open_file(ROOT "/sample");
+	int root = open_file(ROOT);
+
+	trace_setting("/trace/tracing_on", "0");
+	trace_setting("/trace/trace", "\n");
+	trace_setting("/trace/tracing_on", "1");
+	check(posix_fadvise(fd, CHUNK - 4096, 8192, POSIX_FADV_WILLNEED) == 0 &&
+	      io_metric(root, "readahead_pairs") == (paired ? 1 : 0) &&
+	      io_metric(root, "readahead_pair_bytes") == (paired ? 4100 : 0),
+	      "indexed readahead honors the pair option");
+	check(pread(fd, data, sizeof(data), CHUNK - 4) == sizeof(data) &&
+	      !memcmp(data, "IIIItail", sizeof(data)), "read the indexed chunk boundary");
+	trace_setting("/trace/tracing_on", "0");
+	verify_indexed_pair_request(paired);
+	close(root);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount indexed readahead fixture");
 }
 
 static void indexed_format_device(bool recovered, bool repair_in_place)
@@ -3992,36 +4022,21 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	      "create a source hard link in the guest");
 	expect_format_device_at(device, "--indexed", "/tree", 0);
 	expect_format_device_at(device, "--indexed", "/tree", 1);
-	int cache = open(device, O_RDONLY);
-
-	check(cache >= 0 && ioctl(cache, BLKFLSBUF, 0) == 0, "cold indexed partition backing cache");
-	close(cache);
-	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations,pair_readahead") == 0,
+	check(mkdir("/trace", 0700) == 0 && mount("tracefs", "/trace", "tracefs", 0, NULL) == 0,
+	      "mount indexed NVMe tracefs");
+	trace_setting("/trace/tracing_on", "0");
+	trace_setting("/trace/events/block/block_rq_issue/enable", "1");
+	indexed_readahead_probe(device, false);
+	indexed_readahead_probe(device, true);
+	trace_setting("/trace/events/block/block_rq_issue/enable", "0");
+	check(umount("/trace") == 0, "unmount indexed NVMe tracefs");
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "mount an indexed volume formatted directly on NVMe");
 	struct statfs space;
 	check(statfs(ROOT, &space) == 0 && space.f_blocks == 256 && !space.f_bavail,
 	      "indexed direct formatter uses the partition capacity");
 	int fd = open_file(ROOT "/sample");
-	int readahead_root = open_file(ROOT);
-	check(mkdir("/trace", 0700) == 0 && mount("tracefs", "/trace", "tracefs", 0, NULL) == 0,
-	      "mount indexed NVMe tracefs");
-	trace_setting("/trace/tracing_on", "0");
-	trace_setting("/trace/trace", "\n");
-	trace_setting("/trace/events/block/block_rq_issue/enable", "1");
-	trace_setting("/trace/tracing_on", "1");
-	check(posix_fadvise(fd, CHUNK - 4096, 8192, POSIX_FADV_WILLNEED) == 0 &&
-	      io_metric(readahead_root, "readahead_pairs") == 1 &&
-	      io_metric(readahead_root, "readahead_pair_bytes") == 4100,
-	      "indexed NVMe readahead submits an adjacent compressed and raw extent");
-	close(readahead_root);
 	unsigned char data[8];
-	check(pread(fd, data, sizeof(data), CHUNK - 4) == sizeof(data) &&
-	      !memcmp(data, "IIIItail", sizeof(data)),
-	      "read compressed indexed source from NVMe");
-	trace_setting("/trace/tracing_on", "0");
-	verify_indexed_pair_request();
-	trace_setting("/trace/events/block/block_rq_issue/enable", "0");
-	check(umount("/trace") == 0, "unmount indexed NVMe tracefs");
 	struct stat source, alias;
 	check(fstat(fd, &source) == 0 && stat(ROOT "/inside/alias", &alias) == 0 &&
 	      source.st_ino == alias.st_ino && source.st_nlink == 2,
