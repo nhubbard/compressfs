@@ -16,6 +16,7 @@ case "$mode" in
   --nvme-power-cut) nvme=1; mode=--power-cut ;;
   --nvme-flush-fault) nvme=1; mode=--flush-fault ;;
   --nvme-final-flush-fault) nvme=1; mode=--final-flush-fault ;;
+  --nvme-sync-final-flush-fault) nvme=1; mode=--sync-final-flush-fault ;;
 esac
 case "$mode" in
   ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--trim|--fitrim) ;;

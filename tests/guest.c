@@ -2535,18 +2535,24 @@ static void powercut(int inject_error, int reclaim_error, int failed_flush, bool
 		struct space_stats stats;
 		char byte;
 		int root = open_file(ROOT);
+		int flush_error;
 
-		check(write(fd, payload, size) < 0 && errno == EIO, "O_SYNC reports final flush failure");
+		check(write(fd, payload, size) < 0, "O_SYNC reports final flush failure");
+		flush_error = errno;
+		check(flush_error == EIO || (getenv("compressfs_nvme") && flush_error == ENODATA),
+		      "O_SYNC reports the expected transport error");
 		stats = space_stats(fd);
 		check(stats.sequence == 0 && !stats.logical && !stats.pending && stats.frozen,
 		      "failed synchronous write leaves the old checkpoint visible");
 		check(fstat(fd, &st) == 0 && st.st_size == 0 && pread(fd, &byte, 1, 0) == 0 &&
 		      lseek(fd, 0, SEEK_CUR) == 0, "failed O_SYNC preserves size, data, and file offset");
 		check(report_metric(root, STATS_XATTR, "checkpoint_error_stage") == 6 &&
+		      report_metric(root, STATS_XATTR, "checkpoint_error") == (unsigned int)flush_error &&
 		      io_metric(root, "flush_calls") == 2 && io_metric(root, "flush_errors") == 1,
 		      "synchronous failure is in the final device flush");
-		check(syncfs(root) < 0 && errno == EIO && fsync(fd) < 0 && errno == EIO,
-		      "synchronous failure is visible to later sync calls");
+		check(syncfs(root) < 0 && errno == EIO, "syncfs sees the frozen checkpoint");
+		check(fsync(fd) < 0 && errno == flush_error, "fsync reports the original flush error");
+		check(fsync(fd) < 0 && errno == EIO, "later fsync still sees the frozen checkpoint");
 		puts("COMPRESSFS_CUT_AFTER_WRITEBACK_ERROR");
 		for (;;)
 			pause();

@@ -167,7 +167,8 @@ still verify offline.
 
 The optional `make vm-nvme` target runs read, write, abrupt-exit, and
 failure probes for both checkpoint flushes against a QEMU NVMe namespace
-backed by a disposable image. It
+backed by a disposable image. The final-flush probe covers deferred and
+`O_SYNC` writes. It
 requires a guest with tracefs block events and an NVMe PCI driver.
 For a modular guest, set `NVME_MODULES` to colon-separated paths to
 matching modules in dependency order. For the tested CachyOS guest
