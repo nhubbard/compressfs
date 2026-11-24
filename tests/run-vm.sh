@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 : "${KERNEL_IMAGE:?set KERNEL_IMAGE to a bzImage or vmlinuz matching the module}"
 mode=${1:-}
 nvme=0
+fault_v4=0
 case "$mode" in
   --nvme-concurrent) nvme=1; mode=--concurrent ;;
   --nvme-concurrent-rw) nvme=1; mode=--concurrent-rw ;;
@@ -16,6 +17,7 @@ case "$mode" in
   --nvme-power-cut) nvme=1; mode=--power-cut ;;
   --nvme-flush-fault) nvme=1; mode=--flush-fault ;;
   --nvme-final-flush-fault) nvme=1; mode=--final-flush-fault ;;
+  --nvme-v4-final-flush-fault) nvme=1; fault_v4=1; mode=--final-flush-fault ;;
   --nvme-sync-final-flush-fault) nvme=1; mode=--sync-final-flush-fault ;;
 esac
 case "$mode" in
@@ -176,12 +178,14 @@ elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
   before_trim=$(stat -c %b "$work/powercut.cfs")
 elif [[ -n "$mode" ]]; then
   format=--v2
+  image_capacity=2097152
+  if (( fault_v4 )); then format=--v4; image_capacity=$((32 * 1024 * 1024)); fi
   if [[ "$mode" == --create-fault || "$mode" == --rename-fault ]]; then format=--v3; fi
   names=(sample)
   case "$mode" in
     --writeback-fault|--payload-write-fault|--flush-fault|*-final-flush-fault) names+=(clean) ;;
   esac
-  "$mkfs" "$format" format "$work/powercut.cfs" 2097152 829e2b2fcbcd49d7a1dfbd492dfb4320 "${names[@]}"
+  "$mkfs" "$format" format "$work/powercut.cfs" "$image_capacity" 829e2b2fcbcd49d7a1dfbd492dfb4320 "${names[@]}"
   if [[ "$mode" == --punch-fault ]]; then
     python3 -c 'import sys; sys.stdout.buffer.write(b"P" * (3 * 131072))' > "$work/before-punch"
     "$mkfs" "$format" write "$work/powercut.cfs" sample 0 "$work/before-punch"
@@ -243,6 +247,7 @@ qemu_args=(
   -kernel "$KERNEL_IMAGE" -initrd "$work/initramfs.gz"
 )
 cmdline="console=ttyS0 rdinit=/init panic=-1 ${VM_CMDLINE:-}"
+if (( fault_v4 )); then cmdline+=" compressfs_fault_v4=1"; fi
 if [[ "$nvme_payload" == wide ]]; then
   cmdline+=" compressfs_nvme_wide=1"
 fi

@@ -168,7 +168,8 @@ still verify offline.
 The optional `make vm-nvme` target runs read, write, abrupt-exit, and
 failure probes for both checkpoint flushes against a QEMU NVMe namespace
 backed by a disposable image. The final-flush probe covers deferred and
-`O_SYNC` writes. After a flush fault, a fresh guest mounts the image
+`O_SYNC` writes. The suite also runs the deferred final-flush case with
+v4 metadata geometry. After a flush fault, a fresh guest mounts the image
 and verifies the checkpoint and file contents selected offline, then
 appends and syncs new data to verify that writes can resume. The target
 requires a guest with tracefs block events and an NVMe PCI driver.

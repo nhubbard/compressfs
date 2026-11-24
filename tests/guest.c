@@ -2583,9 +2583,11 @@ static void verify_powercut_mount(const char *mode)
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
 	      "mount recovered NVMe checkpoint");
 	int fd = open_file(ROOT "/sample");
+	struct space_stats recovered = space_stats(fd);
 
 	check(fstat(fd, &st) == 0 && st.st_size == (off_t)size &&
-	      space_stats(fd).sequence == (unsigned int)published, "restart selects the verified checkpoint");
+	      recovered.format == (getenv("compressfs_fault_v4") ? 4U : 2U) &&
+	      recovered.sequence == (unsigned int)published, "restart selects the verified checkpoint");
 	for (size_t offset = 0; offset <= size; offset += 4096)
 		check_window(fd, expected, size, offset, 4096);
 	close(fd);
@@ -2682,7 +2684,8 @@ static void powercut(int inject_error, int reclaim_error, int failed_flush, bool
 		close(clean);
 		struct space_stats stats = space_stats(fd);
 
-		check(stats.format == 2 && stats.sequence == 0 && !stats.logical &&
+		check(stats.format == (getenv("compressfs_fault_v4") ? 4U : 2U) &&
+		      stats.sequence == 0 && !stats.logical &&
 		      !stats.stored && stats.pending && stats.frozen,
 		      "frozen accounting retains durable checkpoint");
 		uint64_t stage = report_metric(root, STATS_XATTR, "checkpoint_error_stage");

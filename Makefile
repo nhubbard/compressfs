@@ -92,6 +92,7 @@ vm-nvme: tools module
 	VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme}-flush-fault.log" ./tests/run-vm.sh --nvme-flush-fault
 	VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme}-final-flush-fault.log" ./tests/run-vm.sh --nvme-final-flush-fault
 	VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme}-sync-final-flush-fault.log" ./tests/run-vm.sh --nvme-sync-final-flush-fault
+	VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme}-v4-final-flush-fault.log" ./tests/run-vm.sh --nvme-v4-final-flush-fault
 
 vm-nvme-concurrent: tools module
 	VM_LOG="$${VM_LOG:-build/vm-nvme-concurrent.log}" ./tests/run-vm.sh --nvme-concurrent
