@@ -3685,6 +3685,58 @@ static void verify_indexed_partition_file(mode_t expected_mode)
 	close(fd);
 }
 
+static void run_partition_command(char *const argv[])
+{
+	pid_t child = fork();
+	int status;
+
+	check(child >= 0, "fork partition command");
+	if (!child) {
+		execv(argv[0], argv);
+		perror(argv[0]);
+		_exit(127);
+	}
+	check(waitpid(child, &status, 0) == child, "wait for partition command");
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+		fprintf(stderr, "%s failed with wait status %#x\n", argv[0], status);
+	check(WIFEXITED(status) && WEXITSTATUS(status) == 0, argv[0]);
+}
+
+static void partition_file_commands(void)
+{
+	char *copy[] = {"/bin/cp", ROOT "/sample", ROOT "/work/copied", NULL};
+	char *move[] = {"/bin/mv", ROOT "/work/copied", ROOT "/work/moved", NULL};
+	char *archive[] = {"/bin/tar", "-cf", "/archive.tar", "-C", ROOT "/work", "moved", NULL};
+	char *remove[] = {"/bin/rm", ROOT "/work/moved", NULL};
+	char *extract[] = {"/bin/tar", "-xf", "/archive.tar", "--touch", "--no-same-owner",
+			   "-C", ROOT "/work", NULL};
+
+	run_partition_command(copy);
+	run_partition_command(move);
+	run_partition_command(archive);
+	run_partition_command(remove);
+	check(access(ROOT "/work/moved", F_OK) < 0 && errno == ENOENT,
+	      "rm removed the copied file");
+	run_partition_command(extract);
+}
+
+static void verify_partition_archive_file(void)
+{
+	unsigned char actual[4096], expected[4096];
+	int fd = open_file(ROOT "/work/moved");
+	int source = open_file("/tree/sample");
+	ssize_t count;
+
+	do {
+		count = read(source, expected, sizeof(expected));
+		check(count >= 0 && read(fd, actual, sizeof(actual)) == count &&
+		      !memcmp(actual, expected, (size_t)count),
+		      "compare extracted file with the source");
+	} while (count);
+	close(source);
+	close(fd);
+}
+
 static void indexed_format_device(bool recovered)
 {
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed format devtmpfs");
@@ -3696,6 +3748,7 @@ static void indexed_format_device(bool recovered)
 		check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 		      "mount recovered indexed partition");
 		verify_indexed_partition_file(0644);
+		verify_partition_archive_file();
 		check(access(ROOT "/temporary", F_OK) < 0 && errno == ENOENT,
 		      "recovery preserves the earlier unlink");
 		check(umount(ROOT) == 0, "unmount recovered indexed partition");
@@ -3732,6 +3785,7 @@ static void indexed_format_device(bool recovered)
 	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
 	      "mount the NVMe partition writable");
 	check(mkdir(ROOT "/work", 0755) == 0, "mkdir on the NVMe partition");
+	partition_file_commands();
 	fd = open(ROOT "/work/input", O_CREAT | O_EXCL | O_WRONLY, 0644);
 	check(fd >= 0 && write(fd, "persist", 7) == 7 && fsync(fd) == 0,
 	      "create, write and sync a file on the NVMe partition");
@@ -3745,6 +3799,7 @@ static void indexed_format_device(bool recovered)
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "remount the written NVMe partition");
 	verify_indexed_partition_file(0600);
+	verify_partition_archive_file();
 	check(umount(ROOT) == 0, "unmount the checked NVMe partition");
 }
 

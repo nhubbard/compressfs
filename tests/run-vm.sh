@@ -110,7 +110,7 @@ stage_tool() {
   # The host supplies a userspace runtime compatible with the guest CPU.
   interpreter=$(LC_ALL=C readelf -lW "$1" | sed -n 's/.*Requesting program interpreter: \([^]]*\)].*/\1/p')
   if [[ -n "$interpreter" ]]; then
-    libraries=$(LC_ALL=C ldd "$1")
+    libraries=$(LC_ALL=C LD_LIBRARY_PATH="${GUEST_FSCK_RUNTIME:+$GUEST_FSCK_RUNTIME:}${LD_LIBRARY_PATH:-}" ldd "$1")
     if [[ "$libraries" == *"not found"* ]]; then
       printf '%s\n' "$libraries" >&2
       exit 1
@@ -120,6 +120,9 @@ stage_tool() {
       source=$path
       if [[ -n "${GUEST_FSCK_RUNTIME:-}" ]]; then
         source=$GUEST_FSCK_RUNTIME/${path##*/}
+        if [[ "$path" == "$GUEST_FSCK_RUNTIME/"* ]]; then
+          path=/usr/lib/${path##*/}
+        fi
       fi
       install -Dm755 -- "$source" "$work/root$path"
     done
@@ -199,6 +202,13 @@ elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
   before_trim=$(stat -c %b "$work/powercut.cfs")
 elif [[ "$mode" == --indexed-format ]]; then
   stage_tool "$mkfs" /mkcompressfs
+  for tool in cp mv rm tar; do
+    if [[ -n "${GUEST_PARTITION_TOOLS:-}" ]]; then
+      stage_tool "$GUEST_PARTITION_TOOLS/$tool" "/bin/$tool"
+    else
+      stage_tool "$(command -v "$tool")" "/bin/$tool"
+    fi
+  done
   mkdir -p "$work/root/tree/inside"
   python3 -c 'import sys; sys.stdout.buffer.write(b"I" * 131072 + b"tail")' > "$work/root/tree/sample"
   printf 'nested' > "$work/root/tree/inside/sample"

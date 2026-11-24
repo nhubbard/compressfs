@@ -34,7 +34,16 @@ changes its permissions, remounts, and checks it offline. The runner also
 checks the partition table and a guard after the partition. It then
 damages the newest inode root in an extracted copy, repairs from the
 preceding checkpoint, and boots the guest again to verify the recovered
-file and permissions on the NVMe partition.
+file and permissions on the NVMe partition. The guest runs `cp`, `mv`,
+`rm`, and `tar` and checks the extracted file byte for byte after both
+remounts. Archive extraction uses `--touch --no-same-owner` because
+indexed mounts currently support permission changes and truncate, with
+timestamp and ownership changes still pending.
+
+The test stages these tools from the host by default. Set
+`GUEST_PARTITION_TOOLS` to a directory containing guest-compatible
+binaries when the host tools require CPU features unavailable in QEMU.
+If using `GUEST_FSCK_RUNTIME`, include the tools' shared libraries there.
 
 The following commands require a loaded CompressFS module. Set
 `DEVICE` to an unmounted, dedicated test partition with zeroed checkpoint
