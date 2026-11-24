@@ -2412,6 +2412,17 @@ fn indexed_formatter_preserves_sparse_input_beyond_700_gb() {
     let tail = run(&["read", "sparse", "2", &(far - 2).to_string(), "20"]);
     assert!(tail.status.success());
     assert_eq!(tail.stdout, b"\0\0tail");
+
+    let saved = run(&["read", "sparse", "2", "0", &u64::MAX.to_string(), "--output", "recovered"]);
+    assert!(saved.status.success(), "{:?}", saved.stderr);
+    assert!(saved.stdout.is_empty());
+    let recovered = fs::File::open(scratch.0.join("recovered")).unwrap();
+    let metadata = recovered.metadata().unwrap();
+    assert_eq!(metadata.len(), far + 4);
+    assert!(metadata.blocks() * 512 < 1024 * 1024);
+    let mut bytes = [0; 6];
+    recovered.read_exact_at(&mut bytes, far - 2).unwrap();
+    assert_eq!(&bytes, b"\0\0tail");
 }
 
 #[test]
@@ -2470,6 +2481,14 @@ fn indexed_offline_range_read_crosses_sparse_chunks_and_stops_at_eof() {
     let stderr = String::from_utf8_lossy(&damaged.stderr);
     assert!(stderr.contains("checkpoint sequence 0, inode 2, chunk 2"));
     assert!(stderr.contains("payload checksum mismatch"));
+
+    let failed = run(&["read", "sparse", "2", "131068", "131080", "--previous", "--output", "failed"]);
+    assert!(!failed.status.success() && failed.stdout.is_empty());
+    assert!(!scratch.0.join("failed").exists());
+    fs::write(scratch.0.join("existing"), b"keep").unwrap();
+    let exists = run(&["read", "sparse", "2", "131068", "4", "--output", "existing"]);
+    assert!(!exists.status.success());
+    assert_eq!(fs::read(scratch.0.join("existing")).unwrap(), b"keep");
 
     image.write_all_at(b"t", extent.offset).unwrap();
     let root = checkpoint.inode_root;

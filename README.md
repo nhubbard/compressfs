@@ -529,7 +529,10 @@ interval in which a counter decreased.
 unmounted file range to standard output. A failed read can leave a
 partial stream. Check the exit status before using redirected output.
 Payload errors identify the checkpoint sequence, inode, chunk, and
-physical byte offset.
+physical byte offset. Use `--output FILE` to preserve holes in a new
+sparse file. The tool syncs and publishes the destination only after
+the range succeeds, and refuses to replace an existing path. Combine
+it with `--previous` to recover from the older checkpoint.
 
 `make tools` builds `target/release/fsck-compressfs`. The
 `make install-tools` target installs it as `fsck.compressfs` and

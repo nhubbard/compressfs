@@ -20,7 +20,7 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs::{self, File, Metadata, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     ops::Range,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
@@ -29,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed inspect-file SOURCE INODE\n       mkcompressfs --indexed convert-copy SOURCE OUTPUT\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed readlink SOURCE INODE [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed inspect-file SOURCE INODE\n       mkcompressfs --indexed convert-copy SOURCE OUTPUT\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous] [--output FILE]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed readlink SOURCE INODE [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
 
 struct Input {
     inode: InodeRecord,
@@ -651,12 +651,53 @@ fn list(source: &Path, parent: u64) -> io::Result<()> {
     )
 }
 
+enum RangeOutput<'a> {
+    Stream(io::StdoutLock<'a>),
+    Sparse(&'a mut File),
+}
+
+impl RangeOutput<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Stream(stream) => stream.write_all(bytes),
+            Self::Sparse(file) => file.write_all(bytes),
+        }
+    }
+
+    fn hole(&mut self, length: u64) -> io::Result<()> {
+        if length == 0 {
+            return Ok(());
+        }
+        match self {
+            Self::Stream(stream) => {
+                io::copy(&mut io::repeat(0).take(length), stream)?;
+            }
+            Self::Sparse(file) => {
+                let length = i64::try_from(length).map_err(io::Error::other)?;
+                file.seek(SeekFrom::Current(length))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> io::Result<()> {
+        match self {
+            Self::Stream(mut stream) => stream.flush(),
+            Self::Sparse(file) => {
+                let length = file.stream_position()?;
+                file.set_len(length)
+            }
+        }
+    }
+}
+
 fn read_file(
     source: &Path,
     inode: u64,
     mut offset: u64,
     length: u64,
     previous: bool,
+    mut output: RangeOutput<'_>,
 ) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(source, false)?;
     let checkpoint = select_read_checkpoint(&file, capacity, previous)?;
@@ -672,7 +713,6 @@ fn read_file(
     let mut packed = vec![0; MAX_STORED];
     let mut decoded = vec![0; CHUNK];
     let mut decoder = crate::codec::Decoder::default();
-    let mut output = io::stdout().lock();
     let mut pages = vec![[0; PAGE_SIZE]; crate::extent_wire::MAX_LEVEL as usize + 1];
     let chunk = |at: u64| (inode, (at / CHUNK as u64) as u32);
     let geometry = crate::extent_wire::Geometry::new(DATA_START, checkpoint.capacity, checkpoint.sequence)?;
@@ -700,15 +740,15 @@ fn read_file(
                 &file, extent, &mut packed, &mut decoded, &mut decoder,
             ).map_err(context)?;
             let start = offset.max(base);
-            io::copy(&mut io::repeat(0).take(start - offset), &mut output)?;
+            output.hole(start - offset)?;
             let stop = end.min(visible_end).max(start);
-            output.write_all(&decoded[(start - base) as usize..(stop - base) as usize])?;
+            output.write(&decoded[(start - base) as usize..(stop - base) as usize])?;
             offset = stop;
             Ok(())
         },
     )?;
-    io::copy(&mut io::repeat(0).take(end - offset), &mut output)?;
-    output.flush()
+    output.hole(end - offset)?;
+    output.finish()
 }
 
 fn chunk_number(chunk: &OsString) -> io::Result<u32> {
@@ -994,18 +1034,28 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     }
     if let [command, target, inode, offset, length, options @ ..] = args.as_slice() {
         if command == "read" {
-            let previous = match options {
-                [] => false,
-                [flag] if flag == "--previous" => true,
+            let (previous, output) = match options {
+                [] => (false, None),
+                [flag] if flag == "--previous" => (true, None),
+                [flag, output] if flag == "--output" => (false, Some(output)),
+                [flag, output, prior] if flag == "--output" && prior == "--previous" => {
+                    (true, Some(output))
+                }
+                [prior, flag, output] if flag == "--output" && prior == "--previous" => {
+                    (true, Some(output))
+                }
                 _ => return Err(invalid(USAGE)),
             };
-            return read_file(
-                Path::new(target),
-                number(inode)?,
-                number(offset)?,
-                number(length)?,
-                previous,
-            );
+            let source = Path::new(target);
+            let (inode, offset, length) = (number(inode)?, number(offset)?, number(length)?);
+            return match output {
+                Some(output) => publish(Path::new(output), |file| {
+                    read_file(source, inode, offset, length, previous, RangeOutput::Sparse(file))
+                }),
+                None => read_file(
+                    source, inode, offset, length, previous, RangeOutput::Stream(io::stdout().lock()),
+                ),
+            };
         }
     }
     if let [command, target, inode, chunk, level] = args.as_slice() {
