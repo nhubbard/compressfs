@@ -601,6 +601,9 @@ with TemporaryDirectory(dir=out) as directory:
     subprocess.run([mkfs, "--indexed", "format", out / "indexed", "65536",
                     "829e2b2fcbcd49d7a1dfbd492dfb4320", tree], check=True)
 indexed = bytearray((out / "indexed").read_bytes())
+indexed[4096] = 1
+save("indexed-degraded", indexed)
+indexed = bytearray((out / "indexed").read_bytes())
 directory_root = struct.unpack_from("<Q", indexed, 48)[0]
 indexed[directory_root] ^= 1
 save("indexed-bad-directory", indexed)

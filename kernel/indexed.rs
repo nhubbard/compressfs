@@ -392,7 +392,7 @@ unsafe extern "C" fn cfs_load_indexed(
             return Err(EROFS);
         }
         let checkpoint = retained.current;
-        if verify && retained.degraded {
+        if writable && retained.degraded {
             return Err(EUCLEAN);
         }
         let (mut mount, claims) = load_namespace(sb, checkpoint, verify)?;
@@ -400,7 +400,10 @@ unsafe extern "C" fn cfs_load_indexed(
         mount.update_totals();
         let root = mount.inode(1)?;
         let count = u32::try_from(mount.inodes.len()).map_err(|_| EUCLEAN)?;
-        if verify {
+        // A degraded checkpoint set can report verified payload usage, but not free ranges.
+        if retained.degraded {
+            mount.space.payload = claims.payload;
+        } else if verify {
             let previous = retained
                 .previous
                 .map(|previous| load_namespace(sb, previous, true))

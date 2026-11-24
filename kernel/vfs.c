@@ -2857,7 +2857,8 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 		} else {
 			seq_buf_printf(&report, "inode_number=%llu\n", (u64)inode->i_ino);
 		}
-		if (root && s->verify_allocations) {
+		if (root && s->verify_allocations &&
+		    (s->commit.version != CFS_INDEXED_VERSION || !s->commit.degraded)) {
 			seq_buf_printf(&report,
 				       "free_data_bytes=%llu\nallocatable_data_bytes=%llu\nfree_data_ranges=%llu\n"
 				       "largest_free_data_range_bytes=%llu\nretained_only_bytes=%llu\n",

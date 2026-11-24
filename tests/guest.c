@@ -2359,6 +2359,30 @@ static void verify_indexed(void)
 		fclose(history);
 	}
 	detach(loop);
+	loop = attach("indexed-degraded", 1);
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") < 0 &&
+	      errno == EUCLEAN, "degraded indexed checkpoints refuse writable mounts");
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "verify the surviving indexed checkpoint on a read-only mount");
+	root = open_file(ROOT);
+	char report[4096];
+	ssize_t report_len = fgetxattr(root, STATS_XATTR, report, sizeof(report) - 1);
+	check(report_len > 0 && (size_t)report_len < sizeof(report), "read degraded indexed accounting");
+	report[report_len] = 0;
+	printf("VM: degraded indexed space report\n%s", report);
+	check(strstr(report, "checkpoint_degraded=1\n") && strstr(report, "zstd_extents=2\n") &&
+	      !strstr(report, "free_data_bytes=") && !strstr(report, "retained_only_bytes=") &&
+	      statfs(ROOT, &space) == 0 && !space.f_bfree && !space.f_bavail,
+	      "degraded indexed accounting verifies payload metadata and omits free-space estimates");
+	fd = open_file(ROOT "/sample");
+	check(pread(fd, bytes, sizeof(bytes), CHUNK - 4) == sizeof(bytes) &&
+	      !memcmp(bytes, "ZZZZtail", sizeof(bytes)), "read through the surviving indexed checkpoint");
+	close(fd);
+	close(root);
+	check(umount(ROOT) == 0, "unmount degraded indexed image");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 4);
+	detach(loop);
 	loop = attach("indexed-bad-allocation", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") < 0 &&
 	      errno == EUCLEAN, "reject incorrect indexed inode allocation totals");

@@ -401,7 +401,10 @@ A verified mount reports mapped and stored bytes and codec counts
 per file, plus free and retained-only space at the root. Indexed
 `retained_only_bytes` includes blocks held solely by the older
 checkpoint. The mounted and offline reports also break that total out
-as `retained_metadata_bytes` and `retained_payload_bytes`.
+as `retained_metadata_bytes` and `retained_payload_bytes`. A degraded
+indexed volume with a readable checkpoint can be verified and mounted
+read-only. Its reports omit free-space and retained-space totals until
+checkpoint redundancy is repaired.
 
 `mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY`
 builds an offline-testable indexed image from a directory tree.
