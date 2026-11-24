@@ -179,7 +179,14 @@ pub(crate) struct NodeRef {
 pub(crate) struct Node<'a> {
     pub(crate) level: u8,
     rows: &'a [u8],
-    width: usize,
+}
+
+fn row_width(level: u8) -> usize {
+    if level == 0 {
+        LEAF_ROW
+    } else {
+        BRANCH_ROW
+    }
 }
 
 impl<'a> Node<'a> {
@@ -189,7 +196,7 @@ impl<'a> Node<'a> {
         geometry: Geometry,
     ) -> Result<Self, Invalid> {
         let level = page[16];
-        let width = if level == 0 { LEAF_ROW } else { BRANCH_ROW };
+        let width = row_width(level);
         let count = u32_at(page, 20) as usize;
         if &page[..8] != MAGIC
             || u64_at(page, 8) != reference.offset
@@ -211,7 +218,6 @@ impl<'a> Node<'a> {
         let node = Self {
             level,
             rows: &page[HEADER..end],
-            width,
         };
         let mut previous = None;
         for row in node.rows() {
@@ -234,23 +240,20 @@ impl<'a> Node<'a> {
     }
 
     pub(crate) fn rows(&self) -> impl Iterator<Item = &'a [u8]> + Clone {
-        self.rows.chunks_exact(self.width)
+        self.rows.chunks_exact(row_width(self.level))
     }
 
     pub(crate) fn children(&self, upper: Option<Key>) -> impl Iterator<Item = NodeRef> + '_ {
-        let count = self.rows.len() / self.width;
-        (0..count).map(move |slot| {
-            let row = &self.rows[slot * self.width..];
-            NodeRef {
+        let level = self.level.checked_sub(1);
+        let rows = self.rows.chunks_exact(BRANCH_ROW);
+        let mut next = rows.clone().skip(1);
+        rows.filter_map(move |row| {
+            Some(NodeRef {
                 offset: u64_at(row, 16),
                 lower: Some(key(row)),
-                upper: if slot + 1 < count {
-                    Some(key(&row[self.width..]))
-                } else {
-                    upper
-                },
-                level: Some(self.level - 1),
-            }
+                upper: next.next().map(key).or(upper),
+                level: Some(level?),
+            })
         })
     }
 }
@@ -495,8 +498,9 @@ pub(crate) fn update_path<'a, E: From<Invalid> + From<ReplaceError>>(
     let mut full_run = 0;
     loop {
         let node = read_node(path.page, path.leaf, geometry, &mut read)?;
-        let count = node.rows.len() / node.width;
-        if count == (CRC_OFFSET - HEADER) / node.width {
+        let width = row_width(node.level);
+        let count = node.rows.len() / width;
+        if count == (CRC_OFFSET - HEADER) / width {
             full_run += 1;
         } else {
             full_run = 0;
@@ -848,7 +852,7 @@ pub(crate) fn prune<E: From<Invalid>>(
         relocate: &mut impl FnMut(u64, &mut Page) -> Result<u64, E>,
     ) -> Result<(u64, bool), E> {
         let node = read_node(page, reference, geometry, read)?;
-        let width = node.width;
+        let width = row_width(node.level);
         let count = node.rows.len() / width;
         let mut keep = node.rows().take_while(|row| key(row) <= limit).count();
         if keep == 0 {
