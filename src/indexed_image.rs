@@ -13,7 +13,7 @@ use crate::{
     paged_image::{encode_payload, mapped_chunks},
     paged_wire::{publish_slot, PublishFailure, DATA_START},
     publish,
-    range_output::{read_range, RangeOutput},
+    range_output::{parse_options, read_range, RangeOutput},
     same_metadata, same_source,
     writable::{number, uuid},
 };
@@ -955,22 +955,11 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     }
     if let [command, target, inode, offset, length, options @ ..] = args.as_slice() {
         if command == "read" {
-            let (previous, output) = match options {
-                [] => (false, None),
-                [flag] if flag == "--previous" => (true, None),
-                [flag, output] if flag == "--output" => (false, Some(output)),
-                [flag, output, prior] if flag == "--output" && prior == "--previous" => {
-                    (true, Some(output))
-                }
-                [prior, flag, output] if flag == "--output" && prior == "--previous" => {
-                    (true, Some(output))
-                }
-                _ => return Err(invalid(USAGE)),
-            };
+            let (previous, output) = parse_options(options).ok_or_else(|| invalid(USAGE))?;
             let source = Path::new(target);
             let (inode, offset, length) = (number(inode)?, number(offset)?, number(length)?);
             return match output {
-                Some(output) => publish(Path::new(output), |file| {
+                Some(output) => publish(output, |file| {
                     read_file(source, inode, offset, length, previous, RangeOutput::Sparse(file))
                 }),
                 None => read_file(

@@ -7,7 +7,7 @@ use crate::{
     invalid,
     paged_checkpoint::{Checkpoint, CheckpointSet, Inode, DATA_START},
     publish,
-    range_output::{read_range, RangeOutput},
+    range_output::{parse_options, read_range, RangeOutput},
     same_source,
     writable::{number, uuid},
     LEVEL,
@@ -25,7 +25,7 @@ use std::{
     path::Path,
 };
 
-const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged format-device DEVICE --force UUID [SOURCE]\n       mkcompressfs --paged inspect IMAGE\n       mkcompressfs --paged grow SOURCE\n       mkcompressfs --paged reclaim SOURCE\n       mkcompressfs --paged remove SOURCE NAME\n       mkcompressfs --paged trim-image IMAGE\n       mkcompressfs --paged trim-device DEVICE --force\n       mkcompressfs --paged grow-copy IMAGE OUTPUT CAPACITY\n       mkcompressfs --paged read IMAGE NAME OFFSET LENGTH [--output FILE]\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK\n       mkcompressfs --paged overwrite-chunk IMAGE NAME CHUNK SOURCE\n       mkcompressfs --paged recompress IMAGE NAME CHUNK LEVEL";
+const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged format-device DEVICE --force UUID [SOURCE]\n       mkcompressfs --paged inspect IMAGE\n       mkcompressfs --paged grow SOURCE\n       mkcompressfs --paged reclaim SOURCE\n       mkcompressfs --paged remove SOURCE NAME\n       mkcompressfs --paged trim-image IMAGE\n       mkcompressfs --paged trim-device DEVICE --force\n       mkcompressfs --paged grow-copy IMAGE OUTPUT CAPACITY\n       mkcompressfs --paged read IMAGE NAME OFFSET LENGTH [--previous] [--output FILE]\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK [--previous]\n       mkcompressfs --paged overwrite-chunk IMAGE NAME CHUNK SOURCE\n       mkcompressfs --paged recompress IMAGE NAME CHUNK LEVEL";
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
@@ -79,24 +79,31 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             let image = Path::new(image);
             let name = name.as_bytes();
             let (offset, length) = (number(offset)?, number(length)?);
-            return match options {
-                [] => read_file(image, name, offset, length, RangeOutput::Stream(io::stdout().lock())),
-                [flag, output] if flag == "--output" => publish(Path::new(output), |file| {
-                    read_file(image, name, offset, length, RangeOutput::Sparse(file))
+            let (previous, output) = parse_options(options).ok_or_else(|| invalid(USAGE))?;
+            return match output {
+                None => read_file(
+                    image, name, offset, length, previous, RangeOutput::Stream(io::stdout().lock()),
+                ),
+                Some(output) => publish(output, |file| {
+                    read_file(image, name, offset, length, previous, RangeOutput::Sparse(file))
                 }),
-                _ => Err(invalid(USAGE)),
             };
         }
     }
-    if let [command, image, inode, chunk] = args.as_slice() {
+    if let [command, image, inode, chunk, options @ ..] = args.as_slice() {
         if command == "read-chunk" {
+            let previous = match options {
+                [] => false,
+                [flag] if flag == "--previous" => true,
+                _ => return Err(invalid(USAGE)),
+            };
             let inode = number(inode)?;
             let chunk =
                 u32::try_from(number(chunk)?).map_err(|_| invalid("chunk number exceeds u32"))?;
             if inode == 0 {
                 return Err(invalid("inode number must be positive"));
             }
-            return read_chunk(Path::new(image), (inode, chunk));
+            return read_chunk(Path::new(image), (inode, chunk), previous);
         }
     }
     let [command, target, capacity_or_force, id, source @ ..] = args.as_slice() else {
@@ -383,11 +390,11 @@ fn inspect(image: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn read_chunk(image: &Path, key: extent_tree::Key) -> io::Result<()> {
+fn read_chunk(image: &Path, key: extent_tree::Key, previous: bool) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(image, false)?;
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
     let checkpoints = CheckpointSet::open(capacity, read)?;
-    let extent = checkpoints.current().lookup(key, read)?.ok_or_else(|| {
+    let extent = recovery_checkpoint(&checkpoints, previous)?.lookup(key, read)?.ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "no mapped extent for this chunk")
     })?;
     let mut packed = vec![0; MAX_STORED];
@@ -398,17 +405,28 @@ fn read_chunk(image: &Path, key: extent_tree::Key) -> io::Result<()> {
         .write_all(&output[..extent.visible as usize])
 }
 
+fn recovery_checkpoint(checkpoints: &CheckpointSet, previous: bool) -> io::Result<&Checkpoint> {
+    if previous {
+        checkpoints.previous().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "no previous paged checkpoint")
+        })
+    } else {
+        Ok(checkpoints.current())
+    }
+}
+
 fn read_file(
     image: &Path,
     name: &[u8],
     offset: u64,
     length: u64,
+    previous: bool,
     output: RangeOutput<'_>,
 ) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(image, false)?;
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
     let checkpoints = CheckpointSet::open(capacity, read)?;
-    let checkpoint = checkpoints.current();
+    let checkpoint = recovery_checkpoint(&checkpoints, previous)?;
     let inode = checkpoint
         .linked_inode()
         .filter(|inode| inode.name() == name)

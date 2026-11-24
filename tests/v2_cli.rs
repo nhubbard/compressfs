@@ -1152,6 +1152,9 @@ fn paged_overwrites_rotate_checkpoints_and_reuse_retired_blocks() {
         .status
         .success());
     let full_before = fs::read(scratch.0.join("full")).unwrap();
+    let missing = run(&["read", "image", "input", "0", "10", "--previous", "--output", "missing"]);
+    assert!(!missing.status.success());
+    assert!(!scratch.0.join("missing").exists());
     for data in [b"one", b"two", b"new"] {
         fs::write(scratch.0.join("replace"), data).unwrap();
         let result = run(&["overwrite-chunk", "image", "input", "0", "replace"]);
@@ -1161,6 +1164,12 @@ fn paged_overwrites_rotate_checkpoints_and_reuse_retired_blocks() {
         assert_eq!(read.stdout, data);
         assert_eq!(scratch.fsck(&["-n", "image"]).status.code(), Some(0));
     }
+    let previous = run(&["read-chunk", "image", "1", "0", "--previous"]);
+    assert!(previous.status.success());
+    assert_eq!(previous.stdout, b"two");
+    let previous = run(&["read", "image", "input", "1", "10", "--output", "older", "--previous"]);
+    assert!(previous.status.success() && previous.stdout.is_empty(), "{:?}", previous.stderr);
+    assert_eq!(fs::read(scratch.0.join("older")).unwrap(), b"wo");
     let report = run(&["inspect", "image"]);
     assert!(report.status.success());
     let totals = String::from_utf8(report.stdout).unwrap();

@@ -5,11 +5,28 @@ use crate::{
     format::{CHUNK, MAX_STORED},
 };
 use std::{
+    ffi::OsString,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
     ops::Range,
     os::unix::fs::FileExt,
+    path::Path,
 };
+
+pub(super) fn parse_options(options: &[OsString]) -> Option<(bool, Option<&Path>)> {
+    match options {
+        [] => Some((false, None)),
+        [flag] if flag == "--previous" => Some((true, None)),
+        [flag, path] if flag == "--output" => Some((false, Some(Path::new(path)))),
+        [flag, path, prior] if flag == "--output" && prior == "--previous" => {
+            Some((true, Some(Path::new(path))))
+        }
+        [prior, flag, path] if flag == "--output" && prior == "--previous" => {
+            Some((true, Some(Path::new(path))))
+        }
+        _ => None,
+    }
+}
 
 pub(super) enum RangeOutput<'a> {
     Stream(io::StdoutLock<'a>),

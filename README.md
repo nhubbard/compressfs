@@ -535,6 +535,7 @@ the range succeeds, and refuses to replace an existing path. Combine
 it with `--previous` to recover from the older checkpoint.
 Paged volumes support the same sparse output with
 `mkcompressfs --paged read SOURCE NAME OFFSET LENGTH --output FILE`.
+On paged volumes, both `read` and `read-chunk` accept `--previous`.
 
 `make tools` builds `target/release/fsck-compressfs`. The
 `make install-tools` target installs it as `fsck.compressfs` and
