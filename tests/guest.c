@@ -2457,6 +2457,36 @@ static void verify_indexed(void)
 	      "indexed creation, rename and exchange persist after remount");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount indexed namespace creation readback");
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount indexed volume for removal");
+	check(rmdir(ROOT "/created") < 0 && errno == ENOTEMPTY,
+	      "indexed removal refuses a nonempty directory");
+	fd = open(ROOT "/created/swapdir", O_RDWR);
+	check(fd >= 0 && unlink(ROOT "/created/swapdir") == 0 &&
+	      access(ROOT "/created/swapdir", F_OK) < 0 && errno == ENOENT &&
+	      fstat(fd, &left) == 0 && left.st_nlink == 0 &&
+	      rmdir(ROOT "/created") == 0 &&
+	      access(ROOT "/created", F_OK) < 0 && errno == ENOENT,
+	      "indexed unlink hides the name while an open file survives parent removal");
+	check(pread(fd, bytes, sizeof(bytes), 0) == 7 && !memcmp(bytes, "created", 7) &&
+	      pwrite(fd, "orphan", 6, 0) == 6 && fsync(fd) == 0,
+	      "open indexed orphan remains readable and writable");
+	check(statfs(ROOT, &space) == 0, "count indexed inodes before orphan eviction");
+	uint64_t before_close = space.f_files;
+	close(fd);
+	for (int attempt = 0; attempt < 100; attempt++) {
+		check(statfs(ROOT, &space) == 0, "poll indexed orphan retirement");
+		if (space.f_files < before_close)
+			break;
+		usleep(20000);
+	}
+	check(space.f_files + 1 == before_close, "indexed last close retires the orphan inode");
+	check(stat(ROOT "/moved", &right) == 0 && S_ISDIR(right.st_mode) &&
+	      stat(ROOT, &right) == 0 && right.st_nlink == 3,
+	      "indexed removal preserves the other directory and parent links");
+	check(umount(ROOT) == 0, "unmount after indexed removal");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 0);
 	detach(loop);
 	puts("VM: branched indexed directory and compressed reads verified");
 }

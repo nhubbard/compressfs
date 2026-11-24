@@ -341,8 +341,13 @@ It currently repacks both namespace indexes into free blocks on
 each create, so space and work scale with the existing namespace.
 Indexed rename supports moving files and directories to vacant names
 and exchanging existing entries. It preserves inode identity and
-updates directory link counts across parents. Rename over an existing
-entry, removal, and adaptive recompression remain unavailable.
+updates directory link counts across parents. Unlink preserves a
+zero-link inode while open descriptors use it. Eviction lets a
+worker retire its inode and extents, and writable mount retries
+retirement after a crash. If there is insufficient space to write a
+recovery checkpoint, the orphan stays hidden and allocated.
+`rmdir` removes only empty directories. Rename over an existing
+entry and adaptive recompression remain unavailable.
 The optional `verify_allocations` mount checks ownership across both
 retained checkpoints and reconciles per-inode allocation totals.
 Verified mounts report the resulting free space through `statfs`.

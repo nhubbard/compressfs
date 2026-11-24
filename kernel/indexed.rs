@@ -8,7 +8,9 @@ use core::{ffi::c_void, mem::size_of, ptr, slice};
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox, KVVec},
     error::{
-        code::{EEXIST, EFBIG, EINVAL, ENOENT, ENOSPC, ENXIO, EOVERFLOW, EROFS, EUCLEAN},
+        code::{
+            EEXIST, EFBIG, EINVAL, ENOENT, ENOSPC, ENOTEMPTY, ENXIO, EOVERFLOW, EROFS, EUCLEAN,
+        },
         Result,
     },
 };
@@ -853,14 +855,13 @@ fn pack_branches(
     Ok(children[0].address)
 }
 
-fn pack_namespace(
+fn pack_inodes(
     geometry: extent_wire::Geometry,
     inodes: &[InodeRecord],
-    entries: &[DirectoryRecord<'_>],
     page: &mut extent_wire::Page,
     mut reserve: impl FnMut() -> Result<u64>,
     mut put: impl FnMut(u64, &extent_wire::Page) -> Result,
-) -> Result<(u64, u64)> {
+) -> Result<u64> {
     let mut children = KVVec::new();
     for records in inodes.chunks(inode_page::MAX_RECORDS) {
         let address = reserve()?;
@@ -877,14 +878,25 @@ fn pack_namespace(
             GFP_KERNEL,
         )?;
     }
-    let inode_root = pack_branches(
+    pack_branches(
         children,
         Index::Inode,
         geometry,
         page,
         &mut reserve,
         &mut put,
-    )?;
+    )
+}
+
+fn pack_namespace(
+    geometry: extent_wire::Geometry,
+    inodes: &[InodeRecord],
+    entries: &[DirectoryRecord<'_>],
+    page: &mut extent_wire::Page,
+    mut reserve: impl FnMut() -> Result<u64>,
+    mut put: impl FnMut(u64, &extent_wire::Page) -> Result,
+) -> Result<(u64, u64)> {
+    let inode_root = pack_inodes(geometry, inodes, page, &mut reserve, &mut put)?;
     let mut children = KVVec::new();
     let mut remaining = entries;
     while !remaining.is_empty() {
@@ -1162,6 +1174,163 @@ unsafe extern "C" fn cfs_rename_indexed(
             finish_indexed(sb, mount, next, &mut scratch, failure_stage)?;
         }
         // SAFETY: C lends the accounting output exclusively.
+        unsafe {
+            free_blocks.write(mount.space.free_bytes / PAGE as u64);
+        }
+        Ok(())
+    })();
+    result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_remove_indexed(
+    sb: *mut c_void,
+    metadata: *mut u8,
+    parent: u64,
+    entry: *const Entry,
+    free_blocks: *mut u64,
+    failure_stage: *mut u32,
+) -> i32 {
+    let result = (|| -> Result {
+        // SAFETY: C pins the entry and serializes namespace changes.
+        let (mount, entry) = unsafe { (&mut *metadata.cast::<IndexedMount>(), &*entry) };
+        // SAFETY: The dentry name remains live through the callback.
+        let name = unsafe { slice::from_raw_parts(entry.name, entry.len) };
+        let slot = mount.directory_slot(parent, name).map_err(|_| ENOENT)?;
+        let number = mount.entries[slot].inode;
+        let is_dir = directory(mount.inode(number)?);
+        if is_dir && mount.entries.iter().any(|row| row.parent == number) {
+            return Err(ENOTEMPTY);
+        }
+        let current = mount.checkpoint;
+        let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
+        let mut inodes = KVVec::new();
+        for inode in mount.inodes.iter() {
+            let mut record = inode.record;
+            if record.number == number {
+                if is_dir {
+                    continue;
+                }
+                record.links = record.links.checked_sub(1).ok_or(EUCLEAN)?;
+            } else if is_dir && record.number == parent {
+                record.links = record.links.checked_sub(1).ok_or(EUCLEAN)?;
+            }
+            inodes.push(record, GFP_KERNEL)?;
+        }
+        let mut entries = KVVec::new();
+        for (index, row) in mount.entries.iter().enumerate() {
+            if index != slot {
+                entries.push(mount.directory_record(row), GFP_KERNEL)?;
+            }
+        }
+        // SAFETY: The device is pinned and reservations are serialized.
+        let (inode_root, directory_root, mut scratch) =
+            unsafe { stage_namespace(sb, mount, &inodes, &entries)? };
+        drop(entries);
+        let next = IndexedCheckpoint {
+            sequence,
+            inode_root,
+            directory_root,
+            ..current
+        };
+        // SAFETY: C holds the exclusive publication lock.
+        unsafe {
+            finish_indexed(sb, mount, next, &mut scratch, failure_stage)?;
+        }
+        // SAFETY: C lends this accounting output exclusively.
+        unsafe {
+            free_blocks.write(mount.space.free_bytes / PAGE as u64);
+        }
+        Ok(())
+    })();
+    result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_indexed_next_orphan(metadata: *const u8, after: u64) -> u64 {
+    // SAFETY: The caller pins the mount and holds the snapshot lock.
+    let mount = unsafe { &*metadata.cast::<IndexedMount>() };
+    let start = mount
+        .inodes
+        .partition_point(|inode| inode.record.number <= after);
+    mount.inodes[start..]
+        .iter()
+        .find(|inode| inode.record.links == 0)
+        .map_or(0, |inode| inode.record.number)
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_reap_indexed(
+    sb: *mut c_void,
+    metadata: *mut u8,
+    number: u64,
+    free_blocks: *mut u64,
+    failure_stage: *mut u32,
+) -> i32 {
+    let result = (|| -> Result {
+        // SAFETY: C pins the state, excludes publication, and checked VFS references.
+        let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
+        if mount.inode(number)?.links != 0 {
+            return Err(EUCLEAN);
+        }
+        let current = mount.checkpoint;
+        let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
+        let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+        let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
+        let mut offsets = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
+        let mut reserve = || offsets.next().ok_or(ENOSPC);
+        let mut scratch = Buffer::new(PAGE * (usize::from(extent_wire::MAX_LEVEL) + 1))?;
+        let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
+        let put = |offset, page: &extent_wire::Page| {
+            // SAFETY: Reservations are exclusive to this transaction.
+            unsafe { super::write_blocks(sb, offset, page) }
+        };
+        let extent_root = extent_wire::prune_inode(
+            current.extent_root,
+            geometry,
+            number,
+            0,
+            pages,
+            |offset, page| {
+                // SAFETY: The live device and exclusive page cover the read.
+                kernel::error::to_result(unsafe {
+                    cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE)
+                })
+            },
+            |page| {
+                let address = reserve()?;
+                extent_wire::write_relocated_page(page, address, &mut |offset, page| {
+                    put(offset, page)
+                })?;
+                Ok::<_, kernel::error::Error>(address)
+            },
+        )?;
+        let mut inodes = KVVec::new();
+        for inode in mount
+            .inodes
+            .iter()
+            .filter(|inode| inode.record.number != number)
+        {
+            inodes.push(inode.record, GFP_KERNEL)?;
+        }
+        let inode_root = pack_inodes(
+            geometry,
+            &inodes,
+            pages.first_mut().ok_or(EUCLEAN)?,
+            &mut reserve,
+            put,
+        )?;
+        let next = IndexedCheckpoint {
+            sequence,
+            inode_root,
+            extent_root,
+            ..current
+        };
+        // SAFETY: The pinned device and exclusive lock cover publication.
+        unsafe {
+            finish_indexed(sb, mount, next, &mut scratch, failure_stage)?;
+        }
+        // SAFETY: C exclusively lends the accounting output.
         unsafe {
             free_blocks.write(mount.space.free_bytes / PAGE as u64);
         }

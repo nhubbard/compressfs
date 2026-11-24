@@ -961,6 +961,35 @@ static int cfs_reap_paged_orphan(struct cfs_sb *s)
 	return min(ret, 0);
 }
 
+static int cfs_reap_indexed_orphans(struct cfs_sb *s, bool recovering)
+{
+	u64 number = 0;
+
+	while ((number = cfs_indexed_next_orphan(s->metadata, number))) {
+		u32 failure_stage = 0;
+		int ret;
+
+		if (!recovering) {
+			struct inode *inode = ilookup(s->read.sb, number);
+
+			if (inode) {
+				iput(inode);
+				continue;
+			}
+		}
+		ret = cfs_reap_indexed(s->read.sb, s->metadata, number, &s->info.free_blocks,
+				       &failure_stage);
+		if (ret) {
+			if (failure_stage)
+				cfs_checkpoint_failed(s, ret, failure_stage);
+			return ret;
+		}
+		s->commit.sequence++;
+		s->info.entries--;
+	}
+	return 0;
+}
+
 static void cfs_orphan_work(struct work_struct *work)
 {
 	struct cfs_sb *s = container_of(to_delayed_work(work), struct cfs_sb, orphan_work);
@@ -980,6 +1009,12 @@ static void cfs_orphan_work(struct work_struct *work)
 		goto unlock;
 	if (sb_rdonly(sb) || s->pending || s->private_checkpoint) {
 		ret = -EAGAIN;
+		goto unlock;
+	}
+	if (s->commit.version == CFS_INDEXED_VERSION) {
+		ret = cfs_reap_indexed_orphans(s, false);
+		if (ret == -ENOMEM && !s->commit.frozen)
+			ret = -EAGAIN;
 		goto unlock;
 	}
 	spin_lock(&s->orphan_lock);
@@ -1017,13 +1052,17 @@ static void cfs_evict_inode(struct inode *inode)
 
 	truncate_inode_pages_final(&inode->i_data);
 	clear_inode(inode);
-	if (!s->orphan_initialized || inode->i_nlink || index >= ARRAY_SIZE(s->orphan_ready))
+	if (!s->orphan_initialized || inode->i_nlink)
 		return;
 
 	/* Eviction can run in reclaim. Only queue work, without taking the snapshot lock. */
-	spin_lock(&s->orphan_lock);
-	s->orphan_ready[index] = 1;
-	spin_unlock(&s->orphan_lock);
+	if (s->commit.version != CFS_INDEXED_VERSION) {
+		if (index >= ARRAY_SIZE(s->orphan_ready))
+			return;
+		spin_lock(&s->orphan_lock);
+		s->orphan_ready[index] = 1;
+		spin_unlock(&s->orphan_lock);
+	}
 	queue_delayed_work(system_freezable_wq, &s->orphan_work,
 			   msecs_to_jiffies(CFS_ORPHAN_DELAY_MS));
 }
@@ -2274,13 +2313,18 @@ static int cfs_remove_name(struct inode *dir, struct dentry *dentry)
 {
 	struct inode *inode = d_inode(dentry);
 	struct cfs_sb *s = dir->i_sb->s_fs_info;
-	struct cfs_entry entry = { .index = inode->i_ino - CFS_FIRST_INO };
+	struct cfs_entry entry = {
+		.index = inode->i_ino - CFS_FIRST_INO,
+		.name = dentry->d_name.name,
+		.len = dentry->d_name.len,
+	};
 	unsigned int nofs;
 	u32 failure_stage = 0;
 	bool paged = s->commit.version == CFS_PAGED_VERSION;
+	bool indexed = s->commit.version == CFS_INDEXED_VERSION;
 	int ret;
 
-	if (!paged && (!s->v2 || s->commit.version < 3))
+	if (!indexed && !paged && (!s->v2 || s->commit.version < 3))
 		return -EOPNOTSUPP;
 	nofs = memalloc_nofs_save();
 	cfs_lock_checkpoint(s);
@@ -2290,6 +2334,18 @@ static int cfs_remove_name(struct inode *dir, struct dentry *dentry)
 		ret = s->commit.frozen ? -EIO :
 			cfs_unlink_paged(dir->i_sb, s->metadata, &s->paged_space, &failure_stage);
 		cfs_paged_commit_result(inode, ret, failure_stage);
+	} else if (indexed) {
+		ret = s->commit.frozen ? -EIO :
+			cfs_remove_indexed(dir->i_sb, s->metadata, dir->i_ino, &entry,
+					   &s->info.free_blocks, &failure_stage);
+		if (!ret) {
+			s->commit.sequence++;
+			if (S_ISDIR(inode->i_mode))
+				s->info.entries--;
+		} else if (failure_stage) {
+			cfs_checkpoint_failed(s, ret, failure_stage);
+			mapping_set_error(dir->i_mapping, ret);
+		}
 	} else {
 		ret = cfs_publish_name(s, &entry, SIZE_MAX, false);
 	}
@@ -2325,6 +2381,8 @@ static const struct inode_operations cfs_indexed_dir_iops = {
 	.create = cfs_create,
 	.mkdir = cfs_mkdir,
 	.rename = cfs_rename,
+	.unlink = cfs_remove_name,
+	.rmdir = cfs_remove_name,
 };
 
 static int cfs_discard_range(struct cfs_sb *s, u64 offset, u64 length)
@@ -2967,19 +3025,23 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	}
 
 	if (s->mounted_writable && (s->commit.version == CFS_PAGED_VERSION ||
+				    s->commit.version == CFS_INDEXED_VERSION ||
 				    (s->v2 && s->commit.version >= 3))) {
 		unsigned int nofs = memalloc_nofs_save();
 
 		down_write(&s->snapshot_lock);
 		if (s->commit.version == CFS_PAGED_VERSION)
 			ret = cfs_reap_paged_orphan(s);
+		else if (s->commit.version == CFS_INDEXED_VERSION)
+			ret = cfs_reap_indexed_orphans(s, true);
 		else
 			ret = cfs_reap_orphans(s, NULL, 0);
 		up_write(&s->snapshot_lock);
 		memalloc_nofs_restore(nofs);
-		if (ret)
+		if (ret && !(ret == -ENOSPC && s->commit.version == CFS_INDEXED_VERSION))
 			return ret;
-		if (s->info.file_slots > ARRAY_SIZE(s->orphan_ready))
+		if (s->commit.version != CFS_INDEXED_VERSION &&
+		    s->info.file_slots > ARRAY_SIZE(s->orphan_ready))
 			return -EUCLEAN;
 		spin_lock_init(&s->orphan_lock);
 		INIT_DELAYED_WORK(&s->orphan_work, cfs_orphan_work);
