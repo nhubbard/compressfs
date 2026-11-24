@@ -146,9 +146,8 @@ cuts VM power and verifies the previous checkpoint offline.
 ## Compression accounting
 
 The root directory exposes a volume report through
-`system.compressfs.stats`. A regular file exposes the same fields for
-its own extents. One query walks the validated metadata under the mount
-mutex. It does no payload I/O and reads a single committed generation.
+`system.compressfs.stats`. A regular file exposes its own extent counts and byte totals. One query
+walks the validated metadata under the shared snapshot lock. It does no payload I/O and reads a single committed generation.
 The report is UTF-8 text with one decimal `key=value` field per line.
 
 | Field | Meaning |
@@ -162,6 +161,9 @@ The report is UTF-8 text with one decimal `key=value` field per line.
 | `raw_extents`, `zstd_extents` | Current extent counts by encoding. |
 | `pending` | One if staged writeback affects the reported object. Ordinary reads may see those staged bytes before this report counts them. |
 | `frozen` | One if a commit error has halted v2 write operations on the mount. |
+| `filesystem_bytes` | Root only. Committed volume capacity, or the v1 image length. |
+| `backing_device_bytes` | Root only. Device capacity sampled when the report is read. |
+| `growable_bytes` | Root only. Extra space available to an offline grow when a checkpointed volume's device is larger and aligned to 4 KiB. Zero for v1. |
 
 Compare stored bytes with mapped bytes to separate hole savings from
 payload size. The report excludes metadata and payloads reachable

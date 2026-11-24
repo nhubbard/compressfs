@@ -315,28 +315,44 @@ static struct space_stats space_stats(int fd)
 	return stats;
 }
 
-static unsigned long long io_metric(int root, const char *key)
+static unsigned long long report_metric(int fd, const char *attribute, const char *key)
 {
 	char report[1024];
 	char *line, *next;
 	size_t name_len = strlen(key);
-	ssize_t len = fgetxattr(root, "system.compressfs.io_stats", report, sizeof(report) - 1);
+	ssize_t len = fgetxattr(fd, attribute, report, sizeof(report) - 1);
 
-	check(len > 0 && (size_t)len < sizeof(report), "read vfs I/O counters");
+	check(len > 0 && (size_t)len < sizeof(report), "read statistics report");
 	report[len] = 0;
-	check(!strncmp(report, "version=1\n", 10), "I/O counter report version");
+	check(!strncmp(report, "version=1\n", 10), "statistics report version");
 	for (line = report + 10; (next = strchr(line, '\n')); line = next + 1) {
 		if ((size_t)(next - line) > name_len && line[name_len] == '=' &&
 		    !strncmp(line, key, name_len)) {
 			char *end;
 			unsigned long long value = strtoull(line + name_len + 1, &end, 10);
 
-			check(end == next, "parse I/O counter value");
+			check(end == next, "parse statistics value");
 			return value;
 		}
 	}
-	check(0, "find I/O counter");
+	check(0, "find statistics field");
 	return 0;
+}
+
+static unsigned long long io_metric(int root, const char *key)
+{
+	return report_metric(root, "system.compressfs.io_stats", key);
+}
+
+static void verify_capacity_report(unsigned long long filesystem, unsigned long long backing)
+{
+	int root = open_file(ROOT);
+
+	check(report_metric(root, STATS_XATTR, "filesystem_bytes") == filesystem &&
+	      report_metric(root, STATS_XATTR, "backing_device_bytes") == backing &&
+	      report_metric(root, STATS_XATTR, "growable_bytes") == backing - filesystem,
+	      "capacity accounting matches volume geometry");
+	close(root);
 }
 
 static void verify_v2(const char *name, const char *fixture, size_t tail_mapped)
@@ -940,11 +956,13 @@ static void verify_block_format(void)
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
 	      "mount old checkpoint on enlarged device");
 	check(statfs(ROOT, &space) == 0 && space.f_blocks == 512, "old geometry remains active");
+	verify_capacity_report(2 * 1024 * 1024, 3 * 1024 * 1024);
 	check(umount(ROOT) == 0, "unmount before offline growth");
 	expect_device_grow(0);
 	expect_fsck_status("-n", 0);
 	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "mount grown device");
 	check(statfs(ROOT, &space) == 0 && space.f_blocks == 768, "publish grown geometry");
+	verify_capacity_report(3 * 1024 * 1024, 3 * 1024 * 1024);
 	fd = open(ROOT "/sample", O_RDWR);
 	check(fd >= 0 && read(fd, &byte, 1) == 1 && byte == 'F', "preserve data on grown device");
 	for (int chunk = 0; chunk < 11; chunk++) {

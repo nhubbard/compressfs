@@ -256,7 +256,7 @@ mod tests {
         let scratch = Scratch(dir);
         let db = scratch.0.join("history.sqlite");
         let label = Path::new(std::ffi::OsStr::from_bytes(b"/mount/quote'\xff"));
-        let space = b"version=1\nlogical_bytes=4096\n";
+        let space = b"version=1\nlogical_bytes=4096\ngrowable_bytes=1048576\n";
         let io = b"version=1\nread_bytes=18446744073709551615\n";
         save_sample(&db, label, 123, space, io).unwrap();
         save_sample(&db, label, 456, space, io).unwrap();
@@ -267,6 +267,7 @@ mod tests {
              INSERT INTO valid SELECT count(*) FROM compressfs_samples_v1
              WHERE captured_ns IN (123,456) AND mount_path={}
              AND json_extract(space_json, '$.logical_bytes')='4096'
+             AND json_extract(space_json, '$.growable_bytes')='1048576'
              AND json_extract(io_json, '$.read_bytes')='18446744073709551615';",
             sql_blob(label.as_os_str().as_bytes())
         );

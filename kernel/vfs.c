@@ -1389,7 +1389,7 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 	bool root = inode->i_ino == CFS_ROOT_INO;
 	size_t index = root ? SIZE_MAX : inode->i_ino - CFS_FIRST_INO;
 	struct cfs_space_stats stats;
-	char value[512];
+	char value[640];
 	int ret;
 
 	if (!root && !S_ISREG(inode->i_mode))
@@ -1408,6 +1408,18 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 				stats.logical, stats.mapped, stats.stored, stats.allocated,
 				stats.raw_extents, stats.zstd_extents,
 				s->pending && (root || inode == s->pending_inode), s->commit.frozen);
+	if (ret > 0 && root) {
+		u64 device_bytes = bdev_nr_bytes(inode->i_sb->s_bdev);
+		u64 growable = 0;
+
+		if (s->v2 && device_bytes > s->info.image_len &&
+		    IS_ALIGNED(device_bytes, CFS_BLOCK))
+			growable = device_bytes - s->info.image_len;
+		ret += scnprintf(value + ret, sizeof(value) - ret,
+				 "filesystem_bytes=%llu\nbacking_device_bytes=%llu\n"
+				 "growable_bytes=%llu\n",
+				 s->info.image_len, device_bytes, growable);
+	}
 	up_read(&s->snapshot_lock);
 	if (ret < 0 || !buffer)
 		return ret;
