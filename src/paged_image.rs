@@ -23,7 +23,7 @@ use std::{
     path::Path,
 };
 
-const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged inspect IMAGE\n       mkcompressfs --paged read IMAGE NAME OFFSET LENGTH\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK";
+const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged inspect IMAGE\n       mkcompressfs --paged read IMAGE NAME OFFSET LENGTH\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK\n       mkcompressfs --paged overwrite-chunk IMAGE NAME CHUNK SOURCE";
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
@@ -34,6 +34,13 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     if let [command, image] = args.as_slice() {
         if command == "inspect" {
             return inspect(Path::new(image));
+        }
+    }
+    if let [command, image, name, chunk, source] = args.as_slice() {
+        if command == "overwrite-chunk" {
+            let chunk =
+                u32::try_from(number(chunk)?).map_err(|_| invalid("chunk number exceeds u32"))?;
+            return overwrite_chunk(Path::new(image), name.as_bytes(), chunk, Path::new(source));
         }
     }
     if let [command, image, name, offset, length] = args.as_slice() {
@@ -171,6 +178,100 @@ fn read_file(image: &Path, name: &[u8], mut offset: u64, length: u64) -> io::Res
         }
         stdout.write_all(&chunk[within..within + count])?;
         offset += count as u64;
+    }
+    Ok(())
+}
+
+fn overwrite_chunk(image: &Path, name: &[u8], chunk: u32, input: &Path) -> io::Result<()> {
+    let (file, capacity) = crate::writable::open_image(image, true)?;
+    let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
+    let checkpoints = CheckpointSet::open(capacity, read)?;
+    if checkpoints.degraded() {
+        return Err(invalid("repair paged checkpoints before overwriting"));
+    }
+    let current = checkpoints.current();
+    let mut inode = current
+        .inode
+        .filter(|inode| inode.name() == name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "paged file not found"))?;
+    let key = (1, chunk);
+    let old = current.lookup(key, read)?.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "no mapped extent for this chunk")
+    })?;
+    let source = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(input)?;
+    let expected = source.metadata()?;
+    if !expected.is_file() || expected.len() != u64::from(old.visible) {
+        return Err(invalid(
+            "replacement must be a regular file matching the visible chunk length",
+        ));
+    }
+    let mut bytes = vec![0; old.visible as usize];
+    source.read_exact_at(&mut bytes, 0)?;
+    if !same_source(&expected, &source.metadata()?) {
+        return Err(invalid("replacement changed while reading"));
+    }
+
+    let sequence = current
+        .sequence
+        .checked_add(1)
+        .ok_or_else(|| invalid("paged checkpoint sequence exhausted"))?;
+    let usage = checkpoints.verify_extents(read, |_| Ok(()))?;
+    let path_bytes = extent_tree::replacement_path_bytes(current, read)?;
+    let payload_bytes = crate::disk_v2::blocks(bytes.len() as u64);
+    let start = usage.first_fit(DATA_START, current.capacity, path_bytes + payload_bytes)?;
+    let offset = start + path_bytes;
+    let replacement = Extent {
+        offset,
+        generation: sequence,
+        stored: old.visible,
+        logical: old.visible,
+        visible: old.visible,
+        codec: crate::disk_v2::RAW,
+        crc: crc32(&bytes),
+    };
+    if let Some(allocated) = &mut inode.allocated_bytes {
+        *allocated = *allocated - crate::disk_v2::blocks(u64::from(old.stored)) + payload_bytes;
+    }
+
+    file.write_all_at(&bytes, offset)?;
+    let extent_root = extent_tree::replace_extent(
+        current,
+        key,
+        replacement,
+        start..offset,
+        read,
+        |offset, page| file.write_all_at(page, offset),
+    )?;
+    let next = Checkpoint {
+        extent_root,
+        sequence,
+        inode: Some(inode),
+        extent_pages: None,
+        ..*current
+    };
+    file.sync_all()?;
+    file.write_all_at(&next.encode()?, next.slot() * PAGE_SIZE as u64)?;
+    file.sync_all()?;
+    let reopened = CheckpointSet::open(capacity, read)?;
+    if reopened.current() != &next
+        || reopened.previous() != Some(current)
+        || reopened.current().lookup(key, read)? != Some(replacement)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "paged overwrite readback mismatch",
+        ));
+    }
+    let mut stored = vec![0; bytes.len()];
+    file.read_exact_at(&mut stored, offset)?;
+    if stored != bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "paged overwrite payload readback mismatch",
+        ));
     }
     Ok(())
 }

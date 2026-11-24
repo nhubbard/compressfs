@@ -375,6 +375,16 @@ The caller must reserve those blocks against both retained roots,
 write the replacement payload, and publish the resulting root in
 a durable checkpoint. Insertion, deletion, and checkpoint publication
 are outside this primitive.
+
+`mkcompressfs --paged overwrite-chunk IMAGE NAME CHUNK SOURCE` replaces
+one mapped chunk in a detached regular image. The source must match its
+visible length. The command checks allocations across both retained
+roots and reserves one contiguous range for the raw payload and new
+tree path. It syncs both before publishing the alternate checkpoint,
+then syncs and checks the result. It refuses degraded images or images
+without enough contiguous free blocks. This offline allocator builds
+an in-memory map. Native writable mounts and an on-disk allocation
+index remain pending.
 Inspect reports free
 bytes only with a complete checkpoint set. Inspect checks metadata
 and allocation ownership. Fsck also reads and verifies the payloads.

@@ -1012,3 +1012,50 @@ fn paged_formatter_preserves_large_sparse_source_holes() {
     assert!(tail.status.success());
     assert_eq!(tail.stdout, b"\0\0tail");
 }
+
+#[test]
+fn paged_overwrites_rotate_checkpoints_and_reuse_retired_blocks() {
+    let scratch = Scratch::create();
+    fs::write(scratch.0.join("input"), b"old").unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_mkcompressfs"))
+            .current_dir(&scratch.0)
+            .arg("--paged")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let id = "1bfb0449885b9ae2ce530fa87a304326";
+    assert!(run(&["format", "image", "32768", id, "input"])
+        .status
+        .success());
+    assert!(run(&["format", "full", "16384", id, "input"])
+        .status
+        .success());
+    let full_before = fs::read(scratch.0.join("full")).unwrap();
+    for data in [b"one", b"two", b"new"] {
+        fs::write(scratch.0.join("replace"), data).unwrap();
+        let result = run(&["overwrite-chunk", "image", "input", "0", "replace"]);
+        assert!(result.status.success(), "{:?}", result.stderr);
+        let read = run(&["read", "image", "input", "0", "10"]);
+        assert!(read.status.success());
+        assert_eq!(read.stdout, data);
+        assert_eq!(scratch.fsck(&["-n", "image"]).status.code(), Some(0));
+    }
+    assert!(!run(&["overwrite-chunk", "full", "input", "0", "replace"])
+        .status
+        .success());
+    assert_eq!(fs::read(scratch.0.join("full")).unwrap(), full_before);
+
+    let image = OpenOptions::new()
+        .write(true)
+        .open(scratch.0.join("image"))
+        .unwrap();
+    image.write_all_at(b"!", 4096).unwrap();
+    let read = run(&["read", "image", "input", "0", "10"]);
+    assert!(read.status.success());
+    assert_eq!(read.stdout, b"two");
+    assert!(!run(&["overwrite-chunk", "image", "input", "0", "replace"])
+        .status
+        .success());
+}

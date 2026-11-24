@@ -175,6 +175,42 @@ pub(crate) struct AllocationUsage {
     pub payloads: u64,
     pub payload_bytes: u64,
     pub nodes_per_root: [u64; 2],
+    occupied: BTreeMap<u64, Allocation>,
+}
+
+impl AllocationUsage {
+    pub(crate) fn first_fit(&self, start: u64, capacity: u64, length: u64) -> io::Result<u64> {
+        let mut cursor = start;
+        for (&offset, allocation) in &self.occupied {
+            if offset - cursor >= length {
+                return Ok(cursor);
+            }
+            cursor = allocation.end;
+        }
+        if capacity - cursor >= length {
+            Ok(cursor)
+        } else {
+            Err(io::ErrorKind::StorageFull.into())
+        }
+    }
+}
+
+pub(crate) fn replacement_path_bytes(
+    checkpoint: &crate::paged_checkpoint::Checkpoint,
+    mut read: impl FnMut(u64, &mut Page) -> io::Result<()>,
+) -> io::Result<u64> {
+    let geometry = Geometry::new(
+        crate::paged_checkpoint::DATA_START,
+        checkpoint.capacity,
+        checkpoint.sequence,
+    )?;
+    let reference = NodeRef {
+        offset: checkpoint.extent_root,
+        ..NodeRef::default()
+    };
+    let mut page = [0; PAGE_SIZE];
+    let root = read_node(&mut page, reference, geometry, &mut read)?;
+    Ok((u64::from(root.level) + 1) * PAGE_SIZE as u64)
 }
 
 pub(crate) fn verify_root_allocations(
@@ -246,6 +282,7 @@ pub(crate) fn verify_root_allocations(
             },
         )?;
     }
+    usage.occupied = occupied;
     Ok(usage)
 }
 
