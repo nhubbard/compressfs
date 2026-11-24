@@ -55,7 +55,21 @@ struct SourceTree {
 }
 
 impl SourceTree {
-    fn collect(&mut self, path: &Path, parent: u64, name: &OsStr) -> io::Result<()> {
+    fn collect(&mut self, root: &Path) -> io::Result<()> {
+        let mut pending = vec![(root.to_owned(), 0, OsString::new())];
+        while let Some((path, parent, name)) = pending.pop() {
+            self.collect_entry(&path, parent, &name, &mut pending)?;
+        }
+        Ok(())
+    }
+
+    fn collect_entry(
+        &mut self,
+        path: &Path,
+        parent: u64,
+        name: &OsStr,
+        pending: &mut Vec<(PathBuf, u64, OsString)>,
+    ) -> io::Result<()> {
         let metadata = path.symlink_metadata()?;
         let directory = metadata.is_dir();
         let symlink = metadata.is_symlink();
@@ -175,11 +189,13 @@ impl SourceTree {
                     .checked_add(1)
                     .ok_or_else(|| invalid("indexed directory has too many links"))?;
             }
-            let mut entries = fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?;
-            entries.sort_unstable_by_key(|entry| entry.file_name());
-            for entry in entries {
-                self.collect(&entry.path(), number, &entry.file_name())?;
+            let start = pending.len();
+            for entry in fs::read_dir(path)? {
+                let entry = entry?;
+                pending.push((entry.path(), number, entry.file_name()));
             }
+            // Pop the smallest name first to retain deterministic depth-first numbering.
+            pending[start..].sort_unstable_by(|a, b| b.2.cmp(&a.2));
         }
         Ok(())
     }
@@ -1083,7 +1099,7 @@ fn format(
         allow_symlinks: disk_format == IndexedFormat::Extended,
         ..SourceTree::default()
     };
-    tree.collect(source, 0, OsStr::new(""))?;
+    tree.collect(source)?;
     write_image(image, capacity, id, tree, disk_format)
 }
 
@@ -1266,7 +1282,7 @@ mod tests {
         fs::create_dir(&source).unwrap();
 
         let mut tree = SourceTree::default();
-        tree.collect(&source, 0, OsStr::new("")).unwrap();
+        tree.collect(&source).unwrap();
         tree.verify_sources().unwrap();
 
         // Retain the old directory so the new one cannot reuse its inode.
@@ -1275,5 +1291,32 @@ mod tests {
         let error = tree.verify_sources().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains("changed during format"));
+    }
+
+    #[test]
+    fn indexed_formatter_keeps_depth_first_order_in_deep_trees() {
+        let scratch = crate::tests::Scratch::new();
+        let source = scratch.0.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("z"), b"last").unwrap();
+        let mut deep = source.clone();
+        for _ in 0..256 {
+            deep.push("a");
+            fs::create_dir(&deep).unwrap();
+        }
+        fs::write(deep.join("file"), b"first").unwrap();
+
+        let image = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(scratch.0.join("image"))
+            .unwrap();
+        let capacity = 1024 * 1024;
+        image.set_len(capacity).unwrap();
+        format(&image, capacity, [1; 16], &source, false, IndexedFormat::Classic).unwrap();
+        let checkpoint = indexed_check::load(&image, capacity).unwrap().current;
+        assert_eq!(find_inode(&image, checkpoint, 258).unwrap().size, 5);
+        assert_eq!(find_inode(&image, checkpoint, 259).unwrap().size, 4);
     }
 }
