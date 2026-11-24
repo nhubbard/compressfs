@@ -374,7 +374,6 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	nofs = memalloc_nofs_save();
 	picked = -EAGAIN;
 	if (down_write_trylock(&s->snapshot_lock)) {
-		u64 inode_blocks;
 		u64 blocks = DIV_ROUND_UP(stored, CFS_BLOCK);
 		u64 chunk_blocks = s->info.chunk_size / CFS_BLOCK;
 		u64 reserve = s->info.free_blocks > chunk_blocks ? chunk_blocks : 1;
@@ -387,8 +386,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		else
 			picked = cfs_prepare_recompress(sb, &s->commit, s->info.image_len,
 							s->metadata, s->length, &candidate,
-							s->compress_output, stored, &prepared, &inode_blocks,
-							s->attempts);
+							s->compress_output, stored, &prepared, s->attempts);
 		if (picked > 0) {
 			start = ktime_get_ns();
 			picked = cfs_publish_checkpoint(s, prepared) ?: picked;
@@ -402,7 +400,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 			/* A later iget reads the new checkpoint if no inode is cached. */
 			inode = ilookup5_nowait(sb, ino, cfs_match_ino, &ino, &isnew);
 			if (inode && !isnew)
-				inode->i_blocks = inode_blocks;
+				inode_sub_bytes(inode, saved);
 			s->recompress_sequence = s->commit.sequence;
 			atomic64_add(saved, &s->metrics[CFS_RECOMPRESS_SAVED_BYTES]);
 			atomic64_inc(&s->metrics[candidate.level == 10 ?
