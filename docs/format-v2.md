@@ -196,6 +196,23 @@ discards changes unique to the damaged checkpoint. Use `--repair-copy`
 to preserve the source. In-place repair returns 1 after a verified
 repair and 0 if the image is already clean.
 
+### Recover after a failed checkpoint flush
+
+On a mount that has halted writes, capture the root space report with
+`cfsstat MOUNT` and the I/O counters with `cfsstat --io MOUNT`.
+`checkpoint_error` preserves the device errno and
+`checkpoint_error_stage` identifies the publication step. Stage 4
+failed before the new slot was written. Stage 6 failed after the slot
+write, so either the old or the new checkpoint can survive.
+
+Unmount the volume and check it with `fsck.compressfs -n SOURCE`.
+Use `mkcompressfs --v4 inspect SOURCE`, with the matching format selector,
+to see the recovered sequence. Inspect describes metadata, so use the
+checker to verify payloads before resuming writes. If redundancy or
+payloads are damaged, use the copy recovery commands above to preserve
+the source. A subsequent writable mount starts from the recovered
+checkpoint and can publish new updates.
+
 `mkcompressfs --v2 verify IMAGE` opens an unmounted image read-only with
 a shared advisory lock. It reports the selected sequence and the number
 of valid roots, checks each unique referenced payload by CRC and codec,
