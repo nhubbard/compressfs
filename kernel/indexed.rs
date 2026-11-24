@@ -146,13 +146,15 @@ impl IndexedMount {
 
     fn with_write_scratch<T>(
         &mut self,
+        pages: usize,
         run: impl FnOnce(&mut Self, &mut Buffer) -> Result<T>,
     ) -> Result<T> {
+        let bytes = pages * PAGE;
+        if self.write_scratch.as_ref().is_none_or(|scratch| scratch.bytes().len() < bytes) {
+            self.write_scratch = Some(Buffer::new(bytes)?);
+        }
         // Keep scratch outside the mount while a successful commit replaces it.
-        let mut scratch = match self.write_scratch.take() {
-            Some(scratch) => scratch,
-            None => Buffer::new(PAGE * WALK_PAGES.max(2 + usize::from(extent_wire::MAX_LEVEL)))?,
-        };
+        let mut scratch = self.write_scratch.take().ok_or(EUCLEAN)?;
         let result = run(self, &mut scratch);
         self.write_scratch = Some(scratch);
         result
@@ -789,62 +791,64 @@ unsafe extern "C" fn cfs_set_indexed_attrs(
         if !mode_or_owner_changed && !update_times {
             return Ok(0);
         }
-        let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
-        let current = mount.checkpoint;
-        let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
-        let mut scratch = Buffer::new(PAGE * (WALK_PAGES + INDEXED_METADATA_BATCH_PAGES))?;
-        let (pages, staging) = scratch.bytes_mut().as_chunks_mut::<PAGE>().0.split_at_mut(WALK_PAGES);
-        let mut batch = IndexedWriteBatch::from_storage(IndexedBatchStorage::Borrowed(staging), None)?;
-        let mut free = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
-        let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
-        let edit = |inode: &mut InodeRecord| {
-            inode.mode = (inode.mode & !0o3777) | mode;
-            inode.uid = uid;
-            inode.gid = gid;
-            inode.atime_ns = atime_ns;
-            inode.mtime_ns = mtime_ns;
-            inode.ctime_ns = ctime_ns;
-        };
         let repack = update_times && !mounted_inode.fits_timestamps;
-        let inode_root = edit_inode_tree(
-            mount,
-            geometry,
-            number,
-            update_times,
-            edit,
-            pages,
-            |offset, page| {
-                // SAFETY: The pinned device and exclusive scratch cover the read.
-                kernel::error::to_result(unsafe {
-                    cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE)
-                })
-            },
-            || free.next().ok_or(ENOSPC),
-            |offset, page| {
-                // SAFETY: The allocator reserved the page outside the retained roots.
-                unsafe { batch.queue_metadata(sb, offset, page) }
-            },
-        )?;
-        // SAFETY: The pinned device and reservations cover all staged pages.
-        unsafe { batch.submit(sb)? };
-        let next = IndexedCheckpoint {
-            sequence,
-            inode_root,
-            ..current
-        };
-        // SAFETY: The caller pins the device and serializes the transaction.
-        unsafe {
-            if repack {
-                finish_indexed(sb, mount, next, &mut scratch, failure_stage)?;
-            } else {
-                let mut expected = inode;
-                edit(&mut expected);
-                finish_indexed_attrs(sb, mount, next, expected, &mut scratch, failure_stage)?;
+        mount.with_write_scratch(WALK_PAGES + INDEXED_METADATA_BATCH_PAGES, |mount, scratch| {
+            let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
+            let current = mount.checkpoint;
+            let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
+            let (pages, staging) = scratch.bytes_mut().as_chunks_mut::<PAGE>().0.split_at_mut(WALK_PAGES);
+            let staging = &mut staging[..INDEXED_METADATA_BATCH_PAGES];
+            let mut batch = IndexedWriteBatch::from_storage(IndexedBatchStorage::Borrowed(staging), None)?;
+            let mut free = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
+            let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+            let edit = |inode: &mut InodeRecord| {
+                inode.mode = (inode.mode & !0o3777) | mode;
+                inode.uid = uid;
+                inode.gid = gid;
+                inode.atime_ns = atime_ns;
+                inode.mtime_ns = mtime_ns;
+                inode.ctime_ns = ctime_ns;
+            };
+            let inode_root = edit_inode_tree(
+                mount,
+                geometry,
+                number,
+                update_times,
+                edit,
+                pages,
+                |offset, page| {
+                    // SAFETY: The pinned device and exclusive scratch cover the read.
+                    kernel::error::to_result(unsafe {
+                        cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE)
+                    })
+                },
+                || free.next().ok_or(ENOSPC),
+                |offset, page| {
+                    // SAFETY: The allocator reserved the page outside the retained roots.
+                    unsafe { batch.queue_metadata(sb, offset, page) }
+                },
+            )?;
+            // SAFETY: The pinned device and reservations cover all staged pages.
+            unsafe { batch.submit(sb)? };
+            let next = IndexedCheckpoint {
+                sequence,
+                inode_root,
+                ..current
+            };
+            // SAFETY: The caller pins the device and serializes the transaction.
+            unsafe {
+                if repack {
+                    finish_indexed(sb, mount, next, scratch, failure_stage)?;
+                } else {
+                    let mut expected = inode;
+                    edit(&mut expected);
+                    finish_indexed_attrs(sb, mount, next, expected, scratch, failure_stage)?;
+                }
             }
-        }
-        // SAFETY: C lends this output slot exclusively.
-        unsafe { free_blocks.write(mount.space.free_bytes / PAGE as u64) };
-        Ok(1)
+            // SAFETY: C lends this output slot exclusively.
+            unsafe { free_blocks.write(mount.space.free_bytes / PAGE as u64) };
+            Ok(1)
+        })
     })();
     result.unwrap_or_else(|error| error.to_errno())
 }
@@ -1073,7 +1077,7 @@ unsafe extern "C" fn cfs_write_indexed(
 
     // SAFETY: C holds the exclusive snapshot lock for the entire call.
     let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
-    let result = mount.with_write_scratch(|mount, scratch| -> Result {
+    let result = mount.with_write_scratch(WALK_PAGES.max(2 + usize::from(extent_wire::MAX_LEVEL)), |mount, scratch| -> Result {
         let within = (offset % CHUNK as u64) as usize;
         if length == 0 || length > CHUNK - within {
             return Err(EINVAL);
@@ -2812,7 +2816,7 @@ unsafe extern "C" fn cfs_recompress_publish_indexed(
     }
     // SAFETY: The caller pins the writable mount with the exclusive snapshot lock.
     let mount = unsafe { &mut *state.cast::<IndexedMount>() };
-    let result = mount.with_write_scratch(|mount, scratch| -> Result<bool> {
+    let result = mount.with_write_scratch(WALK_PAGES.max(2 + usize::from(extent_wire::MAX_LEVEL)), |mount, scratch| -> Result<bool> {
         let bytes = disk_v2::blocks(stored as u64);
         // SAFETY: The snapshot lock pins the mount. The worker lends its candidate
         // and its output buffer, including initialized zero padding to a block boundary.
