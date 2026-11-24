@@ -4047,25 +4047,38 @@ static void partition_file_commands(void)
 	run_partition_command(extract);
 }
 
-static void verify_partition_sticky_directory(bool writable)
+static void verify_partition_shared_directory(bool writable)
 {
 	struct stat info;
 	int status;
 
-	check(stat(ROOT "/work/sticky", &info) == 0 && (info.st_mode & 07777) == 01777,
-	      "indexed sticky directory mode");
-	if (!writable)
-		return;
-	pid_t child = fork();
+	check(stat(ROOT "/work/sticky", &info) == 0 &&
+	      (info.st_mode & 07777) == 03777 && info.st_gid == 3456,
+	      "indexed shared directory mode and group");
+	if (writable) {
+		pid_t child = fork();
 
-	check(child >= 0, "fork a sticky directory visitor");
-	if (!child) {
-		if (setgid(2345) || setuid(1234))
-			_exit(1);
-		_exit(unlink(ROOT "/work/sticky/owned") < 0 && errno == EPERM ? 0 : 1);
+		check(child >= 0, "fork a shared directory visitor");
+		if (!child) {
+			if (setgid(2345) || setuid(1234) ||
+			    unlink(ROOT "/work/sticky/owned") == 0 || errno != EPERM)
+				_exit(1);
+			int fd = open(ROOT "/work/sticky/member", O_CREAT | O_EXCL | O_WRONLY, 0644);
+
+			if (fd < 0 || close(fd) || mkdir(ROOT "/work/sticky/nested", 0755))
+				_exit(1);
+			_exit(0);
+		}
+		check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+		      WEXITSTATUS(status) == 0,
+		      "sticky directory protects another owner's file and permits creation");
 	}
-	check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
-	      WEXITSTATUS(status) == 0, "sticky directory prevents another user from unlinking");
+	check(stat(ROOT "/work/sticky/member", &info) == 0 &&
+	      info.st_uid == 1234 && info.st_gid == 3456 && !(info.st_mode & S_ISGID),
+	      "new regular file inherits the group");
+	check(stat(ROOT "/work/sticky/nested", &info) == 0 &&
+	      info.st_uid == 1234 && info.st_gid == 3456 && (info.st_mode & S_ISGID),
+	      "new subdirectory inherits the group and setgid bit");
 }
 
 static void verify_partition_archive_file(void)
@@ -4323,8 +4336,8 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 		      "recovery restores the earlier root permissions");
 		verify_partition_archive_file();
 		verify_partition_sparse_file();
-		verify_partition_sticky_directory(false);
-		check(stat(ROOT "/inside", &tree) == 0 && (tree.st_mode & 07777) == 01777,
+		verify_partition_shared_directory(false);
+		check(stat(ROOT "/inside", &tree) == 0 && (tree.st_mode & 07777) == 03777,
 		      "recovery preserves the imported sticky directory");
 		verify_indexed_punched_file();
 		int cold = open_file(ROOT "/work/cold");
@@ -4345,7 +4358,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 		return;
 	}
 
-	check(chmod("/tree/inside", 01777) == 0 &&
+	check(chmod("/tree/inside", 03777) == 0 &&
 	      link("/tree/sample", "/tree/inside/alias") == 0,
 	      "prepare an imported sticky directory with a hard link");
 	expect_format_device_at(device, "--indexed", "/tree", 0);
@@ -4366,8 +4379,8 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	int fd = open_file(ROOT "/sample");
 	unsigned char data[8];
 	struct stat source, alias, imported;
-	check(stat(ROOT "/inside", &imported) == 0 && (imported.st_mode & 07777) == 01777,
-	      "indexed direct formatter preserves the source directory sticky bit");
+	check(stat(ROOT "/inside", &imported) == 0 && (imported.st_mode & 07777) == 03777,
+	      "indexed direct formatter preserves the source directory sticky and setgid bits");
 	check(fstat(fd, &source) == 0 && stat(ROOT "/inside/alias", &alias) == 0 &&
 	      source.st_ino == alias.st_ino && source.st_nlink == 2,
 	      "indexed direct formatter preserves imported hard links");
@@ -4429,12 +4442,13 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	check(mkdir(ROOT "/work/sticky", 01777) == 0 &&
 	      stat(ROOT "/work/sticky", &dir) == 0 && (dir.st_mode & S_ISVTX) &&
 	      chmod(ROOT "/work/sticky", 0777) == 0 &&
-	      chmod(ROOT "/work/sticky", 01777) == 0,
-	      "create and update an indexed sticky directory");
+	      chown(ROOT "/work/sticky", 0, 3456) == 0 &&
+	      chmod(ROOT "/work/sticky", 03777) == 0,
+	      "create and update an indexed shared directory");
 	fd = open(ROOT "/work/sticky/owned", O_CREAT | O_EXCL | O_WRONLY, 0644);
 	check(fd >= 0 && fchmod(fd, 01644) < 0 && errno == EOPNOTSUPP &&
 	      close(fd) == 0, "reject the sticky bit on a regular indexed file");
-	verify_partition_sticky_directory(true);
+	verify_partition_shared_directory(true);
 	partition_file_commands();
 	punch_indexed_fixture();
 	check(mkdir(ROOT "/work/empty", 0755) == 0 &&
@@ -4500,7 +4514,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	verify_indexed_partition_file(0600);
 	verify_partition_archive_file();
 	verify_partition_sparse_file();
-	verify_partition_sticky_directory(false);
+	verify_partition_shared_directory(false);
 	verify_indexed_punched_file();
 	check(umount(ROOT) == 0, "unmount the checked NVMe partition");
 }

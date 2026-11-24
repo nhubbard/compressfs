@@ -88,7 +88,7 @@ impl SourceTree {
         let number = index as u64 + 1;
         let inode = InodeRecord {
             number,
-            mode: (metadata.mode() & if directory { 0o171777 } else { 0o170777 }) as u16,
+            mode: (metadata.mode() & if directory { 0o173777 } else { 0o170777 }) as u16,
             uid: metadata.uid(),
             gid: metadata.gid(),
             links: if directory { 2 } else { 1 },
@@ -820,7 +820,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             let mode = argument
                 .to_str()
                 .and_then(|value| u16::from_str_radix(value, 8).ok())
-                .filter(|&value| value <= 0o1777)
+                .filter(|&value| value <= 0o3777)
                 .ok_or_else(|| invalid("invalid octal mode"))?;
             return chmod(Path::new(target), number(inode)?, mode);
         }

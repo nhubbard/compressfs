@@ -34,12 +34,12 @@ impl InodeRecord {
         if self.number == 0
             || self.size > crate::disk_v2::MAX_SIZE
             || !self.allocated.is_multiple_of(PAGE_SIZE as u64)
-            || self.mode & 0o6000 != 0
+            || self.mode & 0o4000 != 0
         {
             return false;
         }
         match self.mode & 0o170000 {
-            0o100000 => self.number != 1 && self.mode & 0o1000 == 0,
+            0o100000 => self.number != 1 && self.mode & 0o3000 == 0,
             0o040000 => self.size == 0 && self.allocated == 0 && self.links >= 2,
             _ => false,
         }
