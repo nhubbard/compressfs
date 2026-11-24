@@ -257,6 +257,7 @@ elif (( paged_flush )); then
   fi
   "$mkfs" --paged format "$work/powercut.cfs" 65536 829e2b2fcbcd49d7a1dfbd492dfb4320 "${source[@]}"
 elif [[ "$mode" == --indexed-checkpoint-read-fault ]]; then
+  stage_tool "$mkfs" /mkcompressfs
   stage_module "$LOOP_MODULE" "$work/root/loop.ko"
   stage_tool "$fsck" /fsck.compressfs
   mkdir "$work/tree"

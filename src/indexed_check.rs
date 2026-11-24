@@ -156,6 +156,25 @@ pub(crate) fn load(file: &File, capacity: u64) -> io::Result<IndexedCheckpoints>
     })
 }
 
+// Read-only recovery may examine a surviving slot after a device read error.
+// A failed read must never be mistaken for a blank alternate slot.
+pub(crate) fn load_readable(file: &File, capacity: u64) -> io::Result<IndexedCheckpoints> {
+    let mut unreadable = None;
+    let selected =
+        IndexedCheckpoints::load(capacity, &mut [0; PAGE_SIZE], |offset, page| {
+            match file.read_exact_at(page, offset) {
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => {
+                    eprintln!("indexed checkpoint at byte {offset} could not be read");
+                    unreadable = Some(error);
+                    page.fill(0xff);
+                    Ok(())
+                }
+                result => result,
+            }
+        });
+    selected.map_err(|error| unreadable.unwrap_or(error))
+}
+
 pub(crate) struct NamespaceTotals {
     pub inodes: usize,
     pub orphan_inodes: usize,
@@ -293,23 +312,8 @@ pub(crate) fn repair(
             io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
         ) || error.raw_os_error() == Some(libc::EIO)
     };
-    let mut unreadable = None;
-    let selected =
-        IndexedCheckpoints::load(capacity, &mut [0; PAGE_SIZE], |offset, page| {
-            match file.read_exact_at(page, offset) {
-                Err(error) if error.raw_os_error() == Some(libc::EIO) => {
-                    eprintln!(
-                        "fsck.compressfs: indexed checkpoint at byte {offset} could not be read"
-                    );
-                    unreadable = Some(error);
-                    page.fill(0);
-                    Ok(())
-                }
-                result => result,
-            }
-        });
-    let retained = selected.map_err(|error| unreadable.take().unwrap_or(error))?;
-    if !retained.degraded && unreadable.is_none() {
+    let retained = load_readable(file, capacity)?;
+    if !retained.degraded {
         match verify(file, &retained) {
             Ok(_) => {
                 return Err(crate::invalid(

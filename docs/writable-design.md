@@ -408,7 +408,9 @@ unreadable. If the newest header or metadata tree is unreadable, the
 read-only mount can use the older checkpoint. With allocation verification,
 an unreadable older tree also degrades the mount while retaining
 the newest readable generation. Reports omit free-space and retained-space
-totals until checkpoint redundancy is repaired.
+totals until checkpoint redundancy is repaired. Offline indexed
+`inspect` and `read-chunk` can also use the surviving checkpoint
+when a header read returns an I/O error.
 
 `mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY`
 builds an offline-testable indexed image from a directory tree.

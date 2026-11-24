@@ -1355,7 +1355,7 @@ static void expect_format_device(int expected)
 	expect_format_device_at(LOOP, "--v3", "sample", expected);
 }
 
-static void inspect_device(char *report, size_t capacity)
+static void inspect_device(const char *format, const char *device, char *report, size_t capacity)
 {
 	int output[2], status;
 	size_t bytes;
@@ -1369,7 +1369,7 @@ static void inspect_device(char *report, size_t capacity)
 		close(output[0]);
 		check(dup2(output[1], STDOUT_FILENO) == STDOUT_FILENO, "redirect inspect output");
 		close(output[1]);
-		execl("/mkcompressfs", "mkcompressfs", "--v3", "inspect", LOOP, NULL);
+		execl("/mkcompressfs", "mkcompressfs", format, "inspect", device, NULL);
 		_exit(127);
 	}
 	close(output[1]);
@@ -1437,7 +1437,7 @@ static void verify_block_format(void)
 	close(root);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount newly formatted device");
-	inspect_device(offline, sizeof(offline));
+	inspect_device("--v3", LOOP, offline, sizeof(offline));
 	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
 		check(metric_value(offline, fields[i]) == mounted[i], fields[i]);
 	check(strstr(offline, "\nvolume_uuid=82a67fe781144c36aa19f4817be3dd3b\n") != NULL,
@@ -1467,7 +1467,7 @@ static void verify_block_format(void)
 	check(statfs(ROOT, &space) == 0 && space.f_blocks == 512, "old geometry remains active");
 	verify_capacity_report(2 * 1024 * 1024, 3 * 1024 * 1024);
 	check(umount(ROOT) == 0, "unmount before offline growth");
-	inspect_device(offline, sizeof(offline));
+	inspect_device("--v3", LOOP, offline, sizeof(offline));
 	check(metric_value(offline, "growable_bytes") == 1024 * 1024,
 	      "offline inspection reports the same growable capacity as the mount");
 	expect_device_maintenance(LOOP, "inspect", 0);
@@ -5402,6 +5402,14 @@ static void indexed_checkpoint_read_fault(bool newest_unreadable)
 	close(root);
 	check(umount(ROOT) == 0, "unmount indexed checkpoint fault fixture");
 	expect_offline_check(device, "-n", NULL, 8);
+	char inspection[2048];
+
+	inspect_device("--indexed", device, inspection, sizeof(inspection));
+	check(strstr(inspection, "checkpoint_degraded=1\n") &&
+	      strstr(inspection, "checkpoint_roots=1\n") &&
+	      strstr(inspection, newest_unreadable ? "sequence=0\n" : "sequence=1\n") &&
+	      !strstr(inspection, "free_data_bytes="),
+	      "offline indexed inspection reports a surviving slot without free-space estimates");
 	expect_offline_check(device, "--repair-copy", "/fixtures/indexed-recovered.cfs", 1);
 	expect_offline_check("/fixtures/indexed-recovered.cfs", "-n", NULL, 0);
 	load("/loop.ko", "max_loop=1");

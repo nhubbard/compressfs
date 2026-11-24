@@ -408,7 +408,7 @@ fn chmod(path: &Path, number: u64, mode: u16) -> io::Result<()> {
 
 fn read_chunk(source: &Path, inode: u64, chunk: u32) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(source, false)?;
-    let retained = indexed_check::load(&file, capacity)?;
+    let retained = indexed_check::load_readable(&file, capacity)?;
     indexed_check::verify_layout(&file, &retained, |_| Ok(()))?;
     let current = retained.current;
     let extent = extent_tree::lookup(
@@ -581,7 +581,7 @@ fn trim(path: &Path, device: bool) -> io::Result<()> {
 
 fn inspect(source: &Path) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(source, false)?;
-    let retained = indexed_check::load(&file, capacity)?;
+    let retained = indexed_check::load_readable(&file, capacity)?;
     let (totals, usage) = indexed_check::verify_layout(&file, &retained, |_| Ok(()))?;
     let current = retained.current;
     let previous = usize::from(retained.previous.is_some());
