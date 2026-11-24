@@ -1522,9 +1522,9 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 
 		ret += scnprintf(value + ret, sizeof(value) - ret,
 				 "retained_only_bytes=%llu\npending_reserved_bytes=%llu\n"
-				 "free_data_bytes=%llu\n",
+				 "free_data_bytes=%llu\ncheckpoint_roots=%u\ncheckpoint_degraded=%u\n",
 				 stats.retained, stats.committed_free - min(stats.committed_free, available),
-				 available);
+				 available, s->commit.previous ? 2 : 1, s->commit.degraded);
 	}
 	up_read(&s->snapshot_lock);
 	if (ret < 0 || !buffer)

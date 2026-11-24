@@ -52,6 +52,7 @@ struct cfs_commit_state {
 	u8 *inactive;
 	size_t inactive_len;
 	bool frozen;
+	bool degraded;
 	u32 version;
 	struct cfs_range_index current_ranges;
 	struct cfs_range_index previous_ranges;

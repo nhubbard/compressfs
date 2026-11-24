@@ -357,7 +357,7 @@ static void verify_capacity_report(unsigned long long filesystem, unsigned long 
 	close(root);
 }
 
-static void verify_v2(const char *name, const char *fixture, size_t tail_mapped)
+static void verify_v2(const char *name, const char *fixture, size_t tail_mapped, int degraded)
 {
 	int loop = attach(name, 0);
 	int source = open_file(fixture);
@@ -383,6 +383,9 @@ static void verify_v2(const char *name, const char *fixture, size_t tail_mapped)
 	stats = space_stats(fd);
 	root = open_file(ROOT);
 	total = space_stats(root);
+	check(report_metric(root, STATS_XATTR, "checkpoint_roots") == (degraded ? 1U : 2U) &&
+	      report_metric(root, STATS_XATTR, "checkpoint_degraded") == (unsigned int)degraded,
+	      "report valid checkpoint count and fallback state");
 	check(fgetxattr(root, STATS_XATTR, &small, 1) < 0 && errno == ERANGE,
 	      "short statistics xattr buffer");
 	check(posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM) == 0, "disable speculative reads");
@@ -1100,11 +1103,17 @@ static void verify_block_format(void)
 	expect_format_device(1);
 	expect_device_maintenance("grow", 1);
 	expect_device_maintenance("reclaim", 1);
+	int root = open_file(ROOT);
+
+	check(report_metric(root, STATS_XATTR, "checkpoint_roots") == 1 &&
+	      !report_metric(root, STATS_XATTR, "checkpoint_degraded"),
+	      "fresh device has an unused checkpoint slot");
 	fd = open(ROOT "/sample", O_RDWR);
 	check(fd >= 0 && write(fd, "A", 1) == 1 && fsync(fd) == 0 &&
 	      pwrite(fd, "F", 1, 0) == 1 && fsync(fd) == 0, "write newly formatted device");
-	int root = open_file(ROOT);
-
+	check(report_metric(root, STATS_XATTR, "checkpoint_roots") == 2 &&
+	      !report_metric(root, STATS_XATTR, "checkpoint_degraded"),
+	      "commits establish checkpoint redundancy");
 	check(report_metric(root, STATS_XATTR, "retained_only_bytes") == 4096,
 	      "old checkpoint pins overwritten block");
 	close(root);
@@ -1936,11 +1945,11 @@ static void run(void)
 	}
 	detach(loop);
 	verify_multiple_files(expected, size);
-	verify_v2("v2", "/fixtures/v2-expected", 26);
-	verify_v2("v2-bad-latest-snapshot", "/fixtures/v2-fallback-expected", 26);
-	verify_v2("v2-repaired-bad-latest-snapshot", "/fixtures/v2-fallback-expected", 26);
-	verify_v2("v2-bad-slot-zero", "/fixtures/v2-slot-one-expected", 44);
-	verify_v2("v2-repaired-bad-slot-zero", "/fixtures/v2-slot-one-expected", 44);
+	verify_v2("v2", "/fixtures/v2-expected", 26, 0);
+	verify_v2("v2-bad-latest-snapshot", "/fixtures/v2-fallback-expected", 26, 1);
+	verify_v2("v2-repaired-bad-latest-snapshot", "/fixtures/v2-fallback-expected", 26, 0);
+	verify_v2("v2-bad-slot-zero", "/fixtures/v2-slot-one-expected", 44, 1);
+	verify_v2("v2-repaired-bad-slot-zero", "/fixtures/v2-slot-one-expected", 44, 0);
 	verify_v2_faults();
 	verify_payload_repair();
 	verify_grown_image();

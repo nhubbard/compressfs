@@ -164,6 +164,8 @@ The report is UTF-8 text with one decimal `key=value` field per line.
 | `filesystem_bytes` | Root only. Committed volume capacity, or the v1 image length. |
 | `backing_device_bytes` | Root only. Device capacity sampled when the report is read. |
 | `growable_bytes` | Root only. Extra space available to an offline grow when a checkpointed volume's device is larger and aligned to 4 KiB. Zero for v1. |
+| `checkpoint_roots` | Checkpointed volume root only. Number of structurally valid checkpoints currently retained. |
+| `checkpoint_degraded` | Checkpointed volume root only. One if mounting fell back to a single checkpoint. A fresh sequence-zero volume with a blank alternate slot reports zero. The first successful publication restores redundancy. |
 | `retained_only_bytes` | Checkpointed volume root only. Allocations reachable exclusively from the older checkpoint. |
 | `pending_reserved_bytes` | Checkpointed volume root only. Data space reserved by accepted writeback, including pending data after a commit failure. |
 | `free_data_bytes` | Checkpointed volume root only. Bytes free of current allocations, retained allocations, and pending reservations. A frozen or read-only mount cannot allocate them. |

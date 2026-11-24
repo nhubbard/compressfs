@@ -618,15 +618,15 @@ fn load_root(sb: *mut c_void, device: u64, slot: u64, header: &mut Buffer) -> Re
     }))
 }
 
-fn select_v2(sb: *mut c_void, device: u64) -> Result<(Root, Option<Root>)> {
+fn select_v2(sb: *mut c_void, device: u64) -> Result<(Root, Option<Root>, bool)> {
     if device < disk_v2::DATA + disk_v2::BLOCK {
         return Err(EUCLEAN);
     }
     let mut header = Buffer::new(disk_v2::BLOCK as usize)?;
-    match (
-        load_root(sb, device, 0, &mut header)?,
-        load_root(sb, device, 1, &mut header)?,
-    ) {
+    let first = load_root(sb, device, 0, &mut header)?;
+    let second = load_root(sb, device, 1, &mut header)?;
+    let blank_alternate = second.is_none() && header.bytes().iter().all(|&byte| byte == 0);
+    match (first, second) {
         (Some(mut a), Some(mut b)) => {
             if a.checkpoint.uuid != b.checkpoint.uuid
                 || a.checkpoint.version != b.checkpoint.version
@@ -661,12 +661,16 @@ fn select_v2(sb: *mut c_void, device: u64) -> Result<(Root, Option<Root>)> {
             )
             .map_err(|_| EUCLEAN)?;
             Ok(if a.checkpoint.sequence > b.checkpoint.sequence {
-                (a, Some(b))
+                (a, Some(b), false)
             } else {
-                (b, Some(a))
+                (b, Some(a), false)
             })
         }
-        (Some(root), None) | (None, Some(root)) => Ok((root, None)),
+        (Some(root), None) => {
+            let degraded = root.checkpoint.sequence != 0 || !blank_alternate;
+            Ok((root, None, degraded))
+        }
+        (None, Some(root)) => Ok((root, None, true)),
         (None, None) => Err(EUCLEAN),
     }
 }
@@ -681,7 +685,7 @@ unsafe extern "C" fn cfs_load_v2(
     commit: *mut CommitState,
 ) -> i32 {
     let result = (|| -> Result {
-        let (mut root, mut previous) = select_v2(sb, device)?;
+        let (mut root, mut previous, degraded) = select_v2(sb, device)?;
         let capacity = root.checkpoint.capacity;
         let view = View::tables(
             root.data.bytes(),
@@ -723,6 +727,7 @@ unsafe extern "C" fn cfs_load_v2(
             inactive: core::ptr::null_mut(),
             inactive_len: 0,
             frozen: false,
+            degraded,
             version: root.checkpoint.version,
             current_ranges: RangeIndex::from_buffer(root.sorted),
             previous_ranges: RangeIndex::empty(),
@@ -787,6 +792,7 @@ struct CommitState {
     inactive: *mut u8,
     inactive_len: usize,
     frozen: bool,
+    degraded: bool,
     version: u32,
     current_ranges: RangeIndex,
     previous_ranges: RangeIndex,
@@ -1152,6 +1158,7 @@ unsafe fn publish_prepared(
     commit.previous_ranges = core::mem::replace(&mut commit.current_ranges, current_ranges);
     commit.sequence = checkpoint.sequence;
     commit.frozen = false;
+    commit.degraded = false;
     Ok(())
 }
 
