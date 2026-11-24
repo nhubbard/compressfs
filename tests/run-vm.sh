@@ -311,7 +311,12 @@ with open(sys.argv[1], "r+b") as image:
 PYTHON
   fi
 elif [[ "$mode" == --indexed-wide ]]; then
-  python3 tests/fixtures.py "$work" "$mkfs" --indexed-wide
+  case "${VM_INDEXED_WIDE_PAYLOAD:-sparse}" in
+    sparse) fixture=--indexed-wide ;;
+    compressed) fixture=--indexed-wide-compressed ;;
+    *) printf 'VM_INDEXED_WIDE_PAYLOAD must be sparse or compressed\n' >&2; exit 2 ;;
+  esac
+  python3 tests/fixtures.py "$work" "$mkfs" "$fixture"
   "$fsck" -n "$work/powercut.cfs"
 elif [[ "$mode" == --v4-limit ]]; then
   python3 tests/fixtures.py "$work" "$mkfs" --v4-limit
@@ -967,6 +972,9 @@ fi
 probe_marker=
 if [[ "$mode" == --indexed-wide ]]; then
   cmdline+=" compressfs_io_probe=indexed-wide"
+  if [[ "$fixture" == --indexed-wide-compressed ]]; then
+    cmdline+=" compressfs_indexed_wide_compressed=1"
+  fi
   probe_marker=COMPRESSFS_INDEXED_WIDE_PASS
 elif [[ "$mode" == --v4-limit ]]; then
   qemu_args+=(-drive "if=virtio,format=raw,cache=writeback,werror=report,file=$work/powercut.cfs")

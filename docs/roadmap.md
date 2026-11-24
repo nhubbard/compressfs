@@ -90,6 +90,15 @@ growth during the scan. One wide-fixture run measured 54 ms for
 insertion and fsync, including 43 ms of validation and 2 ms of
 checkpoint I/O, with six backing read windows.
 
+Run `VM_INDEXED_WIDE_PAYLOAD=compressed make vm-nvme-indexed-wide` to
+map all 16 GiB with independently checksummed Zstd frames. It uses
+about 520 MiB of disposable workspace storage. The guest checks a
+cross-chunk read at 8 GiB, appends and syncs data past 16 GiB, then
+overwrites part of the last compressed chunk. Remount checks the
+written bytes and allocation totals. Offline fsck verifies the frames
+before and after the guest run. The fixture uses repeated bytes to
+exercise the format at scale with a predictable oracle.
+
 The filesystem is a client of the Linux block layer. Backing reads
 submit up to 64 adjacent 4 KiB buffer heads. Aligned write windows can
 submit up to 64 blocks spanning multiple payloads.

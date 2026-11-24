@@ -70,7 +70,7 @@ def wide_checkpoint(wide, names, spare_blocks, wide_extents=4097, sparse_payload
         image.write(header)
 
 
-def indexed_wide_checkpoint(image_path):
+def indexed_wide_checkpoint(image_path, compressed):
     page_size, chunk, count = 4096, 128 * 1024, 131_073
     source = out / "indexed-wide-source"
     source.mkdir()
@@ -100,17 +100,34 @@ def indexed_wide_checkpoint(image_path):
             write_page(address, page)
             return address
 
+        markers = {count // 2: b"M", count - 1: b"T"}
+        if compressed:
+            # A single-segment frame with an explicit size and one final RLE block.
+            header = bytes.fromhex("28 b5 2f fd a0") + struct.pack("<I", chunk)
+            header += ((chunk << 3) | 3).to_bytes(3, "little")
+            frames = {marker: header + marker for marker in (b"A", *markers.values())}
+            # Each extent has a distinct physical block, even when targets match.
+            image.seek(payload_base)
+            for first in range(0, count, 256):
+                image.write(b"".join(
+                    frames[markers.get(index, b"A")].ljust(page_size, b"\0")
+                    for index in range(first, min(first + 256, count))
+                ))
+
         children = []
         for first in range(0, count, 83):
             rows = []
             for index in range(first, min(first + 83, count)):
                 offset = payload_base + index * page_size
-                marker = {count // 2: b"M", count - 1: b"T"}.get(index, b"\0")
-                rows.append(struct.pack("<QIQQIIIII", 2, index, offset, 0, 1, 1, 1, 0,
-                                        zlib.crc32(marker)))
-                if marker != b"\0":
-                    image.seek(offset)
-                    image.write(marker)
+                if compressed:
+                    stored, logical, codec = frames[markers.get(index, b"A")], chunk, 1
+                else:
+                    stored, logical, codec = markers.get(index, b"\0"), 1, 0
+                    if stored != b"\0":
+                        image.seek(offset)
+                        image.write(stored)
+                rows.append(struct.pack("<QIQQIIIII", 2, index, offset, 0, len(stored),
+                                        logical, logical, codec, zlib.crc32(stored)))
             children.append((first, node(0, rows)))
         level = 1
         while len(children) > 1:
@@ -127,14 +144,15 @@ def indexed_wide_checkpoint(image_path):
         inodes = bytearray(image.read(page_size))
         row = 32 + {b"CFSINO01": 48, b"CFSINO02": 64}[bytes(inodes[:8])]
         assert struct.unpack_from("<Q", inodes, row)[0] == 2
-        struct.pack_into("<QQ", inodes, row + 8, (count - 1) * chunk + 1, count * page_size)
+        size = count * chunk if compressed else (count - 1) * chunk + 1
+        struct.pack_into("<QQ", inodes, row + 8, size, count * page_size)
         write_page(inode_page, inodes)
         struct.pack_into("<Q", checkpoint, 56, children[0][1])
         write_page(0, checkpoint)
 
 
-if len(sys.argv) == 4 and sys.argv[3] == "--indexed-wide":
-    indexed_wide_checkpoint(out / "powercut.cfs")
+if len(sys.argv) == 4 and sys.argv[3] in ("--indexed-wide", "--indexed-wide-compressed"):
+    indexed_wide_checkpoint(out / "powercut.cfs", sys.argv[3].endswith("-compressed"))
     sys.exit(0)
 
 if len(sys.argv) == 4 and sys.argv[3] == "--wide-flush":

@@ -6476,6 +6476,9 @@ static void verify_indexed_wide(void)
 {
 	const off_t count = 131073;
 	const off_t end = count * CHUNK;
+	bool compressed = getenv("compressfs_indexed_wide_compressed") != NULL;
+	const off_t tail = compressed ? end - 2 : (count - 1) * CHUNK;
+	const uint64_t mapped = compressed ? (uint64_t)end : (uint64_t)count;
 	char marker, pair[2];
 	struct stat info;
 
@@ -6492,19 +6495,25 @@ static void verify_indexed_wide(void)
 	int root = open_file(ROOT);
 
 	check(fd >= 0 && fstat(fd, &info) == 0 && info.st_blocks == count * 8 &&
-	      info.st_size == (count - 1) * CHUNK + 1 &&
-	      report_metric(root, STATS_XATTR, "raw_extents") == (uint64_t)count,
+	      info.st_size == (compressed ? end : tail + 1) &&
+	      report_metric(root, STATS_XATTR, compressed ? "zstd_extents" : "raw_extents") ==
+	      (uint64_t)count,
 	      "verify allocation and logical size for the indexed wide fixture");
 	check(pread(fd, &marker, 1, (count / 2) * CHUNK) == 1 && marker == 'M' &&
 	      pread(fd, &marker, 1, (count - 1) * CHUNK) == 1 && marker == 'T',
 	      "read markers from separate extent branches at and beyond 8 GiB");
+	if (compressed)
+		check(pread(fd, pair, sizeof(pair), (count / 2) * CHUNK - 1) == sizeof(pair) &&
+		      !memcmp(pair, "AM", sizeof(pair)),
+		      "decode across the compressed chunk boundary at 8 GiB");
+	uint64_t expected_raw = compressed ? 1 : (uint64_t)count + 1;
 	unsigned long long reads = io_metric(root, "read_windows");
 	unsigned long long validation = io_metric(root, "indexed_validation_ns");
 	unsigned long long checkpoint_io = io_metric(root, "checkpoint_io_ns");
 
 	start = monotonic_ns();
 	check(pwrite(fd, "N", 1, end) == 1 && fsync(fd) == 0 &&
-	      report_metric(root, STATS_XATTR, "raw_extents") == (uint64_t)count + 1,
+	      report_metric(root, STATS_XATTR, "raw_extents") == expected_raw,
 	      "insert and sync another indexed extent beyond the v4 ceiling");
 	printf("VM: indexed wide extent insertion and fsync took %llu ms\n",
 	       (unsigned long long)((monotonic_ns() - start) / 1000000));
@@ -6513,9 +6522,10 @@ static void verify_indexed_wide(void)
 	printf("VM: indexed wide validation %llu ms, checkpoint I/O %llu ms, %llu read windows\n",
 	       (io_metric(root, "indexed_validation_ns") - validation) / 1000000,
 	       (io_metric(root, "checkpoint_io_ns") - checkpoint_io) / 1000000, reads);
-	check(pwrite(fd, "U", 1, (count - 1) * CHUNK + 1) == 1 && fsync(fd) == 0 &&
-	      report_metric(root, STATS_XATTR, "raw_extents") == (uint64_t)count + 1 &&
-	      report_metric(root, STATS_XATTR, "mapped_bytes") == (uint64_t)count + 2,
+	check(pwrite(fd, "U", 1, tail + 1) == 1 && fsync(fd) == 0 &&
+	      report_metric(root, STATS_XATTR, "raw_extents") == expected_raw &&
+	      report_metric(root, STATS_XATTR, "zstd_extents") == (compressed ? (uint64_t)count : 0) &&
+	      report_metric(root, STATS_XATTR, "mapped_bytes") == mapped + (compressed ? 1 : 2),
 	      "grow an existing extent and replace its cached accounting");
 	close(root);
 	close(fd);
@@ -6525,7 +6535,7 @@ static void verify_indexed_wide(void)
 	check(fstat(fd, &info) == 0 && info.st_size == end + 1 &&
 	      info.st_blocks == (count + 1) * 8 &&
 	      pread(fd, &marker, 1, end) == 1 && marker == 'N' &&
-	      pread(fd, pair, sizeof(pair), (count - 1) * CHUNK) == sizeof(pair) &&
+	      pread(fd, pair, sizeof(pair), tail) == sizeof(pair) &&
 	      !memcmp(pair, "TU", sizeof(pair)),
 	      "verify the appended indexed extent after remount");
 	close(fd);
