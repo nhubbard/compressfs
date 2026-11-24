@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Shared paged checkpoint decoder.
+//! Shared paged checkpoint codec and publication ordering.
 
 use crate::{
     extent_wire::{self, Extent, Invalid, Key, Page, PAGE_SIZE},
@@ -57,6 +57,32 @@ pub struct Checkpoint {
 impl Checkpoint {
     pub fn slot(&self) -> u64 {
         self.sequence % 2
+    }
+
+    #[allow(dead_code, reason = "used by the offline writer")]
+    pub(crate) fn encode_wire(&self, page: &mut Page) -> Result<(), Invalid> {
+        self.validate(self.capacity)?;
+        page.fill(0);
+        page[..8].copy_from_slice(MAGIC);
+        page[8..24].copy_from_slice(&self.uuid);
+        page[24..32].copy_from_slice(&self.capacity.to_le_bytes());
+        page[32..40].copy_from_slice(&self.sequence.to_le_bytes());
+        page[40..48].copy_from_slice(&self.extent_root.to_le_bytes());
+        if let Some(inode) = self.inode {
+            page[48..56].copy_from_slice(&inode.size.to_le_bytes());
+            page[56] = inode.name().len() as u8;
+            page[57..57 + inode.name().len()].copy_from_slice(inode.name());
+            if let Some(bytes) = inode.allocated_bytes {
+                page[ALLOCATION_OFFSET..ALLOCATION_OFFSET + 8]
+                    .copy_from_slice(&(bytes + 1).to_le_bytes());
+            }
+        }
+        if let Some(pages) = self.extent_pages {
+            page[PAGES_OFFSET..PAGES_OFFSET + 8].copy_from_slice(&(pages + 1).to_le_bytes());
+        }
+        let checksum = crc32(&page[..CRC_OFFSET]);
+        page[CRC_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
+        Ok(())
     }
 
     pub(crate) fn validate(&self, device_capacity: u64) -> Result<(), Invalid> {
@@ -177,4 +203,38 @@ impl Checkpoint {
         }
         Ok(())
     }
+}
+
+/// I/O failure after attempting the slot write leaves its durability uncertain.
+#[allow(dead_code, reason = "used by the offline writer")]
+pub(crate) enum PublishFailure<E> {
+    BeforeSlot(E),
+    SlotUncertain(E),
+}
+
+impl<E> PublishFailure<E> {
+    #[allow(dead_code, reason = "used by the offline writer")]
+    pub(crate) fn into_error(self) -> E {
+        match self {
+            Self::BeforeSlot(error) | Self::SlotUncertain(error) => error,
+        }
+    }
+}
+
+/// Flush new data and metadata before writing the alternate slot, then flush
+/// the slot. A live writer must reconcile an uncertain slot before reusing
+/// space owned by either possible checkpoint set.
+#[allow(dead_code, reason = "used by the offline writer")]
+pub(crate) fn publish<E: From<Invalid>>(
+    checkpoint: &Checkpoint,
+    page: &mut Page,
+    mut write: impl FnMut(u64, &Page) -> Result<(), E>,
+    mut flush: impl FnMut() -> Result<(), E>,
+) -> Result<(), PublishFailure<E>> {
+    checkpoint
+        .encode_wire(page)
+        .map_err(|error| PublishFailure::BeforeSlot(error.into()))?;
+    flush().map_err(PublishFailure::BeforeSlot)?;
+    write(checkpoint.slot() * PAGE_SIZE as u64, page).map_err(PublishFailure::SlotUncertain)?;
+    flush().map_err(PublishFailure::SlotUncertain)
 }

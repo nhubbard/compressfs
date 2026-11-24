@@ -2,15 +2,13 @@
 
 //! Experimental checkpoint records for paged metadata.
 
-use crate::{
-    extent_tree::{self, Extent, Key, PAGE_SIZE},
-    format::crc32,
-};
+use crate::extent_tree::{self, Extent, Key, PAGE_SIZE};
+#[cfg(test)]
+use crate::format::crc32;
 use std::io;
 
 pub(crate) use crate::paged_wire::MAGIC;
 pub use crate::paged_wire::{Checkpoint, Inode, DATA_START};
-use crate::paged_wire::{ALLOCATION_OFFSET, CRC_OFFSET, PAGES_OFFSET};
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -24,27 +22,8 @@ impl Inode {
 
 impl Checkpoint {
     pub fn encode(&self) -> io::Result<[u8; PAGE_SIZE]> {
-        self.validate(self.capacity)?;
         let mut page = [0; PAGE_SIZE];
-        page[..8].copy_from_slice(MAGIC);
-        page[8..24].copy_from_slice(&self.uuid);
-        page[24..32].copy_from_slice(&self.capacity.to_le_bytes());
-        page[32..40].copy_from_slice(&self.sequence.to_le_bytes());
-        page[40..48].copy_from_slice(&self.extent_root.to_le_bytes());
-        if let Some(inode) = self.inode {
-            page[48..56].copy_from_slice(&inode.size.to_le_bytes());
-            page[56] = inode.name().len() as u8;
-            page[57..57 + inode.name().len()].copy_from_slice(inode.name());
-            if let Some(bytes) = inode.allocated_bytes {
-                page[ALLOCATION_OFFSET..ALLOCATION_OFFSET + 8]
-                    .copy_from_slice(&(bytes + 1).to_le_bytes());
-            }
-        }
-        if let Some(pages) = self.extent_pages {
-            page[PAGES_OFFSET..PAGES_OFFSET + 8].copy_from_slice(&(pages + 1).to_le_bytes());
-        }
-        let checksum = crc32(&page[..CRC_OFFSET]);
-        page[CRC_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
+        self.encode_wire(&mut page)?;
         Ok(page)
     }
 
@@ -63,13 +42,11 @@ impl Checkpoint {
 
 pub(crate) fn publish_checkpoint(
     checkpoint: &Checkpoint,
-    mut write: impl FnMut(u64, &[u8; PAGE_SIZE]) -> io::Result<()>,
-    mut flush: impl FnMut() -> io::Result<()>,
+    write: impl FnMut(u64, &[u8; PAGE_SIZE]) -> io::Result<()>,
+    flush: impl FnMut() -> io::Result<()>,
 ) -> io::Result<()> {
-    let page = checkpoint.encode()?;
-    flush()?;
-    write(checkpoint.slot() * PAGE_SIZE as u64, &page)?;
-    flush()
+    crate::paged_wire::publish(checkpoint, &mut [0; PAGE_SIZE], write, flush)
+        .map_err(|failure| failure.into_error())
 }
 
 #[derive(Debug)]
@@ -277,8 +254,9 @@ mod tests {
                 let durable_slot = RefCell::new([0; PAGE_SIZE]);
                 let pending_slot = RefCell::new(None);
                 let injected = || io::Error::from_raw_os_error(libc::EIO);
-                let result = publish_checkpoint(
+                let result = crate::paged_wire::publish(
                     &new,
+                    &mut [0; PAGE_SIZE],
                     |offset, page| {
                         assert_eq!(offset, PAGE_SIZE as u64);
                         assert!(durable_data.get());
@@ -309,7 +287,12 @@ mod tests {
                         }
                     },
                 );
-                assert_eq!(result.is_ok(), fail_at == 4);
+                use crate::paged_wire::PublishFailure;
+                assert!(match fail_at {
+                    1 => matches!(result, Err(PublishFailure::BeforeSlot(_))),
+                    2 | 3 => matches!(result, Err(PublishFailure::SlotUncertain(_))),
+                    _ => result.is_ok(),
+                });
                 let recovered = CheckpointSet::open(old.capacity, |offset, page| {
                     *page = if offset == 0 {
                         old.encode()?

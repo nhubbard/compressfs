@@ -386,7 +386,10 @@ block per metadata page. Tree pages can occupy different gaps.
 It keeps Zstd when it saves a
 4 KiB allocation. It syncs both
 before publishing the alternate checkpoint,
-then syncs and checks the result. It refuses degraded images or images
+then syncs and checks the result. The shared publication routine
+distinguishes failures before the slot write from failures that leave
+the slot outcome uncertain. A live writer must resolve an uncertain
+slot before reusing blocks referenced by either possible checkpoint set. It refuses degraded images or images
 without a free run large enough for the payload or enough free metadata
 blocks. This offline allocator builds
 an in-memory map. Native writable mounts and an on-disk allocation
