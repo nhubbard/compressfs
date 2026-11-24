@@ -416,13 +416,58 @@ fn merge_indexed_claims(
     })
 }
 
+struct IndexedExtentEdit {
+    reservation: extent_wire::Reservation,
+    obsolete: [u64; extent_wire::MAX_LEVEL as usize + 1],
+    obsolete_count: usize,
+    replaced: Option<PagedClaim>,
+    payload: PagedClaim,
+}
+
+impl IndexedExtentEdit {
+    fn merge_claims(
+        &self,
+        previous: &PagedClaims,
+        namespace: &[PagedClaim],
+        mut record: impl FnMut(PagedClaim) -> Result,
+    ) -> Result {
+        let mut added = [self.payload; extent_wire::MAX_UPDATE_PAGES + 1];
+        let metadata = self.reservation.metadata();
+        for (claim, &offset) in added[1..].iter_mut().zip(metadata) {
+            *claim = PagedClaim::node(offset);
+        }
+        let added = &mut added[..=metadata.len()];
+        sort_paged_claims(added);
+
+        let obsolete = &self.obsolete[..self.obsolete_count];
+        let mut removed = 0;
+        let surviving = previous.sorted.iter().copied().filter(|claim| {
+            if claim.kind != 0 {
+                return false;
+            }
+            let replaced = self.replaced == Some(*claim)
+                || (claim.payload.is_none() && obsolete.contains(&claim.offset));
+            removed += usize::from(replaced);
+            !replaced
+        });
+        let extents = merge_indexed_claims(surviving, added.iter().copied());
+        for claim in merge_indexed_claims(namespace.iter().copied(), extents) {
+            record(claim)?;
+        }
+        if removed != obsolete.len() + usize::from(self.replaced.is_some()) {
+            return Err(EUCLEAN);
+        }
+        Ok(())
+    }
+}
+
 fn load_namespace(
     sb: *mut c_void,
     checkpoint: IndexedCheckpoint,
     verify: bool,
     track_recompression: bool,
     verified_mount: Option<&IndexedMount>,
-    staged_extents: Option<&PagedClaims>,
+    extent_edit: Option<(&PagedClaims, &IndexedExtentEdit)>,
     pages: &mut [extent_wire::Page],
 ) -> Result<(IndexedMount, PagedClaims)> {
     let mut claims = PagedClaims::default();
@@ -547,8 +592,7 @@ fn load_namespace(
         let verified_extents = verified_mount
             .map(|previous| previous.allocator.as_ref().map(|(claims, _)| claims).ok_or(EUCLEAN))
             .transpose()?;
-        let extent_claims = staged_extents.or(verified_extents);
-        let namespace = extent_claims.map(|_| {
+        let namespace = (extent_edit.is_some() || verified_extents.is_some()).then(|| {
             let mut sorted = core::mem::take(&mut claims.sorted);
             sort_paged_claims(&mut sorted);
             sorted
@@ -603,7 +647,9 @@ fn load_namespace(
             claims.sorted.push(claim, GFP_KERNEL)?;
             Ok(())
         };
-        if let Some((verified, namespace)) = extent_claims.zip(namespace) {
+        if let Some((previous, edit)) = extent_edit {
+            edit.merge_claims(previous, namespace.as_deref().ok_or(EUCLEAN)?, record_claim)?;
+        } else if let Some((verified, namespace)) = verified_extents.zip(namespace) {
             let extents = verified.sorted.iter().copied().filter(|claim| claim.kind == 0);
             for claim in merge_indexed_claims(namespace.iter().copied(), extents) {
                 record_claim(claim)?;
@@ -976,7 +1022,7 @@ unsafe fn finish_indexed(
     sb: *mut c_void,
     mount: &mut IndexedMount,
     next: IndexedCheckpoint,
-    staged_extents: Option<&PagedClaims>,
+    extent_edit: Option<&IndexedExtentEdit>,
     scratch: &mut Buffer,
     failure_stage: *mut u32,
 ) -> Result {
@@ -992,7 +1038,10 @@ unsafe fn finish_indexed(
             .then_some(&*mount);
         let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
         let (mut updated, claims) =
-            load_namespace(sb, next, true, true, verified_mount, staged_extents, pages)?;
+            load_namespace(
+                sb, next, true, true, verified_mount,
+                extent_edit.map(|edit| (current_claims, edit)), pages,
+            )?;
         let mut gaps = PagedGaps::new();
         updated.space =
             merge_paged_claims(&claims, &current_claims.sorted, next.capacity, |gap| {
@@ -1152,7 +1201,7 @@ unsafe extern "C" fn cfs_write_indexed(
             merged.bytes()
         };
         let raw_bytes = disk_v2::blocks(visible as u64);
-        let (claims, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
+        let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
         // A normal update copies exactly one page per inode level.
         // Legacy repacking always changes at least the leaf containing this inode.
         let inode_pages = if fits_timestamps { u64::from(mount.inode_height) } else { 1 };
@@ -1199,11 +1248,10 @@ unsafe extern "C" fn cfs_write_indexed(
             .and_then(|bytes| bytes.checked_add(blocks))
             .ok_or(EUCLEAN)?;
         // SAFETY: C pins the device and the exclusive snapshot lock protects the gaps.
-        let (extent_root, plan, mut batch, updated_claims) = unsafe {
+        let (extent_root, edit, mut batch) = unsafe {
             stage_indexed_extent(
                 sb,
                 gaps,
-                claims,
                 path,
                 sibling,
                 extent,
@@ -1211,6 +1259,7 @@ unsafe extern "C" fn cfs_write_indexed(
                 if fits_timestamps { inode_pages as usize } else { 0 },
             )?
         };
+        let plan = &edit.reservation;
         let mut free = gaps
             .iter()
             .cloned()
@@ -1252,7 +1301,7 @@ unsafe extern "C" fn cfs_write_indexed(
         };
         // SAFETY: C pins the device and serializes the live transaction.
         unsafe {
-            finish_indexed(sb, mount, next, Some(&updated_claims), scratch, failure_stage)?;
+            finish_indexed(sb, mount, next, Some(&edit), scratch, failure_stage)?;
         }
         if defer {
             // SAFETY: C pins sb. Account only durable publications.
@@ -1411,13 +1460,12 @@ impl<'a> IndexedWriteBatch<'a> {
 unsafe fn stage_indexed_extent<'a>(
     sb: *mut c_void,
     gaps: &PagedGaps,
-    current_claims: &PagedClaims,
     path: extent_wire::UpdatePath<'_>,
     sibling: &mut extent_wire::Page,
     mut extent: extent_wire::Extent,
     payload: &'a [u8],
     inode_pages: usize,
-) -> Result<(u64, extent_wire::Reservation, IndexedWriteBatch<'a>, PagedClaims)> {
+) -> Result<(u64, IndexedExtentEdit, IndexedWriteBatch<'a>)> {
     let plan =
         extent_wire::Reservation::plan(gaps.iter().cloned(), payload.len() as u64, path.required())
             .ok_or(ENOSPC)?;
@@ -1444,14 +1492,14 @@ unsafe fn stage_indexed_extent<'a>(
     if batch.count != plan.metadata().len() {
         return Err(EUCLEAN);
     }
-    let claims = super::replace_paged_claims(
-        current_claims,
-        &obsolete[..obsolete_count],
-        plan.metadata(),
-        old.map(|extent| PagedClaim::payload(key, extent)),
-        PagedClaim::payload(key, extent),
-    )?;
-    Ok((root, plan, batch, claims))
+    let edit = IndexedExtentEdit {
+        reservation: plan,
+        obsolete,
+        obsolete_count,
+        replaced: old.map(|extent| PagedClaim::payload(key, extent)),
+        payload: PagedClaim::payload(key, extent),
+    };
+    Ok((root, edit, batch))
 }
 
 #[no_mangle]
@@ -2169,8 +2217,7 @@ unsafe extern "C" fn cfs_add_indexed_name(
             entries.push(row, GFP_KERNEL)?;
         }
         let mut extent_root = current.extent_root;
-        let mut extent_reservation = None;
-        let mut updated_claims = None;
+        let mut extent_edit = None;
         if symlink {
             let mut payload = Buffer::new(PAGE)?;
             payload.bytes_mut()[..target.len()].copy_from_slice(target);
@@ -2197,19 +2244,19 @@ unsafe extern "C" fn cfs_add_indexed_name(
                 codec: super::disk_v2::RAW,
                 crc: super::kernel_crc32(target),
             };
-            let (claims, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
+            let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
             // SAFETY: The device and gaps remain pinned under the checkpoint lock.
-            let (root, plan, batch, next_claims) = unsafe {
-                stage_indexed_extent(sb, gaps, claims, path, sibling, extent, payload.bytes(), 0)?
+            let (root, edit, batch) = unsafe {
+                stage_indexed_extent(sb, gaps, path, sibling, extent, payload.bytes(), 0)?
             };
             // SAFETY: The aligned payload and staged metadata are reserved through completion.
             unsafe { batch.submit(sb)? };
             extent_root = root;
-            updated_claims = Some(next_claims);
-            extent_reservation = Some(plan);
+            extent_edit = Some(edit);
         }
         let mut free = mount.free_offsets()?.filter(|offset| {
-            extent_reservation.as_ref().is_none_or(|plan| {
+            extent_edit.as_ref().is_none_or(|edit| {
+                let plan = &edit.reservation;
                 *offset != plan.payload && !plan.metadata().contains(offset)
             })
         });
@@ -2230,7 +2277,7 @@ unsafe extern "C" fn cfs_add_indexed_name(
         drop(entries);
         // SAFETY: C pins the device and holds the exclusive publication lock.
         unsafe {
-            finish_indexed(sb, mount, next, updated_claims.as_ref(), scratch, failure_stage)?;
+            finish_indexed(sb, mount, next, extent_edit.as_ref(), scratch, failure_stage)?;
         }
         // SAFETY: The caller lends a separate writable accounting slot.
         unsafe {
@@ -3009,14 +3056,15 @@ unsafe extern "C" fn cfs_recompress_publish_indexed(
             codec: disk_v2::ZSTD,
             crc: super::kernel_crc32(&payload[..stored]),
         };
-        let (claims, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
+        let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
         // SAFETY: The snapshot lock protects the gaps and pins the transaction.
-        let (extent_root, plan, mut batch, updated_claims) = unsafe {
+        let (extent_root, edit, mut batch) = unsafe {
             stage_indexed_extent(
-                sb, gaps, claims, path, sibling, replacement, payload,
+                sb, gaps, path, sibling, replacement, payload,
                 usize::from(mount.inode_height),
             )?
         };
+        let plan = &edit.reservation;
         let mut free = gaps
             .iter()
             .cloned()
@@ -3046,7 +3094,7 @@ unsafe extern "C" fn cfs_recompress_publish_indexed(
         };
         // SAFETY: C pins the device, serializes publication, and owns distinct outputs.
         unsafe {
-            finish_indexed(sb, mount, next, Some(&updated_claims), scratch, failure_stage)?;
+            finish_indexed(sb, mount, next, Some(&edit), scratch, failure_stage)?;
             free_blocks.write(mount.space.free_bytes / PAGE as u64);
         }
         Ok(true)

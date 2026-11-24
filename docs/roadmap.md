@@ -69,7 +69,11 @@ against the staged inode records and verifies that both retained
 generations agree on allocation ownership. Mount and offline fsck do
 full walks. The wide insertion used six backing read windows in a
 subsequent run, with 492 ms in staged validation. In-memory claim
-replacement and verification still scale with the allocation count.
+verification still scales with the allocation count. Merging the small
+set of extent changes directly into the new namespace claims removes a
+full temporary copy of the allocation map. In a follow-up run,
+insertion and fsync took 289 ms, including 270 ms of staged validation
+and 8 ms of checkpoint I/O, with six backing read windows.
 
 The filesystem is a client of the Linux block layer. Backing reads
 submit up to 64 adjacent 4 KiB buffer heads. Aligned write windows can
