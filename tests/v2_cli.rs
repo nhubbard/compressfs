@@ -1905,6 +1905,44 @@ fn indexed_formatter_preserves_imported_hard_links() {
 }
 
 #[test]
+fn indexed_formatter_imports_links_only_in_the_extended_format() {
+    use std::os::unix::fs::symlink;
+
+    let scratch = Scratch::create();
+    let source = scratch.0.join("tree");
+    fs::create_dir(&source).unwrap();
+    symlink("../dangling", source.join("link")).unwrap();
+    let run = |args: &[&str]| scratch.run_version("--indexed", args);
+    let args = [
+        "format",
+        "index",
+        "65536",
+        "1bfb0449885b9ae2ce530fa87a304326",
+        "tree",
+    ];
+    assert!(!run(&args).status.success());
+    assert!(!scratch.0.join("index").exists());
+    assert!(run(&[args.as_slice(), &["--extended-format"]].concat())
+        .status
+        .success());
+    assert_eq!(scratch.fsck(&["-n", "index"]).status.code(), Some(0));
+    let read = run(&["read-chunk", "index", "2", "0"]);
+    assert!(read.status.success());
+    assert_eq!(read.stdout, b"../dangling");
+    let path = scratch.0.join("index");
+    let mut bytes = fs::read(&path).unwrap();
+    let offset = bytes
+        .windows(b"../dangling".len())
+        .position(|window| window == b"../dangling")
+        .unwrap();
+    bytes[offset] = 0;
+    fs::write(&path, bytes).unwrap();
+    let check = scratch.fsck(&["-n", "index"]);
+    assert_eq!(check.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&check.stderr).contains("invalid symbolic link target"));
+}
+
+#[test]
 fn indexed_offline_tools_preserve_intact_checkpoints_with_unknown_fields() {
     use std::os::unix::fs::FileExt;
 

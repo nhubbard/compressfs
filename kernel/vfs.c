@@ -1747,6 +1747,13 @@ static const struct inode_operations cfs_indexed_file_iops = {
 	.listxattr = generic_listxattr,
 };
 
+static const struct inode_operations cfs_indexed_symlink_iops = {
+	.get_link = page_get_link,
+	.getattr = cfs_rw_getattr,
+	.setattr = cfs_indexed_setattr,
+	.listxattr = generic_listxattr,
+};
+
 /* Called with snapshot_lock held exclusively after synchronous publication. */
 static void cfs_paged_commit_result(struct inode *inode, int ret, u32 failure_stage)
 {
@@ -2092,6 +2099,11 @@ static struct inode *cfs_iget(struct super_block *sb, unsigned long ino,
 		inode->i_op = S_ISDIR(inode->i_mode) ? &cfs_indexed_dir_iops : &cfs_indexed_file_iops;
 		if (S_ISREG(inode->i_mode))
 			inode->i_fop = &cfs_indexed_fops;
+		else if (S_ISLNK(inode->i_mode)) {
+			inode->i_op = &cfs_indexed_symlink_iops;
+			inode->i_fop = NULL;
+			inode_nohighmem(inode);
+		}
 	}
 	unlock_new_inode(inode);
 	return inode;

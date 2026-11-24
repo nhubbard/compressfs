@@ -84,6 +84,11 @@ fn namespace(
             let leaf = InodeLeaf::decode(page, address, DATA_START, checkpoint.capacity)
                 .map_err(|_| malformed("invalid inode index leaf"))?;
             for record in leaf.records() {
+                if record.is_symlink()
+                    && checkpoint.format != crate::indexed_checkpoint::IndexedFormat::Extended
+                {
+                    return Err(malformed("symbolic link requires extended indexed format"));
+                }
                 if record.number >= checkpoint.next_inode {
                     return Err(malformed("inode number exceeds checkpoint watermark"));
                 }
@@ -256,6 +261,17 @@ pub(crate) fn verify_layout(
             let end = u64::from(chunk) * CHUNK as u64 + u64::from(extent.visible);
             if end > inode.record.size {
                 return Err(malformed("extent lies outside its inode"));
+            }
+            if inode.record.is_symlink() {
+                if !inode.record.symlink_extent_valid(chunk, extent) {
+                    return Err(malformed("invalid symbolic link extent"));
+                }
+                let mut target = [0; PAGE_SIZE];
+                let target = &mut target[..extent.stored as usize];
+                file.read_exact_at(target, extent.offset)?;
+                if target.contains(&0) || crate::crc32(target) != extent.crc {
+                    return Err(malformed("invalid symbolic link target"));
+                }
             }
             let allocated = u64::from(extent.stored).next_multiple_of(PAGE_SIZE as u64);
             if index == current_index && inode.record.links != 0 && allocated > PAGE_SIZE as u64 {

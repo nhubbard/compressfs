@@ -4540,6 +4540,25 @@ static void punch_indexed_fixture(void)
 	verify_indexed_punched_file();
 }
 
+static void verify_indexed_symlink(void)
+{
+	struct stat link_info, file_info;
+	char target[12];
+	unsigned char bytes[4];
+	const char *path = ROOT "/inside/sym";
+	int fd;
+
+	check(lstat(path, &link_info) == 0 && S_ISLNK(link_info.st_mode) &&
+	      link_info.st_size == 9 && readlink(path, target, sizeof(target)) == 9 &&
+	      !memcmp(target, "../sample", 9), "read imported relative NVMe symlink");
+	check(stat(path, &link_info) == 0 && stat(ROOT "/sample", &file_info) == 0 &&
+	      link_info.st_ino == file_info.st_ino, "follow imported NVMe symlink");
+	fd = open_file(path);
+	check(pread(fd, bytes, sizeof(bytes), CHUNK - 4) == sizeof(bytes) &&
+	      !memcmp(bytes, "IIII", sizeof(bytes)), "read compressed file through NVMe symlink");
+	close(fd);
+}
+
 static void indexed_format_device(bool recovered, bool repair_in_place)
 {
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed format devtmpfs");
@@ -4554,6 +4573,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 		      "mount recovered indexed partition");
 		expect_offline_check(device, "--repair-in-place", NULL, 8);
 		verify_indexed_partition_file(0600);
+		verify_indexed_symlink();
 		struct stat root, tree;
 		check(stat(ROOT, &root) == 0 && root.st_mtim.tv_sec > 0 &&
 		      stat("/tree", &tree) == 0 &&
@@ -4585,7 +4605,8 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	}
 
 	check(chmod("/tree/inside", 03777) == 0 &&
-	      link("/tree/sample", "/tree/inside/alias") == 0,
+	      link("/tree/sample", "/tree/inside/alias") == 0 &&
+	      symlink("../sample", "/tree/inside/sym") == 0,
 	      "prepare an imported sticky directory with a hard link");
 	struct timespec imported_file_time[] = {{0, UTIME_OMIT}, {-2, 123456789}};
 	struct timespec imported_dir_time[] = {{0, UTIME_OMIT}, {5678, 987654321}};
@@ -4605,6 +4626,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	check(umount("/trace") == 0, "unmount indexed NVMe tracefs");
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "mount an indexed volume formatted directly on NVMe");
+	verify_indexed_symlink();
 	struct statfs space;
 	check(statfs(ROOT, &space) == 0 && space.f_blocks == 256 && !space.f_bavail,
 	      "indexed direct formatter uses the partition capacity");

@@ -10,6 +10,8 @@ const HEADER: usize = 32;
 const LEGACY_ROW: usize = 48;
 const ROW: usize = 64;
 const CRC: usize = PAGE_SIZE - 4;
+pub const MAX_LINK_TARGET: usize = PAGE_SIZE - 1;
+
 pub const MAX_RECORDS: usize = (CRC - HEADER) / ROW;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,6 +32,18 @@ pub struct InodeRecord {
 pub struct InvalidInodePage;
 
 impl InodeRecord {
+    pub fn is_symlink(self) -> bool {
+        self.mode & 0o170000 == 0o120000
+    }
+
+    pub fn symlink_extent_valid(self, chunk: u32, extent: crate::extent_wire::Extent) -> bool {
+        chunk == 0
+            && extent.codec == crate::disk_v2::RAW
+            && u64::from(extent.stored) == self.size
+            && u64::from(extent.logical) == self.size
+            && u64::from(extent.visible) == self.size
+    }
+
     fn valid(self) -> bool {
         if self.number == 0
             || self.size > crate::disk_v2::MAX_SIZE
@@ -41,6 +55,12 @@ impl InodeRecord {
         match self.mode & 0o170000 {
             0o100000 => self.number != 1 && self.mode & 0o3000 == 0,
             0o040000 => self.size == 0 && self.allocated == 0 && self.links >= 2,
+            0o120000 => {
+                self.number != 1
+                    && self.mode == 0o120777
+                    && (1..=MAX_LINK_TARGET as u64).contains(&self.size)
+                    && self.allocated == PAGE_SIZE as u64
+            }
             _ => false,
         }
     }

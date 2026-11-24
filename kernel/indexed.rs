@@ -472,7 +472,8 @@ fn load_namespace(
                 let leaf = InodeLeaf::decode(page, address, START, checkpoint.capacity)
                     .map_err(|_| EUCLEAN)?;
                 for record in leaf.records() {
-                    if record.number >= checkpoint.next_inode
+                    if (record.is_symlink() && checkpoint.format != indexed_checkpoint::IndexedFormat::Extended)
+                        || record.number >= checkpoint.next_inode
                         || usize::try_from(record.number).is_err()
                     {
                         return Err(EUCLEAN);
@@ -580,7 +581,9 @@ fn load_namespace(
                     if verified_mount.is_none() {
                         let end = u64::from(key.1) * format::CHUNK as u64
                             + u64::from(extent.visible);
-                        if directory(inode.record) || end > inode.record.size {
+                        if directory(inode.record) || end > inode.record.size
+                            || (inode.record.is_symlink() && !inode.record.symlink_extent_valid(key.1, extent))
+                        {
                             return Err(EUCLEAN);
                         }
                         inode.payload_end = inode.payload_end.max(end);
@@ -2658,8 +2661,15 @@ pub(super) unsafe fn read_span(
         },
     )?
     else {
-        return Ok((state.decoded, 0));
+        return if inode.record.is_symlink() {
+            Err(EUCLEAN)
+        } else {
+            Ok((state.decoded, 0))
+        };
     };
+    if inode.record.is_symlink() && !inode.record.symlink_extent_valid(chunk as u32, extent) {
+        return Err(EUCLEAN);
+    }
     if chunk * format::CHUNK as u64 + u64::from(extent.visible) > inode.record.size {
         return Err(EUCLEAN);
     }
@@ -2671,6 +2681,11 @@ pub(super) unsafe fn read_span(
     // SAFETY: Bounds above and the extent decoder establish the valid span.
     unsafe {
         fill_paged_chunk(state, extent)?;
+        if inode.record.is_symlink()
+            && slice::from_raw_parts(state.decoded, extent.logical as usize).contains(&0)
+        {
+            return Err(EUCLEAN);
+        }
         Ok((state.decoded.add(within), len))
     }
 }

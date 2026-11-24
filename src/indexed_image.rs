@@ -7,7 +7,7 @@ use crate::{
     format::{crc32, CHUNK, MAX_STORED},
     indexed_check,
     indexed_checkpoint::{IndexedCheckpoint, IndexedCheckpoints, IndexedFormat},
-    inode_page::{InodeLeaf, InodeRecord, MAX_RECORDS},
+    inode_page::{InodeLeaf, InodeRecord, MAX_LINK_TARGET, MAX_RECORDS},
     invalid,
     namespace_tree::{self, Branch, Child, Index, Key, MAX_LEVEL},
     paged_image::{encode_payload, mapped_chunks},
@@ -23,7 +23,7 @@ use std::{
     io::{self, Write},
     ops::Range,
     os::unix::{
-        ffi::OsStrExt,
+        ffi::{OsStrExt, OsStringExt},
         fs::{FileExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
@@ -34,6 +34,7 @@ const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SO
 struct Input {
     inode: InodeRecord,
     source: Option<(PathBuf, Metadata, Vec<Range<u64>>)>,
+    target: Option<Vec<u8>>,
 }
 
 struct Name {
@@ -45,6 +46,7 @@ struct Name {
 #[derive(Default)]
 struct SourceTree {
     preserve_mtime: bool,
+    allow_symlinks: bool,
     inputs: Vec<Input>,
     entries: Vec<Name>,
     hardlinks: BTreeMap<(u64, u64), usize>,
@@ -56,7 +58,14 @@ impl SourceTree {
     fn collect(&mut self, path: &Path, parent: u64, name: &OsStr) -> io::Result<()> {
         let metadata = path.symlink_metadata()?;
         let directory = metadata.is_dir();
-        if !directory && !metadata.is_file() {
+        let symlink = metadata.is_symlink();
+        if symlink && !self.allow_symlinks {
+            return Err(invalid(&format!(
+                "indexed source symbolic link {:?} requires --extended-format",
+                path
+            )));
+        }
+        if !directory && !metadata.is_file() && !symlink {
             return Err(invalid(&format!(
                 "indexed source entry {:?} must be a regular file or directory",
                 path
@@ -70,7 +79,7 @@ impl SourceTree {
                     .source
                     .as_ref()
                     .ok_or_else(|| invalid("indexed hard link has no source"))?;
-                if !same_source(expected, &metadata) {
+                if !same_indexed_source(expected, &metadata) {
                     return Err(invalid("indexed hard link changed during collection"));
                 }
                 input.inode.links = input
@@ -101,13 +110,28 @@ impl SourceTree {
         } else {
             0
         };
+        let target = if symlink {
+            let target = fs::read_link(path)?.into_os_string().into_vec();
+            if !(1..=MAX_LINK_TARGET).contains(&target.len()) || target.contains(&0) {
+                return Err(invalid("invalid indexed symbolic link target"));
+            }
+            Some(target)
+        } else {
+            None
+        };
         let inode = InodeRecord {
             number,
             mode: (metadata.mode() & if directory { 0o173777 } else { 0o170777 }) as u16,
             uid: metadata.uid(),
             gid: metadata.gid(),
             links: if directory { 2 } else { 1 },
-            size: if directory { 0 } else { metadata.len() },
+            size: if let Some(target) = &target {
+                target.len() as u64
+            } else if directory {
+                0
+            } else {
+                metadata.len()
+            },
             allocated: 0,
             atime_ns: 0,
             mtime_ns,
@@ -120,14 +144,22 @@ impl SourceTree {
             if inode.size > crate::disk_v2::MAX_SIZE {
                 return Err(invalid("input exceeds the indexed file size limit"));
             }
-            let file = open_file(path, &metadata)?;
-            let mapped = mapped_chunks(&file, inode.size)?;
+            let mapped = if symlink {
+                std::iter::once(0..1).collect()
+            } else {
+                let file = open_file(path, &metadata)?;
+                mapped_chunks(&file, inode.size)?
+            };
             if metadata.nlink() > 1 {
                 self.hardlinks.insert(identity, index);
             }
             Some((path.to_owned(), metadata, mapped))
         };
-        self.inputs.push(Input { inode, source });
+        self.inputs.push(Input {
+            inode,
+            source,
+            target,
+        });
         if parent != 0 {
             self.entries.push(Name {
                 parent,
@@ -164,7 +196,7 @@ impl SourceTree {
         }
         for input in &self.inputs {
             if let Some((path, expected, _)) = &input.source {
-                if !same_source(expected, &path.symlink_metadata()?) {
+                if !same_indexed_source(expected, &path.symlink_metadata()?) {
                     return Err(invalid("indexed input changed during format"));
                 }
             }
@@ -174,11 +206,19 @@ impl SourceTree {
                 .source
                 .as_ref()
                 .ok_or_else(|| invalid("indexed hard link has no source"))?;
-            if !same_source(expected, &path.symlink_metadata()?) {
+            if !same_indexed_source(expected, &path.symlink_metadata()?) {
                 return Err(invalid("indexed hard link changed during format"));
             }
         }
         Ok(())
+    }
+}
+
+fn same_indexed_source(expected: &Metadata, actual: &Metadata) -> bool {
+    if expected.is_symlink() {
+        actual.is_symlink() && same_metadata(expected, actual)
+    } else {
+        same_source(expected, actual)
     }
 }
 
@@ -619,6 +659,9 @@ fn recompress(source: &Path, number: u64, chunk: u32, level: i32) -> io::Result<
     }
     let (_, usage) = indexed_check::verify_layout(&file, &retained, |_| Ok(()))?;
     let current = retained.current;
+    if find_inode(&file, current, number)?.is_symlink() {
+        return Err(invalid("indexed symbolic link targets are stored raw"));
+    }
     let geometry = Geometry::new(DATA_START, current.capacity, current.sequence)?;
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
     let put = |offset, page: &[u8; PAGE_SIZE]| file.write_all_at(page, offset);
@@ -959,6 +1002,7 @@ fn format(
 ) -> io::Result<()> {
     let mut tree = SourceTree {
         preserve_mtime,
+        allow_symlinks: disk_format == IndexedFormat::Extended,
         ..SourceTree::default()
     };
     tree.collect(source, 0, OsStr::new(""))?;
@@ -994,20 +1038,25 @@ fn format(
                 let (path, expected, runs) = input.source.as_ref()?;
                 let mut source = None;
                 let inode = &mut input.inode;
+                let target = input.target.as_deref();
                 let offset = &offset;
                 let mut raw = vec![0; CHUNK];
                 let mut packed = vec![0; MAX_STORED];
                 Some(runs.iter().cloned().flatten().map(move |index| {
                     let base = index * CHUNK as u64;
                     let logical = (inode.size - base).min(CHUNK as u64) as usize;
-                    if source.is_none() {
-                        source = Some(open_file(path, expected)?);
-                    }
-                    source
-                        .as_ref()
-                        .unwrap()
-                        .read_exact_at(&mut raw[..logical], base)?;
-                    let (bytes, codec) = encode_payload(&raw[..logical], &mut packed)?;
+                    let (bytes, codec) = if let Some(target) = target {
+                        (target, crate::disk_v2::RAW)
+                    } else {
+                        if source.is_none() {
+                            source = Some(open_file(path, expected)?);
+                        }
+                        source
+                            .as_ref()
+                            .unwrap()
+                            .read_exact_at(&mut raw[..logical], base)?;
+                        encode_payload(&raw[..logical], &mut packed)?
+                    };
                     let start = offset.get();
                     let end = start
                         .checked_add(crate::disk_v2::blocks(bytes.len() as u64))

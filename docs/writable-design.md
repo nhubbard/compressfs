@@ -313,9 +313,12 @@ number and raw filename bytes. Each record carries a parent, target
 inode, and name of up to 255 bytes. The codec validates the contiguous
 slot layout, unique keys, legal name components, and page CRC.
 The indexed layout uses checkpoint magic `CFSPG002` by default.
-Formatting with `--extended-format` selects `CFSPG003`. Its current
-layout and supported inode types match the default. The new magic
-reserves a compatibility boundary for future inode types. Both
+Formatting with `--extended-format` selects `CFSPG003`, which also
+supports importing symbolic links. A link uses mode `0120777` and
+one raw extent at logical chunk zero. The extent holds 1 to 4095
+bytes, with no embedded NUL, and its stored, logical, and visible
+lengths equal the inode size. The target CRC uses the ordinary extent
+checksum and the allocation occupies one 4 KiB block. Both
 retained checkpoints must use the same magic, and checkpoint
 publication and repair preserve it.
 Each checkpoint stores the UUID and capacity and sequence at the

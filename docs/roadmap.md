@@ -33,7 +33,8 @@ after interrupted conversion.
 
 The formatter's `--extended-format` option selects `CFSPG003` for newly
 created volumes. The module and offline tools preserve that magic in
-every populated slot. Symbolic links are still pending. For existing volumes, use
+every populated slot. Imported symbolic links can be resolved on a
+mounted volume. Live symlink creation is pending. For existing volumes, use
 offline copy conversion to a separate destination, verify the result
 with the new checker, then publish the completed conversion. An in-place
 transition that leaves one slot readable by older repair tools requires
