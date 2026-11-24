@@ -38,6 +38,25 @@ QEMU="$deps/qemu/qemu" GUEST_CC="$deps/guest/cc" \
 make check KDIR="$release/build" KERNEL_RUSTC="$deps/tools/rustc"
 ```
 
+With the matching NVMe modules and generic guest libraries already
+extracted into the workspace, the complete local regression matrix is:
+
+```sh
+deps="$PWD/build/deps"
+release="$deps/kernel/usr/lib/modules/7.3.5-2-cachyos"
+nvme="$deps/nvme"
+mkdir -p build/scratch
+TMPDIR="$PWD/build/scratch" \
+KERNEL_IMAGE="$release/vmlinuz" LOOP_MODULE="$deps/kernel/loop.ko" \
+QEMU="$deps/qemu/qemu" GUEST_CC="$deps/guest/cc" \
+GUEST_FSCK_RUNTIME="$deps/fsck-runtime" \
+NVME_MODULES="$nvme/common/nvme-auth.ko.zst:$nvme/common/nvme-keyring.ko.zst:$nvme/host/nvme-core.ko.zst:$nvme/host/nvme.ko.zst" \
+make check-full KDIR="$release/build" KERNEL_RUSTC="$deps/tools/rustc"
+```
+
+The generic guest libraries also cover the userspace tools that the
+matrix copies into the guest, including the SQLite accounting collector.
+
 To recover the kernel files from the local cache, extract the
 `linux-cachyos-headers-7.3.5-2-x86_64_v4.pkg.tar.zst` archive and the
 `usr/lib/modules/7.3.5-2-cachyos/vmlinuz` and
