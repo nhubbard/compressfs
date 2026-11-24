@@ -915,14 +915,24 @@ impl<D: Device> Volume<D> {
             .size(file)?
             .saturating_sub(offset)
             .min(output.len() as u64) as usize;
+        if total == 0 {
+            return Ok(0);
+        }
         let mut copied = 0;
-        let mut chunk = vec![0; CHUNK];
+        let mut scratch = Vec::new();
         while copied < total {
             let at = offset + copied as u64;
-            self.chunk(file, (at / CHUNK as u64) as u32, &mut chunk)?;
+            let index = (at / CHUNK as u64) as u32;
             let within = (at % CHUNK as u64) as usize;
             let len = (total - copied).min(CHUNK - within);
-            output[copied..copied + len].copy_from_slice(&chunk[within..within + len]);
+            let destination = &mut output[copied..copied + len];
+            if len == CHUNK {
+                self.chunk(file, index, destination)?;
+            } else {
+                scratch.resize(CHUNK, 0);
+                self.chunk(file, index, &mut scratch)?;
+                destination.copy_from_slice(&scratch[within..within + len]);
+            }
             copied += len;
         }
         Ok(total)

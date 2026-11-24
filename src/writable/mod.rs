@@ -334,14 +334,18 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
             Ok(())
         }
         (Some("read"), [] | [_, _]) => {
-            let (mut offset, mut remaining) = match arguments {
+            let (mut offset, requested) = match arguments {
                 [offset, len] => (number(offset)?, number(len)?),
-                _ => (0, volume.size(inode)?),
+                _ => (0, u64::MAX),
             };
+            let mut remaining = requested.min(volume.size(inode)?.saturating_sub(offset));
             let mut buffer = vec![0; crate::format::CHUNK];
             let mut stdout = io::stdout().lock();
             while remaining != 0 {
-                let len = remaining.min(buffer.len() as u64) as usize;
+                // Stop at the chunk boundary so an unaligned range never
+                // decodes the same frame in successive calls.
+                let chunk = buffer.len() as u64;
+                let len = remaining.min(chunk - offset % chunk) as usize;
                 let n = volume.read(inode, offset, &mut buffer[..len])?;
                 if n == 0 {
                     break;

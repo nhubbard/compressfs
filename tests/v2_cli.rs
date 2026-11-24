@@ -89,6 +89,13 @@ fn writable_image_round_trip_across_processes() {
         scratch.expect(&["read", "v2.img", "sample", "131070", "4"]),
         vec![0x6b; 4]
     );
+    assert_eq!(
+        scratch.expect(&["read", "v2.img", "sample", "1", "18446744073709551615"]),
+        expected[1..]
+    );
+    assert!(scratch
+        .expect(&["read", "v2.img", "sample", "18446744073709551615", "1"])
+        .is_empty());
     scratch.expect(&["truncate", "v2.img", "sample", "29"]);
     scratch.expect(&["truncate", "v2.img", "sample", "42"]);
     let mut wanted = vec![0x6b; 29];
