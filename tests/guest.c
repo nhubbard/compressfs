@@ -4308,6 +4308,13 @@ static void verify_indexed_cold_write(const char *device)
 	check(mincore(mapped, 4096, &resident) == 0 && (resident & 1) &&
 	      !memcmp(mapped, data, 4096) && munmap(mapped, 4096) == 0,
 	      "cold recompression preserves the resident mapped data");
+	check(posix_fadvise(fd, 0, CHUNK, POSIX_FADV_DONTNEED) == 0,
+	      "evict cached data after indexed recompression");
+	unsigned long long decodes = io_metric(root, "decode_attempts");
+
+	check_window(fd, data, CHUNK, 0, 4096);
+	check(io_metric(root, "decode_attempts") > decodes,
+	      "fresh read decodes the replacement indexed extent");
 	for (unsigned int attempt = 0; attempt < 100 && !io_metric(root, "recompress_reclaims"); attempt++)
 		usleep(100000);
 	check(io_metric(root, "recompress_reclaims") == 1 &&
