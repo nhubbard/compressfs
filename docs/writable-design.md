@@ -481,7 +481,9 @@ the cold-data worker. It tries level 10 for raw extents and level 19
 for older compressed extents that occupy more than one block.
 Compression runs outside the snapshot lock. Publication checks that
 the candidate is still unchanged and cold, and reserves both data
-and metadata while leaving foreground space. The attempt cache has
+and metadata while leaving foreground space. The guest verifies that
+demand reads defer level-19 recompression and that the resulting
+smaller frame survives fsck and remount. The attempt cache has
 4096 slots and can retry candidates after collisions. Additional
 namespace operations, background writeback, and a persistent
 allocation index remain pending for the paged format.

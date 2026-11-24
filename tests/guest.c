@@ -2089,6 +2089,54 @@ static void verify_grown_image(void)
 	puts("VM: grown image preserves retained checkpoints and uses added space");
 }
 
+static void verify_paged_level19(void)
+{
+	const char *path = ROOT "/v2-level19";
+	struct stat before, after;
+	int loop = attach("paged-cold-level19", 1);
+	unsigned char *expected = malloc(CHUNK);
+	int source, fd, root;
+
+	check(expected != NULL, "allocate expected paged level-19 data");
+	source = open_file("/fixtures/v2-level19");
+	check(read(source, expected, CHUNK) == CHUNK, "read level-19 source fixture");
+	close(source);
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations,recompress=1") == 0,
+	      "mount paged level-10 frame for stronger cold recompression");
+	fd = open_file(path);
+	root = open_file(ROOT);
+	check(fstat(fd, &before) == 0 && before.st_blocks > 8 &&
+	      report_metric(fd, STATS_XATTR, "zstd_extents") == 1,
+	      "paged level-19 fixture starts with a multiblock Zstd frame");
+	for (int i = 0; i < 16; i++) {
+		check_window(fd, expected, CHUNK, i, 1);
+		check(!io_metric(root, "level19_commits"), "demand reads keep paged data hot");
+		usleep(100000);
+	}
+	for (int i = 0; i < 100 && !io_metric(root, "level19_commits"); i++)
+		usleep(100000);
+	check(io_metric(root, "level19_commits") == 1 &&
+	      !io_metric(root, "level10_commits") && fstat(fd, &after) == 0 &&
+	      after.st_blocks < before.st_blocks && after.st_size == before.st_size &&
+	      report_metric(fd, STATS_XATTR, "sequence") == 1,
+	      "cold level-19 publication shrinks the paged Zstd allocation");
+	close(root);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount paged level-19 writer");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "remount verified level-19 frame");
+	fd = open_file(path);
+	for (size_t offset = 0; offset < CHUNK; offset += 4096)
+		check_window(fd, expected, CHUNK, offset, 4096);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount paged level-19 readback");
+	detach(loop);
+	free(expected);
+	puts("VM: paged level-19 compression waits for cold data and persists");
+}
+
 static void verify_paged(void)
 {
 	static const unsigned char expected_uuid[] = {
@@ -2352,6 +2400,7 @@ static void verify_paged(void)
 		expect_fsck_status("-n", 0);
 	detach(loop);
 	puts("VM: paged cold recompression commits a smaller extent");
+	verify_paged_level19();
 
 	loop = attach("paged-reclaimed", 1);
 	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,

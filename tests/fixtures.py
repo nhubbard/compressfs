@@ -426,6 +426,8 @@ paged_uuid = "1bfb0449885b9ae2ce530fa87a304326"
 subprocess.run([mkfs, "--paged", "format", out / "paged", "524288",
                 paged_uuid, paged_source], check=True)
 paged_source.unlink()
+subprocess.run([mkfs, "--paged", "format", out / "paged-cold-level19", "262144",
+                paged_uuid, strong_source], check=True)
 subprocess.run([mkfs, "--paged", "format", out / "paged-empty", "65536",
                 paged_uuid], check=True)
 paged_source.touch()
