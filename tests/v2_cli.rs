@@ -1445,9 +1445,11 @@ fn paged_recompression_releases_blocks_and_preserves_visible_bytes() {
     assert_eq!(scratch.fsck(&["-n", "raw"]).status.code(), Some(0));
 
     let before = fs::read(&path).unwrap();
-    assert!(run(&["recompress", "raw", "sample", "0", "19"])
-        .status
-        .success());
+    let repeated = run(&["recompress", "raw", "sample", "0", "19"]);
+    assert!(repeated.status.success(), "{:?}", repeated.stderr);
+    assert!(
+        String::from_utf8_lossy(&repeated.stdout).contains("already occupies one allocation block")
+    );
     assert!(!run(&["recompress", "raw", "sample", "0", "20"])
         .status
         .success());

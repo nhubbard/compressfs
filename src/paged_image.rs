@@ -504,6 +504,7 @@ fn update_chunk(image: &Path, name: &[u8], chunk: u32, change: ChunkChange<'_>) 
     let old = current.lookup(key, read)?.ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "no mapped extent for this chunk")
     })?;
+    let old_blocks = crate::disk_v2::blocks(u64::from(old.stored));
     let mut packed = vec![0; MAX_STORED];
     let mut bytes;
     let (bytes, codec) = match change {
@@ -514,10 +515,12 @@ fn update_chunk(image: &Path, name: &[u8], chunk: u32, change: ChunkChange<'_>) 
         ChunkChange::Recompress(level) => {
             bytes = vec![0; CHUNK];
             crate::check::read_paged_payload(&file, old, &mut packed, &mut bytes)?;
+            if old_blocks == PAGE_SIZE as u64 {
+                println!("Paged extent already occupies one allocation block");
+                return Ok(());
+            }
             let stored = codec::encode_into(&bytes[..old.visible as usize], &mut packed, level)?;
-            if crate::disk_v2::blocks(stored as u64)
-                >= crate::disk_v2::blocks(u64::from(old.stored))
-            {
+            if crate::disk_v2::blocks(stored as u64) >= old_blocks {
                 println!("Paged recompression would not free an allocation block");
                 return Ok(());
             }
@@ -548,7 +551,7 @@ fn update_chunk(image: &Path, name: &[u8], chunk: u32, change: ChunkChange<'_>) 
         crc: crc32(bytes),
     };
     if let Some(allocated) = &mut inode.allocated_bytes {
-        *allocated = *allocated - crate::disk_v2::blocks(u64::from(old.stored)) + payload_bytes;
+        *allocated = *allocated - old_blocks + payload_bytes;
     }
 
     file.write_all_at(bytes, offset)?;
