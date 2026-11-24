@@ -29,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed inspect SOURCE\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY\n       mkcompressfs --indexed inspect SOURCE\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
 
 struct Input {
     inode: InodeRecord,
@@ -397,6 +397,103 @@ fn chmod(path: &Path, number: u64, mode: u16) -> io::Result<()> {
     )
 }
 
+fn recompress(source: &Path, number: u64, chunk: u32, level: i32) -> io::Result<()> {
+    let (file, capacity) = crate::check::open_source(source, true)?;
+    let retained = indexed_check::load(&file, capacity)?;
+    if retained.degraded {
+        return Err(invalid("repair indexed checkpoints before recompressing"));
+    }
+    let (_, usage) = indexed_check::verify(&file, &retained)?;
+    let current = retained.current;
+    let geometry = Geometry::new(DATA_START, current.capacity, current.sequence)?;
+    let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
+    let put = |offset, page: &[u8; PAGE_SIZE]| file.write_all_at(page, offset);
+    let mut page = [0; PAGE_SIZE];
+    let mut ancestors = vec![[0; PAGE_SIZE]; usize::from(crate::extent_wire::MAX_LEVEL)];
+    let path = crate::extent_wire::update_path::<io::Error>(
+        current.extent_root,
+        geometry,
+        (number, chunk),
+        false,
+        &mut page,
+        &mut ancestors,
+        read,
+    )?;
+    let old = path.old().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "no mapped indexed extent for this chunk",
+        )
+    })?;
+    let mut packed = vec![0; MAX_STORED];
+    let mut bytes = vec![0; CHUNK];
+    crate::check::read_paged_payload(&file, old, &mut packed, &mut bytes)?;
+    let stored = crate::codec::encode_into(&bytes[..old.visible as usize], &mut packed, level)?;
+    let new_blocks = crate::disk_v2::blocks(stored as u64);
+    let old_blocks = crate::disk_v2::blocks(u64::from(old.stored));
+    if new_blocks >= old_blocks {
+        println!("Indexed recompression would not free an allocation block");
+        return Ok(());
+    }
+
+    let sequence = current
+        .sequence
+        .checked_add(1)
+        .ok_or_else(|| invalid("indexed checkpoint sequence exhausted"))?;
+    let gaps = || usage.free_ranges(DATA_START, current.capacity);
+    let plan = crate::extent_wire::Reservation::plan(gaps(), new_blocks, path.required())
+        .ok_or(io::ErrorKind::StorageFull)?;
+    let payload = plan.payload..plan.payload + new_blocks;
+    let mut free = gaps()
+        .flat_map(|range| range.step_by(PAGE_SIZE))
+        .filter(|address| !plan.metadata().contains(address) && !payload.contains(address));
+    packed[stored..new_blocks as usize].fill(0);
+    file.write_all_at(&packed[..new_blocks as usize], plan.payload)?;
+    let extent_root = path.replace(
+        Extent {
+            offset: plan.payload,
+            generation: sequence,
+            stored: stored as u32,
+            logical: old.visible,
+            visible: old.visible,
+            codec: crate::disk_v2::ZSTD,
+            crc: crc32(&packed[..stored]),
+        },
+        plan.metadata(),
+        &mut [0; PAGE_SIZE],
+        read,
+        put,
+        |_| {},
+    )?;
+    let inode_root = namespace_tree::update_inode(
+        current.inode_root,
+        geometry,
+        number,
+        |inode| inode.allocated -= old_blocks - new_blocks,
+        &mut vec![[0; PAGE_SIZE]; usize::from(MAX_LEVEL) + 1],
+        read,
+        || free.next().ok_or(io::ErrorKind::StorageFull.into()),
+        put,
+    )?
+    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "indexed inode not found"))?;
+    publish_update(
+        &file,
+        capacity,
+        current,
+        IndexedCheckpoint {
+            sequence,
+            extent_root,
+            inode_root,
+            ..current
+        },
+    )?;
+    println!(
+        "Reduced indexed payload allocation by {} bytes",
+        old_blocks - new_blocks
+    );
+    Ok(())
+}
+
 fn trim(path: &Path, device: bool) -> io::Result<()> {
     let (file, capacity) = if device {
         crate::check::open_block_device(path, true)?
@@ -500,6 +597,17 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
                 .filter(|&value| value <= 0o777)
                 .ok_or_else(|| invalid("invalid octal mode"))?;
             return chmod(Path::new(target), number(inode)?, mode);
+        }
+    }
+    if let [command, target, inode, chunk, level] = args.as_slice() {
+        if command == "recompress" {
+            let level = match number(level)? {
+                level @ (10 | 19) => level as i32,
+                _ => return Err(invalid("compression level must be 10 or 19")),
+            };
+            let chunk =
+                u32::try_from(number(chunk)?).map_err(|_| invalid("chunk number exceeds u32"))?;
+            return recompress(Path::new(target), number(inode)?, chunk, level);
         }
     }
     let [command, target, capacity_or_force, id, source] = args.as_slice() else {

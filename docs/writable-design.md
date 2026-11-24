@@ -357,7 +357,12 @@ recovery checkpoint, the orphan stays hidden and allocated.
 links across directories. Their extent allocations stay attached to
 one inode until its link count drops to zero. Rename over an existing
 regular file uses the same zero-link lifecycle. Directory replacement
-requires an empty target. Adaptive recompression remains unavailable.
+requires an empty target. Offline `mkcompressfs --indexed recompress
+SOURCE INODE CHUNK LEVEL` takes an exclusive claim and copies a mapped
+chunk to a new Zstd extent at level 10 or 19 when the result saves at
+least one allocation block. It replaces both the extent and inode paths
+in one checkpoint, preserving the logical bytes, timestamps, and older
+generation. Indexed background recompression remains pending.
 The optional `verify_allocations` mount checks ownership across both
 retained checkpoints and reconciles per-inode allocation totals.
 Verified mounts report the resulting free space through `statfs`.

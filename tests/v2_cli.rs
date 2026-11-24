@@ -1434,7 +1434,7 @@ fn fsck_checks_indexed_namespace_and_extents_together() {
     let scratch = Scratch::create();
     let image = fs::File::create(scratch.0.join("indexed")).unwrap();
     let (inode_root, directory_root, extent_root, payload, capacity) =
-        (8192, 12288, 16384, 20480, 24576);
+        (8192, 12288, 16384, 20480, 65536);
     image.set_len(capacity).unwrap();
     let mut page = [0; PAGE_SIZE];
     let checkpoint = IndexedCheckpoint {
@@ -1467,8 +1467,8 @@ fn fsck_checks_indexed_namespace_and_extents_together() {
     };
     let file = InodeRecord {
         number: 3,
-        size: 1,
-        allocated: 4096,
+        size: 8192,
+        allocated: 8192,
         links: 1,
         mode: 0o100644,
         ..root
@@ -1518,17 +1518,17 @@ fn fsck_checks_indexed_namespace_and_extents_together() {
             Extent {
                 offset: payload,
                 generation: 0,
-                stored: 1,
-                logical: 1,
-                visible: 1,
+                stored: 8192,
+                logical: 8192,
+                visible: 8192,
                 codec: 0,
-                crc: 0x8cdc1683,
+                crc: 0x123905c5,
             },
         ))],
         |offset, page| image.write_all_at(page, offset),
     )
     .unwrap();
-    image.write_all_at(b"x", payload).unwrap();
+    image.write_all_at(&[b'x'; 8192], payload).unwrap();
     let checked = scratch.fsck(&["-n", "indexed"]);
     assert_eq!(checked.status.code(), Some(0), "{:?}", checked.stderr);
     assert!(String::from_utf8_lossy(&checked.stdout).contains("4 inode(s), 1 unique payload(s)"));
@@ -1538,6 +1538,28 @@ fn fsck_checks_indexed_namespace_and_extents_together() {
     assert_eq!(damaged.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&damaged.stderr).contains("payload checksum mismatch"));
     image.write_all_at(b"x", payload).unwrap();
+
+    let run = |args: &[&str]| scratch.run_version("--indexed", args);
+    let recompressed = run(&["recompress", "indexed", "3", "0", "19"]);
+    assert!(recompressed.status.success(), "{:?}", recompressed.stderr);
+    assert!(String::from_utf8_lossy(&recompressed.stdout).contains("4096 bytes"));
+    let checked = scratch.fsck(&["-n", "indexed"]);
+    assert_eq!(checked.status.code(), Some(0), "{:?}", checked.stderr);
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("2 unique payload(s)"));
+    let mut previous_bytes = [0; 8192];
+    let reopened = fs::File::open(scratch.0.join("indexed")).unwrap();
+    reopened
+        .read_exact_at(&mut previous_bytes, payload)
+        .unwrap();
+    assert_eq!(previous_bytes, [b'x'; 8192]);
+    let report = run(&["inspect", "indexed"]);
+    let report = String::from_utf8_lossy(&report.stdout);
+    assert!(report.lines().any(|line| line == "allocated_bytes=4096"));
+    assert!(report.lines().any(|line| line == "zstd_extents=1"));
+    let before = fs::read(scratch.0.join("indexed")).unwrap();
+    let repeated = run(&["recompress", "indexed", "3", "0", "19"]);
+    assert!(repeated.status.success(), "{:?}", repeated.stderr);
+    assert_eq!(fs::read(scratch.0.join("indexed")).unwrap(), before);
 
     entries[2].inode = 5;
     DirectoryLeaf::encode(&mut page, directory_root, 8192, capacity, &entries).unwrap();
