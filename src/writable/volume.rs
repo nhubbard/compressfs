@@ -638,6 +638,7 @@ impl<D: Device> Volume<D> {
                 "checkpoint outcome unknown; reopen the device",
             ));
         }
+        self.require_retained_roots()?;
         let ranges = live_ranges(
             &self.snapshot,
             self.previous.as_ref(),

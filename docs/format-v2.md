@@ -214,6 +214,8 @@ the same file contents, so the superseded generation can no longer be used
 for recovery. The command reads back both checkpoints before reporting
 the released bytes. It skips publication if there are no allocations
 to release.
+If checkpoint redundancy is degraded, run `fsck.compressfs` and
+restore redundancy before reclaiming space.
 
 ## Grow a detached volume
 

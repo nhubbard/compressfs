@@ -809,10 +809,18 @@ fn reclaim_detects_a_silently_lost_checkpoint() {
         assert!(candidate.reclaim().is_err());
         let mut recovered = Volume::open(candidate.device.crash(), capacity).unwrap();
         assert_eq!(bytes(&recovered, 0), b"current bytes");
-        // A lost bank can invalidate the overwritten older slot, so its
-        // allocation may already be free when the volume is reopened.
-        let retained = recovered.retained_and_free_bytes().unwrap().0;
-        assert_eq!(recovered.reclaim().unwrap(), retained);
+        if offset == next.bank() {
+            // The new slot points at the missing bank. Restore redundancy
+            // before accepting the surviving checkpoint's free-space view.
+            assert_eq!(recovered.checkpoint_count(), 1);
+            assert_eq!(
+                recovered.reclaim().unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            recovered.repair_in_place(2).unwrap();
+        } else {
+            assert_eq!(recovered.reclaim().unwrap(), BLOCK);
+        }
         assert_eq!(recovered.reclaim().unwrap(), 0);
     }
 }
@@ -834,6 +842,10 @@ fn interrupted_offline_reclaim_keeps_current_data() {
             let mut recovered = Volume::open(volume.device.crash(), capacity).unwrap();
             assert_eq!(bytes(&recovered, 0), b"current bytes");
             recovered.verify().unwrap();
+            if recovered.checkpoint_count() == 1 {
+                let sequence = recovered.repair_sequence(false).unwrap();
+                recovered.repair_in_place(sequence).unwrap();
+            }
             recovered.reclaim().unwrap();
             assert_eq!(recovered.reclaim().unwrap(), 0);
         }
