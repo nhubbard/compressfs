@@ -65,7 +65,12 @@ unsafe extern "C" fn cfs_find_indexed_trim_range(
         return 0;
     };
     if let Some(range) = super::find_paged_trim_range(
-        gaps, mount.checkpoint.capacity, start, length, minlen, resume,
+        gaps,
+        mount.checkpoint.capacity,
+        start,
+        length,
+        minlen,
+        resume,
     ) {
         // SAFETY: C exclusively owns the output slot.
         unsafe { offset.write(range.start) };
@@ -699,10 +704,8 @@ unsafe extern "C" fn cfs_write_indexed(
         };
         payload.bytes_mut()[stored..blocks as usize].fill(0);
         let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
-        let plan = extent_wire::Reservation::plan(gaps.iter().cloned(), blocks, path.required())
-            .ok_or(ENOSPC)?;
         let extent = extent_wire::Extent {
-            offset: plan.payload,
+            offset: 0,
             generation: sequence,
             stored: stored as u32,
             logical: visible as u32,
@@ -720,7 +723,17 @@ unsafe extern "C" fn cfs_write_indexed(
             // SAFETY: These aligned pages are reserved outside both retained roots.
             unsafe { super::write_blocks(sb, offset, data) }
         };
-        let extent_root = path.replace(extent, plan.metadata(), sibling, read, put, |_| {})?;
+        // SAFETY: C pins the device and the exclusive snapshot lock protects the gaps.
+        let (extent_root, plan) = unsafe {
+            stage_indexed_extent(
+                sb,
+                gaps,
+                path,
+                sibling,
+                extent,
+                &payload.bytes()[..blocks as usize],
+            )?
+        };
         let mut free = gaps
             .iter()
             .cloned()
@@ -745,10 +758,6 @@ unsafe extern "C" fn cfs_write_indexed(
             || free.next().ok_or(ENOSPC),
             put,
         )?;
-        // SAFETY: The reservation protects the aligned payload until publication.
-        unsafe {
-            super::write_blocks(sb, plan.payload, &payload.bytes()[..blocks as usize])?;
-        }
         let next = IndexedCheckpoint {
             sequence,
             inode_root,
@@ -768,6 +777,43 @@ unsafe extern "C" fn cfs_write_indexed(
         Ok(())
     })();
     result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+/// Stage a replacement against the free ranges of both retained checkpoints.
+///
+/// The returned reservation must remain excluded while allocating the inode
+/// path. As with inode pages, staged writes become visible only at publication.
+///
+/// SAFETY: The caller pins the device and serializes allocation until publication.
+unsafe fn stage_indexed_extent(
+    sb: *mut c_void,
+    gaps: &PagedGaps,
+    path: extent_wire::UpdatePath<'_>,
+    sibling: &mut extent_wire::Page,
+    mut extent: extent_wire::Extent,
+    payload: &[u8],
+) -> Result<(u64, extent_wire::Reservation)> {
+    let plan =
+        extent_wire::Reservation::plan(gaps.iter().cloned(), payload.len() as u64, path.required())
+            .ok_or(ENOSPC)?;
+    extent.offset = plan.payload;
+    let root = path.replace(
+        extent,
+        plan.metadata(),
+        sibling,
+        |offset, page| {
+            // SAFETY: The device is pinned and the walker lends writable scratch.
+            kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
+        },
+        |offset, page| {
+            // SAFETY: The replacement path writes only reserved metadata pages.
+            unsafe { super::write_blocks(sb, offset, page) }
+        },
+        |_| {},
+    )?;
+    // SAFETY: The aligned reservation covers the entire padded payload.
+    unsafe { super::write_blocks(sb, plan.payload, payload)? };
+    Ok((root, plan))
 }
 
 #[no_mangle]
