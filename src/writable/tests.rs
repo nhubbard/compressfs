@@ -652,3 +652,32 @@ fn inactive_bank_diff_skips_only_full_matching_blocks() {
         vec![0..5 * block]
     );
 }
+
+#[test]
+fn interrupted_repair_preserves_the_verified_root() {
+    let mut seed = volume(260);
+    seed.write(0, 0, b"verified data", 1).unwrap();
+    seed.write(0, 0, b"damaged data!", 2).unwrap();
+    let capacity = seed.current.capacity;
+    let damaged = seed.snapshot.extents[&(0, 0)].offset as usize;
+    seed.device.stable[damaged] ^= 1;
+
+    for at in 1..=4 {
+        for mode in [Failure::Before, Failure::After, Failure::Tear] {
+            let mut disk = seed.device.crash();
+            disk.fail = Some((at, mode));
+            let mut volume = Volume::open(disk, capacity).unwrap();
+            assert_eq!(volume.repair_sequence().unwrap(), 1);
+            assert!(volume.repair_in_place(1).is_err(), "{at} {mode:?}");
+
+            let mut recovered = Volume::open(volume.device.crash(), capacity).unwrap();
+            if !matches!(recovered.verify(), Ok((_, 2, _))) {
+                let sequence = recovered.repair_sequence().unwrap();
+                assert_eq!(sequence, 1);
+                recovered.repair_in_place(sequence).unwrap();
+            }
+            assert_eq!(recovered.verify().unwrap().1, 2);
+            assert_eq!(bytes(&recovered, 0), b"verified data");
+        }
+    }
+}

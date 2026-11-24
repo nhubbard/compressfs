@@ -330,3 +330,32 @@ fn upgrade_v4_relocates_both_retained_generations() {
         upgraded.write_all_at(b"X", 0).unwrap();
     }
 }
+
+#[test]
+fn fsck_repairs_in_place_only_when_needed() {
+    let scratch = Scratch::create();
+    scratch.expect(&[
+        "format",
+        "repair.img",
+        "2097152",
+        "1bfb0449885b9ae2ce530fa87a304326",
+        "sample",
+    ]);
+    let repair = ["--repair-in-place", "repair.img"];
+    assert_eq!(scratch.fsck(&repair).status.code(), Some(0));
+
+    fs::write(scratch.0.join("input"), b"last good checkpoint").unwrap();
+    scratch.expect(&["write", "repair.img", "sample", "0", "input"]);
+    let source = scratch.0.join("repair.img");
+    let image = OpenOptions::new().write(true).open(&source).unwrap();
+    image.write_all_at(b"bad root", 0).unwrap();
+    assert_eq!(scratch.fsck(&["-n", "repair.img"]).status.code(), Some(4));
+    assert_eq!(scratch.fsck(&repair).status.code(), Some(1));
+    let repaired = fs::read(&source).unwrap();
+    assert_eq!(scratch.fsck(&repair).status.code(), Some(0));
+    assert_eq!(fs::read(source).unwrap(), repaired);
+    assert_eq!(
+        scratch.expect(&["read", "repair.img", "sample"]),
+        b"last good checkpoint"
+    );
+}

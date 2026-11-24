@@ -7,7 +7,7 @@ mod wire;
 mod tests;
 
 use self::volume::{Device, Volume, MAX_WRITE};
-use crate::{invalid, publish};
+use crate::{check::Repair, invalid, publish};
 use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
@@ -211,9 +211,9 @@ pub(super) fn open_image(path: &Path, writable: bool) -> io::Result<(File, u64)>
     Ok((file, metadata.len()))
 }
 
-pub(super) fn check_image(file: &File, capacity: u64, output: Option<&Path>) -> io::Result<u8> {
-    let volume = Volume::open(ImageFile(file), capacity)?;
-    if let Some(output) = output {
+pub(super) fn check_image(file: &File, capacity: u64, repair: Repair<'_>) -> io::Result<u8> {
+    let mut volume = Volume::open(ImageFile(file), capacity)?;
+    if let Repair::Copy(output) = repair {
         let sequence = volume.repair_sequence()?;
         publish(output, |destination| {
             destination.set_len(capacity)?;
@@ -223,18 +223,27 @@ pub(super) fn check_image(file: &File, capacity: u64, output: Option<&Path>) -> 
         println!("Published a repaired copy with two checkpoints from sequence {sequence}");
         return Ok(1);
     }
-    let (sequence, roots, payloads) = volume.verify()?;
-    println!("Verified v{} sequence {sequence}, {roots} valid checkpoint(s), {payloads} unique payload(s)", volume.current.version);
-    if roots == 1 {
-        let mut alternate = [0; crate::disk_v2::BLOCK as usize];
-        file.read_exact_at(
-            &mut alternate,
-            (1 - volume.current.slot()) * crate::disk_v2::BLOCK,
-        )?;
-        if sequence != 0 || alternate.iter().any(|&byte| byte != 0) {
-            eprintln!("fsck.compressfs: checkpoint redundancy is degraded");
-            return Ok(4);
+    let verification = volume.verify();
+    let needs_repair = match &verification {
+        Ok((0, 1, _)) => {
+            let mut alternate = [0; crate::disk_v2::BLOCK as usize];
+            file.read_exact_at(&mut alternate, crate::disk_v2::BLOCK)?;
+            alternate.iter().any(|&byte| byte != 0)
         }
+        Ok((_, roots, _)) => *roots == 1,
+        Err(error) => error.kind() == io::ErrorKind::InvalidData,
+    };
+    if needs_repair && matches!(repair, Repair::InPlace) {
+        let sequence = volume.repair_sequence()?;
+        volume.repair_in_place(sequence)?;
+        println!("Rebuilt checkpoint redundancy from sequence {sequence}");
+        return Ok(1);
+    }
+    let (sequence, roots, payloads) = verification?;
+    println!("Verified v{} sequence {sequence}, {roots} valid checkpoint(s), {payloads} unique payload(s)", volume.current.version);
+    if needs_repair {
+        eprintln!("fsck.compressfs: checkpoint redundancy is degraded");
+        return Ok(4);
     }
     Ok(0)
 }

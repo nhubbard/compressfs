@@ -147,6 +147,19 @@ describe the selected state. A verified repair returns 1. The source stays
 intact, including after a failed repair. Conflicting roots or a source
 without a fully readable checkpoint require manual recovery.
 
+`fsck.compressfs --repair-in-place SOURCE` restores checkpoint
+redundancy directly on a detached regular image or unmounted block
+device. It takes an exclusive advisory lock on regular files and
+an exclusive device claim on block devices. Detach any loop device
+backed by a regular image before repairing that image by path.
+The checker verifies the selected root and payloads before writing,
+publishes a metadata-only checkpoint to the alternate slot, then
+reopens and verifies both roots. The selected root and its payloads
+survive interrupted publication. Recovery from the older checkpoint
+discards changes unique to the damaged checkpoint. Use `--repair-copy`
+to preserve the source. In-place repair returns 1 after a verified
+repair and 0 if the image is already clean.
+
 `mkcompressfs --v2 verify IMAGE` opens an unmounted image read-only with
 a shared advisory lock. It reports the selected sequence and the number
 of valid roots, checks each unique referenced payload by CRC and codec,

@@ -14,6 +14,20 @@ pub trait Device {
     fn flush(&mut self) -> io::Result<()>;
 }
 
+impl<D: Device> Device for &mut D {
+    fn read(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+        D::read(self, offset, bytes)
+    }
+
+    fn write(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        D::write(self, offset, bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        D::flush(self)
+    }
+}
+
 pub struct Volume<D> {
     pub(crate) device: D,
     pub(crate) current: Checkpoint,
@@ -440,6 +454,30 @@ impl<D: Device> Volume<D> {
             }
             Err(error) => Err(error),
         }
+    }
+
+    pub fn repair_in_place(&mut self, sequence: u64) -> io::Result<()> {
+        if sequence != self.current.sequence {
+            if self.current.sequence.checked_sub(1) != Some(sequence) {
+                return Err(bad_input("invalid repair checkpoint sequence"));
+            }
+            self.snapshot = self
+                .previous
+                .take()
+                .ok_or_else(|| bad_input("missing repair checkpoint"))?;
+            self.current.sequence = sequence;
+        }
+        // A metadata-only commit selects the alternate slot and a bank other
+        // than the selected root's. The verified root and its payloads stay intact.
+        self.previous = None;
+        let transaction = self.transaction()?;
+        self.commit(transaction)?;
+        let (published, roots, _) =
+            Volume::open(&mut self.device, self.current.capacity)?.verify()?;
+        if published != self.current.sequence || roots != 2 {
+            return Err(corrupt("repair did not restore both checkpoints"));
+        }
+        Ok(())
     }
 
     // Preserve only the verified root and its live payloads in the new image.

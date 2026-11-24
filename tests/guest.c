@@ -836,14 +836,14 @@ static void verify_codec(void)
 	puts("VM: Zstd frame conformance and checksum failures verified");
 }
 
-static void expect_fsck_status(int expected)
+static void expect_fsck_status(const char *option, int expected)
 {
 	int status;
 	pid_t child = fork();
 
 	check(child >= 0, "fork block-device checker");
 	if (!child) {
-		execl("/fsck.compressfs", "fsck.compressfs", "-n", LOOP, NULL);
+		execl("/fsck.compressfs", "fsck.compressfs", option, LOOP, NULL);
 		perror("exec guest fsck");
 		_exit(127);
 	}
@@ -883,15 +883,25 @@ static void verify_block_fsck(void)
 {
 	int loop = attach("v2", 0);
 
-	expect_fsck_status(0);
+	expect_fsck_status("-n", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
 	      "mount device for checker exclusion");
-	expect_fsck_status(8);
+	expect_fsck_status("-n", 8);
+	expect_fsck_status("--repair-in-place", 8);
 	verify_stats_recorder();
 	check(umount(ROOT) == 0, "unmount device for checker");
-	expect_fsck_status(0);
+	expect_fsck_status("-n", 0);
 	detach(loop);
-	puts("VM: fsck claims unmounted block devices and refuses mounted devices");
+	loop = attach("v2-bad-latest-snapshot", 1);
+	expect_fsck_status("-n", 4);
+	expect_fsck_status("--repair-in-place", 1);
+	expect_fsck_status("-n", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+	      "mount repaired block device");
+	close(open_file(ROOT "/sample"));
+	check(umount(ROOT) == 0, "unmount repaired block device");
+	detach(loop);
+	puts("VM: fsck repairs unmounted block devices and refuses mounted devices");
 }
 
 static void verify_readonly_remount(void)

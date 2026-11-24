@@ -8,27 +8,34 @@ use std::{
     path::Path,
 };
 
-const USAGE: &str = "Usage: fsck.compressfs [-n | --repair-copy OUTPUT] SOURCE";
+const USAGE: &str = "Usage: fsck.compressfs [-n | --repair-copy OUTPUT | --repair-in-place] SOURCE";
+
+pub(super) enum Repair<'a> {
+    Check,
+    Copy(&'a Path),
+    InPlace,
+}
 
 pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     let args: Vec<_> = args.collect();
-    let (path, output) = match args.as_slice() {
+    let (path, repair) = match args.as_slice() {
         [help] if help == "--help" => {
             println!("{USAGE}");
             return Ok(0);
         }
-        [path] if !path.as_encoded_bytes().starts_with(b"-") => (path, None),
-        [flag, path] if flag == "-n" => (path, None),
-        [flag, output, path] if flag == "--repair-copy" => (path, Some(Path::new(output))),
+        [path] if !path.as_encoded_bytes().starts_with(b"-") => (path, Repair::Check),
+        [flag, path] if flag == "-n" => (path, Repair::Check),
+        [flag, path] if flag == "--repair-in-place" => (path, Repair::InPlace),
+        [flag, output, path] if flag == "--repair-copy" => (path, Repair::Copy(Path::new(output))),
         _ => return Err(invalid(USAGE)),
     };
-    let (file, capacity) = open_source(Path::new(path))?;
+    let (file, capacity) = open_source(Path::new(path), matches!(repair, Repair::InPlace))?;
     let mut header = [0; format::HEADER];
     file.read_exact_at(&mut header, 0)?;
     if &header[..format::MAGIC.len()] == format::MAGIC {
         match load_v1(&file, &header, capacity) {
             Ok(metadata) => {
-                if output.is_some() {
+                if !matches!(repair, Repair::Check) {
                     return Err(invalid("repair is supported only for checkpointed images"));
                 }
                 check_v1_payloads(&file, &metadata, capacity)?;
@@ -39,13 +46,13 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             Err(e) => return Err(e),
         }
     }
-    writable::check_image(&file, capacity, output)
+    writable::check_image(&file, capacity, repair)
 }
 
-fn open_source(path: &Path) -> io::Result<(File, u64)> {
+fn open_source(path: &Path, writable: bool) -> io::Result<(File, u64)> {
     let kind = path.metadata()?.file_type();
     if kind.is_file() {
-        return writable::open_image(path, false);
+        return writable::open_image(path, writable);
     }
     if !kind.is_block_device() {
         return Err(invalid("checker requires a regular image or block device"));
@@ -55,6 +62,7 @@ fn open_source(path: &Path) -> io::Result<(File, u64)> {
     // for the whole check so a filesystem mount cannot race the reads.
     let mut file = OpenOptions::new()
         .read(true)
+        .write(writable)
         .custom_flags(libc::O_EXCL | libc::O_NONBLOCK)
         .open(path)?;
     if !file.metadata()?.file_type().is_block_device() {

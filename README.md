@@ -128,7 +128,9 @@ The database can be queried after the filesystem is unmounted.
 supports staging with `DESTDIR`. Run the checker on a detached regular
 image or an unmounted block device. Use `-n` for a read-only check, or
 `--repair-copy OUTPUT SOURCE`
-to restore redundancy from a verified surviving v2 or v3 checkpoint.
+to restore redundancy from a verified surviving v2 through v4 checkpoint.
+`--repair-in-place SOURCE` rebuilds redundancy directly on an unmounted
+block device or detached image.
 [Recovery behavior and exit statuses](docs/format-v2.md#offline-checking-and-checkpoint-recovery)
 
 `make vm-fsck-block` also runs the checker inside the disposable guest.
