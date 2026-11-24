@@ -864,18 +864,19 @@ unsafe fn stage_indexed_extent(
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_truncate_indexed(
+unsafe extern "C" fn cfs_resize_indexed(
     sb: *mut c_void,
     metadata: *mut u8,
     number: u64,
-    size: u64,
+    offset: u64,
+    punch_end: u64,
     now_ns: i64,
     free_blocks: *mut u64,
     allocated: *mut u64,
     failure_stage: *mut u32,
 ) -> i32 {
     let result = (|| -> Result {
-        if size > crate::disk_v2::MAX_SIZE {
+        if offset > crate::disk_v2::MAX_SIZE {
             return Err(EFBIG);
         }
         // SAFETY: C pins the device and holds the snapshot lock exclusively.
@@ -901,22 +902,37 @@ unsafe extern "C" fn cfs_truncate_indexed(
         };
         let mut extent_root = current.extent_root;
         let mut total = inode.allocated;
-        if size < inode.size {
-            extent_root = extent_wire::prune_inode(
-                extent_root,
-                geometry,
-                number,
-                size,
-                pages,
-                read,
-                |page| {
-                    let address = free.next().ok_or(ENOSPC)?;
-                    extent_wire::write_relocated_page(page, address, &mut |offset, page| {
-                        put(offset, page)
-                    })?;
-                    Ok::<_, kernel::error::Error>(address)
-                },
-            )?;
+        let size = if punch_end == 0 { offset } else { inode.size };
+        if punch_end != 0 || size < inode.size {
+            let relocate = |page: &mut extent_wire::Page| {
+                let address = free.next().ok_or(ENOSPC)?;
+                extent_wire::write_relocated_page(page, address, &mut |offset, page| {
+                    put(offset, page)
+                })?;
+                Ok::<_, kernel::error::Error>(address)
+            };
+            extent_root = if punch_end != 0 {
+                extent_wire::punch_inode(
+                    extent_root,
+                    geometry,
+                    number,
+                    offset,
+                    punch_end.min(inode.size),
+                    pages,
+                    read,
+                    relocate,
+                )?
+            } else {
+                extent_wire::prune_inode(
+                    extent_root,
+                    geometry,
+                    number,
+                    size,
+                    pages,
+                    read,
+                    relocate,
+                )?
+            };
             if extent_root != current.extent_root {
                 total = 0;
                 extent_wire::walk_items(extent_root, geometry, pages, read, |item| {

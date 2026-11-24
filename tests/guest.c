@@ -4046,6 +4046,42 @@ static void indexed_readahead_probe(const char *device, bool paired)
 	check(umount(ROOT) == 0, "unmount indexed readahead fixture");
 }
 
+static void verify_indexed_punched_file(void)
+{
+	unsigned char bytes[8];
+	struct stat info;
+	int fd = open_file(ROOT "/work/punched");
+
+	check(fstat(fd, &info) == 0 && info.st_size == 2 * CHUNK + 4 &&
+	      info.st_blocks == 8 && lseek(fd, 0, SEEK_HOLE) == CHUNK &&
+	      lseek(fd, CHUNK, SEEK_DATA) < 0 && errno == ENXIO &&
+	      pread(fd, bytes, sizeof(bytes), CHUNK - 4) == sizeof(bytes) &&
+	      !memcmp(bytes, "AAAA\0\0\0\0", sizeof(bytes)),
+	      "indexed hole punch keeps the prefix and zero-fills the punched range");
+	close(fd);
+}
+
+static void punch_indexed_fixture(void)
+{
+	unsigned char *data = malloc(CHUNK);
+	int fd = open(ROOT "/work/punched", O_CREAT | O_EXCL | O_RDWR, 0644);
+
+	check(data && fd >= 0, "create indexed hole-punch fixture");
+	memset(data, 'A', CHUNK);
+	check(write(fd, data, CHUNK) == CHUNK, "write indexed punch prefix");
+	memset(data, 'B', CHUNK);
+	check(write(fd, data, CHUNK) == CHUNK && write(fd, "last", 4) == 4,
+	      "write indexed punch range and short tail");
+	check(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, CHUNK, CHUNK) == 0 &&
+	      lseek(fd, CHUNK, SEEK_DATA) == 2 * CHUNK,
+	      "indexed aligned punch preserves the later extent");
+	check(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 2 * CHUNK, 4) == 0 &&
+	      fsync(fd) == 0, "indexed aligned punch can remove a short extent at EOF");
+	close(fd);
+	free(data);
+	verify_indexed_punched_file();
+}
+
 static void indexed_format_device(bool recovered, bool repair_in_place)
 {
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed format devtmpfs");
@@ -4066,6 +4102,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 		      (root.st_mode & 0777) == (tree.st_mode & 0777),
 		      "recovery restores the earlier root permissions");
 		verify_partition_archive_file();
+		verify_indexed_punched_file();
 		int cold = open_file(ROOT "/work/cold");
 		unsigned char expected[8192];
 		memset(expected, 'C', sizeof(expected));
@@ -4161,6 +4198,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	struct stat dir;
 
 	partition_file_commands();
+	punch_indexed_fixture();
 	check(mkdir(ROOT "/work/empty", 0755) == 0 &&
 	      utimensat(AT_FDCWD, ROOT "/work", epoch, 0) == 0 &&
 	      rmdir(ROOT "/work/empty") == 0 &&
@@ -4223,6 +4261,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	      "remount preserved committed attribute ctime");
 	verify_indexed_partition_file(0600);
 	verify_partition_archive_file();
+	verify_indexed_punched_file();
 	check(umount(ROOT) == 0, "unmount the checked NVMe partition");
 }
 

@@ -341,7 +341,11 @@ Each write commits up to one logical chunk, with partial overwrites
 and sparse extension. The new payload and both replacement tree paths
 become visible together after checkpoint publication. Truncate prunes
 only the target inode's extent range, clips the boundary extent, and
-preserves holes when growing. Indexed mounts support regular-file
+preserves holes when growing. Indexed `FALLOC_FL_PUNCH_HOLE |
+FALLOC_FL_KEEP_SIZE` removes complete logical chunks in one checkpoint.
+The start must be chunk-aligned. The end must be chunk-aligned or reach
+EOF. Partial interior boundary chunks remain unsupported.
+Indexed mounts support regular-file
 creation and `mkdir` under existing directories. Creation stores a
 fresh inode number and publishes both namespace roots together.
 It currently repacks both namespace indexes into free blocks on

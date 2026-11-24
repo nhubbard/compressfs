@@ -1504,7 +1504,8 @@ static int cfs_set_file_attrs(struct mnt_idmap *idmap, struct dentry *dentry,
 	return ret;
 }
 
-static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input, size_t len);
+static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input, size_t len,
+				u64 punch_end);
 
 static int cfs_rw_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct iattr *attr)
 {
@@ -1524,7 +1525,7 @@ static int cfs_rw_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct
 	if (attr->ia_size == i_size_read(inode))
 		return 0;
 	if (s->commit.version == CFS_PAGED_VERSION)
-		return cfs_paged_update(inode, attr->ia_size, NULL, 0);
+		return cfs_paged_update(inode, attr->ia_size, NULL, 0, 0);
 	return cfs_update_inode(inode, attr->ia_size, NULL, 0, 0, false);
 }
 
@@ -1577,7 +1578,7 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 		ret = setattr_prepare(idmap, dentry, attr);
 		if (ret || attr->ia_size == i_size_read(inode))
 			return ret;
-		return cfs_paged_update(inode, attr->ia_size, NULL, 0);
+		return cfs_paged_update(inode, attr->ia_size, NULL, 0, 0);
 	}
 	if (!(attr->ia_valid & changes) || (attr->ia_valid & ~allowed) ||
 	    ((attr->ia_valid & ATTR_MODE) && (attr->ia_mode & (S_ISUID | S_ISGID | S_ISVTX))))
@@ -1660,7 +1661,7 @@ static void cfs_paged_commit_result(struct inode *inode, int ret, u32 failure_st
 }
 
 /* The caller holds i_rwsem exclusively. Paged writes publish synchronously. */
-static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input, size_t len)
+static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input, size_t len, u64 punch_end)
 {
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	loff_t old_size = i_size_read(inode);
@@ -1701,8 +1702,9 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 						input, len, now_ns, raw_budget, &s->info.free_blocks,
 						&logical, &allocated, &failure_stage);
 		} else {
-			logical = offset;
-			ret = cfs_truncate_indexed(inode->i_sb, s->metadata, inode->i_ino, offset,
+			logical = punch_end ? old_size : offset;
+			ret = cfs_resize_indexed(inode->i_sb, s->metadata, inode->i_ino, offset,
+						   punch_end,
 						   now_ns, &s->info.free_blocks, &allocated, &failure_stage);
 		}
 	} else if (input) {
@@ -1734,7 +1736,7 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 	up_write(&s->snapshot_lock);
 	memalloc_nofs_restore(nofs);
 	/* The initial invalidation leaves anonymous MAP_PRIVATE copies alone. */
-	if (!ret && !input && offset < old_size)
+	if (!ret && !input && !punch_end && offset < old_size)
 		truncate_pagecache(inode, offset);
 unlock_mapping:
 	filemap_invalidate_unlock(inode->i_mapping);
@@ -1771,7 +1773,7 @@ static ssize_t cfs_rw_write(struct kiocb *iocb, struct iov_iter *from)
 	ret = file_remove_privs(iocb->ki_filp);
 	if (!ret) {
 		if (s->commit.version == CFS_PAGED_VERSION || s->commit.version == CFS_INDEXED_VERSION)
-			ret = cfs_paged_update(inode, iocb->ki_pos, input, copied);
+			ret = cfs_paged_update(inode, iocb->ki_pos, input, copied, 0);
 		else
 			ret = cfs_update_inode(inode, iocb->ki_pos, input, copied, 0,
 					       !(iocb->ki_flags & IOCB_DSYNC));
@@ -1803,8 +1805,17 @@ static long cfs_fallocate(struct file *file, int mode, loff_t offset, loff_t len
 	inode_lock(inode);
 	if (offset < i_size_read(inode)) {
 		ret = file_remove_privs(file);
-		if (!ret)
+		if (!ret && s->commit.version == CFS_INDEXED_VERSION) {
+			u64 end = offset + length;
+
+			if (offset % s->info.chunk_size ||
+			    (end < i_size_read(inode) && end % s->info.chunk_size))
+				ret = -EOPNOTSUPP;
+			else
+				ret = cfs_paged_update(inode, offset, NULL, 0, end);
+		} else if (!ret) {
 			ret = cfs_update_inode(inode, offset, NULL, 0, offset + length, false);
+		}
 	}
 	inode_unlock(inode);
 	return ret;
@@ -3566,6 +3577,7 @@ int cfs_register(void)
 	cfs_ro_fops.read_iter = cfs_file_read_iter;
 	cfs_indexed_fops = cfs_ro_fops;
 	cfs_indexed_fops.fsync = cfs_rw_fsync;
+	cfs_indexed_fops.fallocate = cfs_fallocate;
 	cfs_indexed_fops.write_iter = cfs_rw_write;
 	cfs_indexed_fops.splice_write = iter_file_splice_write;
 	return register_filesystem(&cfs_type);

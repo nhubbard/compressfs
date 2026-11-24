@@ -928,17 +928,105 @@ pub(crate) fn prune_inode<E: From<Invalid>>(
     inode: u64,
     size: u64,
     scratch: &mut [Page],
+    read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+    relocate: impl FnMut(&mut Page) -> Result<u64, E>,
+) -> Result<u64, E> {
+    if root == 0 {
+        return Ok(0);
+    }
+    let end = (
+        inode
+            .checked_add(1)
+            .ok_or(Invalid("invalid inode for prune"))?,
+        0,
+    );
+    let visible = (size % CHUNK as u64) as u32;
+    let chunk = size / CHUNK as u64;
+    let boundary = (
+        inode,
+        u32::try_from(chunk).map_err(|_| Invalid("inode prune offset exceeds extent keys"))?,
+    );
+    let remove = if visible == 0 {
+        boundary
+    } else {
+        boundary
+            .1
+            .checked_add(1)
+            .map_or(end, |index| (inode, index))
+    };
+    let cut = Cut {
+        geometry,
+        boundary,
+        remove,
+        end,
+        visible,
+    };
+    cut_inode(root, cut, scratch, read, relocate)
+}
+
+/// Remove whole logical chunks belonging to one inode.
+#[allow(dead_code, reason = "used by the indexed kernel writer")]
+pub(crate) fn punch_inode<E: From<Invalid>>(
+    root: u64,
+    geometry: Geometry,
+    inode: u64,
+    start: u64,
+    end: u64,
+    scratch: &mut [Page],
+    read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+    relocate: impl FnMut(&mut Page) -> Result<u64, E>,
+) -> Result<u64, E> {
+    let chunk = CHUNK as u64;
+    if start >= end || !start.is_multiple_of(chunk) {
+        return Err(Invalid("invalid aligned inode punch").into());
+    }
+    let boundary = (
+        inode,
+        u32::try_from(start / chunk)
+            .map_err(|_| Invalid("inode punch offset exceeds extent keys"))?,
+    );
+    let end = match u32::try_from(end.div_ceil(chunk)) {
+        Ok(index) => (inode, index),
+        Err(_) => (
+            inode
+                .checked_add(1)
+                .ok_or(Invalid("invalid inode for punch"))?,
+            0,
+        ),
+    };
+    cut_inode(
+        root,
+        Cut {
+            geometry,
+            boundary,
+            remove: boundary,
+            end,
+            visible: 0,
+        },
+        scratch,
+        read,
+        relocate,
+    )
+}
+
+struct Cut {
+    geometry: Geometry,
+    boundary: Key,
+    remove: Key,
+    end: Key,
+    visible: u32,
+}
+
+fn cut_inode<E: From<Invalid>>(
+    root: u64,
+    cut: Cut,
+    scratch: &mut [Page],
     mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
     mut relocate: impl FnMut(&mut Page) -> Result<u64, E>,
 ) -> Result<u64, E> {
-    struct Cut {
-        geometry: Geometry,
-        boundary: Key,
-        remove: Key,
-        end: Key,
-        visible: u32,
+    if root == 0 {
+        return Ok(0);
     }
-
     fn descend<E: From<Invalid>>(
         reference: NodeRef,
         cut: &Cut,
@@ -1025,36 +1113,6 @@ pub(crate) fn prune_inode<E: From<Invalid>>(
         Ok(Some((relocate(page)?, first)))
     }
 
-    if root == 0 {
-        return Ok(0);
-    }
-    let end = (
-        inode
-            .checked_add(1)
-            .ok_or(Invalid("invalid inode for prune"))?,
-        0,
-    );
-    let visible = (size % CHUNK as u64) as u32;
-    let chunk = size / CHUNK as u64;
-    let boundary = (
-        inode,
-        u32::try_from(chunk).map_err(|_| Invalid("inode prune offset exceeds extent keys"))?,
-    );
-    let remove = if visible == 0 {
-        boundary
-    } else {
-        boundary
-            .1
-            .checked_add(1)
-            .map_or(end, |index| (inode, index))
-    };
-    let cut = Cut {
-        geometry,
-        boundary,
-        remove,
-        end,
-        visible,
-    };
     Ok(descend(
         NodeRef {
             offset: root,
