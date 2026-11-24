@@ -45,8 +45,9 @@ fixture. After inode-only changes began reusing verified directory and
 extent allocation claims, a run of the same fixture measured 0.98 ms
 of validation and 0.56 ms of checkpoint I/O. These are individual
 guest measurements. Validation still walks the staged inode tree and
-rebuilds the merged allocation ranges. An edit that expands a legacy
-inode leaf still uses full checkpoint validation.
+rebuilds the merged allocation ranges. It sorts only the staged inode
+page claims and merges them with the existing ordered claims. An edit
+that expands a legacy inode leaf still uses full checkpoint validation.
 
 An earlier direct NVMe partition run created 192 files, synced the
 directory, deleted them out of key order, and synced again. The guest
