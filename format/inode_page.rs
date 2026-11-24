@@ -48,6 +48,8 @@ impl InodeRecord {
         if self.number == 0
             || self.size > crate::disk_v2::MAX_SIZE
             || !self.allocated.is_multiple_of(PAGE_SIZE as u64)
+            || self.uid == u32::MAX
+            || self.gid == u32::MAX
             || self.mode & 0o4000 != 0
         {
             return false;
@@ -304,6 +306,24 @@ mod tests {
         assert_eq!(leaf.records().collect::<Vec<_>>(), [FILE, orphan]);
         assert_eq!(leaf.lookup(orphan.number), Some(orphan));
         assert_eq!(leaf.lookup(3), None);
+    }
+
+    #[test]
+    fn inode_leaf_rejects_invalid_ownership_ids() {
+        for file in [
+            InodeRecord {
+                uid: u32::MAX,
+                ..FILE
+            },
+            InodeRecord {
+                gid: u32::MAX,
+                ..FILE
+            },
+        ] {
+            let mut page = [0; PAGE_SIZE];
+            assert!(InodeLeaf::encode(&mut page, START, START, SIZE, &[file]).is_err());
+            assert!(InodeLeaf::decode(&page, START, START, SIZE).is_err());
+        }
     }
 
     #[test]

@@ -49,6 +49,11 @@ a separate recovery design.
 
 ## Offline namespace validation
 
+The shared indexed inode validator reserves `0xffffffff` in both
+ownership fields. Linux uses this value for an invalid UID or GID.
+Formatting, mount validation, and offline verification all reject an
+inode leaf containing it, even when the leaf checksum matches.
+
 The indexed checker remembers which directories already have a path to
 the root. It follows each unverified parent chain to a known ancestor
 before marking the chain verified. This bounds the number of parent
