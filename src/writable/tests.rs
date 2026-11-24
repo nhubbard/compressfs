@@ -21,7 +21,7 @@ struct Disk {
     operation: usize,
     fail: Option<(usize, Failure)>,
     unreadable: Option<u64>,
-    dropped_write: Option<u64>,
+    dropped_writes: Vec<u64>,
 }
 
 impl Disk {
@@ -33,7 +33,7 @@ impl Disk {
             operation: 0,
             fail: None,
             unreadable: None,
-            dropped_write: None,
+            dropped_writes: Vec::new(),
         }
     }
 
@@ -52,7 +52,7 @@ impl Disk {
             operation: 0,
             fail: None,
             unreadable: None,
-            dropped_write: None,
+            dropped_writes: Vec::new(),
         }
     }
 }
@@ -72,7 +72,7 @@ impl Device for Disk {
     }
 
     fn write(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        if self.dropped_write == Some(offset) {
+        if self.dropped_writes.contains(&offset) {
             return Ok(());
         }
         let fault = self.fault();
@@ -743,7 +743,7 @@ fn format_detects_silently_lost_initial_metadata() {
     let capacity = DATA + 4 * BLOCK;
     for offset in [0, 2 * BLOCK] {
         let mut disk = Disk::new(capacity);
-        disk.dropped_write = Some(offset);
+        disk.dropped_writes.push(offset);
         let result = Volume::format(disk, capacity, 2, [0x74; 16], vec![b"sample".to_vec()]);
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
     }
@@ -758,7 +758,7 @@ fn offline_copies_reject_silently_lost_checkpoint_writes() {
 
     for slot in [0, BLOCK] {
         let mut destination = Disk::new(capacity);
-        destination.dropped_write = Some(slot);
+        destination.dropped_writes.push(slot);
         assert_eq!(
             source
                 .copy_retained(destination, capacity, 2)
@@ -769,7 +769,7 @@ fn offline_copies_reject_silently_lost_checkpoint_writes() {
     }
 
     let mut destination = Disk::new(capacity);
-    destination.dropped_write = Some(0);
+    destination.dropped_writes.push(0);
     assert_eq!(
         source.repair_copy(destination, 1).unwrap_err().kind(),
         io::ErrorKind::InvalidData
@@ -809,12 +809,33 @@ fn interrupted_repair_preserves_the_verified_root() {
     }
 
     let mut disk = seed.device.crash();
-    disk.dropped_write = Some(seed.current.slot() * BLOCK);
+    disk.dropped_writes.push(seed.current.slot() * BLOCK);
     let mut volume = Volume::open(disk, capacity).unwrap();
     assert!(volume.repair_in_place(1).is_err());
     let operations = volume.device.operation;
     assert!(volume.write(0, 0, b"unsafe retry", 3).is_err());
     assert_eq!(volume.device.operation, operations);
+}
+
+#[test]
+fn repair_rejects_a_different_valid_checkpoint_at_the_expected_sequence() {
+    let mut seed = volume(8);
+    seed.write(0, 0, b"selected", 1).unwrap();
+    seed.write(0, 0, b"still valid", 2).unwrap();
+    let capacity = seed.current.capacity;
+    let mut disk = seed.device.crash();
+    // Leave the existing sequence-two slot and its bank intact. Both roots
+    // still verify, but the selected older contents were not republished.
+    disk.dropped_writes.push(seed.current.slot() * BLOCK);
+    disk.dropped_writes.push(seed.current.bank());
+    let mut volume = Volume::open(disk, capacity).unwrap();
+    assert_eq!(
+        volume.repair_in_place(1).unwrap_err().to_string(),
+        "repair did not restore both checkpoints"
+    );
+    let reopened = Volume::open(volume.device.crash(), capacity).unwrap();
+    assert_eq!(reopened.verify().unwrap().0, 2);
+    assert_eq!(bytes(&reopened, 0), b"still valid");
 }
 
 #[test]
@@ -829,7 +850,7 @@ fn growth_detects_a_silently_lost_checkpoint_or_snapshot() {
 
     for offset in [next.slot() * BLOCK, next.bank()] {
         let mut disk = seed.device.crash();
-        disk.dropped_write = Some(offset);
+        disk.dropped_writes.push(offset);
         let mut candidate = Volume::open(disk, new).unwrap();
         assert!(candidate.grow(new).is_err());
         assert!(candidate.grow(new).is_err());
@@ -888,7 +909,7 @@ fn reclaim_detects_a_silently_lost_checkpoint() {
 
     for offset in [next.slot() * BLOCK, next.bank()] {
         let mut disk = seed.device.crash();
-        disk.dropped_write = Some(offset);
+        disk.dropped_writes.push(offset);
         let mut candidate = Volume::open(disk, capacity).unwrap();
         assert!(candidate.reclaim().is_err());
         assert!(candidate.reclaim().is_err());

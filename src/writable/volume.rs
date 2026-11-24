@@ -716,11 +716,14 @@ impl<D: Device> Volume<D> {
         // even if publication failed before writing the checkpoint slot.
         self.frozen = true;
         result?;
-        let (published, roots, _) =
-            Volume::open(&mut self.device, self.current.capacity)?.verify()?;
-        if published != self.current.sequence || roots != 2 {
+        let reopened = Volume::open(&mut self.device, self.current.capacity)?;
+        if reopened.current != self.current
+            || reopened.snapshot != self.snapshot
+            || reopened.previous.as_ref() != Some(&self.snapshot)
+        {
             return Err(corrupt("repair did not restore both checkpoints"));
         }
+        reopened.verify()?;
         self.frozen = false;
         Ok(())
     }
@@ -779,12 +782,21 @@ impl<D: Device> Volume<D> {
             self.current.version,
         )?;
         let mut copy = Self::open(device, current.capacity)?;
+        if copy.current != current || &copy.snapshot != snapshot || copy.checkpoint_count() != 1 {
+            return Err(corrupt(
+                "repaired copy did not retain the selected checkpoint",
+            ));
+        }
         let transaction = copy.transaction()?;
         copy.commit(transaction)?;
-        let (sequence, roots, _) = Volume::open(&mut copy.device, current.capacity)?.verify()?;
-        if sequence != copy.current.sequence || roots != 2 {
+        let reopened = Volume::open(&mut copy.device, current.capacity)?;
+        if reopened.current != copy.current
+            || &reopened.snapshot != snapshot
+            || reopened.previous.as_ref() != Some(snapshot)
+        {
             return Err(corrupt("repaired copy did not retain both checkpoints"));
         }
+        reopened.verify()?;
         Ok(())
     }
 
