@@ -16,6 +16,7 @@ case "$mode" in
   --nvme-trim) nvme=1; mode=--trim ;;
   --nvme-write) nvme=1; mode=--write-io-trace ;;
   --nvme-indexed-format) nvme=1; mode=--indexed-format ;;
+  --nvme-indexed-unlink-power-cut) nvme=1; mode=--indexed-unlink-power-cut ;;
   --nvme-paged-unlink-power-cut) nvme=1; mode=--paged-unlink-power-cut ;;
   --nvme-paged-power-cut) nvme=1; mode=--paged-power-cut ;;
   --nvme-power-cut) nvme=1; mode=--power-cut ;;
@@ -27,14 +28,14 @@ case "$mode" in
   --nvme-sync-final-flush-fault) nvme=1; mode=--sync-final-flush-fault ;;
 esac
 case "$mode" in
-  ''|--concurrent|--concurrent-rw|--power-cut|--paged-power-cut|--paged-unlink-power-cut|--indexed-format|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--paged-older-root-read-fault|--paged-preflush-fault|--paged-final-flush-fault|--paged-slot-fault|--paged-batch-fault|--paged-truncate-batch-fault|--paged-create-final-flush-fault|--paged-rename-final-flush-fault|--v4-limit|--trim|--fitrim|--paged-fitrim) ;;
+  ''|--concurrent|--concurrent-rw|--power-cut|--paged-power-cut|--paged-unlink-power-cut|--indexed-unlink-power-cut|--indexed-format|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--paged-older-root-read-fault|--paged-preflush-fault|--paged-final-flush-fault|--paged-slot-fault|--paged-batch-fault|--paged-truncate-batch-fault|--paged-create-final-flush-fault|--paged-rename-final-flush-fault|--v4-limit|--trim|--fitrim|--paged-fitrim) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
 paged_flush=0
 case "$mode" in
   --paged*-preflush-fault|--paged*-final-flush-fault|--paged-slot-fault|--paged-batch-fault|--paged-truncate-batch-fault) paged_flush=1 ;;
 esac
-if [[ ( "$mode" == --concurrent* || "$mode" == --trim || "$mode" == --fitrim || "$mode" == --paged-fitrim || "$mode" == --paged-power-cut || "$mode" == --paged-unlink-power-cut || "$mode" == --indexed-format ) && "$nvme" == 0 ]]; then
+if [[ ( "$mode" == --concurrent* || "$mode" == --trim || "$mode" == --fitrim || "$mode" == --paged-fitrim || "$mode" == --paged-power-cut || "$mode" == --paged-unlink-power-cut || "$mode" == --indexed-format || "$mode" == --indexed-unlink-power-cut ) && "$nvme" == 0 ]]; then
   printf 'This probe requires the --nvme variant\n' >&2
   exit 2
 fi
@@ -203,6 +204,11 @@ elif [[ "$mode" == --indexed-format ]]; then
   printf 'nested' > "$work/root/tree/inside/sample"
   truncate -s 1048576 "$work/powercut.cfs"
   printf 'stale' | dd of="$work/powercut.cfs" bs=4096 seek=255 conv=notrunc status=none
+elif [[ "$mode" == --indexed-unlink-power-cut ]]; then
+  mkdir "$work/tree"
+  printf 'seed' > "$work/tree/sample"
+  printf 'keep' > "$work/tree/keep"
+  "$mkfs" --indexed format "$work/powercut.cfs" 524288 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/tree"
 elif [[ "$mode" == --paged-unlink-power-cut ]]; then
   printf 'seed' > "$work/sample"
   "$mkfs" --paged format "$work/powercut.cfs" 524288 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/sample"
@@ -343,6 +349,40 @@ if [[ "$mode" == --indexed-format ]]; then
   if rg -n "$faults" "$log"; then exit 1; fi
   "$fsck" -n "$drive" | tee -a "$log"
   cmp <(head -c 5 /dev/zero) <(dd if="$drive" bs=4096 skip=255 count=1 status=none | head -c 5)
+  exit
+fi
+if [[ "$mode" == --indexed-unlink-power-cut ]]; then
+  drive=$work/powercut.cfs
+  attach_nvme "$drive"
+  python3 tests/powercut.py "${VM_TIMEOUT:-180}" COMPRESSFS_INDEXED_UNLINK_CUT "${qemu_args[@]}" \
+    -append "$cmdline compressfs_powercut=indexed-unlink" 2>&1 | tee "$log"
+  if rg -n "$faults" "$log"; then exit 1; fi
+  "$fsck" -n "$drive" | tee -a "$log"
+  # The fixture has a single extent leaf, with one raw chunk per file.
+  python3 - "$drive" <<'PYTHON'
+import struct
+import sys
+
+with open(sys.argv[1], "rb") as image:
+    slot = image.read(4096)
+    assert struct.unpack_from("<Q", slot, 32)[0] == 2
+    root = struct.unpack_from("<Q", slot, 56)[0]
+    image.seek(root)
+    leaf = image.read(4096)
+    assert leaf[:8] == b"CFSEXT01" and leaf[16] == 0
+    assert struct.unpack_from("<I", leaf, 20)[0] == 2
+    assert struct.unpack_from("<QI", leaf, 112) == (3, 0)
+    address = struct.unpack_from("<Q", leaf, 124)[0]
+    assert struct.unpack_from("<I", leaf, 152)[0] == 0
+    image.seek(address)
+    assert image.read(4) == b"held"
+PYTHON
+  timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
+    -append "$cmdline compressfs_io_probe=indexed-unlink-recovered" 2>&1 | tee -a "$log"
+  rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"
+  if rg -n "$faults" "$log"; then exit 1; fi
+  "$fsck" -n "$drive" | tee -a "$log"
+  rg -q '^Verified indexed sequence 5, 3 inode\(s\), 2 unique payload\(s\)' "$log"
   exit
 fi
 if [[ "$mode" == --paged-unlink-power-cut ]]; then

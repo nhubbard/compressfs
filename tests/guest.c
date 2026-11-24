@@ -3660,7 +3660,7 @@ static void indexed_format_device(void)
 	expect_device_maintenance_format(device, "trim-device", "--indexed", "--force", 0);
 }
 
-static void paged_unlink_powercut(bool recovered)
+static void unlink_powercut(bool recovered, bool indexed)
 {
 	const char *device;
 	int fd, root;
@@ -3675,7 +3675,7 @@ static void paged_unlink_powercut(bool recovered)
 		check(fd >= 0 && unlink(ROOT "/sample") == 0 &&
 		      pwrite(fd, "held", 4, 0) == 4 && fsync(fd) == 0,
 		      "sync data through an open descriptor after unlink");
-		puts("COMPRESSFS_PAGED_UNLINK_CUT");
+		puts(indexed ? "COMPRESSFS_INDEXED_UNLINK_CUT" : "COMPRESSFS_PAGED_UNLINK_CUT");
 		for (;;)
 			pause();
 	}
@@ -3696,7 +3696,20 @@ static void paged_unlink_powercut(bool recovered)
 	      "retirement preserves the unlink and protects the prior checkpoint");
 	fd = open(ROOT "/replacement", O_RDWR | O_CREAT | O_EXCL, 0644);
 	check(fd >= 0 && write(fd, "new!", 4) == 4 && fsync(fd) == 0,
-	      "reuse the paged inode slot after recovery");
+	      "create a replacement after orphan recovery");
+	if (indexed) {
+		struct stat info;
+		char bytes[4];
+
+		check(fstat(fd, &info) == 0 && info.st_ino == 4 &&
+		      pread(fd, bytes, sizeof(bytes), 0) == sizeof(bytes) &&
+		      !memcmp(bytes, "new!", sizeof(bytes)),
+		      "indexed inode numbers advance after orphan recovery");
+		int retained = open_file(ROOT "/keep");
+		check(pread(retained, bytes, sizeof(bytes), 0) == sizeof(bytes) &&
+		      !memcmp(bytes, "keep", sizeof(bytes)), "indexed orphan recovery preserves its neighbor");
+		close(retained);
+	}
 	close(fd);
 	close(root);
 	check(umount(ROOT) == 0, "unmount paged replacement after recovery");
@@ -5260,7 +5273,9 @@ int main(void)
 		if (mode && !strcmp(mode, "paged-raw"))
 			paged_raw_powercut(false);
 		if (mode && !strcmp(mode, "paged-unlink"))
-			paged_unlink_powercut(false);
+			unlink_powercut(false, false);
+		if (mode && !strcmp(mode, "indexed-unlink"))
+			unlink_powercut(false, true);
 		if (mode && (!strcmp(mode, "paged-create-final-flush-fault") ||
 			     !strcmp(mode, "paged-rename-final-flush-fault")))
 			paged_namespace_fault(!strcmp(mode, "paged-create-final-flush-fault"));
@@ -5293,7 +5308,9 @@ int main(void)
 		else if (probe && !strcmp(probe, "paged-cold-after-cut"))
 			paged_raw_powercut(true);
 		else if (probe && !strcmp(probe, "paged-unlink-recovered"))
-			paged_unlink_powercut(true);
+			unlink_powercut(true, false);
+		else if (probe && !strcmp(probe, "indexed-unlink-recovered"))
+			unlink_powercut(true, true);
 		else if (probe && !strcmp(probe, "indexed-format"))
 			indexed_format_device();
 		else if (probe && !strcmp(probe, "paged-fitrim"))

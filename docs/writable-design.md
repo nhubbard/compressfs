@@ -672,6 +672,10 @@ after a fresh mount.
 unlinked inode still open. It verifies the orphan payload offline,
 then checks that the name stays absent and the inode slot can be reused
 after writable mount recovery.
+`vm-nvme-indexed-unlink-powercut` exercises the same lifecycle on
+the multi-inode format. It verifies the orphan's bytes offline, then
+checks that recovery preserves the neighboring file and assigns a
+fresh inode number to the replacement file.
 
 `vm-paged-slot-fault` injects an error writing the alternate slot
 and checks that the mount reports stage 5. A failed final flush reports
