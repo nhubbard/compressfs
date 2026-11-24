@@ -2109,7 +2109,7 @@ static int cfs_indexed_create_node(struct mnt_idmap *idmap, struct inode *dir,
 	entry.mode = inode->i_mode & S_IALLUGO;
 	entry.uid = i_uid_read(inode);
 	entry.gid = i_gid_read(inode);
-	ret = cfs_create_indexed(sb, s->metadata, dir->i_ino, &entry,
+	ret = cfs_add_indexed_name(sb, s->metadata, dir->i_ino, &entry, false,
 				 &s->info.free_blocks, &failure_stage);
 	if (!ret) {
 		s->commit.sequence++;
@@ -2380,6 +2380,46 @@ static const struct inode_operations cfs_root_iops = {
 	.lookup = cfs_lookup,
 };
 
+static int cfs_indexed_link(struct dentry *source, struct inode *dir, struct dentry *target)
+{
+	struct super_block *sb = dir->i_sb;
+	struct cfs_sb *s = sb->s_fs_info;
+	struct inode *inode = d_inode(source);
+	struct cfs_entry entry = {
+		.name = target->d_name.name,
+		.len = target->d_name.len,
+		.index = inode->i_ino - CFS_FIRST_INO,
+	};
+	unsigned int nofs;
+	u32 failure_stage = 0;
+	int ret;
+
+	if (entry.len > s->info.name_max)
+		return -ENAMETOOLONG;
+	nofs = memalloc_nofs_save();
+	cfs_lock_checkpoint(s);
+	if (s->remounting_ro || sb_rdonly(sb))
+		ret = -EROFS;
+	else if (s->commit.frozen)
+		ret = -EIO;
+	else
+		ret = cfs_add_indexed_name(sb, s->metadata, dir->i_ino, &entry, true,
+					   &s->info.free_blocks, &failure_stage);
+	if (!ret) {
+		s->commit.sequence++;
+		inc_nlink(inode);
+		ihold(inode);
+	} else if (failure_stage) {
+		cfs_checkpoint_failed(s, ret, failure_stage);
+		mapping_set_error(dir->i_mapping, ret);
+	}
+	up_write(&s->snapshot_lock);
+	if (!ret)
+		d_instantiate(target, inode);
+	memalloc_nofs_restore(nofs);
+	return ret;
+}
+
 static const struct inode_operations cfs_indexed_dir_iops = {
 	.getattr = cfs_rw_getattr,
 	.setattr = cfs_indexed_setattr,
@@ -2390,6 +2430,7 @@ static const struct inode_operations cfs_indexed_dir_iops = {
 	.rename = cfs_rename,
 	.unlink = cfs_remove_name,
 	.rmdir = cfs_remove_name,
+	.link = cfs_indexed_link,
 };
 
 static int cfs_discard_range(struct cfs_sb *s, u64 offset, u64 length)

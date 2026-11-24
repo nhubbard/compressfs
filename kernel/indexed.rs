@@ -988,11 +988,12 @@ unsafe extern "C" fn cfs_indexed_next_inode(metadata: *const u8, number: *mut u6
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_create_indexed(
+unsafe extern "C" fn cfs_add_indexed_name(
     sb: *mut c_void,
     metadata: *mut u8,
     parent: u64,
     entry: *const Entry,
+    link: bool,
     free_blocks: *mut u64,
     failure_stage: *mut u32,
 ) -> i32 {
@@ -1005,11 +1006,19 @@ unsafe extern "C" fn cfs_create_indexed(
         // SAFETY: A live VFS qstr owns the entry name for the whole transaction.
         let name = unsafe { slice::from_raw_parts(entry.name, entry.len) };
         let current = mount.checkpoint;
-        let number = current.next_inode;
-        if number != (entry.index as u64).checked_add(2).ok_or(EUCLEAN)? {
-            return Err(EUCLEAN);
-        }
-        let next_inode = number.checked_add(1).ok_or(ENOSPC)?;
+        let number = (entry.index as u64).checked_add(2).ok_or(EUCLEAN)?;
+        let next_inode = if link {
+            let inode = mount.inode(number)?;
+            if directory(inode) || inode.links == 0 {
+                return Err(EINVAL);
+            }
+            current.next_inode
+        } else {
+            if number != current.next_inode {
+                return Err(EUCLEAN);
+            }
+            number.checked_add(1).ok_or(ENOSPC)?
+        };
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
         if !directory(mount.inode(parent)?) {
             return Err(EINVAL);
@@ -1017,23 +1026,27 @@ unsafe extern "C" fn cfs_create_indexed(
         let mut inodes = KVVec::new();
         for inode in &mount.inodes {
             let mut record = inode.record;
-            if record.number == parent && entry.directory {
+            if (record.number == parent && !link && entry.directory)
+                || (record.number == number && link)
+            {
                 record.links = record.links.checked_add(1).ok_or(ENOSPC)?;
             }
             inodes.push(record, GFP_KERNEL)?;
         }
-        inodes.push(
-            InodeRecord {
-                number,
-                mode: entry.mode | if entry.directory { 0o040000 } else { 0o100000 },
-                uid: entry.uid,
-                gid: entry.gid,
-                links: if entry.directory { 2 } else { 1 },
-                size: 0,
-                allocated: 0,
-            },
-            GFP_KERNEL,
-        )?;
+        if !link {
+            inodes.push(
+                InodeRecord {
+                    number,
+                    mode: entry.mode | if entry.directory { 0o040000 } else { 0o100000 },
+                    uid: entry.uid,
+                    gid: entry.gid,
+                    links: if entry.directory { 2 } else { 1 },
+                    size: 0,
+                    allocated: 0,
+                },
+                GFP_KERNEL,
+            )?;
+        }
         let slot = match mount.directory_slot(parent, name) {
             Ok(_) => return Err(EEXIST),
             Err(slot) => slot,

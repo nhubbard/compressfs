@@ -346,7 +346,9 @@ zero-link inode while open descriptors use it. Eviction lets a
 worker retire its inode and extents, and writable mount retries
 retirement after a crash. If there is insufficient space to write a
 recovery checkpoint, the orphan stays hidden and allocated.
-`rmdir` removes only empty directories. Rename over an existing
+`rmdir` removes only empty directories. Regular files support hard
+links across directories. Their extent allocations stay attached to
+one inode until its link count drops to zero. Rename over an existing
 regular file uses the same zero-link lifecycle. Directory replacement
 requires an empty target. Adaptive recompression remains unavailable.
 The optional `verify_allocations` mount checks ownership across both

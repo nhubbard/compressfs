@@ -2510,15 +2510,23 @@ static void verify_indexed(void)
 	      stat(ROOT "/container", &left) == 0 && left.st_nlink == 2 &&
 	      stat(ROOT, &left) == 0 && left.st_nlink == 4,
 	      "indexed directory replacement requires an empty target and balances both link counts");
+	fd = open_file(ROOT "/victim");
+	check(link(ROOT "/victim", ROOT "/container/alias") == 0 &&
+	      fstat(fd, &left) == 0 && left.st_nlink == 2 &&
+	      stat(ROOT "/container/alias", &right) == 0 && right.st_ino == left.st_ino &&
+	      unlink(ROOT "/victim") == 0 && fstat(fd, &left) == 0 && left.st_nlink == 1,
+	      "indexed hard links share an inode and unlink preserves the other name");
+	close(fd);
 	check(umount(ROOT) == 0, "unmount indexed replacement rename");
 	if (getenv("compressfs_fsck"))
 		expect_fsck_status("-n", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "remount after indexed replacement rename");
-	fd = open_file(ROOT "/victim");
+	fd = open_file(ROOT "/container/alias");
 	check(pread(fd, bytes, sizeof(bytes), 0) == 3 && !memcmp(bytes, "new", 3) &&
-	      access(ROOT "/candidate", F_OK) < 0 && errno == ENOENT,
-	      "indexed replacement rename survives remount");
+	      access(ROOT "/candidate", F_OK) < 0 && errno == ENOENT &&
+	      access(ROOT "/victim", F_OK) < 0 && errno == ENOENT,
+	      "indexed replacement and its remaining hard link survive remount");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount indexed replacement readback");
 	detach(loop);
