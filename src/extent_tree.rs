@@ -2,240 +2,46 @@
 
 //! Experimental on-disk extent index reader.
 
-use crate::format::{crc32, CHUNK, MAX_STORED};
+use crate::format::crc32;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
 };
 
-pub const PAGE_SIZE: usize = 4096;
-const HEADER: usize = 64;
-const CRC_OFFSET: usize = PAGE_SIZE - 4;
-const MAGIC: &[u8; 8] = b"CFSEXT01";
-const LEAF_ROW: usize = 48;
-const BRANCH_ROW: usize = 24;
-const MAX_LEVEL: u8 = 8;
+use crate::extent_wire::{
+    extent, key, read_node, valid_offset, Geometry, Invalid, NodeRef, Page, BRANCH_ROW, CRC_OFFSET,
+    HEADER, LEAF_ROW, MAGIC, MAX_LEVEL,
+};
+pub use crate::extent_wire::{Extent, Key, PAGE_SIZE};
 
-/// Inode number and zero-based logical chunk number.
-pub type Key = (u64, u32);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Extent {
-    pub offset: u64,
-    pub generation: u64,
-    pub stored: u32,
-    pub logical: u32,
-    pub visible: u32,
-    pub codec: u32,
-    pub crc: u32,
+impl From<Invalid> for io::Error {
+    fn from(error: Invalid) -> Self {
+        invalid(error.0)
+    }
 }
 
 fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
-fn u64_at(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
-}
-
-fn u32_at(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
-}
-
-fn key(row: &[u8]) -> Key {
-    (u64_at(row, 0), u32_at(row, 8))
-}
-
-fn extent(row: &[u8], start: u64, capacity: u64, sequence: u64) -> io::Result<Extent> {
-    let value = Extent {
-        offset: u64_at(row, 12),
-        generation: u64_at(row, 20),
-        stored: u32_at(row, 28),
-        logical: u32_at(row, 32),
-        visible: u32_at(row, 36),
-        codec: u32_at(row, 40),
-        crc: u32_at(row, 44),
-    };
-    let length = u64::from(value.stored).next_multiple_of(PAGE_SIZE as u64);
-    if value.visible == 0
-        || value.visible > value.logical
-        || value.logical > CHUNK as u32
-        || value.generation > sequence
-        || !valid_offset(value.offset, length, start, capacity)
-        || match value.codec {
-            0 => value.stored != value.logical,
-            1 => !(1..=MAX_STORED as u32).contains(&value.stored),
-            _ => true,
-        }
-    {
-        return Err(invalid("invalid paged extent"));
-    }
-    Ok(value)
-}
-
-fn valid_offset(offset: u64, length: u64, start: u64, capacity: u64) -> bool {
-    offset >= start
-        && offset.is_multiple_of(PAGE_SIZE as u64)
-        && offset
-            .checked_add(length)
-            .is_some_and(|end| end <= capacity)
-}
-
-#[derive(Clone, Copy)]
-struct Geometry {
-    start: u64,
-    capacity: u64,
-    sequence: u64,
-}
-
-impl Geometry {
-    fn new(start: u64, capacity: u64, sequence: u64) -> io::Result<Self> {
-        if start < PAGE_SIZE as u64 || start > capacity || !start.is_multiple_of(PAGE_SIZE as u64) {
-            return Err(invalid("invalid extent tree geometry"));
-        }
-        Ok(Self {
-            start,
-            capacity,
-            sequence,
-        })
-    }
-
-    fn contains_page(self, offset: u64) -> bool {
-        valid_offset(offset, PAGE_SIZE as u64, self.start, self.capacity)
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct NodeRef {
-    offset: u64,
-    lower: Option<Key>,
-    upper: Option<Key>,
-    level: Option<u8>,
-}
-
-struct Node<'a> {
-    level: u8,
-    rows: &'a [u8],
-    width: usize,
-}
-
-impl<'a> Node<'a> {
-    fn parse(
-        page: &'a [u8; PAGE_SIZE],
-        reference: NodeRef,
-        geometry: Geometry,
-    ) -> io::Result<Self> {
-        let level = page[16];
-        let width = if level == 0 { LEAF_ROW } else { BRANCH_ROW };
-        let count = u32_at(page, 20) as usize;
-        if &page[..8] != MAGIC
-            || u64_at(page, 8) != reference.offset
-            || level > MAX_LEVEL
-            || reference.level.is_some_and(|expected| level != expected)
-            || !(1..=(CRC_OFFSET - HEADER) / width).contains(&count)
-            || page[17..20]
-                .iter()
-                .chain(&page[24..HEADER])
-                .any(|&byte| byte != 0)
-            || crc32(&page[..CRC_OFFSET]) != u32_at(page, CRC_OFFSET)
-        {
-            return Err(invalid("invalid extent node header"));
-        }
-        let end = HEADER + count * width;
-        if page[end..CRC_OFFSET].iter().any(|&byte| byte != 0) {
-            return Err(invalid("invalid extent node padding"));
-        }
-        let node = Self {
-            level,
-            rows: &page[HEADER..end],
-            width,
-        };
-        let mut previous = None;
-        for row in node.rows() {
-            let current = key(row);
-            if current.0 == 0
-                || previous.is_some_and(|old| old >= current)
-                || (previous.is_none() && reference.lower.is_some_and(|first| first != current))
-                || reference.upper.is_some_and(|limit| current >= limit)
-            {
-                return Err(invalid("invalid extent node key order or range"));
-            }
-            previous = Some(current);
-            if level == 0 {
-                extent(row, geometry.start, geometry.capacity, geometry.sequence)?;
-            } else if row[12..16] != [0; 4] || !geometry.contains_page(u64_at(row, 16)) {
-                return Err(invalid("invalid extent child pointer"));
-            }
-        }
-        Ok(node)
-    }
-
-    fn rows(&self) -> impl Iterator<Item = &'a [u8]> + Clone {
-        self.rows.chunks_exact(self.width)
-    }
-
-    fn children(&self, upper: Option<Key>) -> impl Iterator<Item = NodeRef> + '_ {
-        self.rows()
-            .zip(self.rows().skip(1).map(|row| Some(key(row))).chain([upper]))
-            .map(|(row, upper)| NodeRef {
-                offset: u64_at(row, 16),
-                lower: Some(key(row)),
-                upper,
-                level: Some(self.level - 1),
-            })
-    }
-}
-
-type Page = [u8; PAGE_SIZE];
-
-fn read_node<'a>(
-    page: &'a mut Page,
-    reference: NodeRef,
-    geometry: Geometry,
-    read: &mut impl FnMut(u64, &mut Page) -> io::Result<()>,
-) -> io::Result<Node<'a>> {
-    if !geometry.contains_page(reference.offset) {
-        return Err(invalid("extent node outside volume"));
-    }
-    read(reference.offset, page)?;
-    Node::parse(page, reference, geometry)
-}
-
 /// Look up a chunk from a checkpoint's extent root using one page of scratch.
-/// A zero root denotes an empty tree.
 pub fn lookup(
     root: u64,
     start: u64,
     capacity: u64,
     sequence: u64,
     target: Key,
-    mut read: impl FnMut(u64, &mut Page) -> io::Result<()>,
+    read: impl FnMut(u64, &mut Page) -> io::Result<()>,
 ) -> io::Result<Option<Extent>> {
-    let geometry = Geometry::new(start, capacity, sequence)?;
-    let mut reference = NodeRef {
-        offset: root,
-        ..NodeRef::default()
-    };
-    let mut page = [0; PAGE_SIZE];
-    while reference.offset != 0 {
-        let node = read_node(&mut page, reference, geometry, &mut read)?;
-        if node.level == 0 {
-            return node
-                .rows()
-                .find(|row| key(row) == target)
-                .map(|row| extent(row, start, capacity, sequence))
-                .transpose();
-        }
-        let Some(child) = node
-            .children(reference.upper)
-            .take_while(|child| child.lower <= Some(target))
-            .last()
-        else {
-            return Ok(None);
-        };
-        reference = child;
-    }
-    Ok(None)
+    crate::extent_wire::lookup(
+        root,
+        start,
+        capacity,
+        sequence,
+        target,
+        &mut [0; PAGE_SIZE],
+        read,
+    )
 }
 
 /// Validate the entire extent tree and stream its extent records in key order.
