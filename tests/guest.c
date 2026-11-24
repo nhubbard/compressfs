@@ -2595,6 +2595,14 @@ static void verify_indexed(void)
 	      !memcmp(bytes, "\0\0\0\0\0\0\0\0", sizeof(bytes)) &&
 	      io_metric(root, "read_windows") == tail_reads,
 	      "verified sparse-tail read avoids the extent tree");
+	struct fiemap empty_map = { .fm_start = 2 * CHUNK, .fm_length = CHUNK };
+
+	check(lseek(fd, 2 * CHUNK, SEEK_DATA) < 0 && errno == ENXIO &&
+	      lseek(fd, 2 * CHUNK, SEEK_HOLE) == 2 * CHUNK &&
+	      lseek(fd, 3 * CHUNK + 1, SEEK_HOLE) < 0 && errno == ENXIO &&
+	      ioctl(fd, FS_IOC_FIEMAP, &empty_map) == 0 && !empty_map.fm_mapped_extents &&
+	      io_metric(root, "read_windows") == tail_reads,
+	      "verified sparse-tail seeks and FIEMAP avoid the extent tree");
 	close(root);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount indexed truncate readback");

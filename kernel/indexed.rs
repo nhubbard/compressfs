@@ -247,9 +247,15 @@ unsafe extern "C" fn cfs_seek_indexed(
     let result = (|| -> Result<u64> {
         // SAFETY: The file pins the immutable mount metadata.
         let mount = unsafe { &*bytes.cast::<IndexedMount>() };
-        let inode = mount.inode(number)?;
-        if directory(inode) {
+        let inode = &mount.inodes[mount.inode_index(number)?];
+        if directory(inode.record) {
             return Err(EUCLEAN);
+        }
+        if offset >= inode.record.size {
+            return Err(ENXIO);
+        }
+        if mount.verified && offset >= inode.payload_end {
+            return if data { Err(ENXIO) } else { Ok(offset) };
         }
         let checkpoint = mount.checkpoint;
         let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
@@ -260,7 +266,7 @@ unsafe extern "C" fn cfs_seek_indexed(
                 checkpoint.extent_root,
                 geometry,
                 number,
-                inode.size,
+                inode.record.size,
                 offset,
                 data,
             )
@@ -293,8 +299,8 @@ unsafe extern "C" fn cfs_fiemap_indexed(
     let result = (|| -> Result<u32> {
         // SAFETY: The caller holds the snapshot lock and pins metadata and device.
         let mount = unsafe { &*metadata.cast::<IndexedMount>() };
-        let inode = mount.inode(number)?;
-        if start >= inode.size {
+        let inode = &mount.inodes[mount.inode_index(number)?];
+        if start >= inode.record.size || (mount.verified && start >= inode.payload_end) {
             return Ok(0);
         }
         let first = (number, (start / format::CHUNK as u64) as u32);
@@ -326,7 +332,7 @@ unsafe extern "C" fn cfs_fiemap_indexed(
             |(_, chunk), extent| {
                 let logical = u64::from(chunk) * format::CHUNK as u64;
                 let length = u64::from(extent.visible);
-                if logical + length > inode.size {
+                if logical + length > inode.record.size {
                     return Err(EUCLEAN);
                 }
                 if let Some(previous) = pending.take() {
