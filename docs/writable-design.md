@@ -403,8 +403,9 @@ per file, plus free and retained-only space at the root. Indexed
 checkpoint. The mounted and offline reports also break that total out
 as `retained_metadata_bytes` and `retained_payload_bytes`. A degraded
 indexed volume with a readable checkpoint can be verified and mounted
-read-only. If the newest metadata tree is unreadable, the read-only
-mount can use the older checkpoint. With allocation verification,
+read-only. A checkpoint header that returns an I/O error counts as
+unreadable. If the newest header or metadata tree is unreadable, the
+read-only mount can use the older checkpoint. With allocation verification,
 an unreadable older tree also degrades the mount while retaining
 the newest readable generation. Reports omit free-space and retained-space
 totals until checkpoint redundancy is repaired.

@@ -3157,7 +3157,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 
 	ret = cfs_load_v1(sb, s, size);
 	if (ret == -EUCLEAN || (ret == -EIO && sb_rdonly(sb))) {
-		int probe_error = ret;
+		bool probe_io_error = ret == -EIO;
 
 		kvfree(s->metadata);
 		s->metadata = NULL;
@@ -3165,7 +3165,9 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		ret = cfs_load_v2(sb, size, sb_rdonly(sb), &s->metadata, &s->length,
 				  &s->info, &s->commit);
 		s->v2 = !ret;
-		if (ret == -EUCLEAN && size >= 3 * CFS_BLOCK) {
+		probe_io_error |= ret == -EIO;
+		if ((ret == -EUCLEAN || (ret == -EIO && sb_rdonly(sb))) &&
+		    size >= 3 * CFS_BLOCK) {
 			ret = cfs_load_paged(sb, size, &s->metadata, &s->length, &s->info,
 					     s->commit.uuid, &s->commit.sequence, &s->commit.degraded,
 					     opts->verify_allocations ? &s->paged_space : NULL,
@@ -3173,7 +3175,9 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			if (!ret)
 				s->commit.version = CFS_PAGED_VERSION;
 		}
-		if (ret == -EUCLEAN && size >= 3 * CFS_BLOCK) {
+		probe_io_error |= ret == -EIO;
+		if ((ret == -EUCLEAN || (ret == -EIO && sb_rdonly(sb))) &&
+		    size >= 3 * CFS_BLOCK) {
 			ret = cfs_load_indexed(sb, size, !sb_rdonly(sb), opts->verify_allocations,
 					       &s->metadata, &s->length,
 					       &s->info, s->commit.uuid, &s->commit.sequence,
@@ -3181,7 +3185,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			if (!ret)
 				s->commit.version = CFS_INDEXED_VERSION;
 		}
-		if (ret == -EUCLEAN && probe_error == -EIO)
+		if (ret == -EUCLEAN && probe_io_error)
 			ret = -EIO;
 	}
 	if (ret)

@@ -300,6 +300,9 @@ offline reclaim, and growth followed by a verified remount.
 It abruptly stops QEMU after a raw write is synced, checks the bytes
 offline, then boots a fresh guest to recompress the recovered chunk.
 The runner compares the full chunk again and checks both checkpoints.
+`make vm-indexed-checkpoint-read-fault` injects an I/O failure into each
+checkpoint header in turn and verifies that only the read-only mount
+can use the surviving generation.
 
 The mount option `read_workspaces=N` sets the decode workspace count.
 Use a power of two from 1 to 32. The default is 4 and a fresh mount is

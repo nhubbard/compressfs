@@ -29,7 +29,7 @@ case "$mode" in
   --nvme-sync-final-flush-fault) nvme=1; mode=--sync-final-flush-fault ;;
 esac
 case "$mode" in
-  ''|--concurrent|--concurrent-rw|--power-cut|--paged-power-cut|--indexed-power-cut|--paged-unlink-power-cut|--indexed-unlink-power-cut|--indexed-format|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--paged-older-root-read-fault|--paged-preflush-fault|--paged-final-flush-fault|--paged-slot-fault|--paged-batch-fault|--paged-truncate-batch-fault|--paged-create-final-flush-fault|--paged-rename-final-flush-fault|--v4-limit|--trim|--fitrim|--paged-fitrim) ;;
+  ''|--concurrent|--concurrent-rw|--power-cut|--paged-power-cut|--indexed-power-cut|--paged-unlink-power-cut|--indexed-unlink-power-cut|--indexed-format|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--indexed-checkpoint-read-fault|--paged-older-root-read-fault|--paged-preflush-fault|--paged-final-flush-fault|--paged-slot-fault|--paged-batch-fault|--paged-truncate-batch-fault|--paged-create-final-flush-fault|--paged-rename-final-flush-fault|--v4-limit|--trim|--fitrim|--paged-fitrim) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
 paged_flush=0
@@ -256,6 +256,11 @@ elif (( paged_flush )); then
     source=("$work/sample")
   fi
   "$mkfs" --paged format "$work/powercut.cfs" 65536 829e2b2fcbcd49d7a1dfbd492dfb4320 "${source[@]}"
+elif [[ "$mode" == --indexed-checkpoint-read-fault ]]; then
+  mkdir "$work/tree"
+  printf 'indexed recovery payload' > "$work/tree/sample"
+  "$mkfs" --indexed format "$work/powercut.cfs" 65536 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/tree"
+  "$mkfs" --indexed chmod "$work/powercut.cfs" 2 600
 elif [[ "$mode" == --paged-checkpoint-read-fault || "$mode" == --paged-older-root-read-fault ]]; then
   stage_module "$LOOP_MODULE" "$work/root/loop.ko"
   stage_tool "$fsck" /fsck.compressfs
@@ -782,6 +787,18 @@ if [[ "$mode" == --v4-limit ]]; then
   qemu_args+=(-drive "if=virtio,format=raw,cache=writeback,werror=report,file=$work/powercut.cfs")
   cmdline+=" compressfs_io_probe=v4-limit"
   probe_marker=COMPRESSFS_V4_LIMIT_PASS
+elif [[ "$mode" == --indexed-checkpoint-read-fault ]]; then
+  slot=${VM_INDEXED_FAULT_SLOT:-0}
+  [[ "$slot" == 0 || "$slot" == 1 ]]
+  cat > "$work/blkdebug.conf" <<RULE
+[inject-error]
+event = "read_aio"
+sector = "$((slot * 8))"
+errno = "5"
+RULE
+  qemu_args+=(-drive "if=virtio,format=raw,rerror=report,file=blkdebug:$work/blkdebug.conf:$work/powercut.cfs")
+  cmdline+=" compressfs_io_probe=indexed-checkpoint-error-$slot"
+  probe_marker=COMPRESSFS_INDEXED_CHECKPOINT_READ_FAULT_PASS
 elif [[ "$mode" == --paged-checkpoint-read-fault || "$mode" == --paged-older-root-read-fault ]]; then
   sector=0
   probe=paged-checkpoint-error

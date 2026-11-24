@@ -5375,6 +5375,35 @@ static void checkpoint_read_fault(void)
 	puts("COMPRESSFS_CHECKPOINT_READ_FAULT_PASS");
 }
 
+static void indexed_checkpoint_read_fault(bool newest_unreadable)
+{
+	static const unsigned char payload[] = "indexed recovery payload";
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed fault devtmpfs");
+	load("/compressfs.ko", "");
+	const char *device = probe_device();
+
+	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") < 0 && errno == EIO,
+	      "indexed header I/O failure refuses writable fallback");
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "indexed read-only mount uses the readable checkpoint header");
+	int root = open_file(ROOT);
+	int fd = open_file(ROOT "/sample");
+	struct stat info;
+
+	check(report_metric(root, STATS_XATTR, "checkpoint_degraded") == 1 &&
+	      report_metric(root, STATS_XATTR, "checkpoint_roots") == 1 &&
+	      report_metric(root, STATS_XATTR, "sequence") == !newest_unreadable &&
+	      io_metric(root, "read_errors") > 0 &&
+	      fstat(fd, &info) == 0 && (info.st_mode & 0777) == (newest_unreadable ? 0644 : 0600),
+	      "indexed read-only mount reports the surviving checkpoint");
+	check_window(fd, payload, sizeof(payload) - 1, 0, sizeof(payload) - 1);
+	close(fd);
+	close(root);
+	check(umount(ROOT) == 0, "unmount indexed checkpoint fault fixture");
+	puts("COMPRESSFS_INDEXED_CHECKPOINT_READ_FAULT_PASS");
+}
+
 static void paged_checkpoint_read_fault(void)
 {
 	static const unsigned char payload[] = "paged recovery payload";
@@ -5894,6 +5923,10 @@ int main(void)
 			paged_fitrim_probe();
 		else if (probe && (!strcmp(probe, "trim") || !strcmp(probe, "fitrim")))
 			nvme_trim_probe(!strcmp(probe, "fitrim"));
+		else if (probe && !strcmp(probe, "indexed-checkpoint-error-0"))
+			indexed_checkpoint_read_fault(false);
+		else if (probe && !strcmp(probe, "indexed-checkpoint-error-1"))
+			indexed_checkpoint_read_fault(true);
 		else if (probe && !strcmp(probe, "checkpoint-error"))
 			checkpoint_read_fault();
 		else if (probe && (!strcmp(probe, "paged-checkpoint-error") ||

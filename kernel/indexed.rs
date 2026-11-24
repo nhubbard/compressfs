@@ -378,16 +378,26 @@ unsafe extern "C" fn cfs_load_indexed(
 ) -> i32 {
     let result = (|| -> Result {
         let mut inode_page = Buffer::new(PAGE)?;
-        let mut retained = IndexedCheckpoints::load(
+        let mut read_error = false;
+        let selected = IndexedCheckpoints::load(
             capacity,
             inode_page.bytes_mut().try_into().map_err(|_| EUCLEAN)?,
             |offset, page| {
                 // SAFETY: The block device stays live and page is exclusive.
-                kernel::error::to_result(unsafe {
+                let result = kernel::error::to_result(unsafe {
                     cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE)
-                })
+                });
+                if !writable && result == Err(EIO) {
+                    read_error = true;
+                    // A failed read is neither a valid checkpoint nor a blank slot.
+                    page.fill(0xff);
+                    Ok(())
+                } else {
+                    result
+                }
             },
-        )?;
+        );
+        let mut retained = selected.map_err(|error| if read_error { EIO } else { error })?;
         if writable && !verify {
             return Err(EROFS);
         }

@@ -102,6 +102,11 @@ vm-paged-checkpoint-read-fault: override export GUEST_FSCK := 1
 vm-paged-checkpoint-read-fault: tools module
 	VM_LOG="$${VM_LOG:-build/vm-paged-checkpoint-read-fault.log}" ./tests/run-vm.sh --paged-checkpoint-read-fault
 
+.PHONY: vm-indexed-checkpoint-read-fault
+vm-indexed-checkpoint-read-fault: tools module
+	VM_INDEXED_FAULT_SLOT=0 VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-checkpoint-read-fault}-0.log" ./tests/run-vm.sh --indexed-checkpoint-read-fault
+	VM_INDEXED_FAULT_SLOT=1 VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-checkpoint-read-fault}-1.log" ./tests/run-vm.sh --indexed-checkpoint-read-fault
+
 .PHONY: vm-paged-older-root-read-fault
 vm-paged-older-root-read-fault: override export GUEST_FSCK := 1
 vm-paged-older-root-read-fault: tools module
@@ -132,7 +137,7 @@ check-full: override export VM_LOG :=
 check-full: override export GUEST_FSCK := 1
 check-full: test vm-fsck-block vm-powercut vm-writeback-fault vm-flush-fault vm-final-flush-fault vm-sync-final-flush-fault \
 	vm-io-trace vm-write-io-trace vm-read-fault vm-checkpoint-read-fault vm-paged-checkpoint-read-fault vm-paged-flush-fault vm-paged-namespace-fault vm-paged-slot-fault vm-paged-batch-fault \
-	vm-paged-older-root-read-fault vm-paged-truncate-batch-fault vm-payload-write-fault vm-punch-fault vm-reclaim-fault vm-v4-limit \
+	vm-paged-older-root-read-fault vm-indexed-checkpoint-read-fault vm-paged-truncate-batch-fault vm-payload-write-fault vm-punch-fault vm-reclaim-fault vm-v4-limit \
 	vm-orphan-recovery-fault vm-create-fault vm-rename-fault \
 	vm-nvme vm-nvme-indexed-format vm-nvme-indexed-powercut vm-nvme-indexed-unlink-powercut vm-nvme-paged-powercut vm-nvme-paged-unlink-powercut vm-nvme-paged-flush-fault vm-nvme-concurrent vm-nvme-wide vm-nvme-concurrent-rw vm-nvme-trim vm-nvme-fitrim vm-nvme-paged-fitrim
 
