@@ -471,14 +471,20 @@ impl PagedClaim {
         }
     }
 
-    fn same_allocation(self, other: Self) -> bool {
-        let normalize = |claim: Self| Self {
-            payload: claim.payload.map(|(key, extent)| (key, extent_wire::Extent {
-                visible: extent.logical, ..extent
-            })),
-            ..claim
-        };
-        normalize(self) == normalize(other)
+    fn same_allocation(&self, other: &Self) -> bool {
+        if self.offset != other.offset || self.end != other.end || self.kind != other.kind {
+            return false;
+        }
+        match (&self.payload, &other.payload) {
+            (None, None) => true,
+            (Some((a_key, a)), Some((b_key, b))) => {
+                // Truncate can clip visibility without changing the stored frame.
+                a_key == b_key && a.offset == b.offset && a.generation == b.generation
+                    && a.stored == b.stored && a.logical == b.logical
+                    && a.codec == b.codec && a.crc == b.crc
+            }
+            _ => false,
+        }
     }
 }
 
@@ -658,7 +664,7 @@ fn merge_paged_claims(
     loop {
         let claim = match (left.peek(), right.peek()) {
             (Some(a), Some(b)) if a.offset == b.offset => {
-                if !a.same_allocation(**b) {
+                if !a.same_allocation(b) {
                     return Err(EUCLEAN);
                 }
                 right.next();

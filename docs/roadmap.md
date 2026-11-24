@@ -71,6 +71,10 @@ chunks. For example, 1048577 extents exercise writes beyond 128 GiB.
 In one QEMU run at that size, mount took 6.68 s and an extent insertion
 with fsync took 448 ms. Staged validation accounted for 419 ms, and
 the insertion still used six backing read windows.
+Merging and comparing claims by reference reduces intermediate copies.
+At 1,048,577 extents, a baseline run spent 332 ms in staged validation
+and a run with borrowed claims spent 360 ms. Earlier runs at this size
+varied up to 419 ms. These QEMU timings leave the latency effect uncertain.
 The sparse fixture has one visible byte in each mapped 128 KiB chunk.
 Set `VM_INDEXED_WIDE_PAYLOAD=compressed` to use full RLE chunks. In that
 mode, a 32 MiB sequential read reports successful Rust decodes and

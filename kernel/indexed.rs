@@ -422,10 +422,10 @@ unsafe extern "C" fn cfs_fiemap_indexed(
 
 // Merge physically ordered claims without dropping equal offsets. The caller
 // validates overlap after merging.
-fn merge_indexed_claims(
-    left: impl Iterator<Item = PagedClaim>,
-    right: impl Iterator<Item = PagedClaim>,
-) -> impl Iterator<Item = PagedClaim> {
+fn merge_indexed_claims<'a>(
+    left: impl Iterator<Item = &'a PagedClaim>,
+    right: impl Iterator<Item = &'a PagedClaim>,
+) -> impl Iterator<Item = &'a PagedClaim> {
     let mut left = left.peekable();
     let mut right = right.peekable();
     core::iter::from_fn(move || match (left.peek(), right.peek()) {
@@ -460,18 +460,18 @@ impl IndexedExtentEdit {
 
         let obsolete = &self.obsolete[..self.obsolete_count];
         let mut removed = 0;
-        let surviving = previous.sorted.iter().copied().filter(|claim| {
+        let surviving = previous.sorted.iter().filter(|claim| {
             if claim.kind != 0 {
                 return false;
             }
-            let replaced = self.replaced == Some(*claim)
+            let replaced = self.replaced.as_ref() == Some(*claim)
                 || (claim.payload.is_none() && obsolete.contains(&claim.offset));
             removed += usize::from(replaced);
             !replaced
         });
-        let extents = merge_indexed_claims(surviving, added.iter().copied());
-        for claim in merge_indexed_claims(namespace.iter().copied(), extents) {
-            record(claim)?;
+        let extents = merge_indexed_claims(surviving, added.iter());
+        for claim in merge_indexed_claims(namespace.iter(), extents) {
+            record(*claim)?;
         }
         if removed != obsolete.len() + usize::from(self.replaced.is_some()) {
             return Err(EUCLEAN);
@@ -695,9 +695,9 @@ fn load_namespace(
                 record_claim,
             )?;
         } else if let Some((verified, namespace)) = verified_extents.zip(namespace) {
-            let extents = verified.sorted.iter().copied().filter(|claim| claim.kind == 0);
-            for claim in merge_indexed_claims(namespace.iter().copied(), extents) {
-                record_claim(claim)?;
+            let extents = verified.sorted.iter().filter(|claim| claim.kind == 0);
+            for claim in merge_indexed_claims(namespace.iter(), extents) {
+                record_claim(*claim)?;
             }
         } else {
             extent_wire::walk_items(checkpoint.extent_root, geometry, pages, read, |item| {
@@ -1026,7 +1026,6 @@ unsafe fn finish_indexed_attrs(
         let unchanged = current_claims
             .sorted
             .iter()
-            .copied()
             .filter(|claim| claim.kind != Index::Inode as u8);
         let mut claims = PagedClaims {
             sorted: KVVec::with_capacity(
@@ -1035,8 +1034,8 @@ unsafe fn finish_indexed_attrs(
             )?,
             payload: current_claims.payload,
         };
-        for claim in merge_indexed_claims(inode_pages.iter().copied(), unchanged) {
-            claims.sorted.push(claim, GFP_KERNEL)?;
+        for claim in merge_indexed_claims(inode_pages.iter(), unchanged) {
+            claims.sorted.push(*claim, GFP_KERNEL)?;
         }
         let mut gaps = PagedGaps::new();
         let space = merge_paged_claims(&claims, &current_claims.sorted, next.capacity, |gap| {
