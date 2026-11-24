@@ -507,15 +507,14 @@ failed:
 	return ret;
 }
 
-static int cfs_wait_buffers(struct buffer_head **buffers, unsigned int count, bool writing)
+static int cfs_wait_write_buffers(struct buffer_head **buffers, unsigned int count)
 {
 	unsigned int i;
 	int ret = 0;
 
 	for (i = 0; i < count; i++) {
 		wait_on_buffer(buffers[i]);
-		if (!buffer_uptodate(buffers[i]) ||
-		    (writing && buffer_write_io_error(buffers[i])))
+		if (!buffer_uptodate(buffers[i]) || buffer_write_io_error(buffers[i]))
 			ret = -EIO;
 	}
 	return ret;
@@ -547,16 +546,21 @@ static int cfs_read_window(struct super_block *sb, u64 offset, u8 *dst, size_t l
 		bh_read_batch(count, buffers);
 		blk_finish_plug(&plug);
 	}
-	ret = cfs_wait_buffers(buffers, count, false);
-	if (!ret) {
-		for (i = 0; i < count; i++) {
-			size_t copied = min(len, CFS_BLOCK - within);
+	/*
+	 * The caller discards a failed read. Copy completed blocks while
+	 * later blocks can still be in flight, and drain the batch on error.
+	 */
+	for (i = 0; i < count; i++) {
+		size_t copied = min(len, CFS_BLOCK - within);
 
+		wait_on_buffer(buffers[i]);
+		if (!buffer_uptodate(buffers[i]))
+			ret = -EIO;
+		if (!ret)
 			memcpy(dst, buffers[i]->b_data + within, copied);
-			len -= copied;
-			dst += copied;
-			within = 0;
-		}
+		len -= copied;
+		dst += copied;
+		within = 0;
 	}
 	cfs_put_buffers(buffers, count);
 	return ret;
@@ -646,7 +650,7 @@ static int cfs_submit_write_window(struct buffer_head **buffers, const u8 **sour
 	blk_finish_plug(&plug);
 
 	/* A checkpoint must never follow a failed payload or metadata write. */
-	return cfs_wait_buffers(buffers, count, true);
+	return cfs_wait_write_buffers(buffers, count);
 }
 
 int cfs_write_segments(struct super_block *sb, const struct cfs_write_segment *segments,
