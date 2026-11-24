@@ -493,6 +493,36 @@ fn fsck_repairs_in_place_only_when_needed() {
 }
 
 #[test]
+fn fsck_rebuilds_a_damaged_alternate_slot_on_a_fresh_volume() {
+    let scratch = Scratch::create();
+    scratch.expect(&[
+        "format",
+        "fresh.img",
+        "2097152",
+        "1bfb0449885b9ae2ce530fa87a304326",
+        "sample",
+    ]);
+    assert_eq!(scratch.fsck(&["-n", "fresh.img"]).status.code(), Some(0));
+    let image = OpenOptions::new()
+        .write(true)
+        .open(scratch.0.join("fresh.img"))
+        .unwrap();
+    image.write_all_at(b"incomplete checkpoint", 4096).unwrap();
+    assert_eq!(scratch.fsck(&["-n", "fresh.img"]).status.code(), Some(4));
+    assert_eq!(
+        scratch
+            .fsck(&["--repair-in-place", "fresh.img"])
+            .status
+            .code(),
+        Some(1)
+    );
+    let checked = scratch.fsck(&["-n", "fresh.img"]);
+    assert_eq!(checked.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("sequence 1, 2 valid checkpoint"));
+    assert!(scratch.expect(&["read", "fresh.img", "sample"]).is_empty());
+}
+
+#[test]
 fn device_format_refuses_regular_images() {
     let scratch = Scratch::create();
     let path = scratch.0.join("existing.img");

@@ -459,12 +459,7 @@ pub(super) fn check_image(file: &File, capacity: u64, repair: Repair<'_>) -> io:
         return Ok(8);
     }
     let needs_repair = match &verification {
-        Ok((0, 1, _)) => {
-            let mut alternate = [0; crate::disk_v2::BLOCK as usize];
-            file.read_exact_at(&mut alternate, crate::disk_v2::BLOCK)?;
-            alternate.iter().any(|&byte| byte != 0)
-        }
-        Ok((_, roots, _)) => *roots == 1,
+        Ok(_) => !volume.has_complete_root_set()?,
         Err(error) => error.kind() == io::ErrorKind::InvalidData,
     };
     if needs_repair && matches!(repair, Repair::InPlace) {
