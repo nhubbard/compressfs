@@ -625,3 +625,13 @@ with (out / "indexed-branched").open("r+b") as image:
 subprocess.run([mkfs, "--indexed", "grow", out / "indexed-branched"], check=True)
 subprocess.run([mkfs, "--indexed", "chmod", out / "indexed-branched", "251", "600"],
                check=True)
+
+
+# Damage each inode root in isolation while leaving both slot headers intact.
+for slot in (0, 4096):
+    indexed = bytearray((out / "indexed-branched").read_bytes())
+    root = struct.unpack_from("<Q", indexed, slot + 40)[0]
+    peer_root = struct.unpack_from("<Q", indexed, (4096 - slot) + 40)[0]
+    assert root != peer_root
+    indexed[root] ^= 1
+    save("indexed-bad-newest-root" if slot == 0 else "indexed-bad-older-root", indexed)

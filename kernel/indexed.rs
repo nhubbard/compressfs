@@ -9,7 +9,7 @@ use kernel::{
     alloc::{flags::GFP_KERNEL, KBox, KVVec},
     error::{
         code::{
-            EEXIST, EFBIG, EINVAL, ENOENT, ENOSPC, ENOTEMPTY, ENXIO, EOVERFLOW, EROFS, EUCLEAN,
+            EEXIST, EFBIG, EINVAL, EIO, ENOENT, ENOSPC, ENOTEMPTY, ENXIO, EOVERFLOW, EROFS, EUCLEAN,
         },
         Result,
     },
@@ -378,7 +378,7 @@ unsafe extern "C" fn cfs_load_indexed(
 ) -> i32 {
     let result = (|| -> Result {
         let mut inode_page = Buffer::new(PAGE)?;
-        let retained = IndexedCheckpoints::load(
+        let mut retained = IndexedCheckpoints::load(
             capacity,
             inode_page.bytes_mut().try_into().map_err(|_| EUCLEAN)?,
             |offset, page| {
@@ -391,11 +391,39 @@ unsafe extern "C" fn cfs_load_indexed(
         if writable && !verify {
             return Err(EROFS);
         }
-        let checkpoint = retained.current;
         if writable && retained.degraded {
             return Err(EUCLEAN);
         }
-        let (mut mount, claims) = load_namespace(sb, checkpoint, verify)?;
+        let recoverable = |error| !writable && (error == EUCLEAN || error == EIO);
+        let (mut mount, claims) = match load_namespace(sb, retained.current, verify) {
+            Ok(loaded) => loaded,
+            Err(error) if recoverable(error) => {
+                let previous = retained.previous.take().ok_or(error)?;
+                let loaded = load_namespace(sb, previous, verify)?;
+                retained.current = previous;
+                retained.degraded = true;
+                loaded
+            }
+            Err(error) => return Err(error),
+        };
+        let checkpoint = retained.current;
+        let previous = if verify {
+            match retained
+                .previous
+                .map(|previous| load_namespace(sb, previous, true))
+                .transpose()
+            {
+                Ok(previous) => previous,
+                Err(error) if recoverable(error) => {
+                    retained.previous = None;
+                    retained.degraded = true;
+                    None
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
         mount.roots += u32::from(retained.previous.is_some());
         mount.update_totals();
         let root = mount.inode(1)?;
@@ -404,10 +432,6 @@ unsafe extern "C" fn cfs_load_indexed(
         if retained.degraded {
             mount.space.payload = claims.payload;
         } else if verify {
-            let previous = retained
-                .previous
-                .map(|previous| load_namespace(sb, previous, true))
-                .transpose()?;
             if let Some((prior, _)) = previous.as_ref() {
                 if mount.inodes.iter().any(|inode| {
                     inode.record.number < prior.checkpoint.next_inode

@@ -403,8 +403,11 @@ per file, plus free and retained-only space at the root. Indexed
 checkpoint. The mounted and offline reports also break that total out
 as `retained_metadata_bytes` and `retained_payload_bytes`. A degraded
 indexed volume with a readable checkpoint can be verified and mounted
-read-only. Its reports omit free-space and retained-space totals until
-checkpoint redundancy is repaired.
+read-only. If the newest metadata tree is unreadable, the read-only
+mount can use the older checkpoint. With allocation verification,
+an unreadable older tree also degrades the mount while retaining
+the newest readable generation. Reports omit free-space and retained-space
+totals until checkpoint redundancy is repaired.
 
 `mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY`
 builds an offline-testable indexed image from a directory tree.

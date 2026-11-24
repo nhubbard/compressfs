@@ -2613,6 +2613,27 @@ static void verify_indexed(void)
 	close(fd);
 	check(umount(ROOT) == 0, "unmount indexed replacement readback");
 	detach(loop);
+	const char *const damaged_roots[] = {"indexed-bad-newest-root", "indexed-bad-older-root"};
+	for (unsigned int i = 0; i < 2; i++) {
+		loop = attach(damaged_roots[i], 1);
+		check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") < 0 &&
+		      errno == EUCLEAN, "damaged indexed root refuses writable mount");
+		check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+		      "mount the surviving indexed root after metadata damage");
+		fd = open_file(path);
+		root = open_file(ROOT);
+		check(report_metric(root, STATS_XATTR, "checkpoint_roots") == 1 &&
+		      report_metric(root, STATS_XATTR, "checkpoint_degraded") == 1 &&
+		      report_metric(root, STATS_XATTR, "sequence") == 1 + i &&
+		      fstat(fd, &left) == 0 && (left.st_mode & 0777) == (i ? 0600 : 0644) &&
+		      pread(fd, bytes, sizeof(bytes), CHUNK - 4) == sizeof(bytes) &&
+		      !memcmp(bytes, "WWWWlast", sizeof(bytes)),
+		      "indexed recovery exposes the surviving generation and intact bytes");
+		close(root);
+		close(fd);
+		check(umount(ROOT) == 0, "unmount indexed root recovery fixture");
+		detach(loop);
+	}
 	puts("VM: branched indexed directory and compressed reads verified");
 }
 
