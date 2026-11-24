@@ -900,6 +900,7 @@ RULE
   qemu_args+=(-drive "if=virtio,format=raw,rerror=report,file=blkdebug:$work/blkdebug.conf:$work/powercut.cfs")
   cmdline+=" compressfs_io_probe=indexed-checkpoint-error-$slot"
   probe_marker=COMPRESSFS_INDEXED_CHECKPOINT_READ_FAULT_PASS
+  probe_diagnostic="verified indexed sequence $((1 - slot)), alternate checkpoint invalid or unreadable"
 elif [[ "$mode" == --paged-checkpoint-read-fault || "$mode" == --paged-older-root-read-fault ]]; then
   sector=0
   probe=paged-checkpoint-error
@@ -985,6 +986,9 @@ fi
 if [[ -n "$probe_marker" ]] && ! rg -q "^$probe_marker[[:space:]]*$" "$log"; then
   printf 'CompressFS I/O probe did not report a pass. See %s\n' "$log" >&2
   exit 1
+fi
+if [[ "$mode" == --indexed-checkpoint-read-fault ]]; then
+  rg -Fq "$probe_diagnostic" "$log"
 fi
 
 if [[ "$mode" == --trim || "$mode" == --fitrim || "$mode" == --paged-fitrim ]]; then

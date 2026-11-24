@@ -5907,7 +5907,7 @@ static void indexed_checkpoint_read_fault(bool newest_unreadable)
 	close(fd);
 	close(root);
 	check(umount(ROOT) == 0, "unmount indexed checkpoint fault fixture");
-	expect_offline_check(device, "-n", NULL, 8);
+	expect_offline_check(device, "-n", NULL, 4);
 	char inspection[2048];
 
 	inspect_device("--indexed", device, inspection, sizeof(inspection));

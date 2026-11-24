@@ -283,7 +283,7 @@ pub(crate) fn verify_layout(
 }
 
 pub(crate) fn check(file: &File, capacity: u64) -> io::Result<u8> {
-    let retained = load(file, capacity)?;
+    let retained = load_readable(file, capacity)?;
     let (totals, usage) = match verify(file, &retained) {
         Ok(verified) => verified,
         Err(error) if retained.previous.is_some() && recoverable(&error) => {
@@ -307,7 +307,7 @@ pub(crate) fn check(file: &File, capacity: u64) -> io::Result<u8> {
     let sequence = retained.current.sequence;
     if retained.degraded {
         eprintln!(
-            "fsck.compressfs: verified indexed sequence {sequence}, alternate checkpoint invalid"
+            "fsck.compressfs: verified indexed sequence {sequence}, alternate checkpoint invalid or unreadable"
         );
         Ok(4)
     } else {

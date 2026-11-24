@@ -72,6 +72,9 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             let mut magic = [0; 8];
             if file.read_exact_at(&mut magic, PAGE_SIZE as u64).is_ok() {
                 match repair {
+                    Repair::Check if &magic == crate::indexed_checkpoint::MAGIC => {
+                        return crate::indexed_check::check(&file, capacity);
+                    }
                     Repair::Copy(output) if &magic == paged_checkpoint::MAGIC => {
                         return repair_paged_copy(&file, capacity, output);
                     }
