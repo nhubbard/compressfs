@@ -188,6 +188,12 @@ fn fsck_literal_sources_preserve_exit_statuses() {
         (&["-n", "--", "--help"], 0),
         (&["-p", "--", "--help"], 0),
         (&["-a", "--", "--help"], 0),
+        (&["-a", "-f", "--", "--help"], 0),
+        (&["-f", "-p", "--", "--help"], 0),
+        (&["-f", "--", "--help"], 0),
+        (&["-a", "-f", "--", "-truncated"], 4),
+        (&["-a", "-n", "--", "--help"], 16),
+        (&["-a", "-f"], 16),
         (&["--", "-truncated"], 4),
         (&["--", "-missing"], 8),
         (&["-missing"], 16),
@@ -225,6 +231,8 @@ fn fsck_repairs_a_copy_without_touching_the_source() {
     let degraded = scratch.fsck(&["-n", "v2.img"]);
     assert_eq!(degraded.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&degraded.stdout).contains("Verified v2 sequence 1"));
+    assert_eq!(scratch.fsck(&["-a", "-f", "v2.img"]).status.code(), Some(4));
+    assert_eq!(fs::read(&source).unwrap(), before);
     let repair = ["--repair-copy", "repaired", "v2.img"];
     assert_eq!(scratch.fsck(&repair).status.code(), Some(1));
     assert_eq!(scratch.fsck(&repair).status.code(), Some(8));
@@ -2065,6 +2073,10 @@ fn fsck_repairs_indexed_from_either_surviving_checkpoint() {
             "repair can use verified sequence {}",
             1 - damaged_sequence
         )));
+        assert_eq!(
+            scratch.fsck(&["-a", "-f", "damaged"]).status.code(),
+            Some(4)
+        );
         assert_eq!(fs::read(&source).unwrap(), before);
 
         let output = format!("repaired-{damaged_sequence}");

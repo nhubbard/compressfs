@@ -14,10 +14,22 @@ use std::{
     path::Path,
 };
 
-const USAGE: &str = "Usage: fsck.compressfs [-n | -p | -a | --repair-copy OUTPUT | --salvage-copy OUTPUT | --repair-in-place] [--] SOURCE";
+const USAGE: &str = "Usage: fsck.compressfs [-n | -p | -a] [-f] [--] SOURCE
+       fsck.compressfs (--repair-copy OUTPUT | --salvage-copy OUTPUT | --repair-in-place) [--] SOURCE";
 
 fn check_flag(flag: &OsStr) -> bool {
     matches!(flag.as_bytes(), b"-n" | b"-p" | b"-a")
+}
+
+fn check_options(options: &[OsString]) -> bool {
+    match options {
+        [] => true,
+        [flag] => check_flag(flag) || flag == "-f",
+        [first, second] => {
+            (first == "-f" && check_flag(second)) || (check_flag(first) && second == "-f")
+        }
+        _ => false,
+    }
 }
 
 pub(super) enum Repair<'a> {
@@ -38,13 +50,11 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     // A separator immediately before the source lets image names start with '-'.
     // Keep option arguments in place so a copy destination may also be named '--'.
     let source_is_literal = match args.as_slice() {
-        [separator, _] => separator == "--",
-        [flag, separator, _] => {
-            (check_flag(flag) || flag == "--repair-in-place") && separator == "--"
-        }
-        [flag, _, separator, _] => {
-            (flag == "--repair-copy" || flag == "--salvage-copy") && separator == "--"
-        }
+        [options @ .., separator, _] if separator == "--" => match options {
+            [flag] if flag == "--repair-in-place" => true,
+            [flag, _] if flag == "--repair-copy" || flag == "--salvage-copy" => true,
+            _ => check_options(options),
+        },
         _ => false,
     };
     if source_is_literal {
@@ -55,15 +65,17 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             println!("{USAGE}");
             return Ok(0);
         }
-        [path] if source_is_literal || !path.as_encoded_bytes().starts_with(b"-") => {
-            (path, Repair::Check)
-        }
-        // Boot-time checks must not choose a recovery checkpoint on their own.
-        [flag, path] if check_flag(flag) => (path, Repair::Check),
         [flag, path] if flag == "--repair-in-place" => (path, Repair::InPlace),
         [flag, output, path] if flag == "--repair-copy" => (path, Repair::Copy(Path::new(output))),
         [flag, output, path] if flag == "--salvage-copy" => {
             (path, Repair::Salvage(Path::new(output)))
+        }
+        // Every check verifies all payloads, so force has the same read-only semantics.
+        [options @ .., path]
+            if check_options(options)
+                && (source_is_literal || !path.as_encoded_bytes().starts_with(b"-")) =>
+        {
+            (path, Repair::Check)
         }
         _ => return Err(invalid(USAGE)),
     };

@@ -423,6 +423,11 @@ block device or detached image. It supports v2 through v4 and indexed volumes.
 damaged extents with holes in a new image.
 [Recovery behavior and exit statuses](docs/format-v2.md#offline-checking-and-checkpoint-recovery)
 
+The system checker can dispatch through `fsck -t compressfs -a -f SOURCE`
+after installation. Automatic and preen checks (`-a` and `-p`) verify
+the volume read-only. Force (`-f`) is accepted because every check
+already verifies the payloads. Repair is an explicit operation.
+
 `make vm-fsck-block` exercises formatting, mounting, writing, offline
 checking and repair inside a disposable guest. It also checks that the
 formatter and checker refuse mounted devices. The guest must support
