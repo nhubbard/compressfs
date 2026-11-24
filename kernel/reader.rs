@@ -586,19 +586,25 @@ fn paged_claims(sb: *mut c_void, checkpoint: &paged_wire::Checkpoint) -> Result<
 // Heap sort keeps kernel stack use constant even for fragmented images.
 fn sort_paged_claims(claims: &mut [PagedClaim]) {
     fn sift(claims: &mut [PagedClaim], mut parent: usize) {
+        // Move each child up once, then fill the final slot with the held claim.
+        let value = claims[parent];
         while parent < claims.len() / 2 {
             let mut child = 2 * parent + 1;
             if child + 1 < claims.len() && claims[child].offset < claims[child + 1].offset {
                 child += 1;
             }
-            if claims[parent].offset >= claims[child].offset {
+            if value.offset >= claims[child].offset {
                 break;
             }
-            claims.swap(parent, child);
+            claims[parent] = claims[child];
             parent = child;
         }
+        claims[parent] = value;
     }
 
+    if claims.is_sorted_by_key(|claim| claim.offset) {
+        return;
+    }
     for parent in (0..claims.len() / 2).rev() {
         sift(claims, parent);
     }

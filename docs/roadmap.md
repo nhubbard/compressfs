@@ -95,6 +95,9 @@ seven backing read windows.
 Extent updates now locate replaced allocations in the sorted prior map
 before copying the unchanged runs. A later million-extent run spent
 165 ms in validation and used six backing read windows.
+Allocation sorting keeps a constant stack footprint. It skips already
+ordered input and moves each child once when sifting a claim through the
+heap.
 The sparse fixture has one visible byte in each mapped 128 KiB chunk.
 Set `VM_INDEXED_WIDE_PAYLOAD=compressed` to use full RLE chunks. In that
 mode, a 32 MiB sequential read reports successful Rust decodes and
