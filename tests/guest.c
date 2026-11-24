@@ -4229,6 +4229,34 @@ static void partition_file_commands(void)
 	check(access(ROOT "/work/moved", F_OK) < 0 && errno == ENOENT,
 	      "rm removed the copied file");
 	run_partition_command(extract);
+
+	char *copy_link_target[] = {"/bin/cp", ROOT "/work/moved",
+			   ROOT "/work/link-target", NULL};
+	char *link[] = {"/bin/ln", ROOT "/work/link-target", ROOT "/work/linked", NULL};
+	char *chmod[] = {"/bin/chmod", "0770", ROOT "/work/linked", NULL};
+	char *touch[] = {"/bin/touch", "-m", "-d", "@123456790",
+			 ROOT "/work/linked", NULL};
+	char *cleanup[] = {"/bin/rm", ROOT "/work/link-target", ROOT "/work/linked", NULL};
+
+	run_partition_command(copy_link_target);
+	check(stat(ROOT "/work/link-target", &source) == 0 &&
+	      source.st_size == CHUNK + 4,
+	      "copy the compressed source before linking");
+	run_partition_command(link);
+	run_partition_command(chmod);
+	run_partition_command(touch);
+	check(stat(ROOT "/work/link-target", &source) == 0 &&
+	      stat(ROOT "/work/linked", &destination) == 0 &&
+	      source.st_ino == destination.st_ino && source.st_nlink == 2 &&
+	      (source.st_mode & 07777) == 0770 && source.st_mtim.tv_sec == 123456790,
+	      "ln shares the inode and chmod and touch update its metadata");
+	new_fd = open_file(ROOT "/work/linked");
+	char tail[4];
+
+	check(pread(new_fd, tail, sizeof(tail), CHUNK) == sizeof(tail) &&
+	      !memcmp(tail, "tail", sizeof(tail)) && close(new_fd) == 0,
+	      "copied file retains the final chunk through the hard link");
+	run_partition_command(cleanup);
 }
 
 static void verify_partition_shared_directory(bool writable)
