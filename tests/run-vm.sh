@@ -178,14 +178,17 @@ elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
   before_trim=$(stat -c %b "$work/powercut.cfs")
 elif [[ -n "$mode" ]]; then
   format=--v2
-  image_capacity=2097152
-  if (( fault_v4 )); then format=--v4; image_capacity=$((32 * 1024 * 1024)); fi
   if [[ "$mode" == --create-fault || "$mode" == --rename-fault ]]; then format=--v3; fi
   names=(sample)
   case "$mode" in
     --writeback-fault|--payload-write-fault|--flush-fault|*-final-flush-fault) names+=(clean) ;;
   esac
-  "$mkfs" "$format" format "$work/powercut.cfs" "$image_capacity" 829e2b2fcbcd49d7a1dfbd492dfb4320 "${names[@]}"
+  if (( fault_v4 )); then
+    format=--v4
+    python3 tests/fixtures.py "$work" "$mkfs" --wide-flush
+  else
+    "$mkfs" "$format" format "$work/powercut.cfs" 2097152 829e2b2fcbcd49d7a1dfbd492dfb4320 "${names[@]}"
+  fi
   if [[ "$mode" == --punch-fault ]]; then
     python3 -c 'import sys; sys.stdout.buffer.write(b"P" * (3 * 131072))' > "$work/before-punch"
     "$mkfs" "$format" write "$work/powercut.cfs" sample 0 "$work/before-punch"
@@ -400,7 +403,9 @@ RULE
   fi
   if [[ "$mode" == *-final-flush-fault ]]; then
     if [[ -s "$work/recovered" ]]; then
-      rg -q '^Verified sequence 1, 2 valid checkpoint' "$log"
+      rg -q "^Verified sequence $((1 + fault_v4)), 2 valid checkpoint" "$log"
+    elif (( fault_v4 )); then
+      rg -q '^Verified sequence 1, [12] valid checkpoint' "$log"
     else
       rg -q '^Verified sequence 0, 1 valid checkpoint' "$log"
     fi

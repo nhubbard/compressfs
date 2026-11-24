@@ -2569,6 +2569,7 @@ static const char powercut_suffix[] = "native checkpoint before abrupt VM stop";
 static void verify_powercut_mount(const char *mode)
 {
 	bool published = !strcmp(mode, "recovered-published");
+	bool wide = getenv("compressfs_fault_v4") != NULL;
 	size_t size = published ? CHUNK + sizeof(powercut_suffix) - 1 : 0;
 	unsigned char *expected = malloc(CHUNK + sizeof(powercut_suffix));
 	const char *device;
@@ -2586,8 +2587,18 @@ static void verify_powercut_mount(const char *mode)
 	struct space_stats recovered = space_stats(fd);
 
 	check(fstat(fd, &st) == 0 && st.st_size == (off_t)size &&
-	      recovered.format == (getenv("compressfs_fault_v4") ? 4U : 2U) &&
-	      recovered.sequence == (unsigned int)published, "restart selects the verified checkpoint");
+	      recovered.format == (wide ? 4U : 2U) &&
+	      recovered.sequence == (unsigned int)(published + wide),
+	      "restart selects the verified checkpoint");
+	if (wide) {
+		int bulk = open_file(ROOT "/bulk");
+		unsigned char tail;
+
+		check(fstat(bulk, &st) == 0 && st.st_size == 4096LL * CHUNK + 1 &&
+		      pread(bulk, &tail, 1, 4096LL * CHUNK) == 1 && tail == 4096 % 251,
+		      "verify the last extent in the recovered wide table");
+		close(bulk);
+	}
 	for (size_t offset = 0; offset <= size; offset += 4096)
 		check_window(fd, expected, size, offset, 4096);
 	close(fd);
@@ -2604,7 +2615,7 @@ static void verify_powercut_mount(const char *mode)
 	fd = open_file(ROOT "/sample");
 	expected[size++] = 'R';
 	check(fstat(fd, &st) == 0 && st.st_size == (off_t)size &&
-	      space_stats(fd).sequence == 1U + published, "post-recovery append advances the checkpoint");
+	      space_stats(fd).sequence == 1U + published + wide, "post-recovery append advances the checkpoint");
 	for (size_t offset = 0; offset < size; offset += 4096)
 		check_window(fd, expected, size, offset, 4096);
 	close(fd);
@@ -2685,7 +2696,7 @@ static void powercut(int inject_error, int reclaim_error, int failed_flush, bool
 		struct space_stats stats = space_stats(fd);
 
 		check(stats.format == (getenv("compressfs_fault_v4") ? 4U : 2U) &&
-		      stats.sequence == 0 && !stats.logical &&
+		      stats.sequence == (getenv("compressfs_fault_v4") ? 1U : 0U) && !stats.logical &&
 		      !stats.stored && stats.pending && stats.frozen,
 		      "frozen accounting retains durable checkpoint");
 		uint64_t stage = report_metric(root, STATS_XATTR, "checkpoint_error_stage");

@@ -36,6 +36,42 @@ def orphan_rotation(interrupted):
     interrupted.write_bytes(rotation)
 
 
+def wide_checkpoint(wide, names, spare_blocks):
+    chunk = 128 * 1024
+    wide_bank = 8 * 1024 * 1024
+    wide_data = 8192 + 3 * wide_bank
+    wide_extents = 4097
+    wide_capacity = wide_data + (wide_extents + spare_blocks) * 4096
+    subprocess.run([mkfs, "--v4", "format", str(wide), str(wide_capacity),
+                    "215bca19acd2446aabf8fdf67a484a28", *names], check=True)
+    with wide.open("r+b") as image:
+        header = bytearray(image.read(4096))
+        image.seek(8192)
+        metadata = bytearray(image.read(8 + 100 * len(names)))
+        struct.pack_into("<I", metadata, 4, (1 << 31) | wide_extents)
+        struct.pack_into("<Q", metadata, 8, (wide_extents - 1) * chunk + 1)
+        for extent in range(wide_extents):
+            physical = wide_data + extent * 4096
+            payload = bytes([extent % 251])
+            metadata += struct.pack("<IIQQIIIIII", 0, extent, physical, 1,
+                                    1, 1, 0, zlib.crc32(payload), 1, 0)
+            image.seek(physical)
+            image.write(payload)
+        bank = 8192 + wide_bank
+        image.seek(bank)
+        image.write(metadata)
+        struct.pack_into("<I", header, 12, 1)
+        struct.pack_into("<QQII", header, 40, 1, bank, len(metadata), zlib.crc32(metadata))
+        struct.pack_into("<I", header, 4092, 0)
+        struct.pack_into("<I", header, 4092, zlib.crc32(header))
+        image.seek(4096)
+        image.write(header)
+
+
+if len(sys.argv) == 4 and sys.argv[3] == "--wide-flush":
+    wide_checkpoint(out / "powercut.cfs", ["bulk", "clean", "sample"], 64)
+    sys.exit(0)
+
 if len(sys.argv) == 4 and sys.argv[3] == "--orphan-rotation":
     orphan_rotation(out / "v3-orphan-rotation")
     sys.exit(0)
@@ -341,35 +377,7 @@ v2("format", out / "v2-batch-full", 794624 + chunk,
 # Independently construct short frame envelopes. Recompute both filesystem
 # CRCs so these reach the actual codec path instead of failing metadata CRC.
 # Build a compact sparse fixture with more extents than a v3 checkpoint.
-wide = out / "v4-wide"
-wide_bank = 8 * 1024 * 1024
-wide_data = 8192 + 3 * wide_bank
-wide_extents = 4097
-wide_capacity = wide_data + (wide_extents + 2) * 4096
-subprocess.run([mkfs, "--v4", "format", str(wide), str(wide_capacity),
-                "215bca19acd2446aabf8fdf67a484a28", "sample"], check=True)
-with wide.open("r+b") as image:
-    header = bytearray(image.read(4096))
-    image.seek(8192)
-    metadata = bytearray(image.read(8 + 100))
-    struct.pack_into("<I", metadata, 4, (1 << 31) | wide_extents)
-    struct.pack_into("<Q", metadata, 8, (wide_extents - 1) * chunk + 1)
-    for extent in range(wide_extents):
-        physical = wide_data + extent * 4096
-        payload = bytes([extent % 251])
-        metadata += struct.pack("<IIQQIIIIII", 0, extent, physical, 1,
-                                1, 1, 0, zlib.crc32(payload), 1, 0)
-        image.seek(physical)
-        image.write(payload)
-    bank = 8192 + wide_bank
-    image.seek(bank)
-    image.write(metadata)
-    struct.pack_into("<I", header, 12, 1)
-    struct.pack_into("<QQII", header, 40, 1, bank, len(metadata), zlib.crc32(metadata))
-    struct.pack_into("<I", header, 4092, 0)
-    struct.pack_into("<I", header, 4092, zlib.crc32(header))
-    image.seek(4096)
-    image.write(header)
+wide_checkpoint(out / "v4-wide", ["sample"], 2)
 
 codec_source = out / "codec-source"
 codec_source.write_bytes(b"x" * 13)
