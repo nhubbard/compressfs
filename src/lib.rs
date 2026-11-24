@@ -270,6 +270,7 @@ fn write_image(image: &mut File, sources: &[Source], count: u64) -> io::Result<(
     image.seek(SeekFrom::Start(offset))?;
     let mut raw = vec![0; CHUNK];
     let mut packed = vec![0; format::MAX_STORED];
+    let mut encoder = codec::Encoder::default();
     let extent_start = format::HEADER + sources.len() * ENTRY;
     let mut extent_index = 0;
     for (i, source) in sources.iter().enumerate() {
@@ -294,7 +295,7 @@ fn write_image(image: &mut File, sources: &[Source], count: u64) -> io::Result<(
             while remaining != 0 {
                 let logical = remaining.min(CHUNK as u64) as usize;
                 file.read_exact(&mut raw[..logical])?;
-                let stored = codec::encode_into(&raw[..logical], &mut packed, LEVEL)?;
+                let stored = encoder.encode_into(&raw[..logical], &mut packed, LEVEL)?;
                 image.write_all(&packed[..stored])?;
                 let at = extent_start + extent_index * EXTENT;
                 let extent = &mut metadata[at..at + EXTENT];

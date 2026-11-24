@@ -6,11 +6,15 @@ use crate::{
 use std::{
     ffi::{c_int, c_void},
     io,
+    ptr::NonNull,
 };
 
 #[link(name = "zstd")]
 extern "C" {
-    fn ZSTD_compress(
+    fn ZSTD_createCCtx() -> *mut c_void;
+    fn ZSTD_freeCCtx(context: *mut c_void) -> usize;
+    fn ZSTD_compressCCtx(
+        context: *mut c_void,
         dst: *mut c_void,
         cap: usize,
         src: *const c_void,
@@ -20,27 +24,62 @@ extern "C" {
     fn ZSTD_decompress(dst: *mut c_void, cap: usize, src: *const c_void, len: usize) -> usize;
 }
 
+#[derive(Default)]
+pub(crate) struct Encoder(Option<NonNull<c_void>>);
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        if let Some(context) = self.0 {
+            // SAFETY: This encoder owns the context and no operation borrows it.
+            unsafe { ZSTD_freeCCtx(context.as_ptr()) };
+        }
+    }
+}
+
+impl Encoder {
+    pub(crate) fn encode_into(
+        &mut self,
+        src: &[u8],
+        output: &mut [u8],
+        level: i32,
+    ) -> io::Result<usize> {
+        if src.is_empty() || src.len() > CHUNK {
+            return Err(invalid("Zstd input must fit in one chunk"));
+        }
+        let context = match self.0 {
+            Some(context) => context,
+            None => {
+                // SAFETY: The constructor takes no arguments and returns an owned context or null.
+                let context = NonNull::new(unsafe { ZSTD_createCCtx() })
+                    .ok_or(io::ErrorKind::OutOfMemory)?;
+                self.0 = Some(context);
+                context
+            }
+        };
+        // SAFETY: The context is exclusively borrowed. Input and output are
+        // live, disjoint, and sized as specified.
+        let size = unsafe {
+            ZSTD_compressCCtx(
+                context.as_ptr(),
+                output.as_mut_ptr().cast(),
+                output.len(),
+                src.as_ptr().cast(),
+                src.len(),
+                level,
+            )
+        };
+        let frame = output
+            .get(..size)
+            .ok_or_else(|| invalid("Zstd encoding failed"))?;
+        if !zstd_frame::valid(frame, src.len()) {
+            return Err(invalid("Zstd encoder produced an unsupported frame"));
+        }
+        Ok(size)
+    }
+}
+
 pub(crate) fn encode_into(src: &[u8], output: &mut [u8], level: i32) -> io::Result<usize> {
-    if src.is_empty() || src.len() > CHUNK {
-        return Err(invalid("Zstd input must fit in one chunk"));
-    }
-    // SAFETY: Input and output are live, disjoint, and sized as specified.
-    let size = unsafe {
-        ZSTD_compress(
-            output.as_mut_ptr().cast(),
-            output.len(),
-            src.as_ptr().cast(),
-            src.len(),
-            level,
-        )
-    };
-    let frame = output
-        .get(..size)
-        .ok_or_else(|| invalid("Zstd encoding failed"))?;
-    if !zstd_frame::valid(frame, src.len()) {
-        return Err(invalid("Zstd encoder produced an unsupported frame"));
-    }
-    Ok(size)
+    Encoder::default().encode_into(src, output, level)
 }
 
 pub(crate) fn encode(src: &[u8], level: i32) -> io::Result<Vec<u8>> {
@@ -73,6 +112,20 @@ pub(crate) fn decode(src: &[u8], dst: &mut [u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reused_encoder_produces_independent_frames_after_failure() {
+        let mut encoder = Encoder::default();
+        let mut frame = vec![0; MAX_STORED];
+        for (byte, size, level) in [(1, CHUNK, 10), (2, 8192, 19), (3, CHUNK - 1, 10)] {
+            let data = vec![byte; size];
+            assert!(encoder.encode_into(&data, &mut frame[..1], level).is_err());
+            let stored = encoder.encode_into(&data, &mut frame, level).unwrap();
+            let mut output = vec![0; size];
+            decode(&frame[..stored], &mut output).unwrap();
+            assert_eq!(output, data);
+        }
+    }
 
     #[test]
     fn round_trip_at_frame_size_boundaries() {

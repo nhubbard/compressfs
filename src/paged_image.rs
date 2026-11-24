@@ -451,7 +451,7 @@ fn update_chunk(image: &Path, name: &[u8], chunk: u32, change: ChunkChange<'_>) 
     let (bytes, codec) = match change {
         ChunkChange::Overwrite(input) => {
             bytes = read_replacement(input, old.visible)?;
-            encode_payload(&bytes, &mut packed)?
+            encode_payload(&mut codec::Encoder::default(), &bytes, &mut packed)?
         }
         ChunkChange::Recompress(level) => {
             bytes = vec![0; CHUNK];
@@ -581,11 +581,12 @@ fn write_source(image: &File, path: &Path, capacity: u64) -> io::Result<(u64, In
     let mut offset = metadata_end;
     let mut raw = vec![0; CHUNK];
     let mut packed = vec![0; MAX_STORED];
+    let mut encoder = codec::Encoder::default();
     let records = mapped.into_iter().flatten().map(|index| {
         let base = index * CHUNK as u64;
         let logical = (expected.len() - base).min(CHUNK as u64) as usize;
         source.read_exact_at(&mut raw[..logical], base)?;
-        let (bytes, codec) = encode_payload(&raw[..logical], &mut packed)?;
+        let (bytes, codec) = encode_payload(&mut encoder, &raw[..logical], &mut packed)?;
         let end = offset
             .checked_add(crate::disk_v2::blocks(bytes.len() as u64))
             .filter(|&end| end <= capacity)
@@ -622,6 +623,7 @@ fn write_source(image: &File, path: &Path, capacity: u64) -> io::Result<(u64, In
 }
 
 pub(super) fn encode_payload<'a>(
+    encoder: &mut codec::Encoder,
     raw: &'a [u8],
     packed: &'a mut [u8],
 ) -> io::Result<(&'a [u8], u32)> {
@@ -630,7 +632,7 @@ pub(super) fn encode_payload<'a>(
     if raw.len() <= PAGE_SIZE {
         return Ok((raw, RAW));
     }
-    let stored = codec::encode_into(raw, packed, LEVEL)?;
+    let stored = encoder.encode_into(raw, packed, LEVEL)?;
     if blocks(stored as u64) < blocks(raw.len() as u64) {
         Ok((&packed[..stored], ZSTD))
     } else {
