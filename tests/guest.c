@@ -1950,9 +1950,19 @@ static void run(void)
 	check(crc_file && fscanf(crc_file, "%x", &crc) == 1, "fixture CRC32");
 	fclose(crc_file);
 
+	uint64_t prior_hi = 0, prior_lo = 0;
+
 	loop = attach("valid", 1);
 	for (int i = 0; i < 5; i++) {
 		check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "valid mount");
+		int root = open_file(ROOT);
+		uint64_t mount_hi = io_metric(root, "mount_id_hi");
+		uint64_t mount_lo = io_metric(root, "mount_id_lo");
+
+		check(mount_hi != prior_hi || mount_lo != prior_lo,
+		      "mount lifetime ID changes after unmount");
+		prior_hi = mount_hi;
+		prior_lo = mount_lo;
 		list(ROOT, 31);
 		verify_empty();
 		fd = open_file(ROOT "/sample");
@@ -1966,6 +1976,9 @@ static void run(void)
 		verify_readahead(expected, size);
 		concurrent_reads(expected, size, NULL);
 		verify_sample(expected, size, crc);
+		check(io_metric(root, "mount_id_hi") == mount_hi &&
+		      io_metric(root, "mount_id_lo") == mount_lo, "mount ID survives reads");
+		close(root);
 		check(umount(ROOT) == 0, "valid unmount");
 	}
 	detach(loop);

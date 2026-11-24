@@ -264,7 +264,8 @@ mod tests {
         let label = Path::new(std::ffi::OsStr::from_bytes(b"/mount/quote'\xff"));
         let space = b"version=1\nlogical_bytes=4096\ngrowable_bytes=1048576\n\
                       volume_uuid_hi=1\nvolume_uuid_lo=18446744073709551615\n";
-        let io = b"version=1\nread_bytes=18446744073709551615\n";
+        let io = b"version=1\nmount_id_hi=18446744073709551614\nmount_id_lo=2\n\
+                   read_bytes=18446744073709551615\n";
         save_sample(&db, label, 123, space, io).unwrap();
         save_sample(&db, label, 456, space, io).unwrap();
         assert!(save_sample(&db, label, 789, space, b"read_bytes=12\nread_bytes=34\n").is_err());
@@ -277,6 +278,8 @@ mod tests {
              AND json_extract(space_json, '$.growable_bytes')='1048576'
              AND json_extract(space_json, '$.volume_uuid_hi')='1'
              AND json_extract(space_json, '$.volume_uuid_lo')='18446744073709551615'
+             AND json_extract(io_json, '$.mount_id_hi')='18446744073709551614'
+             AND json_extract(io_json, '$.mount_id_lo')='2'
              AND json_extract(io_json, '$.read_bytes')='18446744073709551615';",
             sql_blob(label.as_os_str().as_bytes())
         );

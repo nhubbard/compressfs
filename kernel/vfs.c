@@ -14,6 +14,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pagemap.h>
+#include <linux/random.h>
 #include <linux/rwsem.h>
 #include <linux/slab.h>
 #include <linux/sched/mm.h>
@@ -85,6 +86,7 @@ struct cfs_read_workspace {
 
 struct cfs_sb {
 	atomic64_t metrics[CFS_METRICS];
+	u64 mount_id[2];
 	struct cfs_read_state read;
 	struct cfs_read_workspace *parallel_reads;
 	struct rw_semaphore snapshot_lock;
@@ -1663,11 +1665,13 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_SNAPSHOT_READ_WAIT_NS] = "snapshot_read_wait_ns",
 	};
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
-	static const char header[] = "version=1\n";
-	size_t len = sizeof(header) - 1;
+	char header[96];
+	size_t len;
 
 	if (inode->i_ino != CFS_ROOT_INO)
 		return -ENODATA;
+	len = scnprintf(header, sizeof(header), "version=1\nmount_id_hi=%llu\nmount_id_lo=%llu\n",
+			s->mount_id[0], s->mount_id[1]);
 	if (buffer) {
 		if (size < len)
 			return -ERANGE;
@@ -1758,6 +1762,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (!s)
 		return -ENOMEM;
 	sb->s_fs_info = s;
+	get_random_bytes(s->mount_id, sizeof(s->mount_id));
 	for (unsigned int i = 0; i < CFS_METRICS; i++)
 		atomic64_set(&s->metrics[i], 0);
 

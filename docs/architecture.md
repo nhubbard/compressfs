@@ -196,7 +196,11 @@ unchanged blocks when publishing to a bank with known contents.
 ## Mount-lifetime performance counters
 
 `cfsstat --io MOUNT` reads the root's `system.compressfs.io_stats`
-attribute. Values are unsigned counts or cumulative nanoseconds. Each
+attribute. The fields `mount_id_hi` and `mount_id_lo` form a random
+128-bit identifier for the lifetime of the superblock. A bind mount
+or remount of the same superblock shares the identifier. A new
+superblock gets a new identifier and fresh counters. Values in the
+performance counters are unsigned counts or cumulative nanoseconds. Each
 field is sampled independently, so a report taken during concurrent
 operations can contain values from slightly different instants.
 
