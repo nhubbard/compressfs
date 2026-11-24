@@ -697,11 +697,22 @@ pub(crate) fn allocate<const N: usize>(
 
 #[allow(dead_code, reason = "native statfs")]
 pub(crate) fn free_blocks(current: &[Range], previous: &[Range], capacity: u64, start: u64) -> u64 {
+    free_range_lengths(current, previous, capacity, start).sum::<u64>() / BLOCK
+}
+
+pub(crate) fn free_range_lengths<'a>(
+    current: &'a [Range],
+    previous: &'a [Range],
+    capacity: u64,
+    start: u64,
+) -> impl Iterator<Item = u64> + 'a {
     let mut cursor = start;
-    let mut free = 0;
-    for range in merged([current, previous]) {
-        free += range.extent.offset.saturating_sub(cursor);
-        cursor = cursor.max(range.extent.end());
-    }
-    (free + capacity.saturating_sub(cursor)) / BLOCK
+    merged([current, previous])
+        .map(|range| (range.extent.offset, range.extent.end()))
+        .chain([(capacity, capacity)])
+        .filter_map(move |(next, end)| {
+            let length = next.saturating_sub(cursor);
+            cursor = cursor.max(end);
+            (length != 0).then_some(length)
+        })
 }

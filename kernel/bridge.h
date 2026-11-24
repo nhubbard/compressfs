@@ -67,6 +67,8 @@ struct cfs_space_stats {
 	u64 zstd_extents;
 	u64 retained;
 	u64 committed_free;
+	u64 free_ranges;
+	u64 largest_free_range;
 };
 
 int cfs_space_stats(const struct cfs_commit_state *commit, const u8 *metadata,

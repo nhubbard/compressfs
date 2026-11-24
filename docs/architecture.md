@@ -238,6 +238,7 @@ The report is UTF-8 text with one decimal `key=value` field per line.
 | `extent_limit` | Checkpointed volume root only. Maximum extent records for the volume format. |
 | `free_extent_slots` | Checkpointed volume root only. Unused extent records in the selected committed checkpoint. A pending write can consume slots when it publishes. |
 | `free_data_bytes` | Checkpointed volume root only. Bytes free of current allocations, retained allocations, and pending reservations. On a degraded mount this describes the readable checkpoint set. |
+| `free_data_ranges`, `largest_free_data_range_bytes` | Checkpointed volume root with a complete checkpoint set. Count and largest size of contiguous gaps between committed allocations, including both retained roots. Pending reservations may occupy some of these gaps. |
 
 Compare stored bytes with mapped bytes to separate hole savings from
 payload size. Current payload totals exclude metadata and payloads reachable exclusively

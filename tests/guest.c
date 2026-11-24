@@ -1371,6 +1371,7 @@ static void verify_block_format(void)
 		"growable_bytes",
 		"logical_bytes", "mapped_bytes", "stored_bytes", "allocated_bytes",
 		"raw_extents", "zstd_extents", "retained_only_bytes", "free_data_bytes",
+		"free_data_ranges", "largest_free_data_range_bytes",
 		"extent_limit", "free_extent_slots",
 	};
 	unsigned long long mounted[sizeof(fields) / sizeof(fields[0])];
@@ -1404,12 +1405,15 @@ static void verify_block_format(void)
 	      "fresh device has an unused checkpoint slot");
 	fd = open(ROOT "/sample", O_RDWR);
 	check(fd >= 0 && write(fd, "A", 1) == 1 && fsync(fd) == 0 &&
+	      pwrite(fd, "B", 1, 0) == 1 && fsync(fd) == 0 &&
 	      pwrite(fd, "F", 1, 0) == 1 && fsync(fd) == 0, "write newly formatted device");
 	check(report_metric(root, STATS_XATTR, "checkpoint_roots") == 2 &&
 	      !report_metric(root, STATS_XATTR, "checkpoint_degraded"),
 	      "commits establish checkpoint redundancy");
 	check(report_metric(root, STATS_XATTR, "retained_only_bytes") == 4096,
 	      "old checkpoint pins overwritten block");
+	check(report_metric(root, STATS_XATTR, "free_data_ranges") == 2,
+	      "rotated checkpoint leaves a free gap before the retained blocks");
 	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
 		mounted[i] = report_metric(root, STATS_XATTR, fields[i]);
 	close(root);

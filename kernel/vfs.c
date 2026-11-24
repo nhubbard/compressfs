@@ -2005,7 +2005,7 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 	bool root = inode->i_ino == CFS_ROOT_INO;
 	size_t index = root ? SIZE_MAX : inode->i_ino - CFS_FIRST_INO;
 	struct cfs_space_stats stats;
-	char value[896];
+	char value[1024];
 	struct seq_buf report;
 	int ret;
 
@@ -2079,6 +2079,10 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 				 s->info.max_extents, s->info.max_extents - extents,
 				 s->commit.previous ? 2 : 1, s->commit.degraded,
 				 (unsigned int)-s->checkpoint_error, s->checkpoint_error_stage);
+		if (!s->commit.degraded)
+			seq_buf_printf(&report,
+				       "free_data_ranges=%llu\nlargest_free_data_range_bytes=%llu\n",
+				       stats.free_ranges, stats.largest_free_range);
 	}
 	up_read(&s->snapshot_lock);
 	if (root)

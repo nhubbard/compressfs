@@ -2364,6 +2364,8 @@ struct SpaceStats {
     zstd_extents: u64,
     retained: u64,
     committed_free: u64,
+    free_ranges: u64,
+    largest_free_range: u64,
 }
 
 impl SpaceStats {
@@ -2448,12 +2450,16 @@ unsafe extern "C" fn cfs_space_stats(
         Ok(mut stats) => {
             if version >= 2 && index.is_none() {
                 let start = disk_v2::data_start(version);
-                stats.committed_free = disk_v2::free_blocks(
+                for length in disk_v2::free_range_lengths(
                     commit.current_ranges.ranges(),
                     commit.previous_ranges.ranges(),
                     capacity,
                     start,
-                ) * disk_v2::BLOCK;
+                ) {
+                    stats.committed_free += length;
+                    stats.free_ranges += 1;
+                    stats.largest_free_range = stats.largest_free_range.max(length);
+                }
                 let Some(retained) = capacity
                     .checked_sub(start)
                     .and_then(|data| data.checked_sub(stats.committed_free))
