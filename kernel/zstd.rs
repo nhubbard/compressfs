@@ -46,8 +46,8 @@ impl Decoder {
     }
 
     pub(crate) fn decode(&mut self, src: &[u8], dst: &mut [MaybeUninit<u8>]) -> Result {
-        if !zstd_frame::valid(src, dst.len()) {
-            return Err(EIO);
+        if zstd_frame::decode_simple(src, dst).ok_or(EIO)? {
+            return Ok(());
         }
         if self.workspace.is_none() {
             // SAFETY: The C query is a pure calculation and takes no arguments.

@@ -482,6 +482,9 @@ rle = bytes.fromhex("6b 00 00 78")  # Last, RLE, 13 decoded bytes, value 'x'.
 valid_rle = magic_zstd + bytes([0x20, 13]) + rle
 frames = {
     "codec-rle": valid_rle,
+    "codec-mixed": magic_zstd + bytes([0x20, 13]) + bytes.fromhex("18 00 00") + b"xxx"
+    + bytes.fromhex("53 00 00") + b"x",
+    "codec-length-mismatch": magic_zstd + bytes([0x20, 13]) + bytes.fromhex("63 00 00") + b"x",
     # XXH64 low 32 bits of b"x" * 13, in little-endian order.
     "codec-checked-rle": magic_zstd + bytes([0x24, 13]) + rle + bytes.fromhex("bc b1 49 a3"),
     "codec-window": magic_zstd + bytes([0x80, 0x40]) + struct.pack("<I", 13) + rle,

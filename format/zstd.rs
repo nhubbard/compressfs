@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 //! The CompressFS subset of the Zstandard frame envelope (RFC 8878).
-//! The codec remains responsible for compressed block and checksum decoding.
+//! Entropy-coded blocks and content checksums use the platform codec.
 
 use crate::format::{CHUNK, MAX_STORED};
+use core::mem::MaybeUninit;
 
 fn take<'a>(input: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
     let (front, rest) = input.split_at_checked(len)?;
@@ -19,14 +20,53 @@ fn little_endian(field: &[u8]) -> u64 {
 
 /// Check that the extent is exactly one dictionary-free frame with a known,
 /// matching content size and a window bounded by a filesystem chunk.
-pub(crate) fn valid(mut input: &[u8], decoded: usize) -> bool {
-    if decoded == 0 || decoded > CHUNK || input.len() > MAX_STORED {
-        return false;
-    }
-    envelope(&mut input, decoded as u64).is_some()
+pub(crate) fn valid(input: &[u8], decoded: usize) -> bool {
+    frame(input, decoded).is_some()
 }
 
-fn envelope(input: &mut &[u8], decoded: u64) -> Option<()> {
+/// Decode literal and run-length blocks after validating the complete envelope.
+/// `None` means malformed, and `Some(false)` delegates to the full decoder.
+#[allow(dead_code, reason = "used by the native kernel decoder")]
+pub(crate) fn decode_simple(input: &[u8], output: &mut [MaybeUninit<u8>]) -> Option<bool> {
+    let Some(mut blocks) = frame(input, output.len())? else {
+        return Some(false);
+    };
+    let mut output = output;
+    while !blocks.is_empty() {
+        let (_, kind, size, data) = block(&mut blocks)?;
+        let (front, rest) = output.split_at_mut_checked(size)?;
+        match kind {
+            0 => {
+                for (byte, &literal) in front.iter_mut().zip(data) {
+                    byte.write(literal);
+                }
+            }
+            1 => front.fill(MaybeUninit::new(data[0])),
+            _ => return None,
+        }
+        output = rest;
+    }
+    output.is_empty().then_some(true)
+}
+
+fn block<'a>(input: &mut &'a [u8]) -> Option<(bool, u64, usize, &'a [u8])> {
+    let header = little_endian(take(input, 3)?);
+    let size = (header >> 3) as usize;
+    let kind = (header >> 1) & 3;
+    let physical = match kind {
+        0 | 2 => size,
+        1 => 1,
+        _ => return None,
+    };
+    Some((header & 1 != 0, kind, size, take(input, physical)?))
+}
+
+fn frame(mut input: &[u8], decoded: usize) -> Option<Option<&[u8]>> {
+    if decoded == 0 || decoded > CHUNK || input.len() > MAX_STORED {
+        return None;
+    }
+    let decoded = decoded as u64;
+    let input = &mut input;
     if take(input, 4)? != [0x28, 0xb5, 0x2f, 0xfd] {
         return None;
     }
@@ -69,24 +109,25 @@ fn envelope(input: &mut &[u8], decoded: u64) -> Option<()> {
         return None;
     }
 
+    let blocks = *input;
+    let mut simple = descriptor & 4 == 0;
+    let mut logical = 0u64;
     loop {
-        let header = little_endian(take(input, 3)?);
-        let block_size = (header >> 3) as usize;
-        if block_size as u64 > window {
+        let (last, kind, size, _) = block(input)?;
+        if size as u64 > window {
             return None;
         }
-        let physical = match (header >> 1) & 3 {
-            0 | 2 => block_size,
-            1 => 1,
-            _ => return None,
-        };
-        take(input, physical)?;
-        if header & 1 != 0 {
+        if kind == 2 || size == 0 {
+            simple = false;
+        } else {
+            logical = logical.checked_add(size as u64)?;
+        }
+        if last {
             break;
         }
     }
     if descriptor & 4 != 0 {
         take(input, 4)?;
     }
-    input.is_empty().then_some(())
+    (input.is_empty() && (!simple || logical == decoded)).then_some(simple.then_some(blocks))
 }

@@ -118,7 +118,8 @@ and logical chunk index. Folding higher chunk bits into the index spreads
 a four-chunk stride across the four workspaces. Each workspace has a mutex and caches one decoded
 chunk. Scratch buffers are allocated the first time a slot is used.
 The Zstd workspace is allocated only when a valid compressed frame
-needs decoding. Raw reads use no Zstd workspace. A failed initialization
+needs the kernel decoder. Raw extents and simple Zstd frames use no
+Zstd workspace. A failed initialization
 releases partial allocations and lets the next read retry. Different
 workspaces can decode at the same time. Initially read-only
 mounts have immutable metadata. Mounts opened writable take a shared snapshot
@@ -444,8 +445,12 @@ readelf -d target/release/mkcompressfs | rg NEEDED
 
 Both binaries use `format/zstd.rs` to check the frame header, block
 envelope, dictionary ID, content size, window limit, and exact frame
-length. The parser uses safe Rust. The actual codec verifies compressed
-block internals and optional Zstd content checksums. The kernel's
+length. The parser uses safe Rust. For checksum-free frames containing
+only nonempty raw and run-length-encoded blocks, Rust validates the
+total output length before decoding directly into the chunk buffer.
+Linux's Zstd decoder handles entropy-coded blocks, zero-length blocks,
+and frames carrying content checksums. The offline checker decodes
+through libzstd. The kernel's
 `kernel/zstd.rs` wrapper owns a reusable decoder workspace and exposes
 bounded Rust slice operations. `kernel/zstd_glue.c` calls Linux's
 Zstd API with a workspace borrowed from Rust. The background worker owns

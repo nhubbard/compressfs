@@ -1145,9 +1145,10 @@ static void verify_codec(void)
 	const char *const rejected[] = {
 		"codec-window", "codec-dict", "codec-unknown", "codec-reserved",
 		"codec-block-type", "codec-concatenated", "codec-skippable", "codec-checksum",
+		"codec-length-mismatch",
 	};
 	const unsigned char expected[] = "xxxxxxxxxxxxx";
-	const char *const accepted[] = { "codec-rle", "codec-checked-rle" };
+	const char *const accepted[] = { "codec-rle", "codec-checked-rle", "codec-mixed" };
 	int loop, fd;
 
 	for (size_t i = 0; i < sizeof(accepted) / sizeof(accepted[0]); i++) {
@@ -1155,6 +1156,11 @@ static void verify_codec(void)
 		check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, accepted[i]);
 		fd = open_file(ROOT "/sample");
 		check_window(fd, expected, sizeof(expected) - 1, 0, sizeof(expected));
+		int root = open_file(ROOT);
+
+		check(io_metric(root, "decode_workspace_inits") == (i == 1),
+		      "simple frames decode in Rust and checked frames use kernel Zstd");
+		close(root);
 		close(fd);
 		check(umount(ROOT) == 0, accepted[i]);
 		detach(loop);
@@ -6923,8 +6929,9 @@ static void verify_indexed_wide(void)
 	      "read markers from separate extent branches at and beyond 8 GiB");
 	if (compressed)
 		check(pread(fd, pair, sizeof(pair), (count / 2) * CHUNK - 1) == sizeof(pair) &&
-		      !memcmp(pair, "AM", sizeof(pair)),
-		      "decode across the compressed chunk boundary at 8 GiB");
+		      !memcmp(pair, "AM", sizeof(pair)) &&
+		      !io_metric(root, "decode_workspace_inits"),
+		      "decode across the Rust RLE chunk boundary at 8 GiB without Zstd scratch");
 	uint64_t expected_raw = compressed ? 1 : (uint64_t)count + 1;
 	unsigned long long reads = io_metric(root, "read_windows");
 	unsigned long long validation = io_metric(root, "indexed_validation_ns");
