@@ -1084,6 +1084,40 @@ static void verify_stats_recorder(void)
 	puts("VM: cfsstat records mounted filesystem samples in SQLite");
 }
 
+static void verify_stats_history(void)
+{
+	FILE *output;
+	char *line = NULL;
+	size_t size = 0;
+	int status;
+	pid_t child = fork();
+
+	check(child >= 0, "fork accounting history export");
+	if (!child) {
+		int fd = open("/samples.jsonl", O_WRONLY | O_CREAT | O_EXCL, 0600);
+
+		check(fd >= 0 && dup2(fd, STDOUT_FILENO) == STDOUT_FILENO,
+		      "capture accounting history");
+		close(fd);
+		execl("/cfsstat", "cfsstat", "--history", "/samples.sqlite", NULL);
+		perror("exec cfsstat history");
+		_exit(127);
+	}
+	check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+	      WEXITSTATUS(status) == 0, "export accounting history after unmount");
+	output = fopen("/samples.jsonl", "r");
+	check(output != NULL, "open exported accounting history");
+	for (int sample = 0; sample < 2; sample++) {
+		check(getline(&line, &size, output) > 0 &&
+		      strstr(line, "\"mount_path_hex\":\"2f6d6e74\"") &&
+		      strstr(line, "\"volume_uuid_hi\"") && strstr(line, "\"mount_id_hi\""),
+		      "exported sample includes mounted volume identity");
+	}
+	check(getline(&line, &size, output) < 0 && feof(output), "exactly two history samples");
+	free(line);
+	fclose(output);
+}
+
 static void expect_device_maintenance(const char *operation, int expected)
 {
 	int status;
@@ -1198,6 +1232,7 @@ static void verify_block_fsck(void)
 	expect_fsck_status("--repair-in-place", 8);
 	verify_stats_recorder();
 	check(umount(ROOT) == 0, "unmount device for checker");
+	verify_stats_history();
 	expect_fsck_status("-n", 0);
 	detach(loop);
 	loop = attach("v2-bad-latest-snapshot", 1);

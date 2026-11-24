@@ -13,8 +13,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const USAGE: &str =
-    "Usage: cfsstat PATH | cfsstat --io MOUNT-ROOT | cfsstat --record DATABASE MOUNT-ROOT";
+const USAGE: &str = "Usage: cfsstat PATH | cfsstat --io MOUNT-ROOT | \
+                     cfsstat --record DATABASE MOUNT-ROOT | cfsstat --history DATABASE";
+const SQLITE_READONLY: c_int = 0x01;
+const SQLITE_READWRITE_CREATE: c_int = 0x02 | 0x04;
 const SPACE: &CStr = c"system.compressfs.stats";
 const IO: &CStr = c"system.compressfs.io_stats";
 
@@ -42,13 +44,11 @@ extern "C" {
 struct Database(NonNull<c_void>);
 
 impl Database {
-    fn open(path: &Path) -> io::Result<Self> {
-        const READWRITE_CREATE: c_int = 0x02 | 0x04;
+    fn open(path: &Path, flags: c_int) -> io::Result<Self> {
         let path = CString::new(path.as_os_str().as_bytes())?;
         let mut db = ptr::null_mut();
         // SAFETY: SQLite receives a live C string and exclusive handle slot.
-        let code =
-            unsafe { sqlite3_open_v2(path.as_ptr(), &mut db, READWRITE_CREATE, ptr::null()) };
+        let code = unsafe { sqlite3_open_v2(path.as_ptr(), &mut db, flags, ptr::null()) };
         let db =
             Self(NonNull::new(db).ok_or_else(|| io::Error::other("SQLite returned no handle"))?);
         db.check(code)?;
@@ -189,7 +189,72 @@ fn save_sample(
          VALUES ({captured_ns}, {mount}, CAST({space} AS TEXT), CAST({counters} AS TEXT));
          COMMIT;"
     );
-    Database::open(&std::path::absolute(database)?)?.exec(&sql)
+    Database::open(&std::path::absolute(database)?, SQLITE_READWRITE_CREATE)?.exec(&sql)
+}
+
+fn write_history(database: &Path, output: &mut dyn Write) -> io::Result<()> {
+    struct History<'a> {
+        output: &'a mut dyn Write,
+        error: Option<io::Error>,
+    }
+
+    unsafe extern "C" fn write_sample(
+        context: *mut c_void,
+        count: c_int,
+        columns: *mut *mut c_char,
+        _names: *mut *mut c_char,
+    ) -> c_int {
+        // SAFETY: The synchronous query holds the exclusive borrow of History.
+        let history = unsafe { &mut *context.cast::<History<'_>>() };
+        let result = (|| -> io::Result<()> {
+            // SAFETY: SQLite supplies count column pointers for this callback.
+            if count != 1 || unsafe { (*columns).is_null() } {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "missing history row",
+                ));
+            }
+            // SAFETY: The non-null value is a SQLite-owned C string valid for the callback.
+            let row = unsafe { CStr::from_ptr(*columns) };
+            history.output.write_all(row.to_bytes())?;
+            history.output.write_all(b"\n")
+        })();
+        if let Err(error) = result {
+            history.error = Some(error);
+            return 1;
+        }
+        0
+    }
+
+    let db = Database::open(&std::path::absolute(database)?, SQLITE_READONLY)?;
+    db.exec("PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF;")?;
+    let mut history = History {
+        output,
+        error: None,
+    };
+    // SQLite validates and compacts the stored JSON objects and escapes the
+    // outer fields. Hex retains mount paths that are not valid UTF-8.
+    let sql =
+        c"SELECT json_object('id', CAST(id AS TEXT), 'captured_ns', CAST(captured_ns AS TEXT),
+                           'mount_path_hex', lower(hex(mount_path)),
+                           'space', json(space_json), 'io', json(io_json))
+        FROM compressfs_samples_v1 ORDER BY id";
+    // SAFETY: SQLite calls write_sample synchronously and borrows the live handle,
+    // SQL string, and exclusive callback context for this call.
+    let code = unsafe {
+        sqlite3_exec(
+            db.0.as_ptr(),
+            sql.as_ptr(),
+            Some(write_sample),
+            std::ptr::from_mut(&mut history).cast(),
+            ptr::null_mut(),
+        )
+    };
+    if let Some(error) = history.error {
+        return Err(error);
+    }
+    db.check(code)?;
+    history.output.flush()
 }
 
 fn run() -> io::Result<()> {
@@ -214,10 +279,11 @@ fn run() -> io::Result<()> {
                 &io_stats,
             )
         }
+        [flag, db] if flag == "--history" => write_history(Path::new(db), &mut io::stdout().lock()),
         [flag, mount] if flag == "--io" => io::stdout()
             .lock()
             .write_all(&report(&open_target(mount)?, IO)?),
-        [path] if path != "--io" && path != "--record" => io::stdout()
+        [path] if path != "--io" && path != "--record" && path != "--history" => io::stdout()
             .lock()
             .write_all(&report(&open_target(path)?, SPACE)?),
         _ => Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
@@ -283,6 +349,24 @@ mod tests {
              AND json_extract(io_json, '$.read_bytes')='18446744073709551615';",
             sql_blob(label.as_os_str().as_bytes())
         );
-        Database::open(&db).unwrap().exec(&verify).unwrap();
+        Database::open(&db, SQLITE_READONLY)
+            .unwrap()
+            .exec(&verify)
+            .unwrap();
+
+        let mut exported = Vec::new();
+        write_history(&db, &mut exported).unwrap();
+        let exported = std::str::from_utf8(&exported).unwrap();
+        let rows: Vec<_> = exported.lines().collect();
+        assert_eq!(rows.len(), 2);
+        for (row, captured_ns) in rows.iter().zip([123, 456]) {
+            assert!(row.contains(&format!(r#""captured_ns":"{captured_ns}""#)));
+            assert!(row.contains(r#""mount_path_hex":"2f6d6f756e742f71756f746527ff""#));
+            assert!(row.contains(r#""read_bytes":"18446744073709551615""#));
+            assert!(row.contains(r#""space":{"version":"1""#));
+        }
+        let missing = scratch.0.join("missing.sqlite");
+        assert!(write_history(&missing, &mut Vec::new()).is_err());
+        assert!(!missing.exists());
     }
 }

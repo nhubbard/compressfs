@@ -148,7 +148,10 @@ counters. [Counter definitions](docs/architecture.md#mount-lifetime-performance-
 
 Run `cfsstat --record history.sqlite /path/to/mount` to persist both
 reports in SQLite. The userspace build of `cfsstat` links against SQLite.
-The database can be queried after the filesystem is unmounted. New samples
+Run `cfsstat --history history.sqlite` after unmount to export samples as
+newline-delimited JSON in insertion order. The output preserves mount path
+bytes in `mount_path_hex` and uses decimal strings for timestamps and
+counters to retain their full precision. New samples
 from checkpointed volumes include the persistent volume UUID as the two
 decimal strings `volume_uuid_hi` and `volume_uuid_lo` in `space_json`. Use both
 to identify a volume across mount paths. Compute counter deltas only
