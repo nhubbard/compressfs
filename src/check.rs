@@ -231,8 +231,9 @@ fn verify_or_copy_paged(
     };
     let mut packed = vec![0; format::MAX_STORED];
     let mut output = vec![0; format::CHUNK];
+    let mut decoder = codec::Decoder::default();
     checkpoints.verify_extents(read, |extent| {
-        read_paged_payload(file, extent, &mut packed, &mut output)?;
+        read_paged_payload_with_decoder(file, extent, &mut packed, &mut output, &mut decoder)?;
         if let Some(destination) = destination {
             destination.write_all_at(&packed[..extent.stored as usize], extent.offset)?;
         }
@@ -344,6 +345,16 @@ pub(super) fn read_paged_payload(
     packed: &mut [u8],
     output: &mut [u8],
 ) -> io::Result<()> {
+    read_paged_payload_with_decoder(file, extent, packed, output, &mut codec::Decoder::default())
+}
+
+pub(super) fn read_paged_payload_with_decoder(
+    file: &File,
+    extent: crate::extent_tree::Extent,
+    packed: &mut [u8],
+    output: &mut [u8],
+    decoder: &mut codec::Decoder,
+) -> io::Result<()> {
     let frame = &mut packed[..extent.stored as usize];
     file.read_exact_at(frame, extent.offset)?;
     if format::crc32(frame) != extent.crc {
@@ -354,7 +365,7 @@ pub(super) fn read_paged_payload(
     }
     let data = &mut output[..extent.logical as usize];
     if extent.codec == crate::disk_v2::ZSTD {
-        codec::decode(frame, data)
+        decoder.decode(frame, data)
     } else {
         data.copy_from_slice(frame);
         Ok(())
@@ -420,6 +431,7 @@ fn check_v1_payloads(file: &File, metadata: &[u8], capacity: u64) -> io::Result<
     let mut packed = vec![0; format::MAX_STORED];
     let mut logical = vec![0; format::CHUNK];
     let mut status = 0;
+    let mut decoder = codec::Decoder::default();
     for index in 0..image.header.entries {
         let record = image.record(index).map_err(invalid_v1)?;
         for chunk in 0..record.count {
@@ -432,7 +444,7 @@ fn check_v1_payloads(file: &File, metadata: &[u8], capacity: u64) -> io::Result<
                         "payload checksum mismatch",
                     ));
                 }
-                codec::decode(frame, &mut logical[..extent.logical])
+                decoder.decode(frame, &mut logical[..extent.logical])
             });
             if let Err(error) = result {
                 if error.raw_os_error() == Some(libc::EIO) {

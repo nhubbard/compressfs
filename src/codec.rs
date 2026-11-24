@@ -21,7 +21,15 @@ extern "C" {
         len: usize,
         level: c_int,
     ) -> usize;
-    fn ZSTD_decompress(dst: *mut c_void, cap: usize, src: *const c_void, len: usize) -> usize;
+    fn ZSTD_createDCtx() -> *mut c_void;
+    fn ZSTD_freeDCtx(context: *mut c_void) -> usize;
+    fn ZSTD_decompressDCtx(
+        context: *mut c_void,
+        dst: *mut c_void,
+        cap: usize,
+        src: *const c_void,
+        len: usize,
+    ) -> usize;
 }
 
 #[derive(Default)]
@@ -89,24 +97,53 @@ pub(crate) fn encode(src: &[u8], level: i32) -> io::Result<Vec<u8>> {
     Ok(result)
 }
 
+#[derive(Default)]
+pub(crate) struct Decoder(Option<NonNull<c_void>>);
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        if let Some(context) = self.0 {
+            // SAFETY: The decoder owns the context and no operation borrows it.
+            unsafe { ZSTD_freeDCtx(context.as_ptr()) };
+        }
+    }
+}
+
+impl Decoder {
+    pub(crate) fn decode(&mut self, src: &[u8], dst: &mut [u8]) -> io::Result<()> {
+        let bad_frame = || io::Error::new(io::ErrorKind::InvalidData, "invalid Zstd frame");
+        if !zstd_frame::valid(src, dst.len()) {
+            return Err(bad_frame());
+        }
+        let context = match self.0 {
+            Some(context) => context,
+            None => {
+                // SAFETY: The constructor takes no arguments and returns an owned context or null.
+                let context = NonNull::new(unsafe { ZSTD_createDCtx() })
+                    .ok_or(io::ErrorKind::OutOfMemory)?;
+                self.0 = Some(context);
+                context
+            }
+        };
+        // SAFETY: The context is exclusive and the disjoint buffers have the stated lengths.
+        let size = unsafe {
+            ZSTD_decompressDCtx(
+                context.as_ptr(),
+                dst.as_mut_ptr().cast(),
+                dst.len(),
+                src.as_ptr().cast(),
+                src.len(),
+            )
+        };
+        if size != dst.len() {
+            return Err(bad_frame());
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn decode(src: &[u8], dst: &mut [u8]) -> io::Result<()> {
-    let bad_frame = || io::Error::new(io::ErrorKind::InvalidData, "invalid Zstd frame");
-    if !zstd_frame::valid(src, dst.len()) {
-        return Err(bad_frame());
-    }
-    // SAFETY: The input is readable for the stated length and output is disjoint.
-    let size = unsafe {
-        ZSTD_decompress(
-            dst.as_mut_ptr().cast(),
-            dst.len(),
-            src.as_ptr().cast(),
-            src.len(),
-        )
-    };
-    if size != dst.len() {
-        return Err(bad_frame());
-    }
-    Ok(())
+    Decoder::default().decode(src, dst)
 }
 
 #[cfg(test)]
@@ -114,15 +151,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reused_encoder_produces_independent_frames_after_failure() {
+    fn reused_contexts_process_independent_frames_after_failure() {
         let mut encoder = Encoder::default();
+        let mut decoder = Decoder::default();
         let mut frame = vec![0; MAX_STORED];
         for (byte, size, level) in [(1, CHUNK, 10), (2, 8192, 19), (3, CHUNK - 1, 10)] {
             let data = vec![byte; size];
             assert!(encoder.encode_into(&data, &mut frame[..1], level).is_err());
             let stored = encoder.encode_into(&data, &mut frame, level).unwrap();
             let mut output = vec![0; size];
-            decode(&frame[..stored], &mut output).unwrap();
+            assert!(decoder.decode(&frame[..stored - 1], &mut output).is_err());
+            decoder.decode(&frame[..stored], &mut output).unwrap();
             assert_eq!(output, data);
         }
     }

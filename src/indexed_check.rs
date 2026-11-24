@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 use crate::{
-    check::read_paged_payload,
+    check::read_paged_payload_with_decoder,
     directory_page::{DirectoryLeaf, DirectoryRecord},
     extent_tree::{self, PAGE_SIZE},
     extent_wire::{Geometry, PayloadTotals},
@@ -232,8 +232,9 @@ pub(crate) fn verify(
 ) -> io::Result<(NamespaceTotals, extent_tree::AllocationUsage)> {
     let mut packed = vec![0; MAX_STORED];
     let mut decoded = vec![0; CHUNK];
+    let mut decoder = crate::codec::Decoder::default();
     verify_layout(file, retained, |extent| {
-        read_paged_payload(file, extent, &mut packed, &mut decoded)
+        read_paged_payload_with_decoder(file, extent, &mut packed, &mut decoded, &mut decoder)
     })
 }
 
@@ -712,6 +713,7 @@ pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> i
         let mut packed = vec![0; MAX_STORED];
         let mut decoded = vec![0; CHUNK];
         let mut target = [0; PAGE_SIZE];
+        let mut decoder = crate::codec::Decoder::default();
         extent_tree::walk(
             selected.extent_root,
             DATA_START,
@@ -728,7 +730,7 @@ pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> i
                     read_link_target(file, *inode, chunk, extent, &mut target)
                         .map(|length| &target[..length])
                 } else {
-                    read_paged_payload(file, extent, &mut packed, &mut decoded)
+                    read_paged_payload_with_decoder(file, extent, &mut packed, &mut decoded, &mut decoder)
                         .map(|()| &packed[..extent.stored as usize])
                 };
                 let bytes = match bytes {
