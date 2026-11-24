@@ -467,6 +467,11 @@ blocks subsequent writes. After abruptly stopping each guest, the
 runner checks the detached image with fsck and mounts the recovered
 generation in a new guest.
 
+`vm-paged-namespace-fault` fails the final flush during create and
+rename. The live mount keeps its previous namespace and freezes
+further publication. The runner verifies the detached image with
+fsck, then boots to check the complete old or new namespace.
+
 The guest regression mounts a multileaf image after an offline
 overwrite and checks both its new data and its unchanged leaf. It
 then mounts a copy with a damaged newest checkpoint and checks the

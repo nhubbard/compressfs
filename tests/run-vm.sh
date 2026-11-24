@@ -24,8 +24,12 @@ case "$mode" in
   --nvme-sync-final-flush-fault) nvme=1; mode=--sync-final-flush-fault ;;
 esac
 case "$mode" in
-  ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--paged-preflush-fault|--paged-final-flush-fault|--v4-limit|--trim|--fitrim|--paged-fitrim) ;;
+  ''|--concurrent|--concurrent-rw|--power-cut|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--paged-preflush-fault|--paged-final-flush-fault|--paged-create-final-flush-fault|--paged-rename-final-flush-fault|--v4-limit|--trim|--fitrim|--paged-fitrim) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
+esac
+paged_flush=0
+case "$mode" in
+  --paged*-preflush-fault|--paged*-final-flush-fault) paged_flush=1 ;;
 esac
 if [[ ( "$mode" == --concurrent* || "$mode" == --trim || "$mode" == --fitrim || "$mode" == --paged-fitrim ) && "$nvme" == 0 ]]; then
   printf 'This probe requires the --nvme variant\n' >&2
@@ -187,9 +191,13 @@ elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
     "$mkfs" --v3 write "$work/powercut.cfs" sample 0 "$work/expected"
   done
   before_trim=$(stat -c %b "$work/powercut.cfs")
-elif [[ "$mode" == --paged-preflush-fault || "$mode" == --paged-final-flush-fault ]]; then
-  printf 'old' > "$work/sample"
-  "$mkfs" --paged format "$work/powercut.cfs" 65536 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/sample"
+elif (( paged_flush )); then
+  source=()
+  if [[ "$mode" != --paged-create-final-flush-fault ]]; then
+    printf 'old' > "$work/sample"
+    source=("$work/sample")
+  fi
+  "$mkfs" --paged format "$work/powercut.cfs" 65536 829e2b2fcbcd49d7a1dfbd492dfb4320 "${source[@]}"
 elif [[ "$mode" == --paged-checkpoint-read-fault ]]; then
   stage_module "$LOOP_MODULE" "$work/root/loop.ko"
   stage_tool "$fsck" /fsck.compressfs
@@ -303,7 +311,7 @@ if [[ ( -z "$mode" || "$mode" == --checkpoint-read-fault || "$mode" == --read-fa
   cmdline+=" compressfs_fsck=1"
 fi
 faults='COMPRESSFS_VM_FAIL|BUG:|Oops:|WARNING:|Kernel panic|general protection fault|KASAN:|UBSAN:'
-if [[ "$mode" == --paged-preflush-fault || "$mode" == --paged-final-flush-fault ]]; then
+if (( paged_flush )); then
   drive=$work/powercut.cfs
   cat > "$work/blkdebug.conf" <<'RULE'
 [inject-error]
@@ -311,6 +319,8 @@ event = "flush_to_disk"
 errno = "5"
 once = "on"
 RULE
+  # A metadata-only transaction has no writes before its preflush, so
+  # QEMU elides that backend flush. Fail the first actual flush in that case.
   if [[ "$mode" == --paged-final-flush-fault ]]; then
     cat >> "$work/blkdebug.conf" <<'RULE'
 state = "2"
@@ -334,13 +344,37 @@ RULE
   python3 tests/powercut.py "${VM_TIMEOUT:-180}" COMPRESSFS_PAGED_FLUSH_CUT "${qemu_args[@]}" \
     -append "$cmdline compressfs_powercut=${mode#--}" 2>&1 | tee "$log"
   if rg -n "$faults" "$log"; then exit 1; fi
-  "$mkfs" --paged read "$drive" sample 0 4 > "$work/recovered"
-  recovery=paged-recovered-old
-  if [[ "$mode" == --paged-final-flush-fault ]] && cmp -s <(printf 'new!') "$work/recovered"; then
-    recovery=paged-recovered-new
-  else
-    cmp "$work/sample" "$work/recovered"
-  fi
+  case "$mode" in
+    --paged-create-final-flush-fault)
+      "$mkfs" --paged inspect "$drive" > "$work/inspect"
+      if rg -qx 'sequence=1' "$work/inspect"; then
+        "$mkfs" --paged read "$drive" created 0 1 > "$work/recovered"
+        test ! -s "$work/recovered"
+        recovery=paged-recovered-created
+      else
+        rg -qx 'sequence=0' "$work/inspect"
+        recovery=paged-recovered-empty
+      fi
+      ;;
+    --paged-rename-final-flush-fault)
+      if "$mkfs" --paged read "$drive" renamed 0 4 > "$work/recovered"; then
+        recovery=paged-recovered-renamed
+      else
+        "$mkfs" --paged read "$drive" sample 0 4 > "$work/recovered"
+        recovery=paged-recovered-old
+      fi
+      cmp "$work/sample" "$work/recovered"
+      ;;
+    *)
+      "$mkfs" --paged read "$drive" sample 0 4 > "$work/recovered"
+      recovery=paged-recovered-old
+      if [[ "$mode" == --paged-final-flush-fault ]] && cmp -s <(printf 'new!') "$work/recovered"; then
+        recovery=paged-recovered-new
+      else
+        cmp "$work/sample" "$work/recovered"
+      fi
+      ;;
+  esac
   "$fsck" -n "$drive" | tee -a "$log"
   qemu_args=("${restart_args[@]}")
   cmdline=$restart_cmdline

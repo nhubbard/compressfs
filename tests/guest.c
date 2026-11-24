@@ -3064,9 +3064,46 @@ static void paged_flush_fault(bool final)
 		pause();
 }
 
-static void paged_flush_recovered(bool published)
+static void paged_namespace_fault(bool create)
 {
-	const char *expected = published ? "new!" : "old";
+	int root, fd;
+	char data[3];
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "paged namespace devtmpfs");
+	load("/compressfs.ko", "");
+	check(mount(probe_device(), ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount paged namespace fault fixture");
+	root = open_file(ROOT);
+	if (create) {
+		check(open(ROOT "/created", O_CREAT | O_EXCL | O_RDWR, 0644) < 0 && errno == EIO,
+		      "paged create returns final flush error");
+		check(access(ROOT "/created", F_OK) < 0 && errno == ENOENT,
+		      "failed paged create publishes no dentry");
+		check(io_metric(root, "final_flush_errors") == 1 && fsync(root) < 0 && errno == EIO,
+		      "uncertain paged create freezes the live namespace");
+	} else {
+		fd = open_file(ROOT "/sample");
+		check(rename(ROOT "/sample", ROOT "/renamed") < 0 && errno == EIO &&
+		      access(ROOT "/renamed", F_OK) < 0 && errno == ENOENT &&
+		      access(ROOT "/sample", F_OK) == 0 &&
+		      pread(fd, data, sizeof(data), 0) == sizeof(data) && !memcmp(data, "old", sizeof(data)),
+		      "failed paged rename preserves the live name and open descriptor");
+		check(fsync(root) < 0 && errno == EIO && io_metric(root, "final_flush_errors") == 1,
+		      "uncertain paged rename freezes the live namespace");
+	}
+	check(report_metric(root, STATS_XATTR, "sequence") == 0,
+	      "failed namespace publication keeps the live generation");
+	puts("COMPRESSFS_PAGED_FLUSH_CUT");
+	for (;;)
+		pause();
+}
+
+static void paged_flush_recovered(const char *mode)
+{
+	bool renamed = !strcmp(mode, "paged-recovered-renamed");
+	bool empty = !strcmp(mode, "paged-recovered-empty");
+	bool written = !strcmp(mode, "paged-recovered-new");
+	const char *expected = written ? "new!" : "old";
 	size_t count = strlen(expected);
 	char data[4];
 	int fd;
@@ -3075,11 +3112,26 @@ static void paged_flush_recovered(bool published)
 	load("/compressfs.ko", "");
 	check(mount(probe_device(), ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "verify recovered paged checkpoint on a fresh mount");
-	fd = open_file(ROOT "/sample");
-	check(report_metric(fd, STATS_XATTR, "sequence") == published &&
-	      pread(fd, data, sizeof(data), 0) == (ssize_t)count &&
-	      !memcmp(data, expected, count), "recovery mounts the complete fsck-verified generation");
-	close(fd);
+	if (empty) {
+		list(ROOT, 1 | 2);
+		check(access(ROOT "/created", F_OK) < 0 && errno == ENOENT,
+		      "failed create remains absent after restart");
+	} else if (!strcmp(mode, "paged-recovered-created")) {
+		fd = open_file(ROOT "/created");
+		check(report_metric(fd, STATS_XATTR, "sequence") == 1 &&
+		      pread(fd, data, sizeof(data), 0) == 0,
+		      "recovered create exposes an empty file");
+		close(fd);
+	} else {
+		fd = open_file(renamed ? ROOT "/renamed" : ROOT "/sample");
+		check(report_metric(fd, STATS_XATTR, "sequence") == (renamed || written) &&
+		      pread(fd, data, sizeof(data), 0) == (ssize_t)count &&
+		      !memcmp(data, expected, count), "recovery mounts the complete fsck-verified generation");
+		if (renamed)
+			check(access(ROOT "/sample", F_OK) < 0 && errno == ENOENT,
+			      "recovered rename has exactly one visible name");
+		close(fd);
+	}
 	check(umount(ROOT) == 0, "unmount recovered paged image");
 	puts("VM: mounted the recovered paged generation after abrupt stop");
 }
@@ -4412,6 +4464,9 @@ int main(void)
 		const char *mode = getenv("compressfs_powercut");
 		const char *probe = getenv("compressfs_io_probe");
 
+		if (mode && (!strcmp(mode, "paged-create-final-flush-fault") ||
+			     !strcmp(mode, "paged-rename-final-flush-fault")))
+			paged_namespace_fault(!strcmp(mode, "paged-create-final-flush-fault"));
 		if (mode && (!strcmp(mode, "paged-preflush-fault") ||
 			     !strcmp(mode, "paged-final-flush-fault")))
 			paged_flush_fault(!strcmp(mode, "paged-final-flush-fault"));
@@ -4439,9 +4494,8 @@ int main(void)
 			checkpoint_read_fault();
 		else if (probe && !strcmp(probe, "paged-checkpoint-error"))
 			paged_checkpoint_read_fault();
-		else if (probe && (!strcmp(probe, "paged-recovered-old") ||
-				   !strcmp(probe, "paged-recovered-new")))
-			paged_flush_recovered(!strcmp(probe, "paged-recovered-new"));
+		else if (probe && !strncmp(probe, "paged-recovered-", sizeof("paged-recovered-") - 1))
+			paged_flush_recovered(probe);
 		else if (probe && !strcmp(probe, "v4-limit"))
 			verify_v4_extent_limit();
 		else if (probe && (!strcmp(probe, "recovered-published") || !strcmp(probe, "recovered-old")))
