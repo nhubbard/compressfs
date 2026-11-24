@@ -9,14 +9,24 @@ use std::{
 };
 
 use crate::extent_wire::{
-    extent, key, read_node, valid_offset, Geometry, Invalid, NodeRef, Page, BRANCH_ROW, CRC_OFFSET,
-    HEADER, LEAF_ROW, MAGIC, MAX_LEVEL,
+    extent, key, put_extent, read_node, valid_offset, Geometry, Invalid, NodeRef, Page, BRANCH_ROW,
+    CRC_OFFSET, HEADER, LEAF_ROW, MAGIC, MAX_LEVEL,
 };
 pub use crate::extent_wire::{Extent, Key, PAGE_SIZE};
 
 impl From<Invalid> for io::Error {
     fn from(error: Invalid) -> Self {
         invalid(error.0)
+    }
+}
+
+impl From<crate::extent_wire::ReplaceError> for io::Error {
+    fn from(error: crate::extent_wire::ReplaceError) -> Self {
+        match error {
+            crate::extent_wire::ReplaceError::Missing => io::ErrorKind::NotFound,
+            crate::extent_wire::ReplaceError::NoSpace => io::ErrorKind::StorageFull,
+        }
+        .into()
     }
 }
 
@@ -492,116 +502,24 @@ pub fn replace_extent(
     target: Key,
     replacement: Extent,
     metadata: &[u64],
-    mut read: impl FnMut(u64, &mut Page) -> io::Result<()>,
-    mut write: impl FnMut(u64, &Page) -> io::Result<()>,
+    read: impl FnMut(u64, &mut Page) -> io::Result<()>,
+    write: impl FnMut(u64, &Page) -> io::Result<()>,
 ) -> io::Result<u64> {
     use crate::paged_checkpoint::DATA_START;
 
     checkpoint.validate(checkpoint.capacity)?;
     let geometry = Geometry::new(DATA_START, checkpoint.capacity, checkpoint.sequence)?;
-    if metadata.len() > usize::from(MAX_LEVEL) + 1 {
-        return Err(invalid("too many replacement metadata pages"));
-    }
-    let sequence = checkpoint
-        .sequence
-        .checked_add(1)
-        .ok_or_else(|| invalid("paged checkpoint sequence exhausted"))?;
-    if replacement.generation != sequence {
-        return Err(invalid(
-            "replacement extent generation does not match next checkpoint",
-        ));
-    }
     checkpoint.validate_extent(target, replacement)?;
-    let mut row = [0; LEAF_ROW];
-    put_extent(&mut row, target, replacement);
-    extent(&row, DATA_START, checkpoint.capacity, sequence)?;
-    let payload_end = replacement.offset + crate::disk_v2::blocks(u64::from(replacement.stored));
-    for (index, &address) in metadata.iter().enumerate() {
-        if !geometry.contains_page(address) || metadata[..index].contains(&address) {
-            return Err(invalid("invalid replacement metadata reservation"));
-        }
-        if (replacement.offset..payload_end).contains(&address) {
-            return Err(invalid("replacement payload overlaps metadata reservation"));
-        }
-    }
-    if checkpoint.extent_root == 0 {
-        return Err(io::ErrorKind::NotFound.into());
-    }
-
-    // Keep only node references and row offsets on descent. Each page is
-    // reread on unwind, so path construction needs just one page of scratch.
-    let mut path = Vec::new();
-    let mut page = [0; PAGE_SIZE];
-    let mut reference = NodeRef {
-        offset: checkpoint.extent_root,
-        ..NodeRef::default()
-    };
-    loop {
-        if metadata.contains(&reference.offset) {
-            return Err(invalid("replacement reservation overlaps the old path"));
-        }
-        let node = read_node(&mut page, reference, geometry, &mut read)?;
-        if node.level == 0 {
-            let slot = node
-                .rows()
-                .position(|row| key(row) == target)
-                .ok_or(io::ErrorKind::NotFound)?;
-            let start = HEADER + slot * LEAF_ROW;
-            page[start..start + LEAF_ROW].copy_from_slice(&row);
-            break;
-        }
-        let (slot, child) = node
-            .children(reference.upper)
-            .enumerate()
-            .take_while(|(_, child)| child.lower <= Some(target))
-            .last()
-            .ok_or(io::ErrorKind::NotFound)?;
-        path.push((reference, slot));
-        reference = child;
-    }
-    if path.len() + 1 > metadata.len() {
-        return Err(io::ErrorKind::StorageFull.into());
-    }
-
-    let mut address = metadata[0];
-    write_relocated_page(&mut page, address, &mut write)?;
-    for ((parent, slot), &next) in path.into_iter().rev().zip(&metadata[1..]) {
-        let node = read_node(&mut page, parent, geometry, &mut read)?;
-        if !node
-            .children(parent.upper)
-            .nth(slot)
-            .is_some_and(|child| child.offset == reference.offset)
-        {
-            return Err(invalid("extent parent changed during replacement"));
-        }
-        put64(&mut page, HEADER + slot * BRANCH_ROW + 16, address);
-        address = next;
-        write_relocated_page(&mut page, address, &mut write)?;
-        reference = parent;
-    }
-    Ok(address)
-}
-
-fn write_relocated_page(
-    page: &mut Page,
-    address: u64,
-    write: &mut impl FnMut(u64, &Page) -> io::Result<()>,
-) -> io::Result<()> {
-    put64(page, 8, address);
-    let checksum = crc32(&page[..CRC_OFFSET]);
-    put32(page, CRC_OFFSET, checksum);
-    write(address, page)
-}
-
-fn put_extent(row: &mut [u8], key: Key, value: Extent) {
-    put_key(row, key);
-    put64(row, 12, value.offset);
-    put64(row, 20, value.generation);
-    put32(row, 28, value.stored);
-    put32(row, 32, value.logical);
-    put32(row, 36, value.visible);
-    put32(row, 40, value.codec);
-    put32(row, 44, value.crc);
+    crate::extent_wire::replace(
+        checkpoint.extent_root,
+        geometry,
+        target,
+        replacement,
+        metadata,
+        &mut [0; PAGE_SIZE],
+        read,
+        write,
+    )
 }
 
 fn put32(bytes: &mut [u8], offset: usize, value: u32) {

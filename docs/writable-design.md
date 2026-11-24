@@ -367,9 +367,11 @@ an invalid root page. A fresh image with a blank alternate slot
 reports zero. Fields that require a full
 extent walk are omitted.
 
-The userspace extent update primitive replaces an existing key by
+The shared Rust extent update primitive replaces an existing key by
 writing a new leaf and its ancestors, while both versions share
-unchanged branches. It verifies the replacement generation and
+unchanged branches. It uses caller-provided page scratch and a bounded
+stack of ancestor references without heap allocation. The offline writer
+currently calls this primitive. It verifies the replacement generation and
 requires reserved metadata pages disjoint from the new payload.
 The caller must reserve those blocks against both retained roots,
 write the replacement payload, and publish the resulting root in
