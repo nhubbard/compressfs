@@ -1321,6 +1321,26 @@ fn paged_trim_image_releases_backing_blocks_without_changing_retained_data() {
     assert!(file.metadata().unwrap().blocks() <= allocated);
     assert_eq!(scratch.fsck(&["-n", "image"]).status.code(), Some(0));
 
+    assert!(!run(&["remove", "image", "wrong-name"]).status.success());
+    assert_eq!(fs::read(&path).unwrap(), after);
+    assert!(run(&["remove", "image", "input"]).status.success());
+    assert!(!run(&["read", "image", "input", "0", "3"]).status.success());
+    assert_eq!(scratch.fsck(&["-n", "image"]).status.code(), Some(0));
+    let mut fallback = fs::read(&path).unwrap();
+    fallback[0] ^= 1;
+    fs::write(scratch.0.join("removal-fallback"), fallback).unwrap();
+    assert_eq!(
+        run(&["read", "removal-fallback", "input", "0", "3"]).stdout,
+        b"new"
+    );
+    let reclaim = run(&["reclaim", "image"]);
+    assert!(reclaim.status.success());
+    assert_eq!(
+        reclaim.stdout,
+        b"Reclaimed 8192 bytes from the older paged checkpoint\n"
+    );
+    assert_eq!(scratch.fsck(&["-n", "image"]).status.code(), Some(0));
+
     let mut degraded = before;
     degraded[4096] ^= 1;
     let degraded_path = scratch.0.join("degraded");

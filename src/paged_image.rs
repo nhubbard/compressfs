@@ -23,7 +23,7 @@ use std::{
     path::Path,
 };
 
-const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged format-device DEVICE --force UUID [SOURCE]\n       mkcompressfs --paged inspect IMAGE\n       mkcompressfs --paged grow SOURCE\n       mkcompressfs --paged reclaim SOURCE\n       mkcompressfs --paged trim-image IMAGE\n       mkcompressfs --paged trim-device DEVICE --force\n       mkcompressfs --paged grow-copy IMAGE OUTPUT CAPACITY\n       mkcompressfs --paged read IMAGE NAME OFFSET LENGTH\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK\n       mkcompressfs --paged overwrite-chunk IMAGE NAME CHUNK SOURCE\n       mkcompressfs --paged recompress IMAGE NAME CHUNK LEVEL";
+const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged format-device DEVICE --force UUID [SOURCE]\n       mkcompressfs --paged inspect IMAGE\n       mkcompressfs --paged grow SOURCE\n       mkcompressfs --paged reclaim SOURCE\n       mkcompressfs --paged remove SOURCE NAME\n       mkcompressfs --paged trim-image IMAGE\n       mkcompressfs --paged trim-device DEVICE --force\n       mkcompressfs --paged grow-copy IMAGE OUTPUT CAPACITY\n       mkcompressfs --paged read IMAGE NAME OFFSET LENGTH\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK\n       mkcompressfs --paged overwrite-chunk IMAGE NAME CHUNK SOURCE\n       mkcompressfs --paged recompress IMAGE NAME CHUNK LEVEL";
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
@@ -45,9 +45,13 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             return grow_copy(Path::new(image), Path::new(output), number(capacity)?);
         }
     }
-    if let [command, device, force] = args.as_slice() {
-        if command == "trim-device" && force == "--force" {
-            return trim(Path::new(device), true);
+    if let [command, target, argument] = args.as_slice() {
+        match command.to_str() {
+            Some("trim-device") if argument == "--force" => {
+                return trim(Path::new(target), true);
+            }
+            Some("remove") => return remove(Path::new(target), argument.as_bytes()),
+            _ => {}
         }
     }
     if let [command, image, name, chunk, argument] = args.as_slice() {
@@ -174,7 +178,15 @@ fn grow(path: &Path) -> io::Result<()> {
         println!("Paged filesystem already uses {capacity} bytes");
         return Ok(());
     }
-    publish_successor(&file, capacity, current, capacity)?;
+    publish_successor(
+        &file,
+        capacity,
+        current,
+        Checkpoint {
+            capacity,
+            ..current
+        },
+    )?;
     println!("Grew paged filesystem to {capacity} bytes");
     Ok(())
 }
@@ -195,10 +207,33 @@ fn reclaim(path: &Path) -> io::Result<()> {
     };
     if released > 0 {
         let current = *checkpoints.current();
-        publish_successor(&file, capacity, current, current.capacity)?;
+        publish_successor(&file, capacity, current, current)?;
     }
     println!("Reclaimed {released} bytes from the older paged checkpoint");
     Ok(())
+}
+
+fn remove(path: &Path, name: &[u8]) -> io::Result<()> {
+    let (file, capacity) = crate::check::open_source(path, true)?;
+    let checkpoints =
+        CheckpointSet::open(capacity, |offset, page| file.read_exact_at(page, offset))?;
+    if checkpoints.degraded() {
+        return Err(invalid("repair paged checkpoints before removing a file"));
+    }
+    let current = *checkpoints.current();
+    if current.inode.is_none_or(|inode| inode.name() != name) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "paged file not found",
+        ));
+    }
+    crate::check::verify_paged(&file, &checkpoints)?;
+    let empty = Checkpoint {
+        inode: None,
+        extent_root: 0,
+        ..current
+    };
+    publish_successor(&file, capacity, current, empty)
 }
 
 fn trim(path: &Path, device: bool) -> io::Result<()> {
@@ -233,16 +268,15 @@ fn publish_successor(
     file: &File,
     device_capacity: u64,
     current: Checkpoint,
-    capacity: u64,
+    proposed: Checkpoint,
 ) -> io::Result<()> {
     let successor = Checkpoint {
-        capacity,
         sequence: current
             .sequence
             .checked_add(1)
             .ok_or_else(|| invalid("paged checkpoint sequence exhausted"))?,
         extent_pages: None,
-        ..current
+        ..proposed
     };
     crate::paged_checkpoint::publish_checkpoint(
         &successor,

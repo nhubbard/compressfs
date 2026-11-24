@@ -1311,7 +1311,7 @@ static void verify_stats_history(const uint64_t counters[2][HISTORY_METRICS])
 }
 
 static void expect_device_maintenance_format(const char *device, const char *operation,
-					     const char *format, int expected)
+					     const char *format, const char *argument, int expected)
 {
 	int status;
 	pid_t child = fork();
@@ -1319,7 +1319,7 @@ static void expect_device_maintenance_format(const char *device, const char *ope
 	check(child >= 0, "fork device maintenance tool");
 	if (!child) {
 		execl("/mkcompressfs", "mkcompressfs", format, operation, device,
-		      !strcmp(operation, "trim-device") ? "--force" : NULL, NULL);
+		      argument, NULL);
 		perror("exec guest device maintenance tool");
 		_exit(127);
 	}
@@ -1329,7 +1329,8 @@ static void expect_device_maintenance_format(const char *device, const char *ope
 
 static void expect_device_maintenance(const char *device, const char *operation, int expected)
 {
-	expect_device_maintenance_format(device, operation, "--v3", expected);
+	expect_device_maintenance_format(device, operation, "--v3",
+					 !strcmp(operation, "trim-device") ? "--force" : NULL, expected);
 }
 
 static void expect_format_device_at(const char *device, const char *format,
@@ -2645,7 +2646,26 @@ static void verify_paged(void)
 	      pread(fd, cross, 4, 0) == 4 && !memcmp(cross, "left", 4),
 	      "paged rename and contents persist after remount");
 	close(fd);
+	if (getenv("compressfs_fsck"))
+		expect_device_maintenance_format(LOOP, "remove", "--paged", "renamed", 1);
 	check(umount(ROOT) == 0, "unmount paged rename readback");
+	if (getenv("compressfs_fsck")) {
+		expect_device_maintenance_format(LOOP, "remove", "--paged", "renamed", 0);
+		expect_fsck_status("-n", 0);
+		check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
+		      "mount paged volume after offline removal");
+		root = open_file(ROOT);
+		check(access(ROOT "/renamed", F_OK) < 0 && errno == ENOENT &&
+		      report_metric(root, STATS_XATTR, "retained_only_bytes") > 0,
+		      "removed file is absent while its payload remains recoverable");
+		fd = open(ROOT "/replacement", O_CREAT | O_EXCL | O_RDWR, 0644);
+		check(fd >= 0 && fstat(fd, &st) == 0 && st.st_size == 0 && fsync(fd) == 0,
+		      "create an empty replacement inode after offline removal");
+		close(fd);
+		close(root);
+		check(umount(ROOT) == 0, "unmount paged volume with replacement inode");
+		expect_fsck_status("-n", 0);
+	}
 	detach(loop);
 
 	loop = attach("paged-full-leaf", 1);
@@ -4495,7 +4515,7 @@ static void paged_fitrim_probe(void)
 	      pread(raw, block, 4096, 24576) == 4096 && !memcmp(block, "stale", 5),
 	      "read stale bytes from a free paged allocation");
 	close(raw);
-	expect_device_maintenance_format(device, "trim-device", "--paged", 0);
+	expect_device_maintenance_format(device, "trim-device", "--paged", "--force", 0);
 	raw = open(device, O_RDONLY | O_DIRECT);
 	check(raw >= 0 && pread(raw, block, 4096, 24576) == 4096 &&
 	      !memcmp(block, "\0\0\0\0\0", 5), "offline paged trim discarded the free allocation");
@@ -4503,9 +4523,9 @@ static void paged_fitrim_probe(void)
 	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
 	      "mount NVMe paged trim fixture");
 	verify_capacity_report(72 * 1024 * 1024, 76 * 1024 * 1024);
-	expect_device_maintenance_format(device, "trim-device", "--paged", 1);
-	expect_device_maintenance_format(device, "reclaim", "--paged", 1);
-	expect_device_maintenance_format(device, "grow", "--paged", 1);
+	expect_device_maintenance_format(device, "trim-device", "--paged", "--force", 1);
+	expect_device_maintenance_format(device, "reclaim", "--paged", NULL, 1);
+	expect_device_maintenance_format(device, "grow", "--paged", NULL, 1);
 	root = open_file(ROOT);
 	fd = open(ROOT "/sample", O_RDWR);
 	check(fd >= 0 && ioctl(root, FITRIM, &live) == 0 && !live.len,
@@ -4534,8 +4554,8 @@ static void paged_fitrim_probe(void)
 	close(fd);
 	close(root);
 	check(umount(ROOT) == 0, "unmount paged trim fixture");
-	expect_device_maintenance_format(device, "reclaim", "--paged", 0);
-	expect_device_maintenance_format(device, "grow", "--paged", 0);
+	expect_device_maintenance_format(device, "reclaim", "--paged", NULL, 0);
+	expect_device_maintenance_format(device, "grow", "--paged", NULL, 0);
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "mount grown NVMe paged filesystem");
 	verify_capacity_report(76 * 1024 * 1024, 76 * 1024 * 1024);

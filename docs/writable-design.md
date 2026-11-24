@@ -396,6 +396,12 @@ current tree. The current file and extent root remain intact. The command
 reports reusable filesystem bytes, including obsolete tree pages.
 Both commands hold an exclusive claim while operating on a block device.
 
+`mkcompressfs --paged remove SOURCE NAME` removes the inline file from
+a detached volume. The previous checkpoint retains the file and its
+allocations until checkpoint rotation. Mounted unlink needs orphan
+tracking so open file descriptors can continue to use the removed inode
+without aliasing a newly created file.
+
 `mkcompressfs --paged grow-copy IMAGE OUTPUT CAPACITY` creates a larger
 detached image without modifying the source. It copies the reachable
 metadata and verified payloads from both retained checkpoints, keeps
