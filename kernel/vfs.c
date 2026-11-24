@@ -449,8 +449,8 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		cfs_recompress_retry(s->recompress_attempt_count, s->attempts, &candidate);
 		return false;
 	}
-	if (!stored || (indexed && DIV_ROUND_UP(stored, CFS_BLOCK) >=
-				    DIV_ROUND_UP(candidate.stored, CFS_BLOCK)))
+	if (!stored || ((paged || indexed) && DIV_ROUND_UP(stored, CFS_BLOCK) >=
+					      DIV_ROUND_UP(candidate.stored, CFS_BLOCK)))
 		return true;
 	/* Paged and indexed publication borrow the worker's block-rounded buffer. */
 	if (paged || indexed)

@@ -2664,8 +2664,9 @@ static void verify_indexed(void)
 	      !report_metric(root, STATS_XATTR, "retained_payload_bytes") &&
 	      report_metric(root, STATS_XATTR, "retained_only_bytes") == retained_metadata,
 	      "indexed chmod retains the older inode leaf and branch in mounted accounting");
-	check(chmod(path, 0644) == 0 && report_metric(root, STATS_XATTR, "sequence") == sequence + 1,
-	      "unchanged indexed mode needs no new checkpoint");
+	usleep(20000);
+	check(chmod(path, 0644) == 0 && report_metric(root, STATS_XATTR, "sequence") == sequence + 2,
+	      "unchanged indexed mode checkpoints the updated ctime");
 	check(pread(fd, bytes, sizeof(bytes), CHUNK - 4) == sizeof(bytes) &&
 	      !memcmp(bytes, "WWWWlast", sizeof(bytes)), "indexed chmod preserves open file data");
 	check(pwrite(fd, "XXla", 4, CHUNK - 2) == 4 &&
