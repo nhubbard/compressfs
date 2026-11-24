@@ -173,6 +173,12 @@ different allocation and metadata costs.
   preserved merged requests and demand fallback after an injected error.
   In the follow-up order-two comparison, paired passes took 139–142 ms
   and unpaired passes took 126–127 ms, with identical device traffic.
+  In a later comparison using QEMU `cache=none`, order-two paired passes
+  took 169–203 ms and unpaired passes took 271–291 ms. With QEMU's
+  default writeback cache in the same comparison, both modes took
+  134–140 ms. All passes fetched the same guest device bytes.
+  The result supports keeping pairing configurable for different
+  backing latency. Physical NVMe performance remains unmeasured.
 - Evaluate direct multi-page bios and bounded in-flight chunks against the
   existing plugged read batches. Preserve buffer-cache coherence and use
   multiple bios for parallelism when the underlying queue can use them. Keep sleeping decode

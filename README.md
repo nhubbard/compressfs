@@ -198,6 +198,9 @@ NVMe submission queue. This target defaults to four guest CPUs and
 compares sequential reads with folio order limits 0 and 2, including
 order 2 with paired readahead disabled. The guest
 clears its backing-device cache before each sequential pass.
+Set `VM_NVME_CACHE=none` on a read-only NVMe concurrency probe to
+bypass the host page cache for QEMU's backing image. The default is
+`writeback`.
 
 `make vm-nvme-trim` runs offline discard on an emulated NVMe namespace.
 It verifies that mounted devices are refused, both checkpoints survive,

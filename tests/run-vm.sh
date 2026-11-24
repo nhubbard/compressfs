@@ -37,6 +37,16 @@ if [[ -n "${VM_READ_WORKSPACES:-}" ]]; then
   esac
 fi
 nvme_payload=${VM_NVME_PAYLOAD:-packed}
+nvme_cache=${VM_NVME_CACHE:-writeback}
+case "$nvme_cache" in
+  writeback) ;;
+  none)
+    if [[ "$mode" != --concurrent ]]; then
+      printf 'VM_NVME_CACHE=none requires the read-only NVMe concurrency probe\n' >&2
+      exit 2
+    fi ;;
+  *) printf 'VM_NVME_CACHE must be writeback or none\n' >&2; exit 2 ;;
+esac
 case "$nvme_payload" in
   packed) ;;
   wide)
@@ -225,7 +235,7 @@ if (( nvme )); then
   discard=ignore
   if [[ "$mode" == --trim || "$mode" == --fitrim ]]; then discard=unmap; fi
   qemu_args+=(
-    -drive "if=none,id=cfs,format=raw,cache=writeback,werror=report,rerror=report,discard=$discard,file=$work/powercut.cfs"
+    -drive "if=none,id=cfs,format=raw,cache=$nvme_cache,werror=report,rerror=report,discard=$discard,file=$work/powercut.cfs"
     -device nvme,drive=cfs,serial=compressfs-test
   )
   cmdline+=" compressfs_nvme=1"
