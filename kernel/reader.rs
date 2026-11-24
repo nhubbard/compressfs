@@ -1030,18 +1030,31 @@ unsafe extern "C" fn cfs_truncate_paged(
                 if reserved != needed {
                     return Err(ENOSPC);
                 }
-                let mut addresses = reservations[..needed].iter().copied();
+                let staged = paged_write_pages(&mut mount.write_scratch)?;
+                let mut count = 0;
                 updated.extent_root = extent_wire::prune(
                     current.extent_root, geometry, size, page, read, |_, page| {
-                        let address = addresses.next().ok_or(EUCLEAN)?;
-                        extent_wire::write_relocated_page(page, address, &mut |offset, page| {
-                            // SAFETY: The caller pins the device and the reservation
-                            // points to an aligned page outside both retained roots.
-                            unsafe { write_blocks(sb, offset, page) }
+                        let address = *reservations[..needed].get(count).ok_or(EUCLEAN)?;
+                        extent_wire::write_relocated_page(page, address, &mut |_, relocated| {
+                            staged[count].copy_from_slice(relocated);
+                            Ok::<_, kernel::error::Error>(())
                         })?;
+                        count += 1;
                         Ok::<_, kernel::error::Error>(address)
                     },
                 )?;
+                if count != needed {
+                    return Err(EUCLEAN);
+                }
+                let mut segments = [WriteSegment::new(0, &[]); extent_wire::MAX_LEVEL as usize + 1];
+                for ((segment, &address), page) in segments.iter_mut()
+                    .zip(&reservations[..count]).zip(&staged[..count])
+                {
+                    *segment = WriteSegment::new(address, page);
+                }
+                // SAFETY: C pins the device and completes the batch before returning.
+                // The aligned staged pages are live and outside both retained roots.
+                kernel::error::to_result(unsafe { cfs_write_segments(sb, segments.as_ptr(), count) })?;
             }
             inode.allocated_bytes = None;
         }

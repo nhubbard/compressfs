@@ -2661,11 +2661,16 @@ static void verify_paged(void)
 					      MAP_PRIVATE, fd, 83 * CHUNK);
 	check(private != MAP_FAILED && private[0] == 's', "map the paged suffix");
 	private[0] = 'x';
+	root = open_file(ROOT);
+	write_windows = io_metric(root, "write_windows");
 	check(fd >= 0 && pread(fd, cross, 5, 83 * CHUNK) == 5 &&
 	      ftruncate(fd, 42 * CHUNK + 3) == 0 && fsync(fd) == 0 &&
 	      fstat(fd, &st) == 0 && st.st_blocks == 43 * 8 &&
 	      pread(fd, cross, sizeof(cross), 42 * CHUNK) == 3 &&
 	      !memcmp(cross, "QQQ", 3), "truncate prunes suffix leaves and clips the boundary");
+	check(io_metric(root, "write_windows") - write_windows == 2,
+	      "paged truncate batches replacement pages before a separate slot write");
+	close(root);
 	check(report_metric(fd, STATS_XATTR, "mapped_bytes") == 42 * CHUNK + 3 &&
 	      report_metric(fd, STATS_XATTR, "zstd_extents") == 43 &&
 	      !report_metric(fd, STATS_XATTR, "raw_extents"),

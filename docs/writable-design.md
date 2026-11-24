@@ -474,8 +474,9 @@ in a lazily allocated per-mount scratch buffer, so each path page is
 read once. The writer stages modified pages in the same reusable
 workspace and submits payload and metadata in one block-I/O batch
 before the first flush. Offline updates can use less scratch and
-reread ancestors. Shrinking truncate still scans the proposed tree when
-it changes the root. Sparse growth reuses the claims without reading
+reread ancestors. Shrinking truncate submits its relocated metadata
+pages in one batch, then scans the proposed tree when it changes the
+root. Sparse growth reuses the claims without reading
 tree pages. The cache changes only after the final flush. Truncate prunes mappings past EOF and clips the
 boundary extent's visible length. Growing by truncate changes the inode
 size and leaves the added space sparse. Both operations publish through
