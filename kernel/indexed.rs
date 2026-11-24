@@ -1968,10 +1968,10 @@ unsafe fn stage_namespace(
     mount: &IndexedMount,
     inodes: &[InodeRecord],
     entries: &[DirectoryRecord<'_>],
-) -> Result<(u64, u64, Buffer)> {
+    scratch: &mut Buffer,
+) -> Result<(u64, u64)> {
     let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
     let mut free = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
-    let mut scratch = Buffer::new(PAGE * WALK_PAGES)?;
     let [page, staging @ ..] = scratch.bytes_mut().as_chunks_mut::<PAGE>().0 else {
         return Err(EUCLEAN);
     };
@@ -1999,7 +1999,7 @@ unsafe fn stage_namespace(
     )?;
     // SAFETY: The device and all reserved buffers remain live through I/O.
     unsafe { batch.submit(sb)? };
-    Ok((inode_root, directory_root, scratch))
+    Ok((inode_root, directory_root))
 }
 
 #[no_mangle]
@@ -2026,9 +2026,12 @@ unsafe extern "C" fn cfs_add_indexed_name(
     free_blocks: *mut u64,
     failure_stage: *mut u32,
 ) -> i32 {
-    let result = (|| -> Result {
-        // SAFETY: The caller holds the snapshot lock and pins the input entry.
-        let (mount, entry) = unsafe { (&mut *metadata.cast::<IndexedMount>(), &*entry) };
+    // SAFETY: The caller holds the exclusive snapshot lock and pins the mount.
+    let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
+    let pages = WALK_PAGES.max(1 + INDEXED_METADATA_BATCH_PAGES);
+    let result = mount.with_write_scratch(pages, |mount, scratch| -> Result {
+        // SAFETY: C pins the VFS entry through the call.
+        let entry = unsafe { &*entry };
         if !(1..=directory_page::NAME_MAX).contains(&entry.len) || entry.mode & !(if entry.directory { 0o3777 } else { 0o777 }) != 0 {
             return Err(EINVAL);
         }
@@ -2104,8 +2107,8 @@ unsafe extern "C" fn cfs_add_indexed_name(
             entries.push(row, GFP_KERNEL)?;
         }
         // SAFETY: The snapshot lock serializes reservations and sb is pinned.
-        let (inode_root, directory_root, mut scratch) =
-            unsafe { stage_namespace(sb, mount, &inodes, &entries)? };
+        let (inode_root, directory_root) =
+            unsafe { stage_namespace(sb, mount, &inodes, &entries, scratch)? };
         let next = IndexedCheckpoint {
             sequence,
             next_inode,
@@ -2116,14 +2119,14 @@ unsafe extern "C" fn cfs_add_indexed_name(
         drop(entries);
         // SAFETY: C pins the device and holds the exclusive publication lock.
         unsafe {
-            finish_indexed(sb, mount, next, &mut scratch, failure_stage)?;
+            finish_indexed(sb, mount, next, scratch, failure_stage)?;
         }
         // SAFETY: The caller lends a separate writable accounting slot.
         unsafe {
             free_blocks.write(mount.space.free_bytes / PAGE as u64);
         }
         Ok(())
-    })();
+    });
     result.map_or_else(|error| error.to_errno(), |()| 0)
 }
 
@@ -2139,10 +2142,12 @@ unsafe extern "C" fn cfs_rename_indexed(
     free_blocks: *mut u64,
     failure_stage: *mut u32,
 ) -> i32 {
-    let result = (|| -> Result {
-        // SAFETY: C pins both names and serializes namespace mutation.
-        let (mount, source, target) =
-            unsafe { (&mut *metadata.cast::<IndexedMount>(), &*source, &*target) };
+    // SAFETY: The caller holds the exclusive snapshot lock and pins the mount.
+    let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
+    let pages = WALK_PAGES.max(1 + INDEXED_METADATA_BATCH_PAGES);
+    let result = mount.with_write_scratch(pages, |mount, scratch| -> Result {
+        // SAFETY: C pins both VFS entries through the call.
+        let (source, target) = unsafe { (&*source, &*target) };
         if !(1..=directory_page::NAME_MAX).contains(&source.len)
             || !(1..=directory_page::NAME_MAX).contains(&target.len)
         {
@@ -2241,8 +2246,8 @@ unsafe extern "C" fn cfs_rename_indexed(
             entries.push(moved, GFP_KERNEL)?;
         }
         // SAFETY: The snapshot lock serializes reservations and sb is pinned.
-        let (inode_root, directory_root, mut scratch) =
-            unsafe { stage_namespace(sb, mount, &inodes, &entries)? };
+        let (inode_root, directory_root) =
+            unsafe { stage_namespace(sb, mount, &inodes, &entries, scratch)? };
         drop(entries);
         let next = IndexedCheckpoint {
             sequence,
@@ -2252,14 +2257,14 @@ unsafe extern "C" fn cfs_rename_indexed(
         };
         // SAFETY: C pins the device and holds the exclusive publication lock.
         unsafe {
-            finish_indexed(sb, mount, next, &mut scratch, failure_stage)?;
+            finish_indexed(sb, mount, next, scratch, failure_stage)?;
         }
         // SAFETY: C lends the accounting output exclusively.
         unsafe {
             free_blocks.write(mount.space.free_bytes / PAGE as u64);
         }
         Ok(())
-    })();
+    });
     result.map_or_else(|error| error.to_errno(), |()| 0)
 }
 
@@ -2272,9 +2277,12 @@ unsafe extern "C" fn cfs_remove_indexed(
     free_blocks: *mut u64,
     failure_stage: *mut u32,
 ) -> i32 {
-    let result = (|| -> Result {
-        // SAFETY: C pins the entry and serializes namespace changes.
-        let (mount, entry) = unsafe { (&mut *metadata.cast::<IndexedMount>(), &*entry) };
+    // SAFETY: The caller holds the exclusive snapshot lock and pins the mount.
+    let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
+    let pages = WALK_PAGES.max(1 + INDEXED_METADATA_BATCH_PAGES);
+    let result = mount.with_write_scratch(pages, |mount, scratch| -> Result {
+        // SAFETY: C pins the VFS entry through the call.
+        let entry = unsafe { &*entry };
         // SAFETY: The dentry name remains live through the callback.
         let name = unsafe { slice::from_raw_parts(entry.name, entry.len) };
         let slot = mount.directory_slot(parent, name).map_err(|_| ENOENT)?;
@@ -2311,8 +2319,8 @@ unsafe extern "C" fn cfs_remove_indexed(
             }
         }
         // SAFETY: The device is pinned and reservations are serialized.
-        let (inode_root, directory_root, mut scratch) =
-            unsafe { stage_namespace(sb, mount, &inodes, &entries)? };
+        let (inode_root, directory_root) =
+            unsafe { stage_namespace(sb, mount, &inodes, &entries, scratch)? };
         drop(entries);
         let next = IndexedCheckpoint {
             sequence,
@@ -2322,14 +2330,14 @@ unsafe extern "C" fn cfs_remove_indexed(
         };
         // SAFETY: C holds the exclusive publication lock.
         unsafe {
-            finish_indexed(sb, mount, next, &mut scratch, failure_stage)?;
+            finish_indexed(sb, mount, next, scratch, failure_stage)?;
         }
         // SAFETY: C lends this accounting output exclusively.
         unsafe {
             free_blocks.write(mount.space.free_bytes / PAGE as u64);
         }
         Ok(())
-    })();
+    });
     result.map_or_else(|error| error.to_errno(), |()| 0)
 }
 
