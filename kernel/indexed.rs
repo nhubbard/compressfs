@@ -1267,28 +1267,56 @@ const INDEXED_METADATA_BATCH_PAGES: usize = 8;
 const INDEXED_BATCH_PAGES: usize =
     extent_wire::MAX_UPDATE_PAGES + namespace_tree::MAX_LEVEL as usize + 1;
 
+enum IndexedBatchStorage<'a> {
+    Owned(Buffer),
+    Borrowed(&'a mut [extent_wire::Page]),
+}
+
+impl IndexedBatchStorage<'_> {
+    fn pages(&self) -> &[extent_wire::Page] {
+        match self {
+            Self::Owned(buffer) => buffer.bytes().as_chunks::<PAGE>().0,
+            Self::Borrowed(pages) => pages,
+        }
+    }
+
+    fn pages_mut(&mut self) -> &mut [extent_wire::Page] {
+        match self {
+            Self::Owned(buffer) => buffer.bytes_mut().as_chunks_mut::<PAGE>().0,
+            Self::Borrowed(pages) => pages,
+        }
+    }
+}
+
 struct IndexedWriteBatch<'a> {
     payload: Option<(u64, &'a [u8])>,
-    staged: Buffer,
+    staged: IndexedBatchStorage<'a>,
     offsets: [u64; INDEXED_BATCH_PAGES],
     count: usize,
 }
 
 impl<'a> IndexedWriteBatch<'a> {
     fn new(pages: usize, payload: Option<(u64, &'a [u8])>) -> Result<Self> {
-        if pages > INDEXED_BATCH_PAGES {
+        Self::from_storage(IndexedBatchStorage::Owned(Buffer::new(pages * PAGE)?), payload)
+    }
+
+    fn from_storage(
+        staged: IndexedBatchStorage<'a>,
+        payload: Option<(u64, &'a [u8])>,
+    ) -> Result<Self> {
+        if staged.pages().len() > INDEXED_BATCH_PAGES {
             return Err(EUCLEAN);
         }
         Ok(Self {
             payload,
-            staged: Buffer::new(pages * PAGE)?,
+            staged,
             offsets: [0; INDEXED_BATCH_PAGES],
             count: 0,
         })
     }
 
     fn push(&mut self, offset: u64, page: &extent_wire::Page) -> Result {
-        let buffer = self.staged.bytes_mut().as_chunks_mut::<PAGE>().0
+        let buffer = self.staged.pages_mut()
             .get_mut(self.count).ok_or(EUCLEAN)?;
         buffer.copy_from_slice(page);
         self.offsets[self.count] = offset;
@@ -1303,7 +1331,7 @@ impl<'a> IndexedWriteBatch<'a> {
         offset: u64,
         page: &extent_wire::Page,
     ) -> Result {
-        if self.count == self.staged.bytes().len() / PAGE {
+        if self.count == self.staged.pages().len() {
             // SAFETY: The caller pins the device and owns each reservation.
             unsafe { self.flush_metadata(sb)? };
         }
@@ -1326,7 +1354,7 @@ impl<'a> IndexedWriteBatch<'a> {
         if let Some((offset, payload)) = self.payload {
             segments[0] = super::WriteSegment::new(offset, payload);
         }
-        let pages = self.staged.bytes().as_chunks::<PAGE>().0;
+        let pages = self.staged.pages();
         for (index, (&offset, page)) in self.offsets[..self.count].iter().zip(pages).enumerate() {
             segments[index + prefix] = super::WriteSegment::new(offset, page);
         }
@@ -1925,7 +1953,13 @@ unsafe fn stage_namespace(
     let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
     let mut free = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
     let mut scratch = Buffer::new(PAGE * WALK_PAGES)?;
-    let mut batch = IndexedWriteBatch::new(INDEXED_METADATA_BATCH_PAGES, None)?;
+    let [page, staging @ ..] = scratch.bytes_mut().as_chunks_mut::<PAGE>().0 else {
+        return Err(EUCLEAN);
+    };
+    let storage = IndexedBatchStorage::Borrowed(
+        staging.get_mut(..INDEXED_METADATA_BATCH_PAGES).ok_or(EUCLEAN)?,
+    );
+    let mut batch = IndexedWriteBatch::from_storage(storage, None)?;
     let current = mount.checkpoint;
     let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
     let (inode_root, directory_root) = pack_namespace(
@@ -1933,7 +1967,7 @@ unsafe fn stage_namespace(
         geometry,
         inodes,
         entries,
-        scratch.bytes_mut().as_chunks_mut::<PAGE>().0.first_mut().ok_or(EUCLEAN)?,
+        page,
         |offset, page| {
             // SAFETY: The current root pins this verified directory branch.
             kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
