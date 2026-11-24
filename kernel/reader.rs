@@ -70,6 +70,7 @@ struct Entry {
     blocks: u64,
     mtime_ns: u64,
     ctime_ns: u64,
+    atime_ns: u64,
     index: usize,
     directory: bool,
     mode: u16,
@@ -180,6 +181,7 @@ fn entry(image: &Image<'_>, index: usize) -> format::Result<Option<Entry>> {
         blocks,
         mtime_ns: 0,
         ctime_ns: 0,
+        atime_ns: 0,
         index,
         directory: record.kind == DIR,
         mode: 0,
@@ -245,6 +247,7 @@ fn v2_entry(
         blocks,
         mtime_ns,
         ctime_ns: attrs.ctime_ns,
+        atime_ns: attrs.atime_ns,
         index,
         directory: false,
         mode: attrs.mode,
@@ -677,7 +680,7 @@ fn build_snapshot(
     );
     disk_v2::put(out, view.file_offset(index), size.to_le_bytes());
     disk_v2::put(out, view.file_offset(index) + 8, mtime_ns.to_le_bytes());
-    if data_changed && view.file_width == disk_v2::TIMED_FILE {
+    if data_changed && view.file_width >= disk_v2::TIMED_FILE {
         disk_v2::put(
             out,
             view.file_offset(index) + disk_v2::OWNED_FILE,
@@ -962,6 +965,7 @@ fn append_file(bytes: &[u8], view: &View<'_>, name: &[u8], entry: &Entry) -> Res
         uid: entry.uid,
         gid: entry.gid,
         ctime_ns: entry.mtime_ns,
+        atime_ns: 0,
     }
     .encode(row);
     out[new_table..len].copy_from_slice(&bytes[old_table..]);
@@ -1096,7 +1100,7 @@ unsafe extern "C" fn cfs_commit_attrs(
         let view = View::tables(bytes, capacity, commit.sequence).map_err(|_| EUCLEAN)?;
         let (_, size, _) = view.file(entry.index).map_err(|_| EUCLEAN)?;
         let old_table = view.file_offset(view.files);
-        let width = disk_v2::TIMED_FILE;
+        let width = disk_v2::ATIME_FILE;
         let new_table = 8 + view.files * width;
         let len = bytes.len() - old_table + new_table;
         let mut snapshot = Buffer::new(disk_v2::blocks(len as u64) as usize)?;
@@ -1113,11 +1117,13 @@ unsafe extern "C" fn cfs_commit_attrs(
             let row = &mut out[at..at + width];
             row[..disk_v2::FILE].copy_from_slice(&bytes[old..old + disk_v2::FILE]);
             let attrs = if i == entry.index {
+                disk_v2::put(row, 8, entry.mtime_ns.to_le_bytes());
                 disk_v2::FileAttrs {
                     mode: entry.mode,
                     uid: entry.uid,
                     gid: entry.gid,
                     ctime_ns: entry.ctime_ns,
+                    atime_ns: entry.atime_ns,
                 }
             } else {
                 view.attrs(i).map_err(|_| EUCLEAN)?
@@ -1377,7 +1383,7 @@ fn build_resize(
     out[..table].copy_from_slice(&bytes[..table]);
     disk_v2::put(out, view.file_offset(index), size.to_le_bytes());
     disk_v2::put(out, view.file_offset(index) + 8, stamp.to_le_bytes());
-    if view.file_width == disk_v2::TIMED_FILE {
+    if view.file_width >= disk_v2::TIMED_FILE {
         disk_v2::put(
             out,
             view.file_offset(index) + disk_v2::OWNED_FILE,

@@ -27,10 +27,15 @@ an original snapshot to the extended representation in one checkpoint.
 
 Bit 30 is valid together with bit 31 and selects 108-byte records.
 The u64 at offset 100 holds Unix ctime in nanoseconds. For the
-earlier record widths the reader derives ctime from mtime. The first
-successful permission or ownership change expands records in one
-checkpoint. Subsequent writes and truncation update ctime. Background
-recompression preserves it.
+earlier record widths the reader derives ctime from mtime. Writes and
+truncation update ctime. Background recompression preserves it.
+
+Bit 29 together with bits 30 and 31 selects 116-byte records. The u64
+at offset 108 holds Unix atime in nanoseconds. Earlier records default
+to an atime of zero. Regular-file attribute updates publish this record
+width. Explicit atime and mtime updates may use `UTIME_NOW` and
+`UTIME_OMIT`. Explicit times must fit nonnegative signed 64-bit
+nanoseconds. Ordinary reads do not change atime.
 
 ```sh
 tool=target/release/mkcompressfs
@@ -63,6 +68,5 @@ Writable v3 regular files support `chmod` and `chown`. The changes
 commit before the in-memory attributes are updated. Writes invoke the
 VFS privilege-removal checks before changing file contents.
 
-Replacement rename, unlink, nested directories, and explicit timestamp
-updates remain pending. The snapshot is limited to 256 files and
-4096 extents.
+Replacement rename, unlink, and nested directories remain pending.
+The snapshot is limited to 256 files and 4096 extents.

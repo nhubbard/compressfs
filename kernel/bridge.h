@@ -15,6 +15,7 @@ struct cfs_entry {
 	u64 blocks;
 	u64 mtime_ns;
 	u64 ctime_ns;
+	u64 atime_ns;
 	size_t index;
 	bool directory;
 	u16 mode;

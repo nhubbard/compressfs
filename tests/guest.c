@@ -854,6 +854,10 @@ static void verify_v3(void)
 {
 	int loop = attach("v3-appended", 1);
 	struct stat original, appended, attributes;
+	struct timespec times[2] = {
+		{ .tv_sec = 1000000000, .tv_nsec = 123456789 },
+		{ .tv_sec = 1000000001, .tv_nsec = 987654321 },
+	};
 	struct space_stats stats;
 	int fd, old, dir, renamed, status;
 	pid_t writer;
@@ -933,6 +937,20 @@ static void verify_v3(void)
 	      "unprivileged write clears setuid");
 	check(fchmod(fd, 0600) == 0 && fstat(fd, &attributes) == 0,
 	      "persist chmod ctime without changing mtime");
+	check(futimens(fd, times) == 0, "set explicit regular file times");
+	check(fstat(fd, &attributes) == 0 &&
+	      attributes.st_atim.tv_sec == times[0].tv_sec &&
+	      attributes.st_atim.tv_nsec == times[0].tv_nsec &&
+	      attributes.st_mtim.tv_sec == times[1].tv_sec &&
+	      attributes.st_mtim.tv_nsec == times[1].tv_nsec, "check explicit times");
+	times[0].tv_nsec = UTIME_OMIT;
+	times[1].tv_nsec = UTIME_NOW;
+	check(futimens(fd, times) == 0 && fstat(fd, &attributes) == 0 &&
+	      attributes.st_atim.tv_nsec == 123456789 &&
+	      attributes.st_mtim.tv_sec > times[1].tv_sec, "update mtime and omit atime");
+	check_window(fd, (const unsigned char *)"created", 7, 0, 7);
+	check(fstat(fd, &attributes) == 0 && attributes.st_atim.tv_nsec == 123456789,
+	      "read preserves explicit atime");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount v3");
 	detach(loop);
@@ -950,11 +968,13 @@ static void verify_v3(void)
 	check(fstat(renamed, &appended) == 0 && appended.st_ino == 4 &&
 	      (appended.st_mode & 07777) == 0600 && appended.st_uid == 1000 &&
 	      appended.st_gid == 1235 &&
+	      appended.st_atim.tv_sec == attributes.st_atim.tv_sec &&
+	      appended.st_atim.tv_nsec == attributes.st_atim.tv_nsec &&
 	      appended.st_ctim.tv_sec == attributes.st_ctim.tv_sec &&
 	      appended.st_ctim.tv_nsec == attributes.st_ctim.tv_nsec &&
 	      appended.st_mtim.tv_sec == attributes.st_mtim.tv_sec &&
 	      appended.st_mtim.tv_nsec == attributes.st_mtim.tv_nsec,
-	      "recovered exchanged inode mode, owner, ctime, mtime and key");
+	      "recovered exchanged inode mode, owner, atime, ctime, mtime and key");
 	check_window(renamed, (const unsigned char *)"created", 7, 0, 7);
 	close(renamed);
 	check(umount(ROOT) == 0, "unmount reopened v3");

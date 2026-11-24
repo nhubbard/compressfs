@@ -559,12 +559,14 @@ static void cfs_lock_namespace(struct cfs_sb *s)
 static int cfs_set_file_attrs(struct mnt_idmap *idmap, struct dentry *dentry,
 			      struct iattr *attr)
 {
-	const unsigned int changes = ATTR_MODE | ATTR_UID | ATTR_GID;
+	const unsigned int changes = ATTR_MODE | ATTR_UID | ATTR_GID | ATTR_ATIME | ATTR_MTIME;
 	const unsigned int allowed = changes | ATTR_CTIME | ATTR_FORCE | ATTR_KILL_PRIV |
+				     ATTR_ATIME_SET | ATTR_MTIME_SET | ATTR_TIMES_SET | ATTR_TOUCH |
 				     ATTR_KILL_SUID | ATTR_KILL_SGID;
 	struct inode *inode = d_inode(dentry);
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	struct timespec64 now = current_time(inode);
+	struct timespec64 mtime, atime;
 	struct cfs_entry entry = {
 		.index = inode->i_ino - CFS_FIRST_INO,
 		.ctime_ns = timespec64_to_ns(&now),
@@ -578,6 +580,14 @@ static int cfs_set_file_attrs(struct mnt_idmap *idmap, struct dentry *dentry,
 	ret = setattr_prepare(idmap, dentry, attr);
 	if (ret)
 		return ret;
+	mtime = attr->ia_valid & ATTR_MTIME ? attr->ia_mtime : inode_get_mtime(inode);
+	atime = attr->ia_valid & ATTR_ATIME ? attr->ia_atime : inode_get_atime(inode);
+	/* The v3 wire timestamps are non-negative nanoseconds. */
+	if (((attr->ia_valid & ATTR_MTIME) && !timespec64_valid_strict(&mtime)) ||
+	    ((attr->ia_valid & ATTR_ATIME) && !timespec64_valid_strict(&atime)))
+		return -EOVERFLOW;
+	entry.mtime_ns = (u64)mtime.tv_sec * NSEC_PER_SEC + mtime.tv_nsec;
+	entry.atime_ns = (u64)atime.tv_sec * NSEC_PER_SEC + atime.tv_nsec;
 	entry.uid = attr->ia_valid & ATTR_UID ?
 		from_kuid(i_user_ns(inode), from_vfsuid(idmap, i_user_ns(inode), attr->ia_vfsuid)) :
 		i_uid_read(inode);
@@ -603,6 +613,10 @@ static int cfs_set_file_attrs(struct mnt_idmap *idmap, struct dentry *dentry,
 		i_uid_write(inode, entry.uid);
 		i_gid_write(inode, entry.gid);
 		WRITE_ONCE(inode->i_mode, S_IFREG | entry.mode);
+		if (attr->ia_valid & ATTR_MTIME)
+			inode_set_mtime_to_ts(inode, mtime);
+		if (attr->ia_valid & ATTR_ATIME)
+			inode_set_atime_to_ts(inode, atime);
 		inode_set_ctime_to_ts(inode, now);
 	}
 	mutex_unlock(&s->lock);
@@ -762,6 +776,10 @@ static struct inode *cfs_iget(struct super_block *sb, unsigned long ino,
 			.tv_nsec = entry->mtime_ns % NSEC_PER_SEC,
 		});
 		inode->i_blocks = entry->blocks;
+		inode_set_atime_to_ts(inode, (struct timespec64) {
+			.tv_sec = entry->atime_ns / NSEC_PER_SEC,
+			.tv_nsec = entry->atime_ns % NSEC_PER_SEC,
+		});
 		inode_set_ctime_to_ts(inode, (struct timespec64) {
 			.tv_sec = entry->ctime_ns / NSEC_PER_SEC,
 			.tv_nsec = entry->ctime_ns % NSEC_PER_SEC,

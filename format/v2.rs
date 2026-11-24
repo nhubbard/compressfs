@@ -22,10 +22,14 @@ pub(crate) const OWNED_FILE: usize = 100;
 pub(crate) const OWNED_RECORDS: u32 = 1 << 31;
 pub(crate) const TIMED_RECORDS: u32 = 1 << 30;
 pub(crate) const TIMED_FILE: usize = 108;
+pub(crate) const ATIME_RECORDS: u32 = 1 << 29;
+pub(crate) const ATIME_FILE: usize = 116;
+const FILE_FLAGS: u32 = OWNED_RECORDS | TIMED_RECORDS | ATIME_RECORDS;
 
 pub(crate) fn extent_count_word(width: usize, count: usize) -> u32 {
     count as u32
         | match width {
+            ATIME_FILE => FILE_FLAGS,
             TIMED_FILE => OWNED_RECORDS | TIMED_RECORDS,
             OWNED_FILE => OWNED_RECORDS,
             _ => 0,
@@ -38,6 +42,7 @@ pub(crate) struct FileAttrs {
     pub(crate) gid: u32,
     pub(crate) mode: u16,
     pub(crate) ctime_ns: u64,
+    pub(crate) atime_ns: u64,
 }
 
 impl Default for FileAttrs {
@@ -47,6 +52,7 @@ impl Default for FileAttrs {
             gid: 0,
             mode: 0o644,
             ctime_ns: 0,
+            atime_ns: 0,
         }
     }
 }
@@ -56,8 +62,11 @@ impl FileAttrs {
         put(row, FILE, self.uid.to_le_bytes());
         put(row, FILE + 4, self.gid.to_le_bytes());
         put(row, FILE + 8, self.mode.to_le_bytes());
-        if row.len() == TIMED_FILE {
+        if row.len() >= TIMED_FILE {
             put(row, OWNED_FILE, self.ctime_ns.to_le_bytes());
+        }
+        if row.len() == ATIME_FILE {
+            put(row, TIMED_FILE, self.atime_ns.to_le_bytes());
         }
     }
 }
@@ -212,10 +221,11 @@ impl<'a> View<'a> {
         }
         let files = n32(bytes, 0) as usize;
         let flags = n32(bytes, 4);
-        let extents = (flags & !(OWNED_RECORDS | TIMED_RECORDS)) as usize;
-        let file_width = match flags & (OWNED_RECORDS | TIMED_RECORDS) {
+        let extents = (flags & !FILE_FLAGS) as usize;
+        let file_width = match flags & FILE_FLAGS {
             0 => FILE,
             OWNED_RECORDS => OWNED_FILE,
+            FILE_FLAGS => ATIME_FILE,
             bits if bits == OWNED_RECORDS | TIMED_RECORDS => TIMED_FILE,
             _ => return Err(Invalid("invalid file record flags")),
         };
@@ -278,7 +288,7 @@ impl<'a> View<'a> {
         if uid == u32::MAX || gid == u32::MAX {
             return Err(Invalid("invalid inode owner"));
         }
-        let ctime_ns = if self.file_width == TIMED_FILE {
+        let ctime_ns = if self.file_width >= TIMED_FILE {
             n64(self.bytes, self.file_offset(index) + OWNED_FILE)
         } else {
             self.file(index)?.2
@@ -288,6 +298,11 @@ impl<'a> View<'a> {
             gid,
             mode,
             ctime_ns,
+            atime_ns: if self.file_width == ATIME_FILE {
+                n64(self.bytes, self.file_offset(index) + TIMED_FILE)
+            } else {
+                0
+            },
         })
     }
 
