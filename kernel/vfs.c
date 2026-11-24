@@ -2045,8 +2045,10 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 		if (allocated != U64_MAX)
 			seq_buf_printf(&report, "allocated_bytes=%llu\n", allocated);
 		if (root)
-			seq_buf_printf(&report, "filesystem_bytes=%llu\nbacking_device_bytes=%llu\n",
-				       s->info.image_len, bdev_nr_bytes(inode->i_sb->s_bdev));
+			seq_buf_printf(&report,
+				       "filesystem_bytes=%llu\nbacking_device_bytes=%llu\ncheckpoint_degraded=%u\n",
+				       s->info.image_len, bdev_nr_bytes(inode->i_sb->s_bdev),
+				       s->commit.degraded);
 		else
 			seq_buf_printf(&report, "inode_number=%llu\n", (u64)inode->i_ino);
 		goto copy_report;
@@ -2339,7 +2341,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		s->v2 = !ret;
 		if (ret == -EUCLEAN && size >= 3 * CFS_BLOCK) {
 			ret = cfs_load_paged(sb, size, &s->metadata, &s->length, &s->info,
-					     s->commit.uuid, &s->commit.sequence);
+					     s->commit.uuid, &s->commit.sequence, &s->commit.degraded);
 			if (!ret)
 				s->commit.version = CFS_PAGED_VERSION;
 		}

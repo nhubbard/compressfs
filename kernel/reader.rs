@@ -404,6 +404,7 @@ unsafe extern "C" fn cfs_load_paged(
     info: *mut MountInfo,
     uuid: *mut [u8; 16],
     sequence: *mut u64,
+    degraded: *mut bool,
 ) -> i32 {
     let result = (|| -> Result {
         let mut left = Buffer::new(extent_wire::PAGE_SIZE)?;
@@ -489,6 +490,10 @@ unsafe extern "C" fn cfs_load_paged(
             length.write(state.len);
             uuid.write(checkpoint.uuid);
             sequence.write(checkpoint.sequence);
+            degraded.write(
+                checkpoint.sequence != newest.sequence
+                    || (older.is_none() && !(alternate_blank && checkpoint.sequence == 0)),
+            );
         }
         Ok(())
     })();

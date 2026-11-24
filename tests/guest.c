@@ -2150,6 +2150,10 @@ static void verify_paged(void)
 		check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
 		      "mount sparse paged checkpoint from slot one");
 		fd = open_file(ROOT "/sample");
+		root = open_file(ROOT);
+		check(report_metric(root, STATS_XATTR, "checkpoint_degraded") == (i != 0),
+		      "paged accounting distinguishes a damaged alternate slot");
+		close(root);
 		check(fstat(fd, &st) == 0 && st.st_size == 86 * CHUNK &&
 		      st.st_blocks == 85 * (4096 / 512) &&
 		      report_metric(fd, STATS_XATTR, "sequence") == 1,
@@ -2175,6 +2179,10 @@ static void verify_paged(void)
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
 	      "paged mount falls back from invalid newest root page");
 	fd = open_file(ROOT "/sample");
+	root = open_file(ROOT);
+	check(report_metric(root, STATS_XATTR, "checkpoint_degraded") == 1,
+	      "paged accounting reports fallback from a damaged root");
+	close(root);
 	check(fstat(fd, &st) == 0 && st.st_size == 84 * CHUNK + 7 &&
 	      report_metric(fd, STATS_XATTR, "sequence") == 0,
 	      "paged fallback reports the surviving older generation");
