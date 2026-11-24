@@ -26,6 +26,14 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifndef FS_IOC_GETFSUUID
+struct fsuuid2 {
+	uint8_t len;
+	uint8_t uuid[16];
+};
+#define FS_IOC_GETFSUUID _IOR(0x15, 0, struct fsuuid2)
+#endif
+
 #define CHUNK (128 * 1024)
 #define LOOP "/dev/loop0"
 #define ROOT "/mnt"
@@ -301,7 +309,7 @@ struct space_stats {
 static struct space_stats space_stats(int fd)
 {
 	struct space_stats stats;
-	char report[512];
+	char report[768];
 	ssize_t len = fgetxattr(fd, STATS_XATTR, report, sizeof(report) - 1);
 
 	check(len > 0 && (size_t)len < sizeof(report), "read statistics xattr");
@@ -357,6 +365,22 @@ static void verify_capacity_report(unsigned long long filesystem, unsigned long 
 	close(root);
 }
 
+static void verify_v2_uuid(int root)
+{
+	static const unsigned char expected[] = {
+		0x9b, 0xed, 0x37, 0x14, 0xe9, 0x09, 0x42, 0x10,
+		0xba, 0x32, 0x9a, 0x1c, 0x28, 0x59, 0x87, 0x6f,
+	};
+	struct fsuuid2 uuid;
+
+	check(ioctl(root, FS_IOC_GETFSUUID, &uuid) == 0 &&
+	      uuid.len == sizeof(expected) && !memcmp(uuid.uuid, expected, sizeof(expected)),
+	      "filesystem UUID ioctl reports the checkpoint UUID");
+	check(report_metric(root, STATS_XATTR, "volume_uuid_hi") == UINT64_C(0x9bed3714e9094210) &&
+	      report_metric(root, STATS_XATTR, "volume_uuid_lo") == UINT64_C(0xba329a1c2859876f),
+	      "statistics identify the checkpoint volume");
+}
+
 static void verify_v2(const char *name, const char *fixture, size_t tail_mapped, int degraded)
 {
 	int loop = attach(name, 0);
@@ -382,6 +406,7 @@ static void verify_v2(const char *name, const char *fixture, size_t tail_mapped,
 	      st.st_mtime > 0 && st.st_blocks == 16, "v2 file metadata");
 	stats = space_stats(fd);
 	root = open_file(ROOT);
+	verify_v2_uuid(root);
 	total = space_stats(root);
 	check(report_metric(root, STATS_XATTR, "checkpoint_roots") == (degraded ? 1U : 2U) &&
 	      report_metric(root, STATS_XATTR, "checkpoint_degraded") == (unsigned int)degraded,

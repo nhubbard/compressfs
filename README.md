@@ -148,7 +148,10 @@ counters. [Counter definitions](docs/architecture.md#mount-lifetime-performance-
 
 Run `cfsstat --record history.sqlite /path/to/mount` to persist both
 reports in SQLite. The userspace build of `cfsstat` links against SQLite.
-The database can be queried after the filesystem is unmounted.
+The database can be queried after the filesystem is unmounted. New samples
+from checkpointed volumes include the persistent volume UUID as the two
+decimal strings `volume_uuid_hi` and `volume_uuid_lo` in `space_json`. Use both
+to identify a volume across mount paths.
 
 ## Offline filesystem checks
 

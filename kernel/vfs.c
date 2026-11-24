@@ -20,6 +20,7 @@
 #include <linux/seq_file.h>
 #include <linux/statfs.h>
 #include <linux/uio.h>
+#include <linux/unaligned.h>
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
@@ -1567,7 +1568,7 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 	bool root = inode->i_ino == CFS_ROOT_INO;
 	size_t index = root ? SIZE_MAX : inode->i_ino - CFS_FIRST_INO;
 	struct cfs_space_stats stats;
-	char value[640];
+	char value[768];
 	int ret;
 
 	if (!root && !S_ISREG(inode->i_mode))
@@ -1603,9 +1604,12 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 
 		ret += scnprintf(value + ret, sizeof(value) - ret,
 				 "retained_only_bytes=%llu\npending_reserved_bytes=%llu\n"
-				 "free_data_bytes=%llu\ncheckpoint_roots=%u\ncheckpoint_degraded=%u\n",
+				 "free_data_bytes=%llu\ncheckpoint_roots=%u\ncheckpoint_degraded=%u\n"
+				 "volume_uuid_hi=%llu\nvolume_uuid_lo=%llu\n",
 				 stats.retained, stats.committed_free - min(stats.committed_free, available),
-				 available, s->commit.previous ? 2 : 1, s->commit.degraded);
+				 available, s->commit.previous ? 2 : 1, s->commit.degraded,
+				 get_unaligned_be64(s->commit.uuid),
+				 get_unaligned_be64(s->commit.uuid + 8));
 	}
 	up_read(&s->snapshot_lock);
 	if (ret < 0 || !buffer)
@@ -1775,6 +1779,8 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 
 	if (!s->v2 && !sb_rdonly(sb))
 		return -EROFS;
+	if (s->v2)
+		super_set_uuid(sb, s->commit.uuid, sizeof(s->commit.uuid));
 	if (opts && (opts->cold_seconds || opts->writeback) && (!s->v2 || sb_rdonly(sb)))
 		return -EROFS;
 
