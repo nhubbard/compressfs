@@ -16,6 +16,7 @@ case "$mode" in
   --nvme-trim) nvme=1; mode=--trim ;;
   --nvme-write) nvme=1; mode=--write-io-trace ;;
   --nvme-indexed-format) nvme=1; mode=--indexed-format ;;
+  --nvme-indexed-symlink-power-cut) nvme=1; mode=--indexed-symlink-power-cut ;;
   --nvme-indexed-unlink-power-cut) nvme=1; mode=--indexed-unlink-power-cut ;;
   --nvme-paged-unlink-power-cut) nvme=1; mode=--paged-unlink-power-cut ;;
   --nvme-paged-power-cut) nvme=1; mode=--paged-power-cut ;;
@@ -30,14 +31,14 @@ case "$mode" in
   --nvme-sync-final-flush-fault) nvme=1; mode=--sync-final-flush-fault ;;
 esac
 case "$mode" in
-  ''|--concurrent|--concurrent-rw|--power-cut|--paged-power-cut|--indexed-power-cut|--indexed-punch-power-cut|--paged-unlink-power-cut|--indexed-unlink-power-cut|--indexed-format|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--indexed-checkpoint-read-fault|--paged-older-root-read-fault|--paged-preflush-fault|--paged-final-flush-fault|--paged-slot-fault|--paged-batch-fault|--paged-truncate-batch-fault|--paged-create-final-flush-fault|--paged-rename-final-flush-fault|--v4-limit|--trim|--fitrim|--paged-fitrim) ;;
+  ''|--concurrent|--concurrent-rw|--power-cut|--paged-power-cut|--indexed-power-cut|--indexed-punch-power-cut|--paged-unlink-power-cut|--indexed-unlink-power-cut|--indexed-symlink-power-cut|--indexed-format|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--indexed-checkpoint-read-fault|--paged-older-root-read-fault|--paged-preflush-fault|--paged-final-flush-fault|--paged-slot-fault|--paged-batch-fault|--paged-truncate-batch-fault|--paged-create-final-flush-fault|--paged-rename-final-flush-fault|--v4-limit|--trim|--fitrim|--paged-fitrim) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
 paged_flush=0
 case "$mode" in
   --paged*-preflush-fault|--paged*-final-flush-fault|--paged-slot-fault|--paged-batch-fault|--paged-truncate-batch-fault) paged_flush=1 ;;
 esac
-if [[ ( "$mode" == --concurrent* || "$mode" == --trim || "$mode" == --fitrim || "$mode" == --paged-fitrim || "$mode" == --paged-power-cut || "$mode" == --indexed-power-cut || "$mode" == --indexed-punch-power-cut || "$mode" == --paged-unlink-power-cut || "$mode" == --indexed-format || "$mode" == --indexed-unlink-power-cut ) && "$nvme" == 0 ]]; then
+if [[ ( "$mode" == --concurrent* || "$mode" == --trim || "$mode" == --fitrim || "$mode" == --paged-fitrim || "$mode" == --paged-power-cut || "$mode" == --indexed-power-cut || "$mode" == --indexed-punch-power-cut || "$mode" == --paged-unlink-power-cut || "$mode" == --indexed-format || "$mode" == --indexed-symlink-power-cut ) && "$nvme" == 0 ]]; then
   printf 'This probe requires the --nvme variant\n' >&2
   exit 2
 fi
@@ -233,6 +234,14 @@ with open(sys.argv[1], "r+b") as disk:
     disk.write(b"guard")
 PARTITION
   dd if="$work/powercut.cfs" of="$work/mbr" bs=512 count=1 status=none
+elif [[ "$mode" == --indexed-symlink-power-cut ]]; then
+  mkdir "$work/tree"
+  printf 'seed' > "$work/tree/sample"
+  for fixture in full powercut; do
+    capacity=32768
+    if [[ "$fixture" == powercut ]]; then capacity=65536; fi
+    "$mkfs" --indexed format "$work/$fixture.cfs" "$capacity" 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/tree" --extended-format
+  done
 elif [[ "$mode" == --indexed-unlink-power-cut ]]; then
   mkdir "$work/tree"
   printf 'seed' > "$work/tree/sample"
@@ -458,6 +467,25 @@ DAMAGE
   if rg -n "$faults" "$log"; then exit 1; fi
   dd if="$drive" of="$work/in-place.cfs" bs=1M skip=1 count=1 status=none
   "$fsck" -n "$work/in-place.cfs" | tee -a "$log"
+  exit
+fi
+if [[ "$mode" == --indexed-symlink-power-cut ]]; then
+  (
+    attach_nvme "$work/full.cfs"
+    timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
+      -append "$cmdline compressfs_io_probe=indexed-symlink-full"
+  ) 2>&1 | tee "$log"
+  rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"
+  "$fsck" -n "$work/full.cfs" | tee -a "$log"
+  drive=$work/powercut.cfs
+  attach_nvme "$drive"
+  python3 tests/powercut.py "${VM_TIMEOUT:-180}" COMPRESSFS_INDEXED_SYMLINK_CUT "${qemu_args[@]}" \
+    -append "$cmdline compressfs_powercut=indexed-symlink" 2>&1 | tee -a "$log"
+  "$fsck" -n "$drive" | tee -a "$log"
+  timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
+    -append "$cmdline compressfs_io_probe=indexed-symlink-recovered" 2>&1 | tee -a "$log"
+  [[ $(rg -c '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log") == 2 ]]
+  if rg -n "$faults" "$log"; then exit 1; fi
   exit
 fi
 if [[ "$mode" == --indexed-unlink-power-cut ]]; then

@@ -19,8 +19,12 @@ Link creation publishes one checkpoint for the payload, extent tree,
 inode tree, and directory entry. Rename, unlink, hard-link, and
 orphan cleanup account for the target extent. The builder reads targets
 with readlink, and fsck validates their extent shape and bytes.
-Full-volume creation failure and power-loss tests specific to link
-creation remain pending.
+The `vm-nvme-indexed-symlink-powercut` test leaves only two free blocks,
+enough to stage the target and its extent index but too few to publish
+the namespace. Repeated attempts return ENOSPC without changing the
+checkpoint or consuming free space. A second fixture verifies the link
+and its referent after QEMU stops immediately after directory fsync.
+Power cuts during checkpoint publication remain a separate test case.
 
 Before enabling links, define the compatibility transition for both
 checkpoint slots. Current readers reject a checksum-valid indexed

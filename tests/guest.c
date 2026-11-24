@@ -4856,6 +4856,52 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	check(umount(ROOT) == 0, "unmount the checked NVMe partition");
 }
 
+static void indexed_symlink_powercut(bool full, bool recovered)
+{
+	struct statfs space;
+	struct stat info;
+	char target[8];
+	int root, fd;
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "symlink devtmpfs");
+	load("/compressfs.ko", "");
+	const char *device = probe_device();
+
+	check(mount(device, ROOT, "compressfs", recovered ? MS_RDONLY : 0,
+		    "verify_allocations") == 0, "mount indexed symlink test volume");
+	root = open_file(ROOT);
+	if (full) {
+		check(fstatfs(root, &space) == 0 && space.f_bavail == 2,
+		      "leave exactly enough blocks to stage the symlink extent and its index");
+		for (int attempt = 0; attempt < 2; attempt++) {
+			check(symlink("sample", ROOT "/sym") < 0 && errno == ENOSPC,
+			      "symlink reports ENOSPC after staging the target extent");
+			check(lstat(ROOT "/sym", &info) < 0 && errno == ENOENT &&
+			      fstatfs(root, &space) == 0 && space.f_bavail == 2 &&
+			      report_metric(root, STATS_XATTR, "sequence") == 0,
+			      "failed symlink publishes neither its name nor reservations");
+		}
+		check(io_metric(root, "write_bytes") == 4 * 4096,
+		      "both attempts staged target and extent metadata without publishing");
+	} else if (!recovered) {
+		check(symlink("sample", ROOT "/sym") == 0 && fsync(root) == 0,
+		      "commit a symlink before cutting power");
+		puts("COMPRESSFS_INDEXED_SYMLINK_CUT");
+		for (;;)
+			pause();
+	} else {
+		check(report_metric(root, STATS_XATTR, "sequence") == 1 &&
+		      readlink(ROOT "/sym", target, sizeof(target)) == 6 &&
+		      !memcmp(target, "sample", 6), "recover the committed symbolic link target");
+	}
+	fd = open_file(full ? ROOT "/sample" : ROOT "/sym");
+	check(read(fd, target, sizeof(target)) == 4 && !memcmp(target, "seed", 4),
+	      "read the original data after disk-full failure or power cut");
+	close(fd);
+	close(root);
+	check(umount(ROOT) == 0, "unmount indexed symlink test volume");
+}
+
 static void unlink_powercut(bool recovered, bool indexed)
 {
 	const char *device;
@@ -6608,7 +6654,9 @@ int main(void)
 		const char *mode = getenv("compressfs_powercut");
 		const char *probe = getenv("compressfs_io_probe");
 
-		if (mode && !strcmp(mode, "paged-raw"))
+		if (mode && !strcmp(mode, "indexed-symlink"))
+			indexed_symlink_powercut(false, false);
+		else if (mode && !strcmp(mode, "paged-raw"))
 			raw_powercut(false, false);
 		else if (mode && !strcmp(mode, "indexed-punch"))
 			indexed_punch_powercut(false, false);
@@ -6659,6 +6707,10 @@ int main(void)
 			unlink_powercut(true, false);
 		else if (probe && !strcmp(probe, "indexed-unlink-recovered"))
 			unlink_powercut(true, true);
+		else if (probe && !strcmp(probe, "indexed-symlink-full"))
+			indexed_symlink_powercut(true, false);
+		else if (probe && !strcmp(probe, "indexed-symlink-recovered"))
+			indexed_symlink_powercut(false, true);
 		else if (probe && !strcmp(probe, "indexed-format"))
 			indexed_format_device(false, false);
 		else if (probe && !strcmp(probe, "indexed-partition-recovered"))
