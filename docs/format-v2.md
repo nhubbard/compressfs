@@ -87,6 +87,13 @@ area is full. Raw payload length equals decoded length. Zstd uses a single
 dictionary-free frame with a known decoded length and a window of at most
 128 KiB.
 
+On v2 through v4 mounts, `SEEK_DATA` and `SEEK_HOLE` report logical
+extent boundaries. A visible prefix counts as data even when it contains
+zero bytes. Unmapped chunks and clipped suffixes count as holes. EOF is
+the implicit last hole, while seeks starting at or beyond EOF return
+`ENXIO`. Sparse seeks use the staged snapshot when the same file has
+pending writeback, matching the contents visible to ordinary reads.
+
 ## Commit, recovery, and allocation
 
 The allocator reconstructs occupied data ranges from the union of the two

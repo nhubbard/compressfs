@@ -874,8 +874,31 @@ static int cfs_rw_fsync(struct file *file, loff_t start, loff_t end, int datasyn
 	return ret;
 }
 
+static loff_t cfs_file_llseek(struct file *file, loff_t offset, int whence)
+{
+	struct inode *inode = file_inode(file);
+	struct cfs_sb *s = inode->i_sb->s_fs_info;
+	loff_t ret;
+
+	if (!s->v2 || (whence != SEEK_DATA && whence != SEEK_HOLE))
+		return generic_file_llseek(file, offset, whence);
+	if (offset < 0)
+		return -EINVAL;
+
+	mutex_lock(&s->lock);
+	ret = cfs_seek_extent(s->commit.version, s->metadata, s->length,
+			      s->pending_inode == inode ? s->pending : NULL,
+			      inode->i_ino - CFS_FIRST_INO, offset, whence == SEEK_DATA);
+	if (ret >= 0)
+		ret = vfs_setpos(file, ret, inode->i_sb->s_maxbytes);
+	mutex_unlock(&s->lock);
+	return ret;
+}
+
+static struct file_operations cfs_ro_fops;
+
 static const struct file_operations cfs_rw_fops = {
-	.llseek = generic_file_llseek,
+	.llseek = cfs_file_llseek,
 	.read_iter = cfs_rw_read,
 	.write_iter = cfs_rw_write,
 	.fsync = cfs_rw_fsync,
@@ -929,7 +952,7 @@ static struct inode *cfs_iget(struct super_block *sb, unsigned long ino,
 			inode->i_mode = S_IFREG | entry->mode;
 		i_size_write(inode, entry->size);
 		inode->i_blocks = entry->blocks;
-		inode->i_fop = s->mounted_writable ? &cfs_rw_fops : &generic_ro_fops;
+		inode->i_fop = s->mounted_writable ? &cfs_rw_fops : &cfs_ro_fops;
 		if (s->mounted_writable)
 			inode->i_op = &cfs_rw_iops;
 		inode->i_mapping->a_ops = &cfs_aops;
@@ -1609,6 +1632,8 @@ MODULE_ALIAS_FS("compressfs");
 
 int cfs_register(void)
 {
+	cfs_ro_fops = generic_ro_fops;
+	cfs_ro_fops.llseek = cfs_file_llseek;
 	return register_filesystem(&cfs_type);
 }
 

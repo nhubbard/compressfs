@@ -373,6 +373,16 @@ static void verify_v2(const char *name, const char *fixture, size_t tail_mapped)
 	      "v2 sparse compressed accounting");
 	check(total.logical == stats.logical && total.stored == stats.stored &&
 	      total.sequence == stats.sequence, "v2 mount aggregates");
+	check(lseek(fd, 10, SEEK_DATA) == 10 && lseek(fd, 10, SEEK_HOLE) == CHUNK,
+	      "seek through first mapped extent");
+	check(lseek(fd, CHUNK + 1, SEEK_HOLE) == CHUNK + 1 &&
+	      lseek(fd, CHUNK + 1, SEEK_DATA) == 2 * CHUNK, "seek across sparse chunk");
+	check(lseek(fd, 2 * CHUNK, SEEK_HOLE) == (off_t)(2 * CHUNK + tail_mapped),
+	      "seek uses clipped visible prefix");
+	check(lseek(fd, size, SEEK_HOLE) < 0 && errno == ENXIO, "seek past implicit EOF hole");
+	if (size > 2 * CHUNK + tail_mapped)
+		check(lseek(fd, 2 * CHUNK + tail_mapped, SEEK_DATA) < 0 && errno == ENXIO,
+		      "trailing hole has no mapped data");
 	for (size_t offset = 0; offset < size; offset += 4093)
 		check_window(fd, expected, size, offset, 4099);
 	check_window(fd, expected, size, CHUNK - 11, 41);
@@ -381,6 +391,8 @@ static void verify_v2(const char *name, const char *fixture, size_t tail_mapped)
 
 	fd = open_file(ROOT "/empty");
 	check(fstat(fd, &st) == 0 && st.st_size == 0, "v2 empty inode");
+	check(lseek(fd, 0, SEEK_DATA) < 0 && errno == ENXIO &&
+	      lseek(fd, 0, SEEK_HOLE) < 0 && errno == ENXIO, "empty-file sparse seeks");
 	stats = space_stats(fd);
 	check(!stats.logical && !stats.mapped && !stats.stored && !stats.zstd,
 	      "v2 empty-file accounting");
@@ -711,6 +723,8 @@ static void verify_batch(void)
 	fd = open(ROOT "/sample", O_RDWR);
 	check(fd >= 0, "batch open");
 	check(write(fd, expected, size) == (ssize_t)limit, "eight-chunk write limit");
+	check(lseek(fd, CHUNK - 1, SEEK_DATA) == CHUNK - 1 &&
+	      lseek(fd, 0, SEEK_HOLE) == (off_t)limit, "seek crosses contiguous staged extents");
 	check_window(fd, expected, limit, 5 * CHUNK - 3, 29);
 	check_window(fd, expected, limit, 7 * CHUNK - 3, 29);
 	check(fsync(fd) == 0 && checkpoint_sequence(loop) == start + 1,
@@ -1641,6 +1655,9 @@ static void powercut(int inject_error)
 		check(pwrite(fd, "x", 1, 0) < 0 && errno == EIO, "frozen mount rejects writes");
 		check_window(fd, (const unsigned char *)payload, size, 0, 4096);
 		check_window(fd, (const unsigned char *)payload, size, CHUNK - 2, 64);
+		check(lseek(fd, CHUNK, SEEK_DATA) == CHUNK &&
+		      lseek(fd, 0, SEEK_HOLE) == (off_t)size,
+		      "failed writeback retains the same sparse seek view");
 		close(fd);
 		check(mount(NULL, ROOT, "compressfs", MS_REMOUNT | MS_RDONLY, NULL) < 0 &&
 		      errno == EIO, "read-only remount reports failed writeback");

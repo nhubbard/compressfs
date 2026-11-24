@@ -9,7 +9,7 @@ use core::{
 };
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox, KVec},
-    error::code::{EAGAIN, EEXIST, EFBIG, EINVAL, EIO, ENOMEM, ENOSPC, ENOTEMPTY, EUCLEAN},
+    error::code::{EAGAIN, EEXIST, EFBIG, EINVAL, EIO, ENOMEM, ENOSPC, ENOTEMPTY, ENXIO, EUCLEAN},
     prelude::*,
 };
 
@@ -211,6 +211,67 @@ fn find_index<K: Ord>(
         }
     }
     Ok(low)
+}
+
+fn seek_extent(view: &View<'_>, index: usize, offset: u64, data: bool) -> Result<u64> {
+    let (_, size, _) = view.file(index).map_err(|_| EUCLEAN)?;
+    if offset >= size {
+        return Err(ENXIO);
+    }
+    let key = (index as u32, (offset / CHUNK as u64) as u32);
+    let first = find_index(view.extents, key, |i| Ok(view.extent(i)?.key)).map_err(|_| EUCLEAN)?;
+    let mut cursor = offset;
+    for slot in first..view.extents {
+        let mapping = view.extent(slot).map_err(|_| EUCLEAN)?;
+        if mapping.key.0 != key.0 {
+            break;
+        }
+        let start = u64::from(mapping.key.1) * CHUNK as u64;
+        let end = start + u64::from(mapping.extent.visible);
+        if end <= cursor {
+            continue;
+        }
+        if data {
+            return Ok(cursor.max(start));
+        }
+        if start > cursor {
+            break;
+        }
+        cursor = end;
+    }
+    if data {
+        Err(ENXIO)
+    } else {
+        Ok(cursor)
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_seek_extent(
+    version: u32,
+    metadata: *const u8,
+    length: usize,
+    pending: *const Prepared,
+    index: usize,
+    offset: u64,
+    data: bool,
+) -> i64 {
+    // SAFETY: The mount lock pins the selected committed or staged snapshot.
+    let bytes = unsafe { slice::from_raw_parts(metadata, length) };
+    let bytes = if pending.is_null() {
+        bytes
+    } else {
+        // SAFETY: The mount owns the pending job while this lock is held.
+        let pending = unsafe { &*pending };
+        let Some(snapshot) = &pending.snapshot else {
+            return EIO.to_errno() as i64;
+        };
+        &snapshot.bytes()[..pending.checkpoint.length]
+    };
+    View::tables(bytes, u64::MAX, u64::MAX, version)
+        .map_err(|_| EUCLEAN)
+        .and_then(|view| seek_extent(&view, index, offset, data))
+        .map_or_else(|error| error.to_errno() as i64, |offset| offset as i64)
 }
 
 fn v2_entry(

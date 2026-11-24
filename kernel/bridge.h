@@ -160,6 +160,8 @@ int cfs_apply_pending(struct cfs_read_state *state, struct cfs_commit_state *com
 		      u8 **metadata, size_t *length, struct cfs_prepared *pending,
 		      u64 *free_blocks);
 void cfs_drop_pending(struct cfs_prepared *pending);
+s64 cfs_seek_extent(u32 version, const u8 *metadata, size_t length,
+		    const struct cfs_prepared *pending, size_t index, u64 offset, bool data);
 ssize_t cfs_pending_span(const struct cfs_prepared *pending, size_t index,
 			 u64 offset, size_t span_len, const u8 **out);
 int cfs_entry(u32 version, const u8 *bytes, size_t length, size_t selector,
