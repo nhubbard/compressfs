@@ -26,6 +26,7 @@ pub mod inode_page;
 mod namespace_tree;
 pub mod paged_checkpoint;
 mod paged_image;
+mod range_output;
 #[path = "../format/paged_checkpoint.rs"]
 mod paged_wire;
 mod writable;

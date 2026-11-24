@@ -6,7 +6,9 @@ use crate::{
     format::{crc32, CHUNK, MAX_STORED},
     invalid,
     paged_checkpoint::{Checkpoint, CheckpointSet, Inode, DATA_START},
-    publish, same_source,
+    publish,
+    range_output::{read_range, RangeOutput},
+    same_source,
     writable::{number, uuid},
     LEVEL,
 };
@@ -23,7 +25,7 @@ use std::{
     path::Path,
 };
 
-const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged format-device DEVICE --force UUID [SOURCE]\n       mkcompressfs --paged inspect IMAGE\n       mkcompressfs --paged grow SOURCE\n       mkcompressfs --paged reclaim SOURCE\n       mkcompressfs --paged remove SOURCE NAME\n       mkcompressfs --paged trim-image IMAGE\n       mkcompressfs --paged trim-device DEVICE --force\n       mkcompressfs --paged grow-copy IMAGE OUTPUT CAPACITY\n       mkcompressfs --paged read IMAGE NAME OFFSET LENGTH\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK\n       mkcompressfs --paged overwrite-chunk IMAGE NAME CHUNK SOURCE\n       mkcompressfs --paged recompress IMAGE NAME CHUNK LEVEL";
+const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]\n       mkcompressfs --paged format-device DEVICE --force UUID [SOURCE]\n       mkcompressfs --paged inspect IMAGE\n       mkcompressfs --paged grow SOURCE\n       mkcompressfs --paged reclaim SOURCE\n       mkcompressfs --paged remove SOURCE NAME\n       mkcompressfs --paged trim-image IMAGE\n       mkcompressfs --paged trim-device DEVICE --force\n       mkcompressfs --paged grow-copy IMAGE OUTPUT CAPACITY\n       mkcompressfs --paged read IMAGE NAME OFFSET LENGTH [--output FILE]\n       mkcompressfs --paged read-chunk IMAGE INODE CHUNK\n       mkcompressfs --paged overwrite-chunk IMAGE NAME CHUNK SOURCE\n       mkcompressfs --paged recompress IMAGE NAME CHUNK LEVEL";
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
@@ -72,14 +74,18 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             return update_chunk(Path::new(image), name.as_bytes(), chunk, change);
         }
     }
-    if let [command, image, name, offset, length] = args.as_slice() {
+    if let [command, image, name, offset, length, options @ ..] = args.as_slice() {
         if command == "read" {
-            return read_file(
-                Path::new(image),
-                name.as_bytes(),
-                number(offset)?,
-                number(length)?,
-            );
+            let image = Path::new(image);
+            let name = name.as_bytes();
+            let (offset, length) = (number(offset)?, number(length)?);
+            return match options {
+                [] => read_file(image, name, offset, length, RangeOutput::Stream(io::stdout().lock())),
+                [flag, output] if flag == "--output" => publish(Path::new(output), |file| {
+                    read_file(image, name, offset, length, RangeOutput::Sparse(file))
+                }),
+                _ => Err(invalid(USAGE)),
+            };
         }
     }
     if let [command, image, inode, chunk] = args.as_slice() {
@@ -392,7 +398,13 @@ fn read_chunk(image: &Path, key: extent_tree::Key) -> io::Result<()> {
         .write_all(&output[..extent.visible as usize])
 }
 
-fn read_file(image: &Path, name: &[u8], mut offset: u64, length: u64) -> io::Result<()> {
+fn read_file(
+    image: &Path,
+    name: &[u8],
+    offset: u64,
+    length: u64,
+    output: RangeOutput<'_>,
+) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(image, false)?;
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
     let checkpoints = CheckpointSet::open(capacity, read)?;
@@ -401,30 +413,9 @@ fn read_file(image: &Path, name: &[u8], mut offset: u64, length: u64) -> io::Res
         .linked_inode()
         .filter(|inode| inode.name() == name)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "paged file not found"))?;
-    let end = offset.saturating_add(length).min(inode.size);
-    if offset >= end {
-        return Ok(());
-    }
-    let mut packed = vec![0; MAX_STORED];
-    let mut chunk = vec![0; CHUNK];
-    let mut decoder = codec::Decoder::default();
-    let mut stdout = io::stdout().lock();
-    while offset < end {
-        let index = (offset / CHUNK as u64) as u32;
-        let within = (offset % CHUNK as u64) as usize;
-        let count = (end - offset).min((CHUNK - within) as u64) as usize;
-        if let Some(extent) = checkpoint.lookup((1, index), read)? {
-            crate::check::read_paged_payload_with_decoder(
-                &file, extent, &mut packed, &mut chunk, &mut decoder,
-            )?;
-            chunk[extent.visible as usize..].fill(0);
-        } else {
-            chunk.fill(0);
-        }
-        stdout.write_all(&chunk[within..within + count])?;
-        offset += count as u64;
-    }
-    Ok(())
+    let geometry = crate::extent_wire::Geometry::new(DATA_START, checkpoint.capacity, checkpoint.sequence)?;
+    read_range(&file, checkpoint.extent_root, geometry, 1, inode.size,
+        offset..offset.saturating_add(length), output)
 }
 
 enum ChunkChange<'a> {

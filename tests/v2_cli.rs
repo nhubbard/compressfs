@@ -1112,6 +1112,24 @@ fn paged_formatter_preserves_large_sparse_source_holes() {
     let tail = run(&["read", "tiny", "sparse-input", &(far - 2).to_string(), "20"]);
     assert!(tail.status.success());
     assert_eq!(tail.stdout, b"\0\0tail");
+    let saved = run(&[
+        "read", "tiny", "sparse-input", "0", &u64::MAX.to_string(), "--output", "recovered",
+    ]);
+    assert!(saved.status.success() && saved.stdout.is_empty(), "{:?}", saved.stderr);
+    let recovered = fs::File::open(scratch.0.join("recovered")).unwrap();
+    assert_eq!(recovered.metadata().unwrap().len(), far + 4);
+    assert!(recovered.metadata().unwrap().blocks() * 512 < 1024 * 1024);
+    let mut bytes = [0; 6];
+    recovered.read_exact_at(&mut bytes, far - 2).unwrap();
+    assert_eq!(&bytes, b"\0\0tail");
+
+    let hole = run(&[
+        "read", "tiny", "sparse-input", "131072", "131072", "--output", "hole",
+    ]);
+    assert!(hole.status.success(), "{:?}", hole.stderr);
+    let hole = fs::metadata(scratch.0.join("hole")).unwrap();
+    assert_eq!(hole.len(), 131072);
+    assert_eq!(hole.blocks(), 0);
 }
 
 #[test]

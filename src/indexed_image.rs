@@ -12,7 +12,9 @@ use crate::{
     namespace_tree::{self, Branch, Child, Index, Key, MAX_LEVEL},
     paged_image::{encode_payload, mapped_chunks},
     paged_wire::{publish_slot, PublishFailure, DATA_START},
-    publish, same_metadata, same_source,
+    publish,
+    range_output::{read_range, RangeOutput},
+    same_metadata, same_source,
     writable::{number, uuid},
 };
 use std::{
@@ -20,7 +22,7 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs::{self, File, Metadata, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Write},
     ops::Range,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
@@ -651,104 +653,23 @@ fn list(source: &Path, parent: u64) -> io::Result<()> {
     )
 }
 
-enum RangeOutput<'a> {
-    Stream(io::StdoutLock<'a>),
-    Sparse(&'a mut File),
-}
-
-impl RangeOutput<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        match self {
-            Self::Stream(stream) => stream.write_all(bytes),
-            Self::Sparse(file) => file.write_all(bytes),
-        }
-    }
-
-    fn hole(&mut self, length: u64) -> io::Result<()> {
-        if length == 0 {
-            return Ok(());
-        }
-        match self {
-            Self::Stream(stream) => {
-                io::copy(&mut io::repeat(0).take(length), stream)?;
-            }
-            Self::Sparse(file) => {
-                let length = i64::try_from(length).map_err(io::Error::other)?;
-                file.seek(SeekFrom::Current(length))?;
-            }
-        }
-        Ok(())
-    }
-
-    fn finish(self) -> io::Result<()> {
-        match self {
-            Self::Stream(mut stream) => stream.flush(),
-            Self::Sparse(file) => {
-                let length = file.stream_position()?;
-                file.set_len(length)
-            }
-        }
-    }
-}
-
 fn read_file(
     source: &Path,
     inode: u64,
-    mut offset: u64,
+    offset: u64,
     length: u64,
     previous: bool,
-    mut output: RangeOutput<'_>,
+    output: RangeOutput<'_>,
 ) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(source, false)?;
     let checkpoint = select_read_checkpoint(&file, capacity, previous)?;
     let record = find_inode(&file, checkpoint, inode)?;
-    let read = |at, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, at);
     if record.mode & 0o170000 != 0o100000 {
         return Err(io::ErrorKind::IsADirectory.into());
     }
-    let end = offset.saturating_add(length).min(record.size);
-    if offset >= end {
-        return Ok(());
-    }
-    let mut packed = vec![0; MAX_STORED];
-    let mut decoded = vec![0; CHUNK];
-    let mut decoder = crate::codec::Decoder::default();
-    let mut pages = vec![[0; PAGE_SIZE]; crate::extent_wire::MAX_LEVEL as usize + 1];
-    let chunk = |at: u64| (inode, (at / CHUNK as u64) as u32);
     let geometry = crate::extent_wire::Geometry::new(DATA_START, checkpoint.capacity, checkpoint.sequence)?;
-    crate::extent_wire::walk_inode_range(
-        checkpoint.extent_root, geometry, chunk(offset)..=chunk(end - 1), &mut pages, read,
-        |(_, index), extent| -> io::Result<()> {
-            let base = u64::from(index) * CHUNK as u64;
-            let visible_end = base + u64::from(extent.visible);
-            let context = |error: io::Error| {
-                io::Error::new(
-                    error.kind(),
-                    format!(
-                        "checkpoint sequence {}, inode {inode}, chunk {index}, byte offset {}: {error}",
-                        checkpoint.sequence, extent.offset,
-                    ),
-                )
-            };
-            if visible_end > record.size {
-                return Err(context(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "extent lies outside its inode",
-                )));
-            }
-            crate::check::read_paged_payload_with_decoder(
-                &file, extent, &mut packed, &mut decoded, &mut decoder,
-            ).map_err(context)?;
-            let start = offset.max(base);
-            output.hole(start - offset)?;
-            let stop = end.min(visible_end).max(start);
-            output.write(&decoded[(start - base) as usize..(stop - base) as usize])?;
-            offset = stop;
-            Ok(())
-        },
-    )?;
-    output.hole(end - offset)?;
-    output.finish()
+    read_range(&file, checkpoint.extent_root, geometry, inode, record.size,
+        offset..offset.saturating_add(length), output)
 }
 
 fn chunk_number(chunk: &OsString) -> io::Result<u32> {
