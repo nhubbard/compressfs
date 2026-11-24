@@ -81,9 +81,7 @@ pub(crate) fn decode_simple(input: &[u8], output: &mut [MaybeUninit<u8>]) -> Opt
         let (front, rest) = output.split_at_mut_checked(size)?;
         match kind {
             0 => {
-                for (byte, &literal) in front.iter_mut().zip(data) {
-                    byte.write(literal);
-                }
+                front.write_copy_of_slice(data);
             }
             1 => front.fill(MaybeUninit::new(data[0])),
             _ => return None,

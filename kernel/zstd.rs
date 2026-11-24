@@ -109,9 +109,7 @@ impl Encoder {
             let Some(output) = dst.get_mut(..stored) else {
                 return Ok(0);
             };
-            for (byte, literal) in output.iter_mut().zip(frame) {
-                byte.write(literal);
-            }
+            output.write_copy_of_slice(&frame[..stored]);
             return Ok(stored);
         }
         // SAFETY: The capacity query takes validated scalar parameters.
