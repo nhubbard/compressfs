@@ -101,6 +101,7 @@ struct IndexedMount {
     names: KVVec<u8>,
     space: PagedSpace,
     totals: Option<(u64, u64)>,
+    orphan_inodes: u64,
     roots: u32,
     allocator: Option<(PagedClaims, PagedGaps)>,
     encoder: super::zstd::Encoder,
@@ -170,6 +171,7 @@ impl IndexedMount {
             if inode.record.links != inode.links {
                 return Err(EUCLEAN);
             }
+            self.orphan_inodes += u64::from(inode.links == 0);
             if !directory(inode.record) || inode.rooted {
                 continue;
             }
@@ -364,6 +366,7 @@ fn load_namespace(
         names: KVVec::new(),
         space: PagedSpace::default(),
         totals: None,
+        orphan_inodes: 0,
         roots: 1,
         allocator: None,
         encoder: super::zstd::Encoder::default(),
@@ -2175,6 +2178,7 @@ unsafe extern "C" fn cfs_indexed_totals(
     logical: *mut u64,
     allocated: *mut u64,
     stats: *mut PagedSpace,
+    orphan_inodes: *mut u64,
 ) -> i32 {
     let result = (|| -> Result<u32> {
         // SAFETY: The caller pins the immutable indexed mount state.
@@ -2198,6 +2202,7 @@ unsafe extern "C" fn cfs_indexed_totals(
             logical.write(size);
             allocated.write(blocks);
             stats.write(space);
+            orphan_inodes.write(if number == 1 { mount.orphan_inodes } else { 0 });
         }
         Ok(mount.roots)
     })();

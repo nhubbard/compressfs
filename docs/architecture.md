@@ -206,6 +206,12 @@ cuts VM power and verifies the previous checkpoint offline.
 
 ## Compression accounting
 
+Indexed volume reports include `inodes` and `orphan_inodes`, matching
+the offline inspector. The inode total includes the root and unlinked
+inodes awaiting retirement. An unlinked file remains in both counts
+until its inode is reclaimed after the final reference closes. These
+fields are also captured by `cfsstat --record`.
+
 The root directory exposes a volume report through
 `system.compressfs.stats`. A regular file exposes its own extent counts and byte totals. One query
 walks the validated metadata under the shared snapshot lock. It does no payload I/O and reads a single committed generation.

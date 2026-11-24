@@ -2608,6 +2608,10 @@ static void verify_indexed(void)
 	      "open indexed orphan remains readable and writable");
 	check(statfs(ROOT, &space) == 0, "count indexed inodes before orphan eviction");
 	uint64_t before_close = space.f_files;
+	root = open_file(ROOT);
+	check(report_metric(root, STATS_XATTR, "inodes") == before_close &&
+	      report_metric(root, STATS_XATTR, "orphan_inodes") == 1,
+	      "mounted accounting includes the open indexed orphan");
 	close(fd);
 	for (int attempt = 0; attempt < 100; attempt++) {
 		check(statfs(ROOT, &space) == 0, "poll indexed orphan retirement");
@@ -2616,6 +2620,10 @@ static void verify_indexed(void)
 		usleep(20000);
 	}
 	check(space.f_files + 1 == before_close, "indexed last close retires the orphan inode");
+	check(report_metric(root, STATS_XATTR, "inodes") == before_close - 1 &&
+	      report_metric(root, STATS_XATTR, "orphan_inodes") == 0,
+	      "mounted accounting drops the retired indexed orphan");
+	close(root);
 	check(stat(ROOT "/moved", &right) == 0 && S_ISDIR(right.st_mode) &&
 	      stat(ROOT, &right) == 0 && right.st_nlink == 3,
 	      "indexed removal preserves the other directory and parent links");
