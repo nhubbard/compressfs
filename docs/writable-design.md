@@ -294,3 +294,9 @@ It checks both retained extent roots and verifies each unique payload's
 CRC and Zstd frame where applicable. It exits with status 4 for a
 degraded checkpoint set or invalid data and refuses repair operations
 on this format. This check covers the extent index and its payloads.
+
+`mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]` creates a new
+experimental image. With a source, it streams chunks into the extent
+tree under provisional inode key 1 and keeps Zstd when it saves a
+4 KiB allocation. It verifies the resulting checkpoint, tree, and
+payloads before publishing the image. There is no stored filename yet.

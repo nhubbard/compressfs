@@ -416,6 +416,16 @@ pub(crate) fn verify_root_allocations(
     Ok((nodes, payloads))
 }
 
+pub(crate) fn pages_for_records(records: u64) -> u64 {
+    let mut level = records.div_ceil(((CRC_OFFSET - HEADER) / LEAF_ROW) as u64);
+    let mut pages = level;
+    while level > 1 {
+        level = level.div_ceil(((CRC_OFFSET - HEADER) / BRANCH_ROW) as u64);
+        pages += level;
+    }
+    pages
+}
+
 /// Write a tree from records in strictly increasing key order.
 ///
 /// The caller reserves `metadata_start..metadata_end` exclusively for nodes.

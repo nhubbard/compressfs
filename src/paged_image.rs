@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+use crate::{
+    codec,
+    extent_tree::{self, Extent, PAGE_SIZE},
+    format::{crc32, CHUNK, MAX_STORED},
+    invalid,
+    paged_checkpoint::{Checkpoint, CheckpointSet, DATA_START},
+    publish, same_source,
+    writable::{number, uuid},
+    LEVEL,
+};
+use std::{
+    ffi::OsString,
+    fs::{File, OpenOptions},
+    io::{self, Read},
+    os::unix::fs::{FileExt, OpenOptionsExt},
+    path::Path,
+};
+
+const USAGE: &str = "Usage: mkcompressfs --paged format IMAGE CAPACITY UUID [SOURCE]";
+
+pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let args: Vec<_> = args.collect();
+    if args.as_slice() == ["--help"] {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let [command, image, capacity, id, source @ ..] = args.as_slice() else {
+        return Err(invalid(USAGE));
+    };
+    if command != "format" || source.len() > 1 {
+        return Err(invalid(USAGE));
+    }
+    let checkpoint = Checkpoint {
+        uuid: uuid(id)?,
+        capacity: number(capacity)?,
+        sequence: 0,
+        extent_root: 0,
+    };
+    checkpoint.encode()?;
+    publish(Path::new(image), |file| {
+        let mut checkpoint = checkpoint;
+        file.set_len(checkpoint.capacity)?;
+        if let Some(source) = source.first() {
+            checkpoint.extent_root = write_source(file, Path::new(source), checkpoint.capacity)?;
+        }
+        file.sync_all()?;
+        file.write_all_at(&checkpoint.encode()?, 0)?;
+        file.sync_all()?;
+        let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
+        let opened = CheckpointSet::open(checkpoint.capacity, read)?;
+        if opened.current() != &checkpoint || opened.previous().is_some() || opened.degraded() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected paged checkpoint after format",
+            ));
+        }
+        crate::check::verify_paged(file, &opened)?;
+        Ok(())
+    })
+}
+
+fn write_source(image: &File, path: &Path, capacity: u64) -> io::Result<u64> {
+    let expected = path.metadata()?;
+    let mut source = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !same_source(&expected, &source.metadata()?) {
+        return Err(invalid("input is not a stable regular file"));
+    }
+    let chunks = expected.len().div_ceil(CHUNK as u64);
+    if chunks > u64::from(u32::MAX) + 1 {
+        return Err(invalid("input exceeds the paged chunk number range"));
+    }
+    let metadata_end = DATA_START + extent_tree::pages_for_records(chunks) * PAGE_SIZE as u64;
+    if metadata_end > capacity {
+        return Err(io::ErrorKind::StorageFull.into());
+    }
+    let mut offset = metadata_end;
+    let mut raw = vec![0; CHUNK];
+    let mut packed = vec![0; MAX_STORED];
+    let mut remaining = expected.len();
+    let records = (0..chunks).map(|index| {
+        let logical = remaining.min(CHUNK as u64) as usize;
+        source.read_exact(&mut raw[..logical])?;
+        let stored = codec::encode_into(&raw[..logical], &mut packed, LEVEL)?;
+        let (bytes, codec) =
+            if crate::disk_v2::blocks(stored as u64) < crate::disk_v2::blocks(logical as u64) {
+                (&packed[..stored], crate::disk_v2::ZSTD)
+            } else {
+                (&raw[..logical], crate::disk_v2::RAW)
+            };
+        let end = offset
+            .checked_add(crate::disk_v2::blocks(bytes.len() as u64))
+            .filter(|&end| end <= capacity)
+            .ok_or(io::ErrorKind::StorageFull)?;
+        image.write_all_at(bytes, offset)?;
+        let extent = Extent {
+            offset,
+            generation: 0,
+            stored: bytes.len() as u32,
+            logical: logical as u32,
+            visible: logical as u32,
+            codec,
+            crc: crc32(bytes),
+        };
+        offset = end;
+        remaining -= logical as u64;
+        Ok(((1, index as u32), extent))
+    });
+    let root = extent_tree::build(
+        DATA_START,
+        metadata_end,
+        DATA_START,
+        capacity,
+        0,
+        records,
+        |offset, page| image.write_all_at(page, offset),
+    )?;
+    if source.read(&mut raw[..1])? != 0 || !same_source(&expected, &source.metadata()?) {
+        return Err(invalid("input changed while reading"));
+    }
+    Ok(root)
+}

@@ -10,6 +10,7 @@ pub mod extent_tree;
 #[path = "../format/v1.rs"]
 mod format;
 pub mod paged_checkpoint;
+mod paged_image;
 mod writable;
 #[path = "../format/zstd.rs"]
 mod zstd_frame;
@@ -320,6 +321,9 @@ const USAGE: &str = "Usage: mkcompressfs IMAGE [--file NAME SOURCE | --dir NAME]
 pub fn make_image(args: impl IntoIterator<Item = OsString>) -> io::Result<()> {
     let mut args = args.into_iter().peekable();
     let output = args.next().ok_or_else(|| invalid(USAGE))?;
+    if output == "--paged" {
+        return paged_image::run(args);
+    }
     if output == "--v2" {
         return writable::run(2, args);
     }

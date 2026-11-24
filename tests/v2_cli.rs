@@ -807,3 +807,37 @@ fn fsck_checks_paged_checkpoints_and_payloads() {
     assert_eq!(damaged.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&damaged.stderr).contains("paged payload checksum mismatch"));
 }
+
+#[test]
+fn paged_formatter_produces_deterministic_images_checked_by_fsck() {
+    let scratch = Scratch::create();
+    fs::write(scratch.0.join("input"), vec![b'a'; 84 * 131072 + 7]).unwrap();
+    let format = |name, capacity, source: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mkcompressfs"));
+        command.current_dir(&scratch.0).args([
+            "--paged",
+            "format",
+            name,
+            capacity,
+            "1bfb0449885b9ae2ce530fa87a304326",
+        ]);
+        command.args(source).output().unwrap()
+    };
+    for image in ["first", "second"] {
+        let result = format(image, "524288", Some("input"));
+        assert!(result.status.success(), "{:?}", result.stderr);
+    }
+    assert_eq!(
+        fs::read(scratch.0.join("first")).unwrap(),
+        fs::read(scratch.0.join("second")).unwrap()
+    );
+    let checked = scratch.fsck(&["-n", "first"]);
+    assert_eq!(checked.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&checked.stdout).contains("3 extent node(s), 85 unique payload(s)")
+    );
+    assert!(format("empty", "12288", None).status.success());
+    assert_eq!(scratch.fsck(&["-n", "empty"]).status.code(), Some(0));
+    assert!(!format("full", "32768", Some("input")).status.success());
+    assert!(!scratch.0.join("full").exists());
+}

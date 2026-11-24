@@ -105,9 +105,28 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
 fn check_paged(file: &File, capacity: u64) -> io::Result<u8> {
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
     let checkpoints = paged_checkpoint::CheckpointSet::open(capacity, read)?;
+    let (nodes, payloads) = verify_paged(file, &checkpoints)?;
+    let sequence = checkpoints.current().sequence;
+    if checkpoints.degraded() {
+        eprintln!(
+            "fsck.compressfs: verified paged sequence {sequence}, alternate checkpoint invalid"
+        );
+        return Ok(4);
+    }
+    println!(
+        "Verified paged sequence {sequence}, {nodes} extent node(s), {payloads} unique payload(s)"
+    );
+    Ok(0)
+}
+
+pub(super) fn verify_paged(
+    file: &File,
+    checkpoints: &paged_checkpoint::CheckpointSet,
+) -> io::Result<(u64, u64)> {
+    let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
     let mut packed = vec![0; format::MAX_STORED];
     let mut output = vec![0; format::CHUNK];
-    let (nodes, payloads) = checkpoints.verify_extents(read, |extent| {
+    checkpoints.verify_extents(read, |extent| {
         let frame = &mut packed[..extent.stored as usize];
         file.read_exact_at(frame, extent.offset)?;
         if format::crc32(frame) != extent.crc {
@@ -120,18 +139,7 @@ fn check_paged(file: &File, capacity: u64) -> io::Result<u8> {
             codec::decode(frame, &mut output[..extent.logical as usize])?;
         }
         Ok(())
-    })?;
-    let sequence = checkpoints.current().sequence;
-    if checkpoints.degraded() {
-        eprintln!(
-            "fsck.compressfs: verified paged sequence {sequence}, alternate checkpoint invalid"
-        );
-        return Ok(4);
-    }
-    println!(
-        "Verified paged sequence {sequence}, {nodes} extent node(s), {payloads} unique payload(s)"
-    );
-    Ok(0)
+    })
 }
 
 pub(super) fn open_source(path: &Path, writable: bool) -> io::Result<(File, u64)> {

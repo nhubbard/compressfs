@@ -40,14 +40,14 @@ impl Device for ImageFile<'_> {
     }
 }
 
-fn number(value: &OsString) -> io::Result<u64> {
+pub(super) fn number(value: &OsString) -> io::Result<u64> {
     value
         .to_str()
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| invalid("expected an unsigned decimal integer"))
 }
 
-fn uuid(value: &OsString) -> io::Result<[u8; 16]> {
+pub(super) fn uuid(value: &OsString) -> io::Result<[u8; 16]> {
     let bytes = value.as_os_str().as_bytes();
     if bytes.len() != 32 || !bytes.iter().all(u8::is_ascii_hexdigit) {
         return Err(invalid("UUID must contain 32 hexadecimal digits"));
