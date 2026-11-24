@@ -4214,6 +4214,8 @@ static void run_partition_command(char *const argv[])
 	expect_partition_command(argv, 0);
 }
 
+static uint64_t monotonic_ns(void);
+
 static void run_partition_lean(char *const argv[])
 {
 	check((mkdir("/proc", 0755) == 0 || errno == EEXIST) &&
@@ -4237,9 +4239,16 @@ static void verify_partition_lean(void)
 	char *compile[] = {"/opt/lean/bin/lean", "--root=/fixtures", "-o",
 		ROOT "/work/lean/Fixture.olean", "-i", ROOT "/work/lean/Fixture.ilean",
 		"-c", ROOT "/work/lean/Fixture.c", "/fixtures/Fixture.lean", NULL};
+	int root = open_file(ROOT);
+	uint64_t logical = 0, allocated = 0;
 
 	check(mkdir(ROOT "/work/lean", 0755) == 0, "prepare the isolated Lean build directory");
+	uint64_t before_low = io_metric(root, "write_bytes");
+	record_volume_sample("/lean.sqlite");
+	uint64_t before_high = io_metric(root, "write_bytes");
+	uint64_t start = monotonic_ns();
 	run_partition_lean(compile);
+	uint64_t compile_ns = monotonic_ns() - start;
 	const char *outputs[] = {
 		ROOT "/work/lean/Fixture.olean", ROOT "/work/lean/Fixture.ilean", ROOT "/work/lean/Fixture.c",
 	};
@@ -4249,6 +4258,8 @@ static void verify_partition_lean(void)
 
 		check(fstat(fd, &st) == 0 && st.st_size > 0 && fsync(fd) == 0 && close(fd) == 0,
 		      "sync a nonempty Lean output on CompressFS");
+		logical += st.st_size;
+		allocated += (uint64_t)st.st_blocks * 512;
 		if (i == 0) {
 			check(st.st_size > CHUNK && st.st_blocks > 0 && st.st_blocks * 512 < st.st_size,
 			      "the Lean object spans compression chunks and saves disk blocks");
@@ -4258,6 +4269,28 @@ static void verify_partition_lean(void)
 	}
 	int directory = open_file(ROOT "/work/lean");
 	check(fsync(directory) == 0 && close(directory) == 0, "sync the Lean output directory");
+	uint64_t after_low = io_metric(root, "write_bytes");
+	record_volume_sample("/lean.sqlite");
+	uint64_t after_high = io_metric(root, "write_bytes");
+	export_stats("/lean.sqlite", "/lean-delta.jsonl", true);
+	char *line = NULL;
+	size_t capacity = 0;
+	FILE *delta = fopen("/lean-delta.jsonl", "r");
+
+	check(delta && getline(&line, &capacity, delta) > 0, "read the Lean accounting delta");
+	const char *field = strstr(line, "\"write_bytes\":\"");
+	unsigned long long written = 0;
+	char quote;
+
+	check(field && sscanf(field, "\"write_bytes\":\"%llu%c", &written, &quote) == 2 && quote == '"' &&
+	      written && written >= after_low - before_high && written <= after_high - before_low,
+	      "SQLite backing writes match the counters bracketing the Lean samples");
+	check(fclose(delta) == 0, "close the Lean accounting delta");
+	free(line);
+	close(root);
+	printf("VM: Lean compile took %llu ms, %llu logical output bytes, %llu allocated output bytes, "
+	       "%llu backing write bytes\n", (unsigned long long)(compile_ns / 1000000),
+	       (unsigned long long)logical, (unsigned long long)allocated, written);
 	consume_partition_lean();
 	puts("COMPRESSFS_LEAN_BUILD_PASS");
 }
@@ -4443,8 +4476,6 @@ static void partition_range_copy(void)
 	check(close(target) == 0 && close(source) == 0 &&
 	      unlink(ROOT "/work/range-copy") == 0, "remove the range copy fixture");
 }
-
-static uint64_t monotonic_ns(void);
 
 enum { PARTITION_ARTIFACT_GENERATIONS = 8 };
 
