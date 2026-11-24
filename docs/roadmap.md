@@ -13,6 +13,16 @@ The VM trace targets observe the requests issued by the block layer. Evaluate ch
 using a disposable image and controlled storage rather than production paths.
 [Linux blk-mq documentation](https://docs.kernel.org/block/blk-mq.html)
 
+The `vm-nvme` probe ran on CachyOS Linux 7.3.5-2 with a QEMU PCI NVMe
+namespace exposing two hardware queues. The same 128 KiB raw-extent
+probes measured 32 requests before read batching (`5c929f3`) and 32
+before write batching (`2c57c8d`). The current module issued one request
+in each probe. The write trace checked flush ordering around the
+checkpoint. A separate run stopped QEMU after fsync and verified the
+recompressed data and both checkpoints offline. These measurements
+cover request formation on an emulated controller. Physical NVMe
+throughput, latency, and concurrent queue utilization remain to be measured.
+
 - The current VFS readahead groups locked folios by logical chunk and
   decodes each requested span once with a synchronous demand fallback.
   Measure cold-cache misses and contention before adding asynchronous

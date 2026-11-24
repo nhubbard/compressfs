@@ -86,6 +86,15 @@ The optional `make vm-write-io-trace` target counts requests for a raw
 `make vm-payload-write-fault` injects a write error inside the batched
 payload and verifies offline recovery of the preceding checkpoint.
 
+The optional `make vm-nvme` target runs the read, write, and abrupt-exit
+probes against a QEMU NVMe namespace backed by a disposable image. It
+requires a guest with tracefs block events and an NVMe PCI driver.
+For a modular guest, set `NVME_MODULES` to colon-separated paths to
+matching modules in dependency order. For the tested CachyOS guest
+the order is `nvme-auth`, `nvme-keyring`, `nvme-core`, then `nvme`.
+The runner accepts compressed module files. A guest with built-in
+NVMe needs no `NVME_MODULES` setting.
+
 ## Offline filesystem checks
 
 `make tools` builds `target/release/fsck-compressfs`. The

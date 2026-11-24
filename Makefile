@@ -48,3 +48,9 @@ check: test vm-test
 clean:
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" clean
 	$(CARGO) clean
+
+.PHONY: vm-nvme
+vm-nvme: tools module
+	VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme}-read.log" ./tests/run-vm.sh --nvme-read
+	VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme}-write.log" ./tests/run-vm.sh --nvme-write
+	VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme}-powercut.log" ./tests/run-vm.sh --nvme-power-cut

@@ -5,6 +5,12 @@ cd "$(dirname "$0")/.."
 
 : "${KERNEL_IMAGE:?set KERNEL_IMAGE to a bzImage or vmlinuz matching the module}"
 mode=${1:-}
+nvme=0
+case "$mode" in
+  --nvme-read) nvme=1; mode=--io-trace ;;
+  --nvme-write) nvme=1; mode=--write-io-trace ;;
+  --nvme-power-cut) nvme=1; mode=--power-cut ;;
+esac
 case "$mode" in
   ''|--power-cut|--writeback-fault|--payload-write-fault|--io-trace|--write-io-trace|--read-fault) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
@@ -25,6 +31,23 @@ trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/root/"{dev,mnt,fixtures}
 TMPDIR="$work" "$cc" -static -O2 -Wall -Wextra -Werror tests/guest.c -o "$work/root/init"
 cp "$module" "$work/root/compressfs.ko"
+stage_module() {
+  case "$1" in
+    *.zst) zstd -qdc -- "$1" > "$2" ;;
+    *.xz) xz -dc -- "$1" > "$2" ;;
+    *.gz) gzip -dc -- "$1" > "$2" ;;
+    *) cp -- "$1" "$2" ;;
+  esac
+}
+
+if (( nvme )) && [[ -n "${NVME_MODULES:-}" ]]; then
+  IFS=: read -ra nvme_modules <<< "$NVME_MODULES"
+  mkdir "$work/root/modules"
+  for i in "${!nvme_modules[@]}"; do
+    stage_module "${nvme_modules[i]}" "$work/root/modules/$i.ko"
+  done
+fi
+
 if [[ -n "$mode" ]]; then
   "$mkfs" --v2 format "$work/powercut.cfs" 2097152 829e2b2fcbcd49d7a1dfbd492dfb4320 sample
   if [[ "$mode" == --io-trace || "$mode" == --read-fault ]]; then
@@ -32,12 +55,7 @@ if [[ -n "$mode" ]]; then
     "$mkfs" --v2 write "$work/powercut.cfs" sample 0 "$work/input"
   fi
 else
-  case "$LOOP_MODULE" in
-    *.zst) zstd -qdc -- "$LOOP_MODULE" > "$work/root/loop.ko" ;;
-    *.xz) xz -dc -- "$LOOP_MODULE" > "$work/root/loop.ko" ;;
-    *.gz) gzip -dc -- "$LOOP_MODULE" > "$work/root/loop.ko" ;;
-    *) cp "$LOOP_MODULE" "$work/root/loop.ko" ;;
-  esac
+  stage_module "$LOOP_MODULE" "$work/root/loop.ko"
   python3 tests/fixtures.py "$work/root/fixtures" "$mkfs"
   result=0
   "$fsck" --repair-copy "$work/root/fixtures/v2-repaired" \
@@ -56,6 +74,13 @@ qemu_args=(
   -kernel "$KERNEL_IMAGE" -initrd "$work/initramfs.gz"
 )
 cmdline="console=ttyS0 rdinit=/init panic=-1 ${VM_CMDLINE:-}"
+if (( nvme )); then
+  qemu_args+=(
+    -drive "if=none,id=cfs,format=raw,cache=writeback,werror=report,rerror=report,file=$work/powercut.cfs"
+    -device nvme,drive=cfs,serial=compressfs-test
+  )
+  cmdline+=" compressfs_nvme=1"
+fi
 faults='COMPRESSFS_VM_FAIL|BUG:|Oops:|WARNING:|Kernel panic|general protection fault|KASAN:|UBSAN:'
 if [[ "$mode" == --power-cut || "$mode" == --writeback-fault || "$mode" == --payload-write-fault ]]; then
   drive=$work/powercut.cfs
@@ -82,8 +107,10 @@ RULE
     guest_mode=error
     : > "$work/expected"
   fi
+  if (( !nvme )); then
+    qemu_args+=(-drive "if=virtio,format=raw,cache=writeback,werror=report,file=$drive")
+  fi
   python3 tests/powercut.py "${VM_TIMEOUT:-180}" "$marker" "${qemu_args[@]}" \
-    -drive "if=virtio,format=raw,cache=writeback,werror=report,file=$drive" \
     -append "$cmdline compressfs_powercut=$guest_mode" 2>&1 | tee "$log"
   if rg -n "$faults" "$log"; then exit 1; fi
   "$mkfs" --v2 read "$work/powercut.cfs" sample > "$work/recovered"
@@ -110,10 +137,14 @@ RULE
     probe=error
     probe_marker=COMPRESSFS_READ_FAULT_PASS
   fi
-  qemu_args+=(-drive "if=virtio,format=raw,readonly=on,rerror=report,file=$drive")
+  if (( !nvme )); then
+    qemu_args+=(-drive "if=virtio,format=raw,readonly=on,rerror=report,file=$drive")
+  fi
   cmdline+=" compressfs_io_probe=$probe"
 elif [[ "$mode" == --write-io-trace ]]; then
-  qemu_args+=(-drive "if=virtio,format=raw,cache=writeback,werror=report,file=$work/powercut.cfs")
+  if (( !nvme )); then
+    qemu_args+=(-drive "if=virtio,format=raw,cache=writeback,werror=report,file=$work/powercut.cfs")
+  fi
   cmdline+=" compressfs_io_probe=write"
   probe_marker=COMPRESSFS_WRITE_TRACE_PASS
 fi

@@ -783,6 +783,43 @@ static void run(void)
 	puts("VM: concurrent reads across two files and module pinning verified");
 }
 
+static const char *probe_device(void)
+{
+	const char *device = "/dev/nvme0n1";
+	char path[64];
+	struct dirent *entry;
+	unsigned int queues = 0;
+	DIR *mq;
+
+	if (!getenv("compressfs_nvme"))
+		return "/dev/vda";
+
+	for (unsigned int i = 0; ; i++) {
+		snprintf(path, sizeof(path), "/modules/%u.ko", i);
+		if (access(path, F_OK) < 0) {
+			check(errno == ENOENT, "locate guest NVMe module");
+			break;
+		}
+		load(path, "");
+	}
+	for (unsigned int i = 0; i < 100 && access(device, F_OK) < 0; i++)
+		usleep(50000);
+	check(access(device, F_OK) == 0, "enumerate NVMe namespace");
+
+	check(mkdir("/sys", 0700) == 0, "create sysfs mount point");
+	check(mount("sysfs", "/sys", "sysfs", 0, NULL) == 0, "mount sysfs");
+	mq = opendir("/sys/block/nvme0n1/mq");
+	check(mq != NULL, "open NVMe blk-mq directory");
+	while ((entry = readdir(mq)))
+		if (entry->d_name[0] >= '0' && entry->d_name[0] <= '9')
+			queues++;
+	closedir(mq);
+	check(umount("/sys") == 0, "unmount sysfs");
+	check(queues >= 2, "NVMe namespace exposes at least two hardware queues");
+	printf("VM: NVMe namespace has %u blk-mq hardware queues\n", queues);
+	return device;
+}
+
 static void powercut(int inject_error)
 {
 	int fd;
@@ -796,7 +833,7 @@ static void powercut(int inject_error)
 
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "power-cut devtmpfs");
 	load("/compressfs.ko", "");
-	check(mount("/dev/vda", ROOT, "compressfs", 0,
+	check(mount(probe_device(), ROOT, "compressfs", 0,
 		    inject_error ? "writeback" : "writeback,recompress=1") == 0,
 	      "power-cut drive mount");
 	fd = open(ROOT "/sample", O_RDWR);
@@ -893,11 +930,13 @@ static void io_probe(const char *mode)
 	struct stat st;
 	char byte;
 	int fd;
+	const char *device;
 
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "I/O probe devtmpfs");
 	load("/compressfs.ko", "");
-	check(stat("/dev/vda", &st) == 0, "stat I/O probe device");
-	check(mount("/dev/vda", ROOT, "compressfs", writing ? 0 : MS_RDONLY, NULL) == 0,
+	device = probe_device();
+	check(stat(device, &st) == 0, "stat I/O probe device");
+	check(mount(device, ROOT, "compressfs", writing ? 0 : MS_RDONLY, NULL) == 0,
 	      "I/O probe mount");
 	fd = open(ROOT "/sample", (writing ? O_WRONLY : O_RDONLY) | O_CLOEXEC);
 	check(fd >= 0, "open I/O probe file");
@@ -913,16 +952,16 @@ static void io_probe(const char *mode)
 		trace_setting("/trace/trace", "\n");
 		trace_setting("/trace/events/block/block_rq_issue/enable", "1");
 		trace_setting("/trace/tracing_on", "1");
-		if (writing) {
-			char *data = malloc(CHUNK);
+		unsigned char *data = malloc(CHUNK);
 
-			check(data != NULL, "allocate write trace input");
-			memset(data, 'Z', CHUNK);
+		check(data != NULL, "allocate trace input");
+		memset(data, 'Z', CHUNK);
+		if (writing)
 			check(write(fd, data, CHUNK) == CHUNK && fsync(fd) == 0, "write and sync raw extent");
-			free(data);
-		} else {
-			check(pread(fd, &byte, 1, 0) == 1 && byte == 'Z', "read cold raw extent");
-		}
+		else
+			for (size_t offset = 0; offset < CHUNK; offset += 8192)
+				check_window(fd, data, CHUNK, offset, 8192);
+		free(data);
 		trace_setting("/trace/tracing_on", "0");
 		verify_block_requests(st.st_rdev, writing);
 		trace_setting("/trace/events/block/block_rq_issue/enable", "0");
