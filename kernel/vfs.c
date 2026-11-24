@@ -1262,8 +1262,9 @@ static void cfs_readahead(struct readahead_control *ractl)
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	loff_t end = readahead_pos(ractl) + readahead_length(ractl);
 	struct folio *folio = readahead_folio(ractl);
-	bool indexed = s->commit.version == CFS_INDEXED_VERSION;
-	bool prefetch_pair = s->pair_readahead && (!s->mounted_writable || indexed);
+	bool tree = s->commit.version == CFS_INDEXED_VERSION ||
+		    s->commit.version == CFS_PAGED_VERSION;
+	bool prefetch_pair = s->pair_readahead && (!s->mounted_writable || tree);
 
 	if (folio)
 		cfs_note_access(inode);

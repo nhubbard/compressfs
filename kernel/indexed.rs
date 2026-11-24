@@ -1677,13 +1677,11 @@ pub(super) unsafe fn prefetch_pair(
     let page = unsafe { &mut *state.stored.cast::<extent_wire::Page>() };
     let number = (index as u64).checked_add(2)?;
     let inode = mount.inode(number).ok()?;
-    if directory(inode) || offset >= inode.size {
+    if directory(inode) {
         return None;
     }
     let checkpoint = mount.checkpoint;
-    let chunk = u32::try_from(offset / format::CHUNK as u64).ok()?;
-    let next = chunk.checked_add(1)?;
-    let mut lookup = |chunk| {
+    super::prefetch_extent_pair(inode.size, offset, |chunk| {
         extent_wire::lookup::<kernel::error::Error>(
             checkpoint.extent_root,
             START,
@@ -1700,19 +1698,7 @@ pub(super) unsafe fn prefetch_pair(
         )
         .ok()
         .flatten()
-    };
-    let first = lookup(chunk)?;
-    let second = lookup(next)?;
-    if first.visible as usize != format::CHUNK
-        || u64::from(next) * format::CHUNK as u64 + u64::from(second.visible) > inode.size
-        || first.offset + super::disk_v2::blocks(u64::from(first.stored)) != second.offset
-    {
-        return None;
-    }
-    Some((
-        first.offset,
-        (second.offset - first.offset) as usize + second.stored as usize,
-    ))
+    })
 }
 
 // SAFETY: The caller pins indexed metadata and owns the read workspace.

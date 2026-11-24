@@ -2601,7 +2601,7 @@ static void verify_paged(void)
 
 	check(mount(LOOP, ROOT, "compressfs", 0, NULL) < 0 && errno == EROFS,
 	      "paged images refuse writable mounts");
-	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "mount paged image");
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "pair_readahead") == 0, "mount paged image");
 	list(ROOT, 1 | 2 | 16);
 	int fd = open_file(ROOT "/sample");
 	check(ioctl(fd, FS_IOC_GETFSUUID, &uuid) == 0 &&
@@ -2618,6 +2618,9 @@ static void verify_paged(void)
 	      report_metric(fd, STATS_XATTR, "allocated_bytes") == 85 * 4096 &&
 	      report_metric(root, STATS_XATTR, "mount_id_lo") == io_metric(root, "mount_id_lo"),
 	      "paged volume and file accounting expose known totals and identities");
+	check(posix_fadvise(fd, 83 * CHUNK - 4096, 8192, POSIX_FADV_WILLNEED) == 0 &&
+	      io_metric(root, "readahead_pairs") == 1,
+	      "paged readahead pairs adjacent chunks across extent leaves");
 	close(root);
 	check(pread(fd, cross, sizeof(cross), 83 * CHUNK - 8) == sizeof(cross),
 	      "read across paged extent leaves");
@@ -2627,6 +2630,19 @@ static void verify_paged(void)
 	      !memcmp(cross, "raw-end", 7), "paged raw tail and EOF");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount paged image");
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations,pair_readahead") == 0,
+	      "mount paged image writable with paired readahead");
+	fd = open(ROOT "/sample", O_RDWR);
+	root = open_file(ROOT);
+	check(fd >= 0 && posix_fadvise(fd, CHUNK - 4096, 8192, POSIX_FADV_WILLNEED) == 0 &&
+	      io_metric(root, "readahead_pairs") == 1,
+	      "paged writable readahead submits a pair");
+	check(pwrite(fd, "R", 1, CHUNK) == 1 && fsync(fd) == 0 &&
+	      pread(fd, cross, 1, CHUNK) == 1 && cross[0] == 'R',
+	      "paged overwrite replaces prefetched bytes");
+	close(root);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount paired paged writer");
 	detach(loop);
 
 	loop = attach("paged-empty", 0);

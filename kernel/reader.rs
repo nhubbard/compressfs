@@ -1441,7 +1441,8 @@ unsafe extern "C" fn cfs_prefetch_pair(
         // SAFETY: The caller pins indexed metadata and owns the read workspace.
         unsafe { indexed::prefetch_pair(&mut *state, bytes, index, offset) }
     } else if version == PAGED_VERSION {
-        None
+        // SAFETY: The snapshot and workspace stay pinned during lookup.
+        unsafe { paged_prefetch_pair(&mut *state, bytes, index, offset) }
     } else {
         // SAFETY: The flat-format mount supplies live metadata.
         let bytes = unsafe { slice::from_raw_parts(bytes, length) };
@@ -1457,6 +1458,51 @@ unsafe extern "C" fn cfs_prefetch_pair(
     // SAFETY: The caller exclusively lends space for the payload start.
     unsafe { physical.write(start) };
     len
+}
+
+unsafe fn paged_prefetch_pair(
+    state: &mut ReadState,
+    bytes: *const u8,
+    index: usize,
+    offset: u64,
+) -> Option<(u64, usize)> {
+    if index != 0 {
+        return None;
+    }
+    // SAFETY: The caller pins the mount and lends an exclusive full-page workspace.
+    let mount = unsafe { &*bytes.cast::<PagedMount>() };
+    let page = unsafe { &mut *state.stored.cast::<extent_wire::Page>() };
+    let checkpoint = &mount.index.retained.current;
+    let inode = checkpoint.inode?;
+    prefetch_extent_pair(inode.size, offset, |chunk| {
+        checkpoint.lookup_with_page::<kernel::error::Error>((1, chunk), page, |at, page| {
+            // SAFETY: The device is pinned and the walker lends a full page.
+            kernel::error::to_result(unsafe {
+                cfs_read_bytes(state.sb, at, page.as_mut_ptr(), page.len())
+            })
+        }).ok().flatten()
+    })
+}
+
+fn prefetch_extent_pair(
+    size: u64,
+    offset: u64,
+    mut lookup: impl FnMut(u32) -> Option<extent_wire::Extent>,
+) -> Option<(u64, usize)> {
+    if offset >= size {
+        return None;
+    }
+    let chunk = u32::try_from(offset / CHUNK as u64).ok()?;
+    let next = chunk.checked_add(1)?;
+    let first = lookup(chunk)?;
+    let second = lookup(next)?;
+    if first.visible as usize != CHUNK
+        || u64::from(next) * CHUNK as u64 + u64::from(second.visible) > size
+        || first.offset + disk_v2::blocks(u64::from(first.stored)) != second.offset
+    {
+        return None;
+    }
+    Some((first.offset, (second.offset - first.offset) as usize + second.stored as usize))
 }
 
 fn packed_prefetch_pair(bytes: &[u8], index: usize, offset: u64) -> Option<(u64, usize)> {
