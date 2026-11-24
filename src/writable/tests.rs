@@ -634,3 +634,21 @@ fn v4_extent_limits_and_metadata_boundaries_follow_geometry() {
     cp.snapshot_crc = crc32(&bytes);
     assert!(Snapshot::decode(&bytes, &cp).is_err());
 }
+
+#[test]
+fn inactive_bank_diff_skips_only_full_matching_blocks() {
+    let block = BLOCK as usize;
+    let mut old = vec![0; 5 * block - 1];
+    old[1] = 42;
+    let mut new = vec![0; 5 * block];
+    new[2 * block] = 17;
+    let runs: Vec<_> = changed_bank_runs(&old, &new).collect();
+    assert_eq!(
+        runs,
+        vec![0..block, 2 * block..3 * block, 4 * block..5 * block]
+    );
+    assert_eq!(
+        changed_bank_runs(&[], &new).collect::<Vec<_>>(),
+        vec![0..5 * block]
+    );
+}

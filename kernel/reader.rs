@@ -641,6 +641,8 @@ unsafe extern "C" fn cfs_load_v2(
             sequence: root.checkpoint.sequence,
             previous: core::ptr::null_mut(),
             previous_len: 0,
+            inactive: core::ptr::null_mut(),
+            inactive_len: 0,
             frozen: false,
             version: root.checkpoint.version,
             current_ranges: RangeIndex::from_buffer(root.sorted),
@@ -703,6 +705,8 @@ struct CommitState {
     sequence: u64,
     previous: *mut u8,
     previous_len: usize,
+    inactive: *mut u8,
+    inactive_len: usize,
     frozen: bool,
     version: u32,
     current_ranges: RangeIndex,
@@ -1001,11 +1005,17 @@ unsafe fn publish_prepared(
                 prepared.payloads.len(),
             ))?;
         }
-        write_blocks(
-            state.sb,
-            checkpoint.bank(),
-            &snapshot.bytes()[..disk_v2::blocks(len as u64) as usize],
-        )?;
+        let padded = &snapshot.bytes()[..disk_v2::blocks(len as u64) as usize];
+        if commit.inactive.is_null() {
+            write_blocks(state.sb, checkpoint.bank(), padded)?;
+        } else {
+            // The inactive image is the checkpoint two generations behind
+            // current. Its bank is the one selected by the next checkpoint.
+            let old = slice::from_raw_parts(commit.inactive, commit.inactive_len);
+            for run in disk_v2::changed_bank_runs(old, padded) {
+                write_blocks(state.sb, checkpoint.bank() + run.start as u64, &padded[run])?;
+            }
+        }
         kernel::error::to_result(cfs_flush(state.sb))?;
         write_blocks(
             state.sb,
@@ -1019,7 +1029,13 @@ unsafe fn publish_prepared(
     // SAFETY: No slice is used after changing the metadata. The previous
     // buffer is retired under the lock, and ownership of snapshot transfers to C.
     unsafe {
-        cfs_free(commit.previous);
+        cfs_free(commit.inactive);
+        if commit.version >= 4 {
+            commit.inactive = commit.previous;
+            commit.inactive_len = commit.previous_len;
+        } else {
+            cfs_free(commit.previous);
+        }
         cfs_free(commit.previous_ranges.base);
         commit.previous = *metadata;
         commit.previous_len = *length;

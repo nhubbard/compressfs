@@ -1375,7 +1375,8 @@ static void verify_large_extent_table(void)
 	struct space_stats stats;
 	struct statfs space;
 	unsigned char byte;
-	int fd;
+	int fd, root;
+	unsigned long long first_write, before, delta;
 
 	check(mount(LOOP, ROOT, "compressfs", 0, "recompress=60") == 0, "mount v4 image");
 	fd = open(ROOT "/sample", O_RDWR);
@@ -1386,14 +1387,32 @@ static void verify_large_extent_table(void)
 	      "report an extent table beyond the v3 limit");
 	check(pread(fd, &byte, 1, last) == 1 && byte == 4096 % 251,
 	      "read extent beyond the v3 limit");
+	root = open_file(ROOT);
+	before = io_metric(root, "write_bytes");
 	check(pwrite(fd, "N", 1, last + CHUNK) == 1 && fsync(fd) == 0,
 	      "commit another v4 extent");
+	check(io_metric(root, "write_bytes") - before > 128 * 1024,
+	      "first v4 publication writes unknown bank");
+	before = io_metric(root, "write_bytes");
+	check(fchmod(fd, 0600) == 0, "write a full metadata snapshot into a short bank");
+	first_write = io_metric(root, "write_bytes") - before;
+	check(first_write > 128 * 1024, "measure full metadata publication");
+	for (int i = 1; i < 3; i++)
+		check(fchmod(fd, 0600 | i) == 0, "rotate v4 metadata banks");
+	before = io_metric(root, "write_bytes");
+	check(fchmod(fd, 0640) == 0, "publish sparse v4 metadata change");
+	delta = io_metric(root, "write_bytes") - before;
+	printf("VM: v4 full-bank publication wrote %llu bytes, dirty-block publication %llu bytes\n",
+	       first_write, delta);
+	check(delta <= 3 * 4096 && delta >= 2 * 4096,
+	      "v4 writes only changed and trailing metadata blocks plus checkpoint");
+	close(root);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount v4");
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "reopen v4 image");
 	fd = open_file(ROOT "/sample");
 	stats = space_stats(fd);
-	check(stats.sequence == 2 && stats.raw == 4098 &&
+	check(stats.sequence == 6 && stats.raw == 4098 &&
 	      pread(fd, &byte, 1, last + CHUNK) == 1 && byte == 'N',
 	      "read newly committed extent after v4 remount");
 	close(fd);

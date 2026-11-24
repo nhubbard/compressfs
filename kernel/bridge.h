@@ -49,6 +49,8 @@ struct cfs_commit_state {
 	u64 sequence;
 	u8 *previous;
 	size_t previous_len;
+	u8 *inactive;
+	size_t inactive_len;
 	bool frozen;
 	u32 version;
 	struct cfs_range_index current_ranges;

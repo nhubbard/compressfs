@@ -15,10 +15,15 @@ the two checkpoints must agree on the format version.
 The checkpoint selects bank `8192 + (sequence % 3) * 8388608`.
 Offsets into the reserved prefix are invalid for payloads. The extent
 limit is 131072 per checkpoint, which covers up to 16 GiB of fully
-mapped 128 KiB chunks. The inode table still has 256 slots. A snapshot
-continues to be rewritten in full on each commit. Larger metadata
-banks increase the capacity ceiling while leaving metadata write
-amplification as a scaling limit.
+mapped 128 KiB chunks. The inode table still has 256 slots.
+
+The kernel builds and validates a full snapshot for every commit. Once
+an older bank rotates out of the retained checkpoint pair, the mount
+can compare the next snapshot against that bank's cached contents.
+It writes changed blocks, including any final block whose padding
+is unknown, before the metadata flush. After mount it writes the
+first target bank in full because its contents are unknown. Insertion
+can still shift large parts of the snapshot and require rewriting them.
 
 Use `mkcompressfs --v4 format IMAGE CAPACITY UUID [NAME ...]` for a new
 image and the same `--v4` selector for subsequent offline commands.

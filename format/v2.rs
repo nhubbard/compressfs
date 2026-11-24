@@ -547,6 +547,33 @@ pub(crate) fn validate_retained(
     Ok(())
 }
 
+// A partial old block does not establish the padding bytes on disk.
+#[allow(dead_code, reason = "native snapshot publication")]
+pub(crate) fn changed_bank_runs<'a>(
+    old: &'a [u8],
+    new: &'a [u8],
+) -> impl Iterator<Item = core::ops::Range<usize>> + 'a {
+    let block = BLOCK as usize;
+    let mut offset = 0;
+    let changed = move |at: usize| {
+        let range = at..at + block;
+        old.get(range.clone()) != Some(&new[range])
+    };
+    core::iter::from_fn(move || {
+        while offset < new.len() && !changed(offset) {
+            offset += block;
+        }
+        if offset == new.len() {
+            return None;
+        }
+        let start = offset;
+        while offset < new.len() && changed(offset) {
+            offset += block;
+        }
+        Some(start..offset)
+    })
+}
+
 // Each input is sorted by physical offset and was validated independently.
 fn merged<const N: usize>(mut roots: [&[Range]; N]) -> impl Iterator<Item = &Range> {
     core::iter::from_fn(move || {

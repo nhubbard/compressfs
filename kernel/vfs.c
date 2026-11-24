@@ -1498,6 +1498,7 @@ static void cfs_kill_super(struct super_block *sb)
 		cfs_decoder_destroy(s->read.decoder);
 		kvfree(s->metadata);
 		kvfree(s->commit.previous);
+		kvfree(s->commit.inactive);
 		kvfree(s->commit.current_ranges.base);
 		kvfree(s->commit.previous_ranges.base);
 		kfree(s);
