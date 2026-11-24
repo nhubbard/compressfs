@@ -86,6 +86,11 @@ To exercise the 700 GB logical address range, run
 This uses one visible byte per mapped chunk and measures the cost of
 validating millions of extents. In a QEMU run, mount took 31.2 s and an
 append with fsync took 2.37 s, of which 2.28 s was staged validation.
+At `16e3083`, the same scale probe passed with 2 GiB guest RAM. Mount
+took 12.86 s and insertion with fsync took 3.02 s. Validation took
+2.91 s, including 620 ms for claim reservation, 814 ms for staging,
+and 1.47 s for the retained merge. Checkpoint I/O took 78 ms.
+Remount and offline verification passed after the final mutations.
 The append used seven backing read windows.
 In a separate run at the same scale, validation took 3.41 s, including
 411 ms to merge the retained allocation claims and rebuild free-space
