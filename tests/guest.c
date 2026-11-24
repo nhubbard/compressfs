@@ -5053,6 +5053,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	verify_indexed_punched_file();
 	static const char * const fields[] = {
 		"sequence", "volume_uuid_hi", "volume_uuid_lo", "inode_number",
+		"checkpoint_roots", "checkpoint_degraded",
 		"logical_bytes", "mapped_bytes", "stored_bytes", "allocated_bytes",
 		"raw_extents", "zstd_extents",
 	};
@@ -6550,6 +6551,9 @@ static void indexed_checkpoint_read_fault(bool newest_unreadable)
 	      io_metric(root, "read_errors") > 0 &&
 	      fstat(fd, &info) == 0 && (info.st_mode & 0777) == (newest_unreadable ? 0644 : 0600),
 	      "indexed read-only mount reports the surviving checkpoint");
+	check(report_metric(fd, STATS_XATTR, "checkpoint_degraded") == 1 &&
+	      report_metric(fd, STATS_XATTR, "checkpoint_roots") == 1,
+	      "file accounting reports degraded checkpoint redundancy");
 	check_window(fd, payload, sizeof(payload) - 1, 0, sizeof(payload) - 1);
 	close(fd);
 	close(root);
@@ -6577,6 +6581,9 @@ static void indexed_checkpoint_read_fault(bool newest_unreadable)
 	      report_metric(root, STATS_XATTR, "sequence") == (newest_unreadable ? 1 : 2) &&
 	      fstat(fd, &info) == 0 && (info.st_mode & 0777) == (newest_unreadable ? 0644 : 0600),
 	      "offline indexed recovery restores checkpoint redundancy and surviving permissions");
+	check(report_metric(fd, STATS_XATTR, "checkpoint_degraded") == 0 &&
+	      report_metric(fd, STATS_XATTR, "checkpoint_roots") == 2,
+	      "file accounting reports restored checkpoint redundancy");
 	check_window(fd, payload, sizeof(payload) - 1, 0, sizeof(payload) - 1);
 	close(fd);
 	close(root);

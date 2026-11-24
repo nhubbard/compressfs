@@ -3081,7 +3081,9 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 				       roots, s->commit.degraded, (unsigned int)-s->checkpoint_error,
 				       s->checkpoint_error_stage);
 		} else {
-			seq_buf_printf(&report, "inode_number=%llu\n", (u64)inode->i_ino);
+			seq_buf_printf(&report,
+				       "inode_number=%llu\ncheckpoint_roots=%u\ncheckpoint_degraded=%u\n",
+				       (u64)inode->i_ino, roots, s->commit.degraded);
 		}
 		if (root && s->verify_allocations &&
 		    (s->commit.version != CFS_INDEXED_VERSION || !s->commit.degraded)) {
@@ -3144,6 +3146,9 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 	if (!ret && !root)
 		seq_buf_printf(&report,
 				 "inode_number=%llu\n", (u64)inode->i_ino);
+	if (!ret && !root && s->v2)
+		seq_buf_printf(&report, "checkpoint_roots=%u\ncheckpoint_degraded=%u\n",
+			       s->commit.previous ? 2 : 1, s->commit.degraded);
 	if (!ret)
 		seq_buf_printf(&report, "mount_id_hi=%llu\nmount_id_lo=%llu\n",
 				 s->mount_id[0], s->mount_id[1]);

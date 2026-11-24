@@ -2229,11 +2229,14 @@ fn fsck_repairs_indexed_from_either_surviving_checkpoint() {
         );
         assert_eq!(
             String::from_utf8(file_inspection.stdout).unwrap(),
-            file_totals.replacen(
-                "sequence=1",
-                &format!("sequence={}", 1 - damaged_sequence),
-                1
-            )
+            file_totals
+                .replacen(
+                    "sequence=1",
+                    &format!("sequence={}", 1 - damaged_sequence),
+                    1
+                )
+                .replacen("checkpoint_roots=2", "checkpoint_roots=1", 1)
+                .replacen("checkpoint_degraded=0", "checkpoint_degraded=1", 1)
         );
         let strict = run(&["inspect", "damaged", "--require-healthy"]);
         assert!(!strict.status.success() && strict.stdout.is_empty());

@@ -470,7 +470,9 @@ Use `cfsstat --record-offline-file history.sqlite SOURCE INODE` to
 append a file sample from an unmounted indexed volume to the same
 database. Offline samples carry `source_path_hex`, an `offline` marker,
 and the checkpoint sequence and inode number. They include space and
-compression savings from metadata.
+compression savings from metadata. Live and offline samples from
+checkpointed formats also report whether the selected checkpoint set
+is degraded.
 The userspace build of `cfsstat` links against SQLite.
 Volume recording checks that the allocation and I/O reports refer to
 the same committed checkpoint. It retries up to eight times when
