@@ -284,6 +284,14 @@ fn wire_rejects_overlapping_payloads_even_with_valid_crcs() {
         Snapshot::decode(&packed, &cp).unwrap_err().kind(),
         io::ErrorKind::InvalidData
     );
+    vol.snapshot = root;
+    let operations = vol.device.operation;
+    assert_eq!(
+        vol.truncate(0, 2, 3).unwrap_err().to_string(),
+        "overlapping extents"
+    );
+    assert_eq!(vol.device.operation, operations);
+    assert_eq!(vol.current.sequence, cp.sequence);
 }
 
 #[test]

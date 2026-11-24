@@ -1096,7 +1096,19 @@ impl<D: Device> Volume<D> {
             snapshot_crc: crc32(&bytes),
             ..self.current.clone()
         };
-        Snapshot::decode(&bytes, &checkpoint)?;
+        // The transaction already owns the candidate snapshot. Validate the
+        // encoded tables without rebuilding that snapshot or rechecking the CRC
+        // just computed from these bytes.
+        let view = View::tables(
+            &bytes,
+            checkpoint.capacity,
+            checkpoint.sequence,
+            checkpoint.version,
+        )
+        .map_err(|error| corrupt(error.0))?;
+        let mut ranges = vec![Range::default(); view.extents];
+        view.validate(checkpoint.version, &mut ranges, |_| {})
+            .map_err(|error| corrupt(error.0))?;
         for (offset, payload) in txn.payloads {
             self.device.write(offset, &payload)?;
         }
