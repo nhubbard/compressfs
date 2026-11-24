@@ -3399,6 +3399,9 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 
 		kvfree(s->metadata);
 		s->metadata = NULL;
+		ret = cfs_reject_conflicting_formats(sb, size, sb_rdonly(sb));
+		if (ret)
+			return ret;
 		/* A damaged slot zero must not hide a valid slot one. */
 		ret = cfs_load_v2(sb, size, sb_rdonly(sb), &s->metadata, &s->length,
 				  &s->info, &s->commit);

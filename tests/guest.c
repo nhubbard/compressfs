@@ -525,6 +525,8 @@ static void verify_v2_faults(void)
 	detach(loop);
 	reject_mount("v2-no-valid-root", MS_RDONLY, EUCLEAN);
 	reject_mount("v2-conflicting-uuid", MS_RDONLY, EUCLEAN);
+	reject_mount("v2-conflicting-format", MS_RDONLY, EUCLEAN);
+	reject_mount("v2-conflicting-format", 0, EUCLEAN);
 	reject_mount("v2-overlapping-roots", MS_RDONLY, EUCLEAN);
 }
 

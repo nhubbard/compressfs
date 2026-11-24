@@ -2,6 +2,8 @@
 
 mod check;
 pub use check::check_image;
+#[path = "../format/checkpoint_family.rs"]
+mod checkpoint_family;
 mod codec;
 #[path = "../format/directory_page.rs"]
 pub mod directory_page;

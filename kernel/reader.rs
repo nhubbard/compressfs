@@ -30,6 +30,10 @@ mod paged_wire;
 const PAGED_VERSION: u32 = 5;
 const INDEXED_VERSION: u32 = 6;
 mod indexed;
+use indexed::indexed_checkpoint;
+#[path = "../format/checkpoint_family.rs"]
+mod checkpoint_family;
+use checkpoint_family::CheckpointFamily;
 
 impl From<extent_wire::Invalid> for kernel::error::Error {
     fn from(error: extent_wire::Invalid) -> Self {
@@ -1157,6 +1161,43 @@ impl From<extent_wire::ReplaceError> for kernel::error::Error {
             extent_wire::ReplaceError::NoSpace => ENOSPC,
         }
     }
+}
+
+#[no_mangle]
+extern "C" fn cfs_reject_conflicting_formats(
+    sb: *mut c_void,
+    capacity: u64,
+    readonly: bool,
+) -> i32 {
+    let result = (|| -> Result {
+        const SIZE: usize = extent_wire::PAGE_SIZE;
+        if capacity < (2 * SIZE) as u64 {
+            return Ok(());
+        }
+        let mut scratch = Buffer::new(SIZE)?;
+        if let Err(error) = scratch.read(sb, 0) {
+            return if readonly { Ok(()) } else { Err(error) };
+        }
+        let Some(first) = CheckpointFamily::recognize(scratch.bytes()) else {
+            return Ok(());
+        };
+        if !first.valid(scratch.bytes().try_into().map_err(|_| EUCLEAN)?, 0, capacity) {
+            return Ok(());
+        }
+        if let Err(error) = scratch.read(sb, SIZE as u64) {
+            // Read-only mounts may still recover from the surviving slot.
+            return if readonly { Ok(()) } else { Err(error) };
+        }
+        if let Some(second) = CheckpointFamily::recognize(scratch.bytes()) {
+            if second != first
+                && second.valid(scratch.bytes().try_into().map_err(|_| EUCLEAN)?, 1, capacity)
+            {
+                return Err(EUCLEAN);
+            }
+        }
+        Ok(())
+    })();
+    result.map_or_else(|error| error.to_errno(), |_| 0)
 }
 
 #[no_mangle]

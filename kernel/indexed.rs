@@ -20,7 +20,7 @@ use kernel::{
 mod directory_page;
 #[path = "../format/indexed_checkpoint.rs"]
 #[allow(dead_code, unreachable_pub, reason = "shared offline wire codec")]
-mod indexed_checkpoint;
+pub(super) mod indexed_checkpoint;
 #[path = "../format/inode_page.rs"]
 #[allow(dead_code, unreachable_pub, reason = "shared offline wire codec")]
 mod inode_page;

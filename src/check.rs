@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use crate::{
-    codec, extent_tree::PAGE_SIZE, format, indexed_checkpoint::IndexedFormat, invalid,
-    paged_checkpoint, writable,
+    checkpoint_family::CheckpointFamily, codec, extent_tree::PAGE_SIZE, format,
+    indexed_checkpoint::IndexedFormat, invalid, paged_checkpoint, writable,
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -39,41 +39,15 @@ pub(super) enum Repair<'a> {
     InPlace,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CheckpointFamily {
-    Fixed,
-    Paged,
-    Indexed,
-}
-
-impl CheckpointFamily {
-    fn recognize(header: &[u8]) -> Option<Self> {
-        if header.starts_with(crate::disk_v2::MAGIC) {
-            Some(Self::Fixed)
-        } else if header.starts_with(paged_checkpoint::MAGIC) {
-            Some(Self::Paged)
-        } else if IndexedFormat::from_header(header).is_some() {
-            Some(Self::Indexed)
-        } else {
-            None
-        }
-    }
-
-    fn valid(self, file: &File, slot: u64, capacity: u64) -> io::Result<bool> {
-        let offset = slot * PAGE_SIZE as u64;
-        let mut page = [0; PAGE_SIZE];
-        file.read_exact_at(&mut page, offset)?;
-        Ok(match self {
-            Self::Fixed => crate::disk_v2::Checkpoint::decode(&page, slot, capacity).is_ok(),
-            Self::Paged => {
-                crate::paged_wire::Checkpoint::decode_wire(&page, slot, capacity).is_ok()
-            }
-            Self::Indexed => {
-                crate::indexed_checkpoint::IndexedCheckpoint::decode(&page, offset, capacity)
-                    .is_ok()
-            }
-        })
-    }
+fn valid_checkpoint(
+    family: CheckpointFamily,
+    file: &File,
+    slot: u64,
+    capacity: u64,
+) -> io::Result<bool> {
+    let mut page = [0; PAGE_SIZE];
+    file.read_exact_at(&mut page, slot * PAGE_SIZE as u64)?;
+    Ok(family.valid(&page, slot, capacity))
 }
 
 impl Repair<'_> {
@@ -171,8 +145,8 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     let family = match (first, second) {
         (Some(first), Some(second)) if first != second => {
             match (
-                first.valid(&file, 0, capacity)?,
-                second.valid(&file, 1, capacity)?,
+                valid_checkpoint(first, &file, 0, capacity)?,
+                valid_checkpoint(second, &file, 1, capacity)?,
             ) {
                 (true, true) => {
                     return Err(io::Error::new(

@@ -343,6 +343,17 @@ set32(buf, 8192 - 4, 0)
 set32(buf, 8192 - 4, zlib.crc32(buf[4096:8192]))
 save("v2-conflicting-uuid", buf)
 
+conflict_source = out / "conflict-source"
+conflict_source.mkdir()
+conflict_image = out / "conflict-indexed"
+subprocess.run([mkfs, "--indexed", "format", conflict_image, str(len(seq5)),
+                "1bfb0449885b9ae2ce530fa87a304326", conflict_source], check=True)
+buf = bytearray(seq5)
+buf[:4096] = conflict_image.read_bytes()[:4096]
+save("v2-conflicting-format", buf)
+conflict_image.unlink()
+conflict_source.rmdir()
+
 buf = bytearray(seq5)
 extent = latest_bank + 8 + 2 * 88
 payload, = struct.unpack_from("<Q", buf, extent + 8)
