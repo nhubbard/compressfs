@@ -1806,9 +1806,62 @@ out:
 	return ret;
 }
 
+static int cfs_paged_create(struct inode *dir, struct dentry *dentry, umode_t mode)
+{
+	struct super_block *sb = dir->i_sb;
+	struct cfs_sb *s = sb->s_fs_info;
+	struct cfs_entry entry = {};
+	struct inode *inode = NULL;
+	bool uncertain = false;
+	unsigned int nofs;
+	int ret;
+
+	if (dentry->d_name.len > s->info.name_max)
+		return -ENAMETOOLONG;
+	/* Format 5 supplies a fixed owner and mode on writable mounts. */
+	if ((mode & S_IALLUGO) != 0644 || !uid_eq(current_fsuid(), GLOBAL_ROOT_UID) ||
+	    !gid_eq(current_fsgid(), GLOBAL_ROOT_GID))
+		return -EOPNOTSUPP;
+
+	nofs = memalloc_nofs_save();
+	cfs_lock_checkpoint(s);
+	if (s->commit.frozen || s->remounting_ro) {
+		ret = s->commit.frozen ? -EIO : -EROFS;
+		goto out;
+	}
+	if (s->info.entries) {
+		ret = -ENOSPC;
+		goto out;
+	}
+	inode = cfs_iget(sb, CFS_FIRST_INO, &entry);
+	if (!inode) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	ret = cfs_name_paged(sb, s->metadata, dentry->d_name.name, dentry->d_name.len,
+			     true, &s->paged_space, &uncertain);
+	cfs_paged_commit_result(inode, ret, uncertain);
+	if (!ret)
+		s->info.entries = 1;
+out:
+	up_write(&s->snapshot_lock);
+	if (!ret)
+		d_instantiate(dentry, inode);
+	else if (inode) {
+		remove_inode_hash(inode);
+		iput(inode);
+	}
+	memalloc_nofs_restore(nofs);
+	return ret;
+}
+
 static int cfs_create(struct mnt_idmap *idmap, struct inode *dir,
 		      struct dentry *dentry, umode_t mode)
 {
+	struct cfs_sb *s = dir->i_sb->s_fs_info;
+
+	if (s->commit.version == CFS_PAGED_VERSION)
+		return cfs_paged_create(dir, dentry, mode);
 	return cfs_create_node(idmap, dir, dentry, mode, false);
 }
 
@@ -1843,8 +1896,8 @@ static int cfs_paged_rename(struct inode *old_dir, struct dentry *old,
 	else if (s->commit.frozen)
 		ret = -EIO;
 	else
-		ret = cfs_rename_paged(sb, s->metadata, new->d_name.name, new->d_name.len,
-				       &s->paged_space, &uncertain);
+		ret = cfs_name_paged(sb, s->metadata, new->d_name.name, new->d_name.len,
+				     false, &s->paged_space, &uncertain);
 	cfs_paged_commit_result(d_inode(old), ret, uncertain);
 	up_write(&s->snapshot_lock);
 	memalloc_nofs_restore(nofs);

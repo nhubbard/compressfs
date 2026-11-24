@@ -439,8 +439,11 @@ it changes the root. Sparse growth reuses the claims without reading
 tree pages. The cache changes only after the final flush. Truncate prunes mappings past EOF and clips the
 boundary extent's visible length. Growing by truncate changes the inode
 size and leaves the added space sparse. Both operations publish through
-the same checkpoint protocol as writes. Renaming the existing file
-within the root directory publishes a metadata-only checkpoint.
+the same checkpoint protocol as writes. An empty volume can create one
+regular file. The format uses fixed root ownership and mode `0644` on
+writable mounts, so create rejects ownership or permission requests
+that it cannot preserve. Creation and renaming within the root
+directory publish metadata-only checkpoints.
 Its inode and extent root stay stable, which preserves open file
 descriptors. Additional namespace operations, background writeback
 and recompression, and a persistent allocation index remain pending

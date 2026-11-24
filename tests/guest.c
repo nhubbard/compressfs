@@ -2136,6 +2136,33 @@ static void verify_paged(void)
 	list(ROOT, 1 | 2);
 	check(umount(ROOT) == 0, "unmount empty paged image");
 	detach(loop);
+	loop = attach("paged-empty", 1);
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount empty paged image for creation");
+	check(open(ROOT "/private", O_CREAT | O_EXCL | O_WRONLY, 0600) < 0 &&
+	      errno == EOPNOTSUPP, "paged create refuses permissions it cannot store");
+	fd = open(ROOT "/created", O_CREAT | O_EXCL | O_RDWR, 0644);
+	check(fd >= 0 && fstat(fd, &st) == 0 && st.st_size == 0 &&
+	      (st.st_mode & 0777) == 0644 && st.st_uid == 0 && st.st_gid == 0 &&
+	      report_metric(fd, STATS_XATTR, "sequence") == 1,
+	      "create and publish the empty paged file");
+	check(open(ROOT "/second", O_CREAT | O_EXCL | O_WRONLY, 0644) < 0 &&
+	      errno == ENOSPC, "paged create leaves the one-file capacity intact");
+	check(write(fd, "created", 7) == 7 && fsync(fd) == 0,
+	      "write the first extent of a newly created file");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount created paged file");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 0);
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "remount created paged file");
+	fd = open_file(ROOT "/created");
+	check(pread(fd, cross, 7, 0) == 7 && !memcmp(cross, "created", 7) &&
+	      report_metric(fd, STATS_XATTR, "sequence") == 2, "read created file after remount");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount created paged file readback");
+	detach(loop);
+
 
 	const char *const sparse_images[] = { "paged-sparse", "paged-slot-one" };
 	for (size_t i = 0; i < sizeof(sparse_images) / sizeof(sparse_images[0]); i++) {

@@ -887,11 +887,12 @@ unsafe fn finish_paged(
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_rename_paged(
+unsafe extern "C" fn cfs_name_paged(
     sb: *mut c_void,
     state: *mut u8,
     name: *const u8,
     length: usize,
+    create: bool,
     verified_space: *mut PagedSpace,
     uncertain: *mut bool,
 ) -> i32 {
@@ -901,9 +902,16 @@ unsafe extern "C" fn cfs_rename_paged(
             (&mut *state.cast::<PagedMount>(), slice::from_raw_parts(name, length))
         };
         let mut updated = mount.retained.current;
-        let old = updated.inode.ok_or(ENXIO)?;
-        let mut inode = paged_wire::Inode::from_parts(name, old.size).map_err(|_| EINVAL)?;
-        inode.allocated_bytes = old.allocated_bytes;
+        let old = match (create, updated.inode) {
+            (true, None) if updated.extent_root == 0 => None,
+            (true, None) => return Err(EUCLEAN),
+            (true, Some(_)) => return Err(ENOSPC),
+            (false, Some(inode)) => Some(inode),
+            (false, None) => return Err(ENXIO),
+        };
+        let mut inode = paged_wire::Inode::from_parts(name, old.map_or(0, |inode| inode.size))
+            .map_err(|_| EINVAL)?;
+        inode.allocated_bytes = old.and_then(|inode| inode.allocated_bytes);
         updated.inode = Some(inode);
         updated.sequence = updated.sequence.checked_add(1).ok_or(ENOSPC)?;
         updated.extent_pages = None;
