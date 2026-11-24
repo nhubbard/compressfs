@@ -777,7 +777,7 @@ unsafe extern "C" fn cfs_load_v2(
     let result = (|| -> Result {
         let (mut root, mut previous, degraded) = select_v2(sb, device, readonly)?;
         let capacity = root.checkpoint.capacity;
-        let (allocation_start, free_blocks) = allocation_space(
+        let allocation = allocation_space(
             root.sorted.ranges(),
             previous.as_mut().map_or(&[], |root| root.sorted.ranges()),
             capacity,
@@ -794,7 +794,7 @@ unsafe extern "C" fn cfs_load_v2(
             image_len: capacity,
             max_file_size: disk_v2::MAX_SIZE,
             max_extents: disk_v2::max_extents(root.checkpoint.version),
-            free_blocks,
+            free_blocks: allocation.free_blocks,
             entries: view.files as u32,
             file_slots: if root.checkpoint.version >= 3 {
                 disk_v2::MAX_FILES as u32
@@ -813,7 +813,7 @@ unsafe extern "C" fn cfs_load_v2(
         let mut retained = CommitState {
             uuid: root.checkpoint.uuid,
             sequence: root.checkpoint.sequence,
-            allocation_start,
+            allocation,
             previous: core::ptr::null_mut(),
             previous_len: 0,
             inactive: core::ptr::null_mut(),
@@ -879,7 +879,7 @@ impl RangeIndex {
 struct CommitState {
     uuid: [u8; 16],
     sequence: u64,
-    allocation_start: u64,
+    allocation: AllocationSpace,
     previous: *mut u8,
     previous_len: usize,
     inactive: *mut u8,
@@ -1099,15 +1099,40 @@ struct Prepared {
     snapshot: Option<Buffer>,
     ranges: Option<Buffer>,
     payloads: Payloads,
-    allocation_start: u64,
+    allocation: AllocationSpace,
     written: WriteResult,
 }
 
-fn allocation_space(current: &[Range], previous: &[Range], capacity: u64, version: u32) -> (u64, u64) {
-    let mut gaps = disk_v2::free_ranges(current, previous, capacity, disk_v2::data_start(version));
-    let (start, first_length) = gaps.next().unwrap_or((capacity, 0));
-    let free_bytes = first_length + gaps.map(|(_, length)| length).sum::<u64>();
-    (start, free_bytes / disk_v2::BLOCK)
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AllocationSpace {
+    start: u64,
+    free_blocks: u64,
+    ranges: u64,
+    largest: u64,
+}
+
+fn allocation_space(
+    current: &[Range],
+    previous: &[Range],
+    capacity: u64,
+    version: u32,
+) -> AllocationSpace {
+    let mut stats = AllocationSpace {
+        start: capacity,
+        free_blocks: 0,
+        ranges: 0,
+        largest: 0,
+    };
+    for (start, length) in
+        disk_v2::free_ranges(current, previous, capacity, disk_v2::data_start(version))
+    {
+        stats.start = stats.start.min(start);
+        stats.free_blocks += length / disk_v2::BLOCK;
+        stats.ranges += 1;
+        stats.largest = stats.largest.max(length);
+    }
+    stats
 }
 
 fn prepare_snapshot(
@@ -1164,12 +1189,14 @@ fn prepare_snapshot(
             .validate(commit.version, ranges.ranges(), account)
             .map_err(|_| EUCLEAN)?;
     }
-    let (allocation_start, free_blocks) = allocation_space(
-        ranges.ranges(),
-        commit.current_ranges.ranges(),
-        capacity,
-        commit.version,
-    );
+    // The new and current indexes describe the same allocations when the
+    // extent table is unchanged. The older generation still rotates out.
+    let previous = if unchanged_extents {
+        &[]
+    } else {
+        commit.current_ranges.ranges()
+    };
+    let allocation = allocation_space(ranges.ranges(), previous, capacity, commit.version);
     let reserved_blocks = payloads
         .iter()
         .map(|payload| payload.data.len as u64 / disk_v2::BLOCK)
@@ -1180,11 +1207,11 @@ fn prepare_snapshot(
         snapshot: Some(snapshot),
         ranges: Some(ranges),
         payloads,
-        allocation_start,
+        allocation,
         written: WriteResult {
             size,
             blocks,
-            free_blocks,
+            free_blocks: allocation.free_blocks,
             reserved_blocks,
             accepted,
         },
@@ -1284,7 +1311,7 @@ unsafe fn install_prepared(
     }
     commit.previous_ranges = core::mem::replace(&mut commit.current_ranges, current_ranges);
     commit.sequence = checkpoint.sequence;
-    commit.allocation_start = prepared.allocation_start;
+    commit.allocation = prepared.allocation;
     commit.frozen = false;
     commit.degraded = false;
     Ok(())
@@ -1844,7 +1871,7 @@ unsafe fn build_write(
         .min(MAX_BATCH_CHUNKS);
     let current = commit.current_ranges.ranges();
     let previous = commit.previous_ranges.ranges();
-    let allocation_start = commit.allocation_start;
+    let allocation_start = commit.allocation.start;
     let mut scan = None;
     let mut reserved = [Range::default(); MAX_BATCH_CHUNKS];
     let mut payloads = Payloads::with_capacity(chunks, GFP_KERNEL)?;
@@ -2056,7 +2083,7 @@ fn build_punch(
                 ],
                 capacity,
                 visible,
-                commit.allocation_start,
+                commit.allocation.start,
             )
             .ok_or(ENOSPC)?;
             let mut payload = Buffer::new(disk_v2::blocks(visible) as usize)?;
@@ -2296,7 +2323,7 @@ unsafe extern "C" fn cfs_prepare_recompress(
             ],
             capacity,
             stored as u64,
-            commit.allocation_start,
+            commit.allocation.start,
         )
         .ok_or(ENOSPC)?;
         let mut payload = Buffer::new(disk_v2::blocks(stored as u64) as usize)?;
@@ -2489,16 +2516,9 @@ unsafe extern "C" fn cfs_space_stats(
         Ok(mut stats) => {
             if version >= 2 && index.is_none() {
                 let start = disk_v2::data_start(version);
-                for (_, length) in disk_v2::free_ranges(
-                    commit.current_ranges.ranges(),
-                    commit.previous_ranges.ranges(),
-                    capacity,
-                    start,
-                ) {
-                    stats.committed_free += length;
-                    stats.free_ranges += 1;
-                    stats.largest_free_range = stats.largest_free_range.max(length);
-                }
+                stats.committed_free = commit.allocation.free_blocks * disk_v2::BLOCK;
+                stats.free_ranges = commit.allocation.ranges;
+                stats.largest_free_range = commit.allocation.largest;
                 let Some(retained) = capacity
                     .checked_sub(start)
                     .and_then(|data| data.checked_sub(stats.committed_free))

@@ -258,9 +258,11 @@ If a commit preserves the extent table byte for byte, it copies the
 current physical index after revalidating the extent rows against the
 candidate inode metadata. This avoids sorting the same allocations again.
 
-Mount and checkpoint preparation record the first free byte while
-counting free blocks. Allocation can then seek past a fully occupied
-prefix in both indexes before starting first-fit. The writer scans both
+Mount and checkpoint preparation record the first free byte, free block
+count, and free-range totals in one pass over the retained indexes.
+Committed space reports reuse that summary. Allocation can then seek
+past a fully occupied prefix in both indexes before starting first-fit.
+The writer scans both
 sorted indexes once for consecutive full-chunk
 reservations in a batch. A shorter final allocation can backfill an
 earlier gap, so it uses a fresh first-fit scan that includes reservations
