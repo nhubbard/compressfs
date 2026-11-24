@@ -43,7 +43,8 @@ that the checker refuses in-place repair once it is mounted. The guest
 runs `cp`, `mv`, `rm`, and `tar` and checks the extracted file's data,
 ownership, and modification time after remount and after both repair
 paths. It also checks that sparse `cp` and cross-filesystem `mv` preserve
-a file whose logical size exceeds the partition capacity. Indexed volumes
+a file whose logical size exceeds the partition capacity, including after
+remount and both repair paths. Indexed volumes
 written with timestamps require an updated module
 and offline tools.
 

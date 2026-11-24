@@ -3946,42 +3946,41 @@ static void partition_namespace_churn(const char *device)
 	check(close(dir) == 0 && rmdir(ROOT "/churn") == 0, "remove empty NVMe churn directory");
 }
 
+static void verify_partition_sparse_file(void)
+{
+	const off_t tail = 16 * CHUNK;
+	struct stat info;
+	char bytes[8];
+	int fd = open_file(ROOT "/work/sparse-copy");
+
+	check(fstat(fd, &info) == 0 && info.st_size == tail + 4 &&
+	      (info.st_mode & 0777) == 0640 &&
+	      lseek(fd, CHUNK, SEEK_HOLE) == CHUNK &&
+	      lseek(fd, CHUNK, SEEK_DATA) == tail &&
+	      pread(fd, bytes, sizeof(bytes), 0) == sizeof(bytes) &&
+	      !memcmp(bytes, "head\0\0\0\0", sizeof(bytes)) &&
+	      pread(fd, bytes, 4, tail) == 4 && !memcmp(bytes, "tail", 4),
+	      "sparse partition file preserves its mode, logical size, hole and contents");
+	check(close(fd) == 0, "close the sparse partition file");
+}
+
 static void partition_sparse_copy(void)
 {
 	const off_t tail = 16 * CHUNK;
 	char *copy[] = {"/bin/cp", "--sparse=always", "/sparse-input",
 			ROOT "/work/sparse-copy", NULL};
 	char *move[] = {"/bin/mv", "/sparse-input", ROOT "/work/sparse-copy", NULL};
-	char *remove[] = {"/bin/rm", ROOT "/work/sparse-copy", NULL};
-	struct stat info;
-	char bytes[8];
 	int fd = open("/sparse-input", O_CREAT | O_EXCL | O_RDWR, 0640);
 
 	check(fd >= 0 && write(fd, "head", 4) == 4 &&
 	      pwrite(fd, "tail", 4, tail) == 4 && close(fd) == 0,
 	      "create a sparse input larger than the NVMe partition");
 	run_partition_command(copy);
-	fd = open_file(ROOT "/work/sparse-copy");
-	check(fstat(fd, &info) == 0 && info.st_size == tail + 4 &&
-	      lseek(fd, CHUNK, SEEK_HOLE) == CHUNK &&
-	      lseek(fd, CHUNK, SEEK_DATA) == tail &&
-	      pread(fd, bytes, sizeof(bytes), 0) == sizeof(bytes) &&
-	      !memcmp(bytes, "head\0\0\0\0", sizeof(bytes)) &&
-	      pread(fd, bytes, 4, tail) == 4 && !memcmp(bytes, "tail", 4),
-	      "cp preserves sparse data across a hole larger than the NVMe partition");
-	check(close(fd) == 0, "close the sparse copy");
+	verify_partition_sparse_file();
 	run_partition_command(move);
 	check(access("/sparse-input", F_OK) < 0 && errno == ENOENT,
 	      "cross-filesystem mv removes the source after copying");
-	fd = open_file(ROOT "/work/sparse-copy");
-	check(fstat(fd, &info) == 0 && info.st_size == tail + 4 &&
-	      (info.st_mode & 0777) == 0640 &&
-	      lseek(fd, CHUNK, SEEK_DATA) == tail &&
-	      pread(fd, bytes, 4, 0) == 4 && !memcmp(bytes, "head", 4) &&
-	      pread(fd, bytes, 4, tail) == 4 && !memcmp(bytes, "tail", 4),
-	      "cross-filesystem mv replaces an NVMe file and preserves sparse contents and mode");
-	check(close(fd) == 0, "close the moved sparse file");
-	run_partition_command(remove);
+	verify_partition_sparse_file();
 	puts("VM: cp and cross-filesystem mv preserve sparse files on NVMe");
 }
 
@@ -4275,6 +4274,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 		      (root.st_mode & 0777) == (tree.st_mode & 0777),
 		      "recovery restores the earlier root permissions");
 		verify_partition_archive_file();
+		verify_partition_sparse_file();
 		verify_indexed_punched_file();
 		int cold = open_file(ROOT "/work/cold");
 		unsigned char expected[8192];
@@ -4436,6 +4436,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	      "remount preserved committed attribute ctime");
 	verify_indexed_partition_file(0600);
 	verify_partition_archive_file();
+	verify_partition_sparse_file();
 	verify_indexed_punched_file();
 	check(umount(ROOT) == 0, "unmount the checked NVMe partition");
 }
