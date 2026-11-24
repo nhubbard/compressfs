@@ -680,15 +680,24 @@ unsafe fn finish_indexed(
 ) -> Result {
     let current = mount.checkpoint;
     let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
-    let (mut updated, claims) = load_namespace(sb, next, true)?;
-    let mut gaps = PagedGaps::new();
-    updated.space = merge_paged_claims(&claims, &current_claims.sorted, next.capacity, |gap| {
-        gaps.push(gap, GFP_KERNEL)?;
-        Ok(())
-    })?;
-    updated.allocator = Some((claims, gaps));
-    updated.update_totals();
-    updated.roots = 2;
+    // SAFETY: The measurement helper takes no pointers.
+    let started = unsafe { super::cfs_measure_start() };
+    let checked = (|| -> Result<IndexedMount> {
+        let (mut updated, claims) = load_namespace(sb, next, true)?;
+        let mut gaps = PagedGaps::new();
+        updated.space =
+            merge_paged_claims(&claims, &current_claims.sorted, next.capacity, |gap| {
+                gaps.push(gap, GFP_KERNEL)?;
+                Ok(())
+            })?;
+        updated.allocator = Some((claims, gaps));
+        updated.update_totals();
+        updated.roots = 2;
+        Ok(updated)
+    })();
+    // SAFETY: C keeps the device pinned across validation and accounting.
+    unsafe { super::cfs_account_indexed_checkpoint(sb, started, true) };
+    let mut updated = checked?;
     // SAFETY: C pins the device and serializes publication.
     unsafe { publish_indexed_checkpoint(sb, current, next, scratch, failure_stage)? };
     updated.encoder = core::mem::take(&mut mount.encoder);
@@ -713,7 +722,9 @@ unsafe fn publish_indexed_checkpoint(
         .ok_or(EUCLEAN)?;
     let mut final_flush = false;
     let mut reached_final_flush = false;
-    if let Err(failure) = next.publish_successor(
+    // SAFETY: The measurement helper takes no pointers.
+    let started = unsafe { super::cfs_measure_start() };
+    let result = next.publish_successor(
         current,
         page,
         |offset, page| {
@@ -727,7 +738,10 @@ unsafe fn publish_indexed_checkpoint(
             final_flush = true;
             result
         },
-    ) {
+    );
+    // SAFETY: C keeps the device pinned across publication and accounting.
+    unsafe { super::cfs_account_indexed_checkpoint(sb, started, false) };
+    if let Err(failure) = result {
         if matches!(failure, PublishFailure::SlotUncertain(_)) {
             let stage = if reached_final_flush {
                 super::CheckpointStage::FinalFlush

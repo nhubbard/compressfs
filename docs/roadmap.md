@@ -35,6 +35,14 @@ wait for the paired backing reads while the shared snapshot lock
 still protects those allocations from reuse. The guest checks that an
 overwrite invalidates the prefetched file data.
 
+Indexed mounts expose `indexed_validation_calls` and
+`indexed_validation_ns` for staged namespace and allocation verification.
+`checkpoint_io_calls` and `checkpoint_io_ns` time the ordered checkpoint
+publication separately. The baseline guest records both timings for a
+permission change on a 251-inode indexed volume. One QEMU run measured
+6.37 ms of validation and 2.60 ms of checkpoint I/O on the loop-backed
+fixture.
+
 The `vm-nvme-concurrent` probe measures 256 cold file-cache pages on two
 QEMU vCPUs. Each page comes from a different 128 KiB Zstd chunk, with
 readahead disabled. With the original mount-wide lock, a single reader took 32.3 ms with no

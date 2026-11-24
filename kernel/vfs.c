@@ -79,6 +79,8 @@ enum cfs_metric {
 	CFS_FILE_PREPARE_NS,
 	CFS_WRITE_ALLOCATION_CALLS,
 	CFS_WRITE_ALLOCATION_NS,
+	CFS_INDEXED_VALIDATION_CALLS,
+	CFS_INDEXED_VALIDATION_NS,
 	CFS_CHECKPOINT_IO_CALLS,
 	CFS_CHECKPOINT_IO_NS,
 	CFS_WRITEBACK_STARTS,
@@ -768,6 +770,15 @@ void cfs_account_chunk_cache(struct super_block *sb, bool hit)
 u64 cfs_measure_start(void)
 {
 	return ktime_get_ns();
+}
+
+void cfs_account_indexed_checkpoint(struct super_block *sb, u64 start, bool validation)
+{
+	struct cfs_sb *s = sb->s_fs_info;
+
+	atomic64_inc(&s->metrics[validation ? CFS_INDEXED_VALIDATION_CALLS : CFS_CHECKPOINT_IO_CALLS]);
+	atomic64_add(ktime_get_ns() - start,
+		     &s->metrics[validation ? CFS_INDEXED_VALIDATION_NS : CFS_CHECKPOINT_IO_NS]);
 }
 
 void cfs_account_write_allocation(struct super_block *sb, u64 start)
@@ -3049,6 +3060,8 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_FILE_PREPARE_NS] = "file_prepare_ns",
 		[CFS_WRITE_ALLOCATION_CALLS] = "write_allocation_calls",
 		[CFS_WRITE_ALLOCATION_NS] = "write_allocation_ns",
+		[CFS_INDEXED_VALIDATION_CALLS] = "indexed_validation_calls",
+		[CFS_INDEXED_VALIDATION_NS] = "indexed_validation_ns",
 		[CFS_CHECKPOINT_IO_CALLS] = "checkpoint_io_calls",
 		[CFS_CHECKPOINT_IO_NS] = "checkpoint_io_ns",
 		[CFS_WRITEBACK_STARTS] = "writeback_starts",

@@ -2474,6 +2474,13 @@ static void verify_indexed(void)
 	      fstat(fd, &left) == 0 && (left.st_mode & 0777) == 0644 &&
 	      report_metric(root, STATS_XATTR, "sequence") == sequence + 1,
 	      "live chmod publishes and updates an existing indexed inode");
+	check(io_metric(root, "indexed_validation_calls") == 1 &&
+	      io_metric(root, "indexed_validation_ns") > 0 &&
+	      io_metric(root, "checkpoint_io_calls") == 1 &&
+	      io_metric(root, "checkpoint_io_ns") > 0,
+	      "indexed accounting separates layout verification from checkpoint I/O");
+	printf("VM: indexed 251-inode chmod validation %llu ns, checkpoint I/O %llu ns\n",
+	       io_metric(root, "indexed_validation_ns"), io_metric(root, "checkpoint_io_ns"));
 	uint64_t retained_metadata = report_metric(root, STATS_XATTR, "retained_metadata_bytes");
 	check(retained_metadata == 2 * 4096 &&
 	      !report_metric(root, STATS_XATTR, "retained_payload_bytes") &&
