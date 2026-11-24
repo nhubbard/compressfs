@@ -3320,6 +3320,8 @@ static void concurrent_nvme_probe(int writable)
 			unsigned long long drain_ns = io_metric(root, "writeback_drain_ns");
 			unsigned long long fsync_skips = io_metric(root, "writeback_fsync_skips");
 			unsigned long long fsync_wait = io_metric(root, "writeback_fsync_wait_ns");
+			unsigned long long slot_waits = io_metric(root, "checkpoint_slot_waits");
+			unsigned long long slot_wait = io_metric(root, "checkpoint_slot_wait_ns");
 			unsigned long long preflush_ns = io_metric(root, "preflush_ns");
 			unsigned long long final_flush_ns = io_metric(root, "final_flush_ns");
 
@@ -3327,6 +3329,7 @@ static void concurrent_nvme_probe(int writable)
 			      !drains && !drain_ns,
 			      "mixed writers wait for checkpoint outcomes without draining worker cleanup");
 			check((fsync_wait > 0) == deferred, "regular file fsync waits for its own deferred checkpoint");
+			check((slot_waits > 0) == (slot_wait > 0), "account for checkpoint slot waits");
 			check((fsync_skips > 0) == deferred,
 			      "clean file fsync skips unrelated deferred publication");
 			check(preflush_ns && final_flush_ns &&
@@ -3336,6 +3339,8 @@ static void concurrent_nvme_probe(int writable)
 			       "%llu drains, %llu ns draining, %llu ns preflush, %llu ns final flush\n",
 			       deferred ? "deferred" : "synchronous", starts, queue_ns, drains,
 			       drain_ns, preflush_ns, final_flush_ns);
+			printf("VM: %s checkpoints, %llu slot waits, %llu ns waiting for slots, %llu ns waiting in file fsync\n",
+			       deferred ? "deferred" : "synchronous", slot_waits, slot_wait, fsync_wait);
 			close(root);
 			check(umount(ROOT) == 0, "unmount mixed NVMe image");
 			check(mount(device, ROOT, "compressfs", MS_RDONLY, NULL) == 0,

@@ -81,6 +81,8 @@ enum cfs_metric {
 	CFS_WRITEBACK_DRAIN_NS,
 	CFS_WRITEBACK_FSYNC_SKIPS,
 	CFS_WRITEBACK_FSYNC_WAIT_NS,
+	CFS_CHECKPOINT_SLOT_WAITS,
+	CFS_CHECKPOINT_SLOT_WAIT_NS,
 	CFS_DISCARD_CALLS,
 	CFS_DISCARD_BYTES,
 	CFS_DISCARD_NS,
@@ -818,6 +820,7 @@ static void cfs_lock_checkpoint(struct cfs_sb *s)
 	while (s->private_checkpoint || (s->pending && !s->commit.frozen)) {
 		bool sync = s->private_checkpoint;
 		u32 generation = s->writeback_generation;
+		u64 start = ktime_get_ns();
 
 		up_write(&s->snapshot_lock);
 		if (sync)
@@ -825,6 +828,8 @@ static void cfs_lock_checkpoint(struct cfs_sb *s)
 		else
 			wait_event(s->checkpoint_wait,
 				   READ_ONCE(s->writeback_generation) != generation);
+		atomic64_inc(&s->metrics[CFS_CHECKPOINT_SLOT_WAITS]);
+		atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_CHECKPOINT_SLOT_WAIT_NS]);
 		down_write(&s->snapshot_lock);
 	}
 }
@@ -2096,6 +2101,8 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_WRITEBACK_DRAIN_NS] = "writeback_drain_ns",
 		[CFS_WRITEBACK_FSYNC_SKIPS] = "writeback_fsync_skips",
 		[CFS_WRITEBACK_FSYNC_WAIT_NS] = "writeback_fsync_wait_ns",
+		[CFS_CHECKPOINT_SLOT_WAITS] = "checkpoint_slot_waits",
+		[CFS_CHECKPOINT_SLOT_WAIT_NS] = "checkpoint_slot_wait_ns",
 		[CFS_DISCARD_CALLS] = "discard_calls",
 		[CFS_DISCARD_BYTES] = "discard_bytes",
 		[CFS_DISCARD_NS] = "discard_ns",

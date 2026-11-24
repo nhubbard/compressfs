@@ -279,6 +279,9 @@ operations can contain values from slightly different instants.
   `writeback_fsync_wait_ns` sums regular-file sync wait time for the
   associated checkpoint to publish or fail. The worker wakes those
   callers once the outcome is visible under the snapshot lock.
+  `checkpoint_slot_waits` and `checkpoint_slot_wait_ns` count and time
+  waits for an active checkpoint publisher to finish. A caller can wait
+  more than once when several publishers compete for the slot.
 - `file_prepare_calls` and `file_prepare_ns` cover checkpoint preparation
   for writes, truncates, and hole punches. Timing starts after acquiring
   the snapshot lock and includes old payload reads required by the change.
