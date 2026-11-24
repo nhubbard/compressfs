@@ -45,6 +45,15 @@ with the new checker, then publish the completed conversion. An in-place
 transition that leaves one slot readable by older repair tools requires
 a separate recovery design.
 
+## Offline namespace validation
+
+The indexed checker remembers which directories already have a path to
+the root. It follows each unverified parent chain to a known ancestor
+before marking the chain verified. This bounds the number of parent
+lookups by the directory count, even when inode order is the reverse of
+directory depth. A disconnected chain still fails validation, including
+when all its inodes have consistent link counts.
+
 ## NVMe and multiqueue I/O
 
 The filesystem is a client of the Linux block layer. Backing reads

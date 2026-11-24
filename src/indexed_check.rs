@@ -11,7 +11,7 @@ use crate::{
     namespace_tree::{self, Index},
     paged_wire::DATA_START,
 };
-use std::{collections::BTreeMap, fs::File, io, os::unix::fs::FileExt};
+use std::{cell::Cell, collections::BTreeMap, fs::File, io, os::unix::fs::FileExt};
 
 fn malformed(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -28,6 +28,7 @@ struct InodeUsage {
     references: u32,
     subdirectories: u32,
     parent: Option<u64>,
+    rooted: Cell<bool>,
     allocated: u64,
 }
 
@@ -99,6 +100,7 @@ fn namespace(
                         references: 0,
                         subdirectories: 0,
                         parent: None,
+                        rooted: Cell::new(record.number == 1),
                         allocated: 0,
                     },
                 );
@@ -148,28 +150,43 @@ fn namespace(
         },
     )
     .map_err(|error| tree_error("directory", error))?;
+    verify_links(&inodes)?;
+    Ok(inodes)
+}
+
+fn verify_links(inodes: &BTreeMap<u64, InodeUsage>) -> io::Result<()> {
+    let parent = |inode: &InodeUsage| {
+        inode
+            .parent
+            .and_then(|number| inodes.get(&number))
+            .ok_or_else(|| malformed("unreachable indexed directory"))
+    };
     for inode in inodes.values() {
         if inode.directory() {
             if Some(inode.record.links) != inode.subdirectories.checked_add(2) {
                 return Err(malformed("invalid directory link count"));
             }
-            let mut ancestor = inode.record.number;
+            let mut ancestor = inode;
             for _ in 0..inodes.len() {
-                if ancestor == 1 {
+                if ancestor.rooted.get() {
                     break;
                 }
-                ancestor = inodes[&ancestor]
-                    .parent
-                    .ok_or_else(|| malformed("unreachable indexed directory"))?;
+                ancestor = parent(ancestor)?;
             }
-            if ancestor != 1 {
+            if !ancestor.rooted.get() {
                 return Err(malformed("cycle in indexed directory ancestry"));
+            }
+            // Cache only paths that reach the root. Each valid ancestor is
+            // traversed at most twice, even when inode order opposes depth.
+            let mut ancestor = inode;
+            while !ancestor.rooted.replace(true) {
+                ancestor = parent(ancestor)?;
             }
         } else if inode.record.links != inode.references {
             return Err(malformed("invalid file link count"));
         }
     }
-    Ok(inodes)
+    Ok(())
 }
 
 pub(crate) fn load(file: &File, capacity: u64) -> io::Result<IndexedCheckpoints> {
@@ -518,4 +535,66 @@ pub(crate) fn repair(
         );
     }
     Ok(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_deep_directory_ancestry_and_rejects_disconnected_cycles() {
+        let last = 16_385;
+        let mut inodes: BTreeMap<_, _> = (1..=last)
+            .map(|number| {
+                let subdirectories = u32::from(number != 2);
+                let record = InodeRecord {
+                    number,
+                    size: 0,
+                    allocated: 0,
+                    uid: 0,
+                    gid: 0,
+                    links: 2 + subdirectories,
+                    mode: 0o040755,
+                    atime_ns: 0,
+                    mtime_ns: 0,
+                    ctime_ns: 0,
+                };
+                let parent = match number {
+                    1 => None,
+                    n if n == last => Some(1),
+                    n => Some(n + 1),
+                };
+                (
+                    number,
+                    InodeUsage {
+                        record,
+                        references: 0,
+                        subdirectories,
+                        parent,
+                        rooted: Cell::new(number == 1),
+                        allocated: 0,
+                    },
+                )
+            })
+            .collect();
+        verify_links(&inodes).unwrap();
+        assert!(inodes.values().all(|inode| inode.rooted.get()));
+
+        // Reattach the deepest parent under its own descendant while keeping
+        // the inode link counts consistent, so ancestry must reject the cycle.
+        for (&number, inode) in &inodes {
+            inode.rooted.set(number == 1);
+        }
+        inodes.get_mut(&last).unwrap().parent = Some(2);
+        let root = inodes.get_mut(&1).unwrap();
+        root.subdirectories = 0;
+        root.record.links = 2;
+        let leaf = inodes.get_mut(&2).unwrap();
+        leaf.subdirectories = 1;
+        leaf.record.links = 3;
+        assert!(verify_links(&inodes)
+            .unwrap_err()
+            .to_string()
+            .contains("cycle in indexed directory ancestry"));
+    }
 }
