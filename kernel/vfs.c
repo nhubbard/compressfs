@@ -11,6 +11,7 @@
 #include <linux/highmem.h>
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
+#include <linux/log2.h>
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mount.h>
@@ -913,8 +914,9 @@ static struct cfs_read_workspace *cfs_begin_read(struct cfs_sb *s, struct inode 
 						  loff_t offset, bool readahead)
 {
 	u64 chunk = div_u64(offset, s->info.chunk_size);
-	struct cfs_read_workspace *workspace =
-		&s->parallel_reads[(inode->i_ino + chunk) % CFS_READ_WORKSPACES];
+	/* Fold in the next chunk bits so a four-chunk stride spreads across slots. */
+	u64 key = inode->i_ino + (chunk ^ (chunk >> ilog2(CFS_READ_WORKSPACES)));
+	struct cfs_read_workspace *workspace = &s->parallel_reads[key % CFS_READ_WORKSPACES];
 
 	if (readahead) {
 		if (s->mounted_writable && !down_read_trylock(&s->snapshot_lock))

@@ -95,7 +95,8 @@ container-image filesystem with a different metadata and storage model.
 The 128 KiB logical chunk decodes up to 32 4 KiB pages with a single frame
 decode and keeps the scratch allocation and random-read amplification bounded.
 Each mount allocates four read workspaces and selects one by inode number
-and logical chunk index. Each workspace has a mutex and caches one decoded
+and logical chunk index. Folding higher chunk bits into the index spreads
+a four-chunk stride across the four workspaces. Each workspace has a mutex and caches one decoded
 chunk. Different workspaces can decode at the same time. Initially read-only
 mounts have immutable metadata. Mounts opened writable take a shared snapshot
 lock before the workspace mutex and hold both through the folio copy. That

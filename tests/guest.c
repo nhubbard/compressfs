@@ -2669,7 +2669,7 @@ static void sample_resident_nvme_pages(int root, uint64_t *latencies)
 	      io_metric(root, "payload_crc_calls") == crc, "resident samples issue no backing reads");
 }
 
-static void verify_contended_nvme_readahead(int root)
+static void verify_contended_nvme_readahead(int root, int stride)
 {
 	unsigned long long skips = io_metric(root, "readahead_lock_skips");
 	pid_t readers[NVME_FILES];
@@ -2691,8 +2691,8 @@ static void verify_contended_nvme_readahead(int root)
 			check(read(gate[0], &token, 1) == 0, "start readahead contender");
 			close(gate[0]);
 			for (int i = 0; i < NVME_SAMPLES_PER_FILE; i++) {
-				/* File inode plus chunk is congruent across all readers. */
-				int chunk = (NVME_FILES - file) % NVME_FILES + NVME_FILES * (i % 16);
+				int base = (NVME_FILES - file) % NVME_FILES;
+				int chunk = base + stride * ((i + file) % (NVME_SAMPLES_PER_FILE / stride));
 				off_t offset = (off_t)chunk * CHUNK;
 				unsigned char data[4096];
 
@@ -2717,7 +2717,8 @@ static void verify_contended_nvme_readahead(int root)
 		      WIFEXITED(status) && !WEXITSTATUS(status), "join readahead contender");
 	}
 	skips = io_metric(root, "readahead_lock_skips") - skips;
-	printf("VM: contended NVMe readahead skipped %llu decode workspace acquisitions\n", skips);
+	printf("VM: NVMe readahead at stride %d skipped %llu decode workspace acquisitions\n",
+	       stride, skips);
 }
 
 static void concurrent_nvme_probe(int writable)
@@ -2843,7 +2844,8 @@ static void concurrent_nvme_probe(int writable)
 		       sectors * 512, contentions, wait, decode, crc, snapshot_contentions, snapshot_wait);
 		if (!concurrent) {
 			sample_resident_nvme_pages(root, latencies);
-			verify_contended_nvme_readahead(root);
+			verify_contended_nvme_readahead(root, 4);
+			verify_contended_nvme_readahead(root, 16);
 		}
 		if (mixed) {
 			int status;
