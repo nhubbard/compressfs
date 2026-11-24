@@ -102,6 +102,7 @@ struct ReadState {
     stored: *mut u8,
     decoded: *mut u8,
     cached: usize,
+    version: u32,
 }
 
 fn status(_: format::Invalid) -> i32 {
@@ -213,12 +214,13 @@ fn find_index<K: Ord>(
 }
 
 fn v2_entry(
+    version: u32,
     bytes: &[u8],
     selector: usize,
     parent: u16,
     query: Option<&[u8]>,
 ) -> core::result::Result<Option<Entry>, disk_v2::Invalid> {
-    let view = View::tables(bytes, u64::MAX, u64::MAX)?;
+    let view = View::tables(bytes, u64::MAX, u64::MAX, version)?;
     let index = match query {
         Some(name) => {
             let mut index = 0;
@@ -276,7 +278,7 @@ fn v2_entry(
 
 #[no_mangle]
 unsafe extern "C" fn cfs_entry(
-    v2: bool,
+    version: u32,
     bytes: *const u8,
     length: usize,
     selector: usize,
@@ -293,8 +295,8 @@ unsafe extern "C" fn cfs_entry(
         // SAFETY: This is the lookup variant of the callback, described above.
         Some(unsafe { slice::from_raw_parts(name, selector) })
     };
-    let result = if v2 {
-        v2_entry(bytes, selector, parent, query).map_err(|_| EUCLEAN)
+    let result = if version >= 2 {
+        v2_entry(version, bytes, selector, parent, query).map_err(|_| EUCLEAN)
     } else {
         Image::open(bytes, u64::MAX)
             .and_then(|image| match query {
@@ -395,7 +397,7 @@ unsafe fn v2_read_span(
     offset: u64,
     span_len: usize,
 ) -> Result<(*const u8, usize)> {
-    let view = View::tables(bytes, u64::MAX, u64::MAX).map_err(|_| EUCLEAN)?;
+    let view = View::tables(bytes, u64::MAX, u64::MAX, state.version).map_err(|_| EUCLEAN)?;
     let (_, size, _) = view.file(index).map_err(|_| EUCLEAN)?;
     if offset >= size {
         return Ok((state.decoded, 0));
@@ -558,10 +560,20 @@ fn select_v2(sb: *mut c_void, device: u64) -> Result<(Root, Option<Root>)> {
             {
                 return Err(EUCLEAN);
             }
-            let left =
-                View::tables(a.data.bytes(), device, a.checkpoint.sequence).map_err(|_| EUCLEAN)?;
-            let right =
-                View::tables(b.data.bytes(), device, b.checkpoint.sequence).map_err(|_| EUCLEAN)?;
+            let left = View::tables(
+                a.data.bytes(),
+                device,
+                a.checkpoint.sequence,
+                a.checkpoint.version,
+            )
+            .map_err(|_| EUCLEAN)?;
+            let right = View::tables(
+                b.data.bytes(),
+                device,
+                b.checkpoint.sequence,
+                b.checkpoint.version,
+            )
+            .map_err(|_| EUCLEAN)?;
             disk_v2::validate_retained(
                 a.checkpoint.version,
                 &left,
@@ -592,19 +604,25 @@ unsafe extern "C" fn cfs_load_v2(
 ) -> i32 {
     let result = (|| -> Result {
         let (mut root, mut previous) = select_v2(sb, device)?;
-        let view = View::tables(root.data.bytes(), device, root.checkpoint.sequence)
-            .map_err(|_| EUCLEAN)?;
+        let view = View::tables(
+            root.data.bytes(),
+            device,
+            root.checkpoint.sequence,
+            root.checkpoint.version,
+        )
+        .map_err(|_| EUCLEAN)?;
         let mount = MountInfo {
             image_len: device,
             max_file_size: disk_v2::MAX_SIZE,
-            max_extents: disk_v2::MAX_EXTENTS,
+            max_extents: disk_v2::max_extents(root.checkpoint.version),
             free_blocks: disk_v2::free_blocks(
                 root.sorted.ranges(),
                 previous.as_mut().map_or(&[], |root| root.sorted.ranges()),
                 device,
+                disk_v2::data_start(root.checkpoint.version),
             ),
             entries: view.files as u32,
-            file_slots: if root.checkpoint.version == 3 {
+            file_slots: if root.checkpoint.version >= 3 {
                 disk_v2::MAX_FILES as u32
             } else {
                 view.files as u32
@@ -835,7 +853,8 @@ unsafe extern "C" fn cfs_update_file(
             return Err(EIO);
         }
         let sequence = commit.sequence.checked_add(1).ok_or(EFBIG)?;
-        let view = View::tables(bytes, capacity, commit.sequence).map_err(|_| EUCLEAN)?;
+        let view =
+            View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| EUCLEAN)?;
         let (_, old_size, _) = view.file(index).map_err(|_| EUCLEAN)?;
         let change = if input.is_null() {
             if offset > disk_v2::MAX_SIZE {
@@ -918,8 +937,12 @@ fn prepare_snapshot(
     candidate
         .validate(commit.version, ranges.ranges())
         .map_err(|_| EUCLEAN)?;
-    let free_blocks =
-        disk_v2::free_blocks(ranges.ranges(), commit.current_ranges.ranges(), capacity);
+    let free_blocks = disk_v2::free_blocks(
+        ranges.ranges(),
+        commit.current_ranges.ranges(),
+        capacity,
+        disk_v2::data_start(commit.version),
+    );
     let blocks = ranges
         .ranges()
         .iter()
@@ -1157,6 +1180,7 @@ fn rename_file(
 
 #[no_mangle]
 unsafe extern "C" fn cfs_retired_slots(
+    version: u32,
     metadata: *const u8,
     length: usize,
     first: *mut usize,
@@ -1164,7 +1188,7 @@ unsafe extern "C" fn cfs_retired_slots(
     // SAFETY: The mount mutex pins the validated metadata buffer and C
     // lends the optional result slot exclusively.
     let bytes = unsafe { slice::from_raw_parts(metadata, length) };
-    let Ok(view) = View::tables(bytes, u64::MAX, u64::MAX) else {
+    let Ok(view) = View::tables(bytes, u64::MAX, u64::MAX, version) else {
         return EUCLEAN.to_errno();
     };
     let mut count = 0;
@@ -1206,7 +1230,8 @@ unsafe extern "C" fn cfs_commit_name(
         if commit.frozen {
             return Err(EIO);
         }
-        let view = View::tables(bytes, capacity, commit.sequence).map_err(|_| EUCLEAN)?;
+        let view =
+            View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| EUCLEAN)?;
         // SAFETY: The dentry name remains immutable under the VFS directory lock.
         let name = if entry.len == 0 {
             &[]
@@ -1276,7 +1301,8 @@ unsafe extern "C" fn cfs_reap_orphans(
         )
     };
     let result = (|| -> Result {
-        let view = View::tables(bytes, capacity, commit.sequence).map_err(|_| EUCLEAN)?;
+        let view =
+            View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| EUCLEAN)?;
         let selected = if ready.is_null() {
             None
         } else {
@@ -1367,8 +1393,10 @@ unsafe fn release_retired_orphan_blocks(
             slice::from_raw_parts(commit.previous, commit.previous_len),
         )
     };
-    let current = View::tables(bytes, capacity, commit.sequence).map_err(|_| EUCLEAN)?;
-    let previous = View::tables(previous, capacity, commit.sequence - 1).map_err(|_| EUCLEAN)?;
+    let current =
+        View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| EUCLEAN)?;
+    let previous = View::tables(previous, capacity, commit.sequence - 1, commit.version)
+        .map_err(|_| EUCLEAN)?;
     let mut pinned = false;
     for slot in 0..previous.extents {
         let key = previous.extent(slot).map_err(|_| EUCLEAN)?.key.0 as usize;
@@ -1427,7 +1455,8 @@ unsafe extern "C" fn cfs_commit_attrs(
         if commit.frozen {
             return Err(EIO);
         }
-        let view = View::tables(bytes, capacity, commit.sequence).map_err(|_| EUCLEAN)?;
+        let view =
+            View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| EUCLEAN)?;
         let (_, size, _) = view.file(entry.index).map_err(|_| EUCLEAN)?;
         let old_table = view.file_offset(view.files);
         let width = disk_v2::ATIME_FILE;
@@ -1574,7 +1603,8 @@ unsafe fn build_write(
         .min(MAX_BATCH_CHUNKS);
     let current = commit.current_ranges.ranges();
     let previous = commit.previous_ranges.ranges();
-    let mut scan = disk_v2::AllocationScan::new(current, previous, capacity);
+    let data_start = disk_v2::data_start(commit.version);
+    let mut scan = disk_v2::AllocationScan::new(current, previous, capacity, data_start);
     let mut reserved = [Range::default(); MAX_BATCH_CHUNKS];
     let mut payloads = Payloads::with_capacity(chunks, GFP_KERNEL)?;
     let mut accepted = 0;
@@ -1597,7 +1627,7 @@ unsafe fn build_write(
             let record = view.extent(slot).map_err(|_| EUCLEAN)?;
             (record.key == key).then_some(record.extent)
         };
-        if old.is_none() && view.extents + new_extents == disk_v2::MAX_EXTENTS {
+        if old.is_none() && view.extents + new_extents == disk_v2::max_extents(commit.version) {
             break;
         }
         let logical = (old_size.max(at + count as u64) - base).min(CHUNK as u64) as usize;
@@ -1610,6 +1640,7 @@ unsafe fn build_write(
                 [current, previous, &reserved[..reserved_len]],
                 capacity,
                 length,
+                data_start,
             )
         };
         let Some(physical) = placement else {
@@ -1764,7 +1795,7 @@ unsafe extern "C" fn cfs_recompress_pick(
             &mut *state,
             &*commit,
             slice::from_raw_parts(bytes, length),
-            slice::from_raw_parts_mut(attempts, disk_v2::MAX_EXTENTS),
+            slice::from_raw_parts_mut(attempts, disk_v2::max_extents((*commit).version)),
             &mut *cursor,
         )
     };
@@ -1772,7 +1803,8 @@ unsafe extern "C" fn cfs_recompress_pick(
         if commit.frozen {
             return Ok(false);
         }
-        let view = View::tables(bytes, capacity, commit.sequence).map_err(|_| EUCLEAN)?;
+        let view =
+            View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| EUCLEAN)?;
         for _ in 0..view.extents.min(256) {
             let slot = *cursor % view.extents;
             *cursor = slot + 1;
@@ -1837,16 +1869,13 @@ unsafe extern "C" fn cfs_recompress_pick(
 
 #[no_mangle]
 unsafe extern "C" fn cfs_recompress_retry(
+    count: usize,
     attempts: *mut RecompressAttempt,
     candidate: *const RecompressCandidate,
 ) {
     // SAFETY: Only the delayed worker touches its attempts array and candidate.
-    let (attempts, candidate) = unsafe {
-        (
-            slice::from_raw_parts_mut(attempts, disk_v2::MAX_EXTENTS),
-            &*candidate,
-        )
-    };
+    let (attempts, candidate) =
+        unsafe { (slice::from_raw_parts_mut(attempts, count), &*candidate) };
     if let Some(attempt) = attempts.get_mut(candidate.attempt_slot as usize) {
         let bit = if candidate.level == 10 { 1 } else { 2 };
         attempt.levels &= !bit;
@@ -1885,7 +1914,8 @@ unsafe extern "C" fn cfs_recompress_commit(
         if !unsafe { cfs_recompress_cold(state.sb, candidate.index, candidate.level) } {
             return Err(EAGAIN);
         }
-        let view = View::tables(bytes, capacity, commit.sequence).map_err(|_| EUCLEAN)?;
+        let view =
+            View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| EUCLEAN)?;
         let index = candidate.index as usize;
         let (_, size, stamp) = view.file(index).map_err(|_| EUCLEAN)?;
         let key = (candidate.index, candidate.chunk);
@@ -1911,6 +1941,7 @@ unsafe extern "C" fn cfs_recompress_commit(
             ],
             capacity,
             stored as u64,
+            disk_v2::data_start(commit.version),
         )
         .ok_or(ENOSPC)?;
         let mut payload = Buffer::new(disk_v2::blocks(stored as u64) as usize)?;
@@ -2034,7 +2065,7 @@ impl SpaceStats {
 
 #[no_mangle]
 unsafe extern "C" fn cfs_space_stats(
-    v2: bool,
+    version: u32,
     metadata: *const u8,
     length: usize,
     capacity: u64,
@@ -2046,8 +2077,8 @@ unsafe extern "C" fn cfs_space_stats(
     // caller lends a distinct result slot and a live inode index or SIZE_MAX.
     let bytes = unsafe { slice::from_raw_parts(metadata, length) };
     let index = (index != usize::MAX).then_some(index);
-    let result = if v2 {
-        View::tables(bytes, capacity, sequence)
+    let result = if version >= 2 {
+        View::tables(bytes, capacity, sequence, version)
             .map_err(|_| EUCLEAN)
             .and_then(|view| SpaceStats::v2(&view, index))
     } else {

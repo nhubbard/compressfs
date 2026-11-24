@@ -1368,6 +1368,40 @@ static void verify_grown_image(void)
 	puts("VM: grown image preserves retained checkpoints and uses added space");
 }
 
+static void verify_large_extent_table(void)
+{
+	int loop = attach("v4-wide", 1);
+	const off_t last = (off_t)4096 * CHUNK;
+	struct space_stats stats;
+	struct statfs space;
+	unsigned char byte;
+	int fd;
+
+	check(mount(LOOP, ROOT, "compressfs", 0, "recompress=60") == 0, "mount v4 image");
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0 && fstatfs(fd, &space) == 0 && space.f_bavail == 2,
+	      "v4 data geometry excludes large metadata banks");
+	stats = space_stats(fd);
+	check(stats.format == 4 && stats.raw == 4097 && stats.logical == (uint64_t)last + 1,
+	      "report an extent table beyond the v3 limit");
+	check(pread(fd, &byte, 1, last) == 1 && byte == 4096 % 251,
+	      "read extent beyond the v3 limit");
+	check(pwrite(fd, "N", 1, last + CHUNK) == 1 && fsync(fd) == 0,
+	      "commit another v4 extent");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount v4");
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "reopen v4 image");
+	fd = open_file(ROOT "/sample");
+	stats = space_stats(fd);
+	check(stats.sequence == 2 && stats.raw == 4098 &&
+	      pread(fd, &byte, 1, last + CHUNK) == 1 && byte == 'N',
+	      "read newly committed extent after v4 remount");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount reopened v4");
+	detach(loop);
+	puts("VM: v4 validates, writes and reopens a table beyond 4096 extents");
+}
+
 static void run(void)
 {
 	struct stat st;
@@ -1443,6 +1477,7 @@ static void run(void)
 	verify_v2_faults();
 	verify_payload_repair();
 	verify_grown_image();
+	verify_large_extent_table();
 	if (getenv("compressfs_fsck"))
 		verify_block_fsck();
 	verify_v2_writes("v2", NULL);

@@ -12,6 +12,30 @@ pub(crate) const BANK: u64 = 256 * 1024;
 pub(crate) const DATA: u64 = 2 * BLOCK + 3 * BANK;
 pub(crate) const MAX_FILES: usize = 256;
 pub(crate) const MAX_EXTENTS: usize = 4096;
+
+pub(crate) const fn bank_size(version: u32) -> u64 {
+    if version == 4 {
+        8 * 1024 * 1024
+    } else {
+        BANK
+    }
+}
+
+pub(crate) const fn data_start(version: u32) -> u64 {
+    if version == 4 {
+        2 * BLOCK + 3 * bank_size(version)
+    } else {
+        DATA
+    }
+}
+
+pub(crate) const fn max_extents(version: u32) -> usize {
+    if version == 4 {
+        131_072
+    } else {
+        MAX_EXTENTS
+    }
+}
 pub(crate) const MAX_SIZE: u64 = CHUNK as u64 * (u32::MAX as u64 + 1);
 pub(crate) const MAX_STORED: u32 = crate::format::MAX_STORED as u32;
 pub(crate) const RAW: u32 = 0;
@@ -153,7 +177,7 @@ impl Checkpoint {
     }
 
     pub(crate) fn bank(&self) -> u64 {
-        2 * BLOCK + self.sequence % 3 * BANK
+        2 * BLOCK + self.sequence % 3 * bank_size(self.version)
     }
 
     pub(crate) fn encode_into(&self, out: &mut [u8; BLOCK as usize]) {
@@ -174,7 +198,7 @@ impl Checkpoint {
     pub(crate) fn decode(block: &[u8; BLOCK as usize], slot: u64, device: u64) -> Result<Self> {
         let crc = n32(block, BLOCK as usize - 4);
         if &block[..8] != MAGIC
-            || !matches!(n32(block, 8), 2 | 3)
+            || !matches!(n32(block, 8), 2..=4)
             || u64::from(n32(block, 12)) != slot
             || !zero(&block[64..BLOCK as usize - 4])
             || crc32_parts(&block[..BLOCK as usize - 4], &[0; 4]) != crc
@@ -191,10 +215,10 @@ impl Checkpoint {
         };
         if checkpoint.slot() != slot
             || checkpoint.bank() != n64(block, 48)
-            || checkpoint.capacity < DATA + BLOCK
+            || checkpoint.capacity < data_start(checkpoint.version) + BLOCK
             || !checkpoint.capacity.is_multiple_of(BLOCK)
             || checkpoint.capacity != device
-            || !(8..=BANK as usize).contains(&checkpoint.length)
+            || !(8..=bank_size(checkpoint.version) as usize).contains(&checkpoint.length)
             || zero(&checkpoint.uuid)
         {
             return Err(Invalid("invalid checkpoint geometry"));
@@ -216,6 +240,7 @@ pub(crate) struct View<'a> {
     pub(crate) extents: usize,
     capacity: u64,
     sequence: u64,
+    data_start: u64,
 }
 
 impl<'a> View<'a> {
@@ -223,11 +248,21 @@ impl<'a> View<'a> {
         if bytes.len() != checkpoint.length || crc32(bytes) != checkpoint.snapshot_crc {
             return Err(Invalid("invalid metadata checksum or length"));
         }
-        Self::tables(bytes, checkpoint.capacity, checkpoint.sequence)
+        Self::tables(
+            bytes,
+            checkpoint.capacity,
+            checkpoint.sequence,
+            checkpoint.version,
+        )
     }
 
     // The mounted, immutable snapshot has already passed open() and validate().
-    pub(crate) fn tables(bytes: &'a [u8], capacity: u64, sequence: u64) -> Result<Self> {
+    pub(crate) fn tables(
+        bytes: &'a [u8],
+        capacity: u64,
+        sequence: u64,
+        version: u32,
+    ) -> Result<Self> {
         if bytes.len() < 8 {
             return Err(Invalid("missing metadata header"));
         }
@@ -242,7 +277,7 @@ impl<'a> View<'a> {
             _ => return Err(Invalid("invalid file record flags")),
         };
         if files > MAX_FILES
-            || extents > MAX_EXTENTS
+            || extents > max_extents(version)
             || bytes.len() != 8 + files * file_width + extents * EXTENT
         {
             return Err(Invalid("invalid metadata table size"));
@@ -254,6 +289,7 @@ impl<'a> View<'a> {
             extents,
             capacity,
             sequence,
+            data_start: data_start(version),
         })
     }
 
@@ -371,7 +407,7 @@ impl<'a> View<'a> {
             || u64::from(extent.logical) > CHUNK as u64
             || u64::from(extent.visible) > size - logical_start
             || !zero(&row[44..])
-            || extent.offset < DATA
+            || extent.offset < self.data_start
             || !extent.offset.is_multiple_of(BLOCK)
             || end > self.capacity
             || extent.id == 0
@@ -405,7 +441,7 @@ impl<'a> View<'a> {
             }
             last_name = name;
         }
-        if version == 3 {
+        if version >= 3 {
             // The table is at most half full. Store index plus one so
             // zero marks an empty bucket without allocating on lookup.
             let mut names = [0u16; MAX_FILES * 2];
@@ -536,10 +572,15 @@ pub(crate) struct AllocationScan<'a> {
 
 #[allow(dead_code, reason = "native allocation")]
 impl<'a> AllocationScan<'a> {
-    pub(crate) fn new(current: &'a [Range], previous: &'a [Range], capacity: u64) -> Self {
+    pub(crate) fn new(
+        current: &'a [Range],
+        previous: &'a [Range],
+        capacity: u64,
+        start: u64,
+    ) -> Self {
         Self {
             remaining: [current, previous],
-            cursor: DATA,
+            cursor: start,
             capacity,
             minimum: 0,
         }
@@ -582,9 +623,10 @@ pub(crate) fn allocate<const N: usize>(
     roots: [&[Range]; N],
     capacity: u64,
     length: u64,
+    start: u64,
 ) -> Option<u64> {
     let length = blocks(length);
-    let mut cursor = DATA;
+    let mut cursor = start;
     for range in merged(roots) {
         if range.extent.offset.saturating_sub(cursor) >= length {
             break;
@@ -595,8 +637,8 @@ pub(crate) fn allocate<const N: usize>(
 }
 
 #[allow(dead_code, reason = "native statfs")]
-pub(crate) fn free_blocks(current: &[Range], previous: &[Range], capacity: u64) -> u64 {
-    let mut cursor = DATA;
+pub(crate) fn free_blocks(current: &[Range], previous: &[Range], capacity: u64, start: u64) -> u64 {
+    let mut cursor = start;
     let mut free = 0;
     for range in merged([current, previous]) {
         free += range.extent.offset.saturating_sub(cursor);

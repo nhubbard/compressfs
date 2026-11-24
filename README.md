@@ -129,4 +129,4 @@ checker binary and its libraries. Set `GUEST_FSCK_RUNTIME` to a directory
 with compatible copies of the ELF interpreter and libraries when the
 host libraries require CPU features unavailable in the guest.
 
-[V1 on-disk format](docs/format-v1.md) · [V3 namespace](docs/format-v3.md) · [Architecture and verified environment](docs/architecture.md) · [Writable design](docs/writable-design.md) · [I/O roadmap](docs/roadmap.md) · [GPL-2.0-only](LICENSE)
+[V1 on-disk format](docs/format-v1.md) · [V3 namespace](docs/format-v3.md) · [V4 geometry](docs/format-v4.md) · [Architecture and verified environment](docs/architecture.md) · [Writable design](docs/writable-design.md) · [I/O roadmap](docs/roadmap.md) · [GPL-2.0-only](LICENSE)

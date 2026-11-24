@@ -239,6 +239,9 @@ pub fn make_image(args: impl IntoIterator<Item = OsString>) -> io::Result<()> {
     if output == "--v2" {
         return writable::run(2, args);
     }
+    if output == "--v4" {
+        return writable::run(4, args);
+    }
     if output == "--v3" {
         return writable::run(3, args);
     }

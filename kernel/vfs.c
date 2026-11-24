@@ -148,7 +148,7 @@ static void cfs_recompress_work(struct work_struct *work)
 	if (!stored)
 		goto reschedule;
 	if (!sb_start_write_trylock(sb)) {
-		cfs_recompress_retry(s->attempts, &candidate);
+		cfs_recompress_retry(s->info.max_extents, s->attempts, &candidate);
 		goto reschedule;
 	}
 	nofs = memalloc_nofs_save();
@@ -166,7 +166,7 @@ static void cfs_recompress_work(struct work_struct *work)
 		mutex_unlock(&s->lock);
 	}
 	if (picked == -EAGAIN || picked == -ENOSPC)
-		cfs_recompress_retry(s->attempts, &candidate);
+		cfs_recompress_retry(s->info.max_extents, s->attempts, &candidate);
 release:
 	memalloc_nofs_restore(nofs);
 	sb_end_write(sb);
@@ -719,7 +719,7 @@ static int cfs_set_file_attrs(struct mnt_idmap *idmap, struct dentry *dentry,
 	unsigned int nofs;
 	int ret;
 
-	if (s->commit.version != 3 || !(attr->ia_valid & changes) ||
+	if (s->commit.version < 3 || !(attr->ia_valid & changes) ||
 	    (attr->ia_valid & ~allowed))
 		return -EOPNOTSUPP;
 	ret = setattr_prepare(idmap, dentry, attr);
@@ -798,7 +798,7 @@ static int cfs_rw_getattr(struct mnt_idmap *idmap, const struct path *path, stru
 	mutex_lock(&s->lock);
 	generic_fillattr(idmap, request_mask, inode, stat);
 	if (s->cold_seconds && s->pending_inode != inode) {
-		ret = cfs_entry(true, s->metadata, s->length, inode->i_ino - CFS_FIRST_INO,
+		ret = cfs_entry(s->commit.version, s->metadata, s->length, inode->i_ino - CFS_FIRST_INO,
 				0, NULL, &entry);
 		if (ret > 0)
 			stat->blocks = entry.blocks;
@@ -902,8 +902,8 @@ static struct inode *cfs_iget(struct super_block *sb, unsigned long ino,
 
 	if (!inode || !(inode_state_read_once(inode) & I_NEW))
 		return inode;
-	i_uid_write(inode, entry && s->commit.version == 3 ? entry->uid : 0);
-	i_gid_write(inode, entry && s->commit.version == 3 ? entry->gid : 0);
+	i_uid_write(inode, entry && s->commit.version >= 3 ? entry->uid : 0);
+	i_gid_write(inode, entry && s->commit.version >= 3 ? entry->gid : 0);
 	inode_set_atime_to_ts(inode, (struct timespec64) {
 		.tv_sec = entry ? entry->atime_ns / NSEC_PER_SEC : 0,
 		.tv_nsec = entry ? entry->atime_ns % NSEC_PER_SEC : 0,
@@ -917,15 +917,15 @@ static struct inode *cfs_iget(struct super_block *sb, unsigned long ino,
 		.tv_nsec = entry ? entry->ctime_ns % NSEC_PER_SEC : 0,
 	});
 	if (!entry || entry->directory) {
-		inode->i_mode = S_IFDIR | (!entry && s->commit.version == 3 ? 0755 : 0555);
-		if (entry && s->commit.version == 3)
+		inode->i_mode = S_IFDIR | (!entry && s->commit.version >= 3 ? 0755 : 0555);
+		if (entry && s->commit.version >= 3)
 			inode->i_mode = S_IFDIR | entry->mode;
 		set_nlink(inode, 2 + (entry ? entry->subdirs : s->info.subdirs));
 		inode->i_op = entry && !s->v2 ? &simple_dir_inode_operations : &cfs_root_iops;
 		inode->i_fop = entry && !s->v2 ? &simple_dir_operations : &cfs_root_fops;
 	} else {
 		inode->i_mode = S_IFREG | (s->mounted_writable ? 0644 : 0444);
-		if (s->commit.version == 3)
+		if (s->commit.version >= 3)
 			inode->i_mode = S_IFREG | entry->mode;
 		i_size_write(inode, entry->size);
 		inode->i_blocks = entry->blocks;
@@ -947,7 +947,7 @@ static struct dentry *cfs_lookup(struct inode *dir, struct dentry *dentry,
 	int ret;
 
 	mutex_lock(&s->lock);
-	ret = cfs_entry(s->v2, s->metadata, s->length, dentry->d_name.len,
+	ret = cfs_entry(s->commit.version, s->metadata, s->length, dentry->d_name.len,
 			cfs_parent_key(dir), dentry->d_name.name, &entry);
 	if (ret > 0)
 		inode = cfs_iget(dir->i_sb, entry.index + CFS_FIRST_INO, &entry);
@@ -972,7 +972,7 @@ static int cfs_iterate(struct file *file, struct dir_context *ctx)
 		return 0;
 	while (true) {
 		mutex_lock(&s->lock);
-		ret = cfs_entry(s->v2, s->metadata, s->length, ctx->pos - 2, parent, NULL, &entry);
+		ret = cfs_entry(s->commit.version, s->metadata, s->length, ctx->pos - 2, parent, NULL, &entry);
 		if (ret > 0) {
 			if (entry.len > sizeof(name))
 				ret = -EUCLEAN;
@@ -1017,7 +1017,7 @@ static int cfs_create_node(struct mnt_idmap *idmap, struct inode *dir,
 	unsigned int nofs;
 	int ret;
 
-	if (s->commit.version != 3)
+	if (s->commit.version < 3)
 		return -EOPNOTSUPP;
 	if (entry.len > s->info.name_max)
 		return -ENAMETOOLONG;
@@ -1031,7 +1031,7 @@ static int cfs_create_node(struct mnt_idmap *idmap, struct inode *dir,
 	}
 	entry.index = s->info.entries;
 	if (entry.index >= s->info.file_slots) {
-		ret = cfs_retired_slots(s->metadata, s->length, &entry.index);
+		ret = cfs_retired_slots(s->commit.version, s->metadata, s->length, &entry.index);
 		if (ret <= 0) {
 			ret = ret ?: -ENOSPC;
 			goto out;
@@ -1106,7 +1106,7 @@ static int cfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 	unsigned int nofs;
 	int ret;
 
-	if (s->commit.version != 3 || flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE))
+	if (s->commit.version < 3 || flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE))
 		return -EOPNOTSUPP;
 	if (exchange) {
 		if (d_really_is_negative(new))
@@ -1162,7 +1162,7 @@ static int cfs_remove_name(struct inode *dir, struct dentry *dentry)
 	unsigned int nofs;
 	int ret;
 
-	if (s->commit.version != 3)
+	if (s->commit.version < 3)
 		return -EOPNOTSUPP;
 	nofs = memalloc_nofs_save();
 	cfs_lock_namespace(s);
@@ -1213,8 +1213,8 @@ static int cfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	mutex_lock(&s->lock);
 	buf->f_files = s->info.entries + 1;
 	if (!sb_rdonly(dentry->d_sb)) {
-		if (s->commit.version == 3) {
-			int retired = cfs_retired_slots(s->metadata, s->length, NULL);
+		if (s->commit.version >= 3) {
+			int retired = cfs_retired_slots(s->commit.version, s->metadata, s->length, NULL);
 
 			buf->f_files = s->info.file_slots + 1;
 			if (retired < 0)
@@ -1267,7 +1267,7 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 	if (!root && !S_ISREG(inode->i_mode))
 		return -ENODATA;
 	mutex_lock(&s->lock);
-	ret = cfs_space_stats(s->v2, s->metadata, s->length, s->info.image_len,
+	ret = cfs_space_stats(s->commit.version, s->metadata, s->length, s->info.image_len,
 			      s->commit.sequence, index, &stats);
 	if (!ret)
 		ret = scnprintf(value, sizeof(value),
@@ -1413,6 +1413,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	s->mounted_writable = !sb_rdonly(sb);
 	atomic_set(&s->foreground, 0);
 	s->read.sb = sb;
+	s->read.version = s->commit.version;
 	if (opts && opts->writeback) {
 		INIT_DELAYED_WORK(&s->writeback_work, cfs_writeback_work);
 		s->writeback = true;
@@ -1423,7 +1424,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (!s->read.decoder || !s->read.stored || !s->read.decoded)
 		return -ENOMEM;
 
-	if (s->mounted_writable && s->commit.version == 3) {
+	if (s->mounted_writable && s->commit.version >= 3) {
 		unsigned int nofs = memalloc_nofs_save();
 
 		ret = cfs_reap_orphans(&s->read, &s->commit, s->info.image_len,

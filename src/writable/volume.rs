@@ -40,6 +40,7 @@ struct LiveExtent {
 fn live_ranges(
     snapshot: &Snapshot,
     previous: Option<&Snapshot>,
+    data: u64,
 ) -> io::Result<BTreeMap<u64, LiveExtent>> {
     let mut ranges = BTreeMap::new();
     for root in previous.into_iter().chain([snapshot]) {
@@ -63,7 +64,7 @@ fn live_ranges(
             }
         }
     }
-    let mut end = DATA;
+    let mut end = data;
     for (&start, value) in &ranges {
         if start < end {
             return Err(corrupt("overlap between retained checkpoints"));
@@ -92,18 +93,18 @@ impl<D: Device> Volume<D> {
         mut names: Vec<Vec<u8>>,
     ) -> io::Result<Self> {
         names.sort_unstable();
-        if !matches!(version, 2 | 3)
+        if !matches!(version, 2..=4)
             || names.len() > MAX_FILES
             || names.windows(2).any(|pair| pair[0] == pair[1])
             || names.iter().any(|name| !valid_name(name))
-            || capacity < DATA + BLOCK
+            || capacity < data_start(version) + BLOCK
             || !capacity.is_multiple_of(BLOCK)
             || uuid == [0; 16]
         {
             return Err(bad_input("invalid v2 geometry or file names"));
         }
         let snapshot = Snapshot {
-            file_width: if version == 3 { OWNED_FILE } else { FILE },
+            file_width: if version >= 3 { OWNED_FILE } else { FILE },
             files: names
                 .into_iter()
                 .map(|name| FileRecord {
@@ -184,7 +185,7 @@ impl<D: Device> Volume<D> {
             (Some(a), None) | (None, Some(a)) => (a, None),
             (None, None) => return Err(corrupt("no valid checkpoint")),
         };
-        live_ranges(&snapshot, previous.as_ref())?;
+        live_ranges(&snapshot, previous.as_ref(), data_start(current.version))?;
         Ok(Self {
             device,
             current,
@@ -241,8 +242,10 @@ impl<D: Device> Volume<D> {
 
     pub fn create_node(&mut self, path: &[u8], mtime_ns: u64, directory: bool) -> io::Result<()> {
         let (parent, name) = self.split_parent(path, 0)?;
-        if self.current.version != 3 || !valid_name(name) {
-            return Err(bad_input("creation requires a v3 image and a valid name"));
+        if self.current.version < 3 || !valid_name(name) {
+            return Err(bad_input(
+                "creation requires a v3 or v4 image and a valid name",
+            ));
         }
         if self.child(parent, name).is_some() {
             return Err(io::ErrorKind::AlreadyExists.into());
@@ -281,8 +284,10 @@ impl<D: Device> Volume<D> {
 
     pub fn rename(&mut self, file: u32, path: &[u8]) -> io::Result<()> {
         let (parent, name) = self.split_parent(path, self.snapshot.files[file as usize].parent)?;
-        if self.current.version != 3 || !valid_name(name) {
-            return Err(bad_input("rename requires a v3 image and a valid name"));
+        if self.current.version < 3 || !valid_name(name) {
+            return Err(bad_input(
+                "rename requires a v3 or v4 image and a valid name",
+            ));
         }
         if let Some(existing) = self.child(parent, name) {
             return if existing == file as usize {
@@ -299,8 +304,8 @@ impl<D: Device> Volume<D> {
     }
 
     pub fn exchange(&mut self, first: u32, second: u32) -> io::Result<()> {
-        if self.current.version != 3 {
-            return Err(bad_input("exchange requires a v3 image"));
+        if self.current.version < 3 {
+            return Err(bad_input("exchange requires a v3 or v4 image"));
         }
         if first == second {
             return Ok(());
@@ -314,8 +319,8 @@ impl<D: Device> Volume<D> {
     }
 
     pub fn remove(&mut self, file: u32) -> io::Result<()> {
-        if self.current.version != 3 {
-            return Err(bad_input("remove requires a v3 image"));
+        if self.current.version < 3 {
+            return Err(bad_input("remove requires a v3 or v4 image"));
         }
         if self
             .snapshot
@@ -388,7 +393,11 @@ impl<D: Device> Volume<D> {
     }
 
     pub fn verify(&self) -> io::Result<(u64, usize, usize)> {
-        let ranges = live_ranges(&self.snapshot, self.previous.as_ref())?;
+        let ranges = live_ranges(
+            &self.snapshot,
+            self.previous.as_ref(),
+            data_start(self.current.version),
+        )?;
         self.verify_payloads(ranges.values().map(|entry| &entry.payload))?;
         Ok((
             self.current.sequence,
@@ -470,7 +479,11 @@ impl<D: Device> Volume<D> {
             }
         }
         self.verify()?;
-        let ranges = live_ranges(&self.snapshot, self.previous.as_ref())?;
+        let ranges = live_ranges(
+            &self.snapshot,
+            self.previous.as_ref(),
+            data_start(self.current.version),
+        )?;
         self.copy_payloads(&mut device, ranges.values().map(|entry| &entry.payload))?;
         if let Some(previous) = &self.previous {
             self.write_root(&mut device, previous, self.current.sequence - 1, capacity)?;
@@ -633,11 +646,16 @@ impl<D: Device> Volume<D> {
             ));
         }
         Ok(Transaction {
-            ranges: live_ranges(&self.snapshot, self.previous.as_ref())?
-                .into_iter()
-                .map(|(start, entry)| (start, entry.end))
-                .collect(),
+            ranges: live_ranges(
+                &self.snapshot,
+                self.previous.as_ref(),
+                data_start(self.current.version),
+            )?
+            .into_iter()
+            .map(|(start, entry)| (start, entry.end))
+            .collect(),
             capacity: self.current.capacity,
+            version: self.current.version,
             sequence: self
                 .current
                 .sequence
@@ -676,6 +694,7 @@ impl<D: Device> Volume<D> {
 }
 
 struct Transaction {
+    version: u32,
     ranges: BTreeMap<u64, u64>,
     capacity: u64,
     sequence: u64,
@@ -691,11 +710,13 @@ impl Transaction {
         codec: u32,
         logical: u32,
     ) -> io::Result<()> {
-        if !self.snapshot.extents.contains_key(&key) && self.snapshot.extents.len() == MAX_EXTENTS {
+        if !self.snapshot.extents.contains_key(&key)
+            && self.snapshot.extents.len() == max_extents(self.version)
+        {
             return Err(full());
         }
         let allocated = blocks(bytes.len() as u64);
-        let mut offset = DATA;
+        let mut offset = data_start(self.version);
         for (&start, &end) in &self.ranges {
             if start - offset >= allocated {
                 break;

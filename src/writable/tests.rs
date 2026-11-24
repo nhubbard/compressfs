@@ -539,14 +539,14 @@ fn batched_allocation_merges_both_roots_with_new_reservations() {
     let reserved = [range(2, 2), range(7, 1)];
     let capacity = DATA + 8 * BLOCK;
     assert_eq!(
-        allocate([&current, &previous, &reserved], capacity, BLOCK),
+        allocate([&current, &previous, &reserved], capacity, BLOCK, DATA),
         Some(DATA + 5 * BLOCK)
     );
     assert_eq!(
-        allocate([&current, &previous, &reserved], capacity, 2 * BLOCK),
+        allocate([&current, &previous, &reserved], capacity, 2 * BLOCK, DATA),
         None
     );
-    assert_eq!(free_blocks(&current, &previous, capacity), 4);
+    assert_eq!(free_blocks(&current, &previous, capacity, DATA), 4);
 }
 
 #[test]
@@ -562,18 +562,75 @@ fn consecutive_reservations_match_first_fit_and_short_tail_backfills() {
     let current = [range(1, 1), range(8, 1)];
     let previous = [range(1, 1), range(5, 1)];
     let capacity = DATA + 12 * BLOCK;
-    let mut scan = AllocationScan::new(&current, &previous, capacity);
+    let mut scan = AllocationScan::new(&current, &previous, capacity, DATA);
     let mut reserved = Vec::new();
     for expected in [2, 6, 9] {
-        let first_fit = allocate([&current, &previous, &reserved[..]], capacity, 2 * BLOCK);
+        let first_fit = allocate(
+            [&current, &previous, &reserved[..]],
+            capacity,
+            2 * BLOCK,
+            DATA,
+        );
         assert_eq!(scan.reserve(2 * BLOCK), first_fit);
         assert_eq!(first_fit, Some(DATA + expected * BLOCK));
         reserved.push(range(expected, 2));
     }
     assert!(!scan.can_continue(BLOCK));
     assert_eq!(
-        allocate([&current, &previous, &reserved[..]], capacity, BLOCK),
+        allocate([&current, &previous, &reserved[..]], capacity, BLOCK, DATA),
         Some(DATA)
     );
     assert_eq!(scan.reserve(2 * BLOCK), None);
+}
+
+#[test]
+fn v4_extent_limits_and_metadata_boundaries_follow_geometry() {
+    let start = data_start(4);
+    let capacity = start + (MAX_EXTENTS as u64 + 2) * BLOCK;
+    let vol = Volume::format(
+        Disk::new(start + BLOCK),
+        start + BLOCK,
+        4,
+        [1; 16],
+        vec![b"wide".to_vec()],
+    )
+    .unwrap();
+    let mut snapshot = vol.snapshot.clone();
+    snapshot.files[0].size = MAX_EXTENTS as u64 * CHUNK as u64 + 1;
+    for index in 0..=MAX_EXTENTS as u32 {
+        snapshot.extents.insert(
+            (0, index),
+            Extent {
+                offset: start + u64::from(index) * BLOCK,
+                id: 1,
+                stored: 1,
+                logical: 1,
+                visible: 1,
+                codec: RAW,
+                crc: 0,
+            },
+        );
+    }
+    let bytes = snapshot.encode();
+    let mut cp = Checkpoint {
+        sequence: 1,
+        capacity,
+        length: bytes.len(),
+        snapshot_crc: crc32(&bytes),
+        ..vol.current
+    };
+    assert!(Snapshot::decode(&bytes, &cp).is_ok());
+    assert_eq!(
+        Checkpoint::decode(&cp.encode(), 1, capacity)
+            .unwrap()
+            .bank(),
+        8192 + bank_size(4)
+    );
+    cp.version = 3;
+    assert!(Snapshot::decode(&bytes, &cp).is_err());
+    cp.version = 4;
+    snapshot.extents.get_mut(&(0, 0)).unwrap().offset = start - BLOCK;
+    let bytes = snapshot.encode();
+    cp.snapshot_crc = crc32(&bytes);
+    assert!(Snapshot::decode(&bytes, &cp).is_err());
 }

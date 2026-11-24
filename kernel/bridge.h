@@ -64,7 +64,7 @@ struct cfs_space_stats {
 	u64 zstd_extents;
 };
 
-int cfs_space_stats(bool v2, const u8 *metadata, size_t length, u64 capacity,
+int cfs_space_stats(u32 version, const u8 *metadata, size_t length, u64 capacity,
 		    u64 sequence, size_t index, struct cfs_space_stats *out);
 
 struct cfs_write_result {
@@ -98,6 +98,7 @@ struct cfs_read_state {
 	u8 *stored;
 	u8 *decoded;
 	size_t cached;
+	u32 version;
 };
 
 bool cfs_recompress_cold(struct super_block *sb, u32 index, u32 level);
@@ -105,7 +106,7 @@ int cfs_recompress_pick(struct cfs_read_state *state, const struct cfs_commit_st
 			u64 capacity, const u8 *metadata, size_t length,
 			struct cfs_recompress_attempt *attempts, size_t *cursor,
 			u8 *decoded, struct cfs_recompress_candidate *candidate);
-void cfs_recompress_retry(struct cfs_recompress_attempt *attempts,
+void cfs_recompress_retry(size_t count, struct cfs_recompress_attempt *attempts,
 			  const struct cfs_recompress_candidate *candidate);
 int cfs_recompress_commit(struct cfs_read_state *state, struct cfs_commit_state *commit,
 			   u64 capacity, u8 **metadata, size_t *length,
@@ -138,7 +139,7 @@ int cfs_validate(const u8 *bytes, size_t length, u64 device,
 int cfs_load_v2(struct super_block *sb, u64 device, u8 **metadata,
 		size_t *length, struct cfs_mount_info *info,
 		struct cfs_commit_state *commit);
-int cfs_retired_slots(const u8 *metadata, size_t length, size_t *first);
+int cfs_retired_slots(u32 version, const u8 *metadata, size_t length, size_t *first);
 int cfs_commit_name(struct cfs_read_state *state, struct cfs_commit_state *commit,
 		    u64 capacity, u8 **metadata, size_t *length, const struct cfs_entry *entry,
 		    size_t other, bool exchange,
@@ -159,7 +160,7 @@ int cfs_apply_pending(struct cfs_read_state *state, struct cfs_commit_state *com
 void cfs_drop_pending(struct cfs_prepared *pending);
 ssize_t cfs_pending_span(const struct cfs_prepared *pending, size_t index,
 			 u64 offset, size_t span_len, const u8 **out);
-int cfs_entry(bool v2, const u8 *bytes, size_t length, size_t selector,
+int cfs_entry(u32 version, const u8 *bytes, size_t length, size_t selector,
 	      u16 parent, const u8 *name, struct cfs_entry *out);
 ssize_t cfs_read_span(bool v2, struct cfs_read_state *state, const u8 *bytes,
 		      size_t length, size_t index, u64 offset, size_t span_len,
