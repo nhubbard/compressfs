@@ -275,7 +275,10 @@ metadata-only commit runs only when it releases blocks and there are
 no foreground mutations or staged writes.
 An encoding-only commit preserves file bytes, size, and modification time.
 The worker drains before unmount. The cold policy uses one timer per file
-and in-memory attempt history.
+and in-memory attempt history. If a kernel allocation fails during
+candidate decoding, encoding, or preparation, the worker can retry after
+its normal backoff. A reclaim checkpoint that could not allocate its
+metadata is retried while the source checkpoint is still current.
 
 ## Test coverage
 

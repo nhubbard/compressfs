@@ -180,7 +180,8 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 			atomic64_inc(&s->metrics[CFS_RECOMPRESS_RECLAIMS]);
 		else if (reclaimed < 0)
 			atomic64_inc(&s->metrics[CFS_RECOMPRESS_ERRORS]);
-		s->recompress_sequence = 0;
+		if (reclaimed != -ENOMEM)
+			s->recompress_sequence = 0;
 	}
 	up_write(&s->snapshot_lock);
 	memalloc_nofs_restore(nofs);
@@ -240,7 +241,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_NO_SPACE]);
 	else if (picked < 0)
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_ERRORS]);
-	if (picked == -EAGAIN || picked == -ENOSPC)
+	if (picked == -EAGAIN || picked == -ENOSPC || picked == -ENOMEM)
 		cfs_recompress_retry(s->info.max_extents, s->attempts, &candidate);
 	memalloc_nofs_restore(nofs);
 	sb_end_write(sb);

@@ -2055,7 +2055,12 @@ unsafe extern "C" fn cfs_recompress_pick(
                 raw: extent.codec == disk_v2::RAW,
             };
             // SAFETY: The snapshot lock and validated extent protect scratch.
-            unsafe { fill_chunk(state, decode)? };
+            if let Err(error) = unsafe { fill_chunk(state, decode) } {
+                if error == ENOMEM {
+                    attempt.levels &= !bit;
+                }
+                return Err(error);
+            }
             let (_, size, _) = view.file(index as usize).map_err(|_| EUCLEAN)?;
             // SAFETY: The decoded prefix is initialized and the worker buffer is a
             // separate CHUNK-byte allocation. No physical reference escapes.
