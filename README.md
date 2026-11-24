@@ -117,7 +117,8 @@ the already committed prefix as a short write.
 volume, including the file offset, failed retry, remount, and offline fsck.
 Mounted `chmod` updates the inode change time even when the mode
 already matches. The offline `mkcompressfs --indexed chmod` maintenance
-command edits permissions while preserving the recorded timestamps.
+command edits permissions while preserving the recorded timestamps and
+skips checkpoint publication when the permissions already match.
 
 The partition test uses `modinfo`, `depmod`, and a guest-compatible
 `modprobe` to exercise automatic module loading. It requires guest

@@ -458,6 +458,9 @@ fn chmod(path: &Path, number: u64, mode: u16) -> io::Result<()> {
     }
     let (_, usage) = indexed_check::verify(&file, &retained)?;
     let current = retained.current;
+    if find_inode(&file, current, number)?.mode & 0o3777 == mode {
+        return Ok(());
+    }
     let sequence = current
         .sequence
         .checked_add(1)
@@ -1281,6 +1284,9 @@ mod tests {
                     ..before
                 }
             );
+            let bytes = fs::read(&target).unwrap();
+            chmod(&target, 2, 0o600).unwrap();
+            assert_eq!(fs::read(&target).unwrap(), bytes);
         }
     }
 
