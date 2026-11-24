@@ -478,6 +478,10 @@ static void verify_v2_faults(void)
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "v2 corrupt payload mount");
 	fd = open_file(ROOT "/sample");
 	check(pread(fd, &byte, 1, 0) < 0 && errno == EIO, "v2 corrupt payload read");
+	int root = open_file(ROOT);
+
+	check(io_metric(root, "payload_crc_errors") > 0, "payload checksum failure counted");
+	close(root);
 	check(pread(fd, &byte, 1, 2 * CHUNK + 17) == 1 && byte == 't', "v2 intact extent");
 	close(fd);
 	check(umount(ROOT) == 0, "v2 corrupt payload unmount");
@@ -2513,7 +2517,7 @@ static void concurrent_nvme_probe(int writable)
 		pid_t readers[NVME_FILES];
 		int gate[2], root;
 		uint64_t start, elapsed;
-		unsigned long long contentions, wait, decode, sectors;
+		unsigned long long contentions, wait, decode, crc, sectors;
 		unsigned long long snapshot_contentions, snapshot_wait;
 
 		int block = open_file(device);
@@ -2592,12 +2596,15 @@ static void concurrent_nvme_probe(int writable)
 		check(writable || (!snapshot_contentions && !snapshot_wait),
 		      "initially read-only mount bypasses snapshot lock");
 		decode = io_metric(root, "decode_ns");
+		crc = io_metric(root, "payload_crc_ns");
 		check(io_metric(root, "decode_attempts") == samples &&
 		      !io_metric(root, "decode_errors"), "one decode per sampled chunk");
+		check(io_metric(root, "payload_crc_calls") >= samples && crc &&
+		      !io_metric(root, "payload_crc_errors"), "sampled chunks pass payload CRC");
 		check(concurrent || (!contentions && !wait), "serial reads have uncontended mount lock");
 		printf("VM: %s mount, %d NVMe reader(s)%s, %zu cold pages, %llu ns elapsed, "
 		       "p50 %llu ns, p99 %llu ns, %llu device bytes read, "
-		       "%llu lock contentions, %llu ns waiting, %llu ns decoding, "
+		       "%llu lock contentions, %llu ns waiting, %llu ns decoding, %llu ns checking payload CRC, "
 		       "%llu snapshot contentions, %llu ns snapshot wait\n",
 		       writable ? "writable" : "read-only", concurrent ? NVME_FILES : 1,
 		       deferred ? " with writeback and fsync" : mixed ? " with synchronous checkpoint writers" : "",
@@ -2605,7 +2612,7 @@ static void concurrent_nvme_probe(int writable)
 		       (unsigned long long)elapsed,
 		       (unsigned long long)latencies[(samples + 1) / 2 - 1],
 		       (unsigned long long)latencies[(99 * samples + 99) / 100 - 1],
-		       sectors * 512, contentions, wait, decode, snapshot_contentions, snapshot_wait);
+		       sectors * 512, contentions, wait, decode, crc, snapshot_contentions, snapshot_wait);
 		if (mixed) {
 			int status;
 			unsigned char expected[4096];
@@ -2844,6 +2851,8 @@ static void io_probe(const char *mode)
 	check(fd >= 0, "open I/O probe file");
 	root = open_file(ROOT);
 	initial_read_bytes = io_metric(root, "read_bytes");
+	if (!writing)
+		check(posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM) == 0, "isolate the raw extent read");
 
 	if (inject_error) {
 		check(pread(fd, &byte, 1, 0) < 0 && errno == EIO, "physical read failure");
@@ -2891,6 +2900,10 @@ static void io_probe(const char *mode)
 		      io_metric(root, "read_ns") > 0, "read window counters");
 		check(io_metric(root, "chunk_cache_misses") > 0 &&
 		      !io_metric(root, "decode_attempts"), "raw I/O uses chunk cache without Zstd");
+		check(io_metric(root, "payload_crc_calls") == 1 &&
+		      io_metric(root, "payload_crc_bytes") == CHUNK &&
+		      io_metric(root, "payload_crc_ns") > 0 &&
+		      !io_metric(root, "payload_crc_errors"), "one checksum for the successfully read raw extent");
 	}
 	close(root);
 	close(fd);

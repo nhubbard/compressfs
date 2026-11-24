@@ -79,6 +79,10 @@ enum cfs_metric {
 	CFS_LEVEL19_COMMITS,
 	CFS_CHUNK_CACHE_HITS,
 	CFS_CHUNK_CACHE_MISSES,
+	CFS_PAYLOAD_CRC_CALLS,
+	CFS_PAYLOAD_CRC_BYTES,
+	CFS_PAYLOAD_CRC_NS,
+	CFS_PAYLOAD_CRC_ERRORS,
 	CFS_DECODE_ATTEMPTS,
 	CFS_DECODE_INPUT_BYTES,
 	CFS_DECODE_NS,
@@ -574,9 +578,20 @@ void cfs_account_chunk_cache(struct super_block *sb, bool hit)
 	atomic64_inc(&s->metrics[hit ? CFS_CHUNK_CACHE_HITS : CFS_CHUNK_CACHE_MISSES]);
 }
 
-u64 cfs_decode_start(void)
+u64 cfs_measure_start(void)
 {
 	return ktime_get_ns();
+}
+
+void cfs_account_payload_crc(struct super_block *sb, u64 start, size_t len, bool failed)
+{
+	struct cfs_sb *s = sb->s_fs_info;
+
+	atomic64_inc(&s->metrics[CFS_PAYLOAD_CRC_CALLS]);
+	atomic64_add(len, &s->metrics[CFS_PAYLOAD_CRC_BYTES]);
+	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_PAYLOAD_CRC_NS]);
+	if (failed)
+		atomic64_inc(&s->metrics[CFS_PAYLOAD_CRC_ERRORS]);
 }
 
 void cfs_account_decode(struct super_block *sb, u64 start, size_t len, bool failed)
@@ -1895,6 +1910,10 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_RECOMPRESS_ERRORS] = "recompress_errors",
 		[CFS_CHUNK_CACHE_HITS] = "chunk_cache_hits",
 		[CFS_CHUNK_CACHE_MISSES] = "chunk_cache_misses",
+		[CFS_PAYLOAD_CRC_CALLS] = "payload_crc_calls",
+		[CFS_PAYLOAD_CRC_BYTES] = "payload_crc_bytes",
+		[CFS_PAYLOAD_CRC_NS] = "payload_crc_ns",
+		[CFS_PAYLOAD_CRC_ERRORS] = "payload_crc_errors",
 		[CFS_DECODE_ATTEMPTS] = "decode_attempts",
 		[CFS_DECODE_INPUT_BYTES] = "decode_input_bytes",
 		[CFS_DECODE_NS] = "decode_ns",

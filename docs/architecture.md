@@ -243,6 +243,10 @@ operations can contain values from slightly different instants.
   mount's decoded-chunk workspaces. They include reads, writes that
   preserve old bytes, and recompression. Page-cache hits and sparse
   reads that need no backing extent do not consult that buffer.
+- `payload_crc_calls`, `payload_crc_bytes`, `payload_crc_ns`, and
+  `payload_crc_errors` cover payload checks on chunk-cache misses after a
+  successful backing read. They include raw and compressed extents loaded
+  by readers, partial writes, and recompression.
 - `decode_attempts`, `decode_input_bytes`, `decode_ns`, and
   `decode_errors` count Zstd decoder calls, their compressed input bytes,
   time spent in the decoder, and decoder failures. Raw copies and failures

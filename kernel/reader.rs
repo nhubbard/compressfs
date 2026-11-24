@@ -60,7 +60,8 @@ unsafe extern "C" {
     fn cfs_recompress_cold(sb: *mut c_void, index: u32, level: u32) -> bool;
     fn cfs_read_bytes(sb: *mut c_void, offset: u64, dst: *mut u8, len: usize) -> i32;
     fn cfs_account_chunk_cache(sb: *mut c_void, hit: bool);
-    fn cfs_decode_start() -> u64;
+    fn cfs_measure_start() -> u64;
+    fn cfs_account_payload_crc(sb: *mut c_void, start: u64, len: usize, failed: bool);
     fn cfs_account_decode(sb: *mut c_void, start: u64, len: usize, failed: bool);
 }
 
@@ -521,7 +522,12 @@ unsafe fn fill_chunk(state: &mut ReadState, ext: ChunkRead) -> Result {
     })?;
     // SAFETY: A successful block read initialized exactly ext.stored bytes.
     let stored = unsafe { slice::from_raw_parts(target, ext.stored) };
-    if format::crc32(stored) != ext.crc {
+    // SAFETY: The clock helper has no lifetime requirements.
+    let start = unsafe { cfs_measure_start() };
+    let bad_crc = format::crc32(stored) != ext.crc;
+    // SAFETY: The live mount owns the counters and start uses the same clock.
+    unsafe { cfs_account_payload_crc(state.sb, start, stored.len(), bad_crc) };
+    if bad_crc {
         return Err(EIO);
     }
     if !ext.raw {
@@ -534,7 +540,7 @@ unsafe fn fill_chunk(state: &mut ReadState, ext: ChunkRead) -> Result {
             )
         };
         // SAFETY: The clock helper takes no arguments and has no lifetime requirements.
-        let start = unsafe { cfs_decode_start() };
+        let start = unsafe { cfs_measure_start() };
         let decoded = decoder.decode(stored, output);
         // SAFETY: The mount is live and start came from the matching clock.
         unsafe { cfs_account_decode(state.sb, start, stored.len(), decoded.is_err()) };
