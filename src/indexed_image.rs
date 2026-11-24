@@ -1265,12 +1265,22 @@ mod tests {
                 args.push(OsString::from("--preserve-mtime"));
             }
             run(args.into_iter()).unwrap();
-            let image = File::open(target).unwrap();
+            let image = File::open(&target).unwrap();
             let checkpoint = indexed_check::load(&image, 65536).unwrap().current;
             for (index, expected) in expected.into_iter().enumerate() {
                 let inode = find_inode(&image, checkpoint, index as u64 + 1).unwrap();
                 assert_eq!(inode.mtime_ns, expected);
             }
+            let before = find_inode(&image, checkpoint, 2).unwrap();
+            chmod(&target, 2, 0o600).unwrap();
+            let updated = indexed_check::load(&image, 65536).unwrap().current;
+            assert_eq!(
+                find_inode(&image, updated, 2).unwrap(),
+                InodeRecord {
+                    mode: 0o100600,
+                    ..before
+                }
+            );
         }
     }
 
