@@ -178,6 +178,7 @@ int cfs_read_bytes(struct super_block *sb, u64 offset, u8 *dst, size_t len);
 void cfs_account_chunk_cache(struct super_block *sb, bool hit);
 u64 cfs_measure_start(void);
 void cfs_account_indexed_checkpoint(struct super_block *sb, u64 start, bool validation);
+void cfs_account_indexed_claims(struct super_block *sb, u64 start, bool reserve);
 void cfs_account_indexed_retained_merge(struct super_block *sb, u64 start);
 void cfs_account_write_allocation(struct super_block *sb, u64 start);
 void cfs_account_payload_crc(struct super_block *sb, u64 start, size_t len, bool failed);

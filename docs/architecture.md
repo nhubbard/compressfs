@@ -363,6 +363,12 @@ a volume sample.
 - `indexed_retained_merge_ns` is the part of `indexed_validation_ns` spent
   reconciling staged claims with the retained checkpoint and rebuilding
   the free-space ranges. It covers indexed write and attribute publication.
+- `indexed_claim_reserve_ns` measures allocation of the staged claim map
+  when namespace validation reuses a verified snapshot. The separate
+  attribute-only fast path is outside this counter.
+  `indexed_claim_stage_ns` measures construction of that map for a
+  single-extent edit, including any recompression candidate scan. Both
+  counters are separate parts of `indexed_validation_ns`.
 - `read_workspace_inits` counts reader slots initialized since mount.
 - `decode_workspace_inits` counts Zstd workspace allocations, including
   work on the writer and background recompression paths.

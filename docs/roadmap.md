@@ -146,6 +146,11 @@ set of extent changes directly into the new namespace claims removes a
 full temporary copy of the allocation map. In a follow-up run,
 insertion and fsync took 289 ms, including 270 ms of staged validation
 and 8 ms of checkpoint I/O, with six backing read windows.
+At 5,340,577 permuted extents, one instrumented append spent 1.46 s in
+validation. Reserving the staged claim map took 1.17 s, filling it took
+122 ms, and reconciling the retained allocations took 176 ms. The cost
+in this QEMU run points first to reducing the map's allocation size or
+sharing unchanged storage across commits.
 Single-extent edits also carry forward verified per-inode totals and
 apply the replacement's accounting delta. Edits confined to one-block
 extents can retain the recompression candidate list when the orphan

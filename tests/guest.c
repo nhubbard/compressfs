@@ -371,7 +371,7 @@ static unsigned long long metric_value(const char *report, const char *key)
 
 static unsigned long long report_metric(int fd, const char *attribute, const char *key)
 {
-	char report[2048];
+	char report[4096];
 	ssize_t len = fgetxattr(fd, attribute, report, sizeof(report) - 1);
 
 	check(len > 0 && (size_t)len < sizeof(report), "read statistics report");
@@ -7241,6 +7241,8 @@ static void verify_indexed_wide(void)
 	unsigned long long reads = io_metric(root, "read_windows");
 	unsigned long long validation = io_metric(root, "indexed_validation_ns");
 	unsigned long long merge = io_metric(root, "indexed_retained_merge_ns");
+	unsigned long long reserve = io_metric(root, "indexed_claim_reserve_ns");
+	unsigned long long stage = io_metric(root, "indexed_claim_stage_ns");
 	unsigned long long checkpoint_io = io_metric(root, "checkpoint_io_ns");
 
 	start = monotonic_ns();
@@ -7253,7 +7255,12 @@ static void verify_indexed_wide(void)
 	check(reads <= 32, "wide insertion reads the changed paths and namespace only");
 	validation = io_metric(root, "indexed_validation_ns") - validation;
 	merge = io_metric(root, "indexed_retained_merge_ns") - merge;
-	check(merge > 0 && merge <= validation, "measure retained claims inside staged validation");
+	reserve = io_metric(root, "indexed_claim_reserve_ns") - reserve;
+	stage = io_metric(root, "indexed_claim_stage_ns") - stage;
+	check(merge && reserve && stage && merge + reserve + stage <= validation,
+	      "measure disjoint indexed allocation map stages inside validation");
+	printf("VM: indexed wide claim reservation %llu ms, claim staging %llu ms\n",
+	       reserve / 1000000, stage / 1000000);
 	printf("VM: indexed wide validation %llu ms (%llu ms retained merge), checkpoint I/O %llu ms, %llu read windows\n",
 	       validation / 1000000, merge / 1000000,
 	       (io_metric(root, "checkpoint_io_ns") - checkpoint_io) / 1000000, reads);

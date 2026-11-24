@@ -742,7 +742,12 @@ fn load_namespace(
                 .checked_add(namespace.len())
                 .and_then(|count| count.checked_add(additions))
                 .ok_or(EOVERFLOW)?;
-            claims.sorted = KVVec::with_capacity(capacity, GFP_KERNEL)?;
+            // SAFETY: The clock takes no arguments and sb remains pinned for validation.
+            let started = unsafe { super::cfs_measure_start() };
+            let reserved = KVVec::with_capacity(capacity, GFP_KERNEL);
+            // SAFETY: Validation owns a live superblock for metric accounting.
+            unsafe { super::cfs_account_indexed_claims(sb, started, true) };
+            claims.sorted = reserved?;
         }
         if let Some(previous) = verified_mount {
             let mut staged = mount.inodes.iter_mut();
@@ -809,12 +814,18 @@ fn load_namespace(
         };
         if let Some(edit) = extent_edit {
             let previous = verified_mount.ok_or(EUCLEAN)?;
-            edit.merge_claims(
-                verified_extents.ok_or(EUCLEAN)?,
+            let prior_claims = verified_extents.ok_or(EUCLEAN)?;
+            // SAFETY: The clock takes no arguments and sb remains pinned for validation.
+            let started = unsafe { super::cfs_measure_start() };
+            let staged = edit.merge_claims(
+                prior_claims,
                 previous.last_inode_page.max(previous.last_directory_page),
                 &namespace,
                 record_claims,
-            )?;
+            );
+            // SAFETY: Validation owns a live superblock for metric accounting.
+            unsafe { super::cfs_account_indexed_claims(sb, started, false) };
+            staged?;
         } else if let Some(verified) = verified_extents {
             let extents = verified.sorted.iter().filter(|claim| claim.kind == 0);
             for claim in merge_indexed_claims(namespace.iter(), extents) {
