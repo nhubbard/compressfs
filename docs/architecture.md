@@ -226,7 +226,7 @@ operations can contain values from slightly different instants.
   replacements by level. `recompress_reclaims` counts metadata-only
   checkpoint publications that release allocations after recompression.
 - `recompress_busy` counts worker attempts deferred by a blocked write
-  gate, snapshot contention, staged writes, foreground mutation, or renewed
+  gate, snapshot contention, staged writes, foreground reads or mutation, or renewed
   file activity before publication. `recompress_no_space` counts attempts
   blocked by the free-space reserve or a failed extent allocation.
   `recompress_errors` counts operational failures while selecting, encoding,

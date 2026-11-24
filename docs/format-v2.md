@@ -250,8 +250,10 @@ and writable mappings are outside this implementation. Background recompression 
 Pass `recompress=60` when mounting v2 read-write to enable the worker on
 kernels built with Zstd compression support. Omit the option or use zero
 to disable it. Positive values specify the cold interval in seconds, up to
-86400. Active buffered reads, writes, and truncate operations reset the
-file's idle timer. The first Zstd level-10 pass waits for the shorter of five
+86400. Buffered reads, writes, truncate operations, and mmap faults that
+load a folio reset the file's idle timer. Reads through already mapped
+pages run without a filesystem callback. Active buffered reads also
+defer background selection and publication across the volume. The first Zstd level-10 pass waits for the shorter of five
 seconds and the configured interval. Level 19 is eligible after the full
 interval. Configuration is fixed for the lifetime of the superblock.
 

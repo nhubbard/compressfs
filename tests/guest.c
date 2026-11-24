@@ -750,7 +750,15 @@ static void verify_online_recompression(void)
 	check(stats.logical == size && stats.stored == size && stats.raw == 8 &&
 	      stats.zstd == 0, "account raw extent before recompression");
 	for (int i = 0; i < 24; i++) {
-		check_window(fd, expected, size, i, 61);
+		const volatile unsigned char *mapping;
+
+		check(posix_fadvise(fd, 0, 4096, POSIX_FADV_DONTNEED) == 0,
+		      "discard cached file page before mapped demand read");
+		mapping = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+		check(mapping != MAP_FAILED && madvise((void *)mapping, 4096, MADV_RANDOM) == 0,
+		      "disable speculative mapped readahead");
+		check(mapping[i] == expected[i], "demand fault sees hot data");
+		check(munmap((void *)mapping, 4096) == 0, "unmap hot data");
 		check(fstat(fd, &compressed) == 0 && compressed.st_blocks == raw.st_blocks,
 		      "hot data stays raw");
 		usleep(100000);
@@ -816,7 +824,7 @@ static void verify_online_recompression(void)
 	check(umount(ROOT) == 0, "compressed unmount");
 	detach(loop);
 	free(expected);
-	puts("VM: hot access kept eight chunks raw, then cold level-10 and level-19 compression persisted");
+	puts("VM: mapped demand reads kept eight chunks raw, then cold level-10 and level-19 compression persisted");
 }
 
 static void verify_low_space_recompression(void)

@@ -726,6 +726,7 @@ static int cfs_read_folio(struct file *file, struct folio *folio)
 	struct cfs_read_workspace *workspace;
 	ssize_t len;
 
+	cfs_note_access(inode);
 	workspace = cfs_begin_read(s, inode, folio_pos(folio));
 	len = cfs_read_span_locked(s, &workspace->state, inode, folio_pos(folio), folio_size(folio), &data);
 	if (len >= 0)
@@ -774,14 +775,21 @@ static void cfs_readahead(struct readahead_control *ractl)
 static ssize_t cfs_rw_read(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
+	struct cfs_sb *s = inode->i_sb->s_fs_info;
+	bool track = s->last_touch != NULL;
 	ssize_t ret;
 
 	if (iocb->ki_flags & (IOCB_NOWAIT | IOCB_DIRECT))
 		return -EOPNOTSUPP;
-	cfs_note_access(inode);
+	if (track) {
+		atomic_inc(&s->foreground);
+		cfs_note_access(inode);
+	}
 	inode_lock_shared(inode);
 	ret = generic_file_read_iter(iocb, to);
 	inode_unlock_shared(inode);
+	if (track)
+		atomic_dec(&s->foreground);
 	return ret;
 }
 
