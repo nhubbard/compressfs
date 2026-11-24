@@ -4311,7 +4311,11 @@ static void verify_indexed_cold_write(const char *device)
 	check(rename(ROOT "/work/candidate", ROOT "/work/new-candidate") == 0 &&
 	      report_metric(root, STATS_XATTR, "recompress_candidates") == candidates + 1,
 	      "retain the recompression candidate after rename");
-	check(unlink(ROOT "/work/new-candidate") == 0 &&
+	check(link(ROOT "/work/new-candidate", ROOT "/work/candidate-alias") == 0 &&
+	      unlink(ROOT "/work/new-candidate") == 0 &&
+	      report_metric(root, STATS_XATTR, "recompress_candidates") == candidates + 1,
+	      "retain the recompression candidate while a hard link remains");
+	check(unlink(ROOT "/work/candidate-alias") == 0 &&
 	      report_metric(root, STATS_XATTR, "recompress_candidates") == candidates &&
 	      report_metric(root, STATS_XATTR, "orphan_allocated_bytes") >= 8192,
 	      "exclude the open orphan from recompression candidates");
