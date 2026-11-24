@@ -2416,6 +2416,32 @@ static void verify_indexed(void)
 	      "indexed sparse growth cannot reveal truncated bytes after remount");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount indexed truncate readback");
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount branched indexed volume for namespace creation");
+	check(mkdir(ROOT "/created", 0750) == 0 &&
+	      stat(ROOT, &right) == 0 && right.st_nlink == 3 &&
+	      stat(ROOT "/created", &right) == 0 && right.st_ino == 252 &&
+	      (right.st_mode & 0777) == 0750 && right.st_nlink == 2,
+	      "indexed mkdir publishes a distinct inode and updates the parent");
+	fd = open(ROOT "/created/sample", O_CREAT | O_EXCL | O_RDWR, 0640);
+	check(fd >= 0 && fstat(fd, &left) == 0 && left.st_ino == 253 &&
+	      (left.st_mode & 0777) == 0640 &&
+	      write(fd, "created", 7) == 7 && fsync(fd) == 0,
+	      "create and write an indexed regular file in the new directory");
+	check(open(ROOT "/created/sample", O_CREAT | O_EXCL | O_RDWR, 0640) < 0 &&
+	      errno == EEXIST, "indexed exclusive create refuses a duplicate name");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount after indexed namespace creation");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "remount new indexed directory");
+	fd = open_file(ROOT "/created/sample");
+	check(fstat(fd, &left) == 0 && left.st_ino == 253 &&
+	      pread(fd, bytes, sizeof(bytes), 0) == 7 && !memcmp(bytes, "created", 7),
+	      "indexed mkdir and file creation persist after remount");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount indexed namespace creation readback");
 	detach(loop);
 	puts("VM: branched indexed directory and compressed reads verified");
 }

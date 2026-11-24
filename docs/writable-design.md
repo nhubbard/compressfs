@@ -334,8 +334,13 @@ Each write commits up to one logical chunk, with partial overwrites
 and sparse extension. The new payload and both replacement tree paths
 become visible together after checkpoint publication. Truncate prunes
 only the target inode's extent range, clips the boundary extent, and
-preserves holes when growing. Namespace mutations and adaptive
-recompression remain unavailable on indexed volumes.
+preserves holes when growing. Indexed mounts support regular-file
+creation and `mkdir` under existing directories. Creation stores a
+fresh inode number and publishes both namespace roots together.
+It currently repacks both namespace indexes into free blocks on
+each create, so space and work scale with the existing namespace.
+Rename, removal, and adaptive recompression remain unavailable on
+indexed volumes.
 The optional `verify_allocations` mount checks ownership across both
 retained checkpoints and reconciles per-inode allocation totals.
 Verified mounts report the resulting free space through `statfs`.

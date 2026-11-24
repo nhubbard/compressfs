@@ -8,7 +8,7 @@ use core::{ffi::c_void, mem::size_of, ptr, slice};
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox, KVVec},
     error::{
-        code::{EFBIG, EINVAL, ENOSPC, ENXIO, EOVERFLOW, EROFS, EUCLEAN},
+        code::{EEXIST, EFBIG, EINVAL, ENOSPC, ENXIO, EOVERFLOW, EROFS, EUCLEAN},
         Result,
     },
 };
@@ -31,10 +31,10 @@ mod inode_page;
 )]
 mod namespace_tree;
 
-use directory_page::DirectoryLeaf;
+use directory_page::{DirectoryLeaf, DirectoryRecord};
 use indexed_checkpoint::{IndexedCheckpoint, IndexedCheckpoints};
 use inode_page::{InodeLeaf, InodeRecord};
-use namespace_tree::Index;
+use namespace_tree::{Branch, Child, Index, Key};
 
 const PAGE: usize = extent_wire::PAGE_SIZE;
 const START: u64 = crate::paged_wire::DATA_START;
@@ -806,6 +806,235 @@ unsafe extern "C" fn cfs_truncate_indexed(
         // SAFETY: C lends distinct writable output slots.
         unsafe {
             allocated.write(total);
+            free_blocks.write(mount.space.free_bytes / PAGE as u64);
+        }
+        Ok(())
+    })();
+    result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+fn pack_branches(
+    mut children: KVVec<Child<'_>>,
+    index: Index,
+    geometry: extent_wire::Geometry,
+    page: &mut extent_wire::Page,
+    reserve: &mut impl FnMut() -> Result<u64>,
+    put: &mut impl FnMut(u64, &extent_wire::Page) -> Result,
+) -> Result<u64> {
+    for level in 1..=namespace_tree::MAX_LEVEL {
+        if children.len() <= 1 {
+            return Ok(children.first().map_or(0, |child| child.address));
+        }
+        let mut next = KVVec::new();
+        let mut remaining = &children[..];
+        while !remaining.is_empty() {
+            let count = Branch::fit(remaining);
+            if count == 0 {
+                return Err(EUCLEAN);
+            }
+            let (group, rest) = remaining.split_at(count);
+            let address = reserve()?;
+            Branch::encode(page, index, geometry, address, level, group)?;
+            put(address, page)?;
+            next.push(
+                Child {
+                    lower: group[0].lower,
+                    address,
+                },
+                GFP_KERNEL,
+            )?;
+            remaining = rest;
+        }
+        children = next;
+    }
+    if children.len() != 1 {
+        return Err(ENOSPC);
+    }
+    Ok(children[0].address)
+}
+
+fn pack_namespace(
+    geometry: extent_wire::Geometry,
+    inodes: &[InodeRecord],
+    entries: &[DirectoryRecord<'_>],
+    page: &mut extent_wire::Page,
+    mut reserve: impl FnMut() -> Result<u64>,
+    mut put: impl FnMut(u64, &extent_wire::Page) -> Result,
+) -> Result<(u64, u64)> {
+    let mut children = KVVec::new();
+    for records in inodes.chunks(inode_page::MAX_RECORDS) {
+        let address = reserve()?;
+        InodeLeaf::encode(page, address, START, geometry.capacity, records).map_err(|_| EUCLEAN)?;
+        put(address, page)?;
+        children.push(
+            Child {
+                lower: Key {
+                    number: records[0].number,
+                    name: &[],
+                },
+                address,
+            },
+            GFP_KERNEL,
+        )?;
+    }
+    let inode_root = pack_branches(
+        children,
+        Index::Inode,
+        geometry,
+        page,
+        &mut reserve,
+        &mut put,
+    )?;
+    let mut children = KVVec::new();
+    let mut remaining = entries;
+    while !remaining.is_empty() {
+        let count = DirectoryLeaf::fit(remaining);
+        if count == 0 {
+            return Err(EUCLEAN);
+        }
+        let (group, rest) = remaining.split_at(count);
+        let address = reserve()?;
+        DirectoryLeaf::encode(page, address, START, geometry.capacity, group)
+            .map_err(|_| EINVAL)?;
+        put(address, page)?;
+        children.push(
+            Child {
+                lower: Key {
+                    number: group[0].parent,
+                    name: group[0].name,
+                },
+                address,
+            },
+            GFP_KERNEL,
+        )?;
+        remaining = rest;
+    }
+    let directory_root = pack_branches(
+        children,
+        Index::Directory,
+        geometry,
+        page,
+        &mut reserve,
+        &mut put,
+    )?;
+    Ok((inode_root, directory_root))
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_indexed_next_inode(metadata: *const u8, number: *mut u64) -> i32 {
+    // SAFETY: The caller pins the mount and serializes namespace mutation.
+    let mount = unsafe { &*metadata.cast::<IndexedMount>() };
+    let next = mount.checkpoint.next_inode;
+    if next == u64::MAX || usize::try_from(next).is_err() || mount.inodes.len() >= u32::MAX as usize
+    {
+        return ENOSPC.to_errno();
+    }
+    // SAFETY: C lends an exclusive result slot.
+    unsafe { number.write(next) };
+    0
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_create_indexed(
+    sb: *mut c_void,
+    metadata: *mut u8,
+    parent: u64,
+    entry: *const Entry,
+    free_blocks: *mut u64,
+    failure_stage: *mut u32,
+) -> i32 {
+    let result = (|| -> Result {
+        // SAFETY: The caller holds the snapshot lock and pins the input entry.
+        let (mount, entry) = unsafe { (&mut *metadata.cast::<IndexedMount>(), &*entry) };
+        if !(1..=directory_page::NAME_MAX).contains(&entry.len) || entry.mode & !0o777 != 0 {
+            return Err(EINVAL);
+        }
+        // SAFETY: A live VFS qstr owns the entry name for the whole transaction.
+        let name = unsafe { slice::from_raw_parts(entry.name, entry.len) };
+        let current = mount.checkpoint;
+        let number = current.next_inode;
+        if number != (entry.index as u64).checked_add(2).ok_or(EUCLEAN)? {
+            return Err(EUCLEAN);
+        }
+        let next_inode = number.checked_add(1).ok_or(ENOSPC)?;
+        let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
+        if !directory(mount.inode(parent)?) {
+            return Err(EINVAL);
+        }
+        let mut inodes = KVVec::new();
+        for inode in &mount.inodes {
+            let mut record = inode.record;
+            if record.number == parent && entry.directory {
+                record.links = record.links.checked_add(1).ok_or(ENOSPC)?;
+            }
+            inodes.push(record, GFP_KERNEL)?;
+        }
+        inodes.push(
+            InodeRecord {
+                number,
+                mode: entry.mode | if entry.directory { 0o040000 } else { 0o100000 },
+                uid: entry.uid,
+                gid: entry.gid,
+                links: if entry.directory { 2 } else { 1 },
+                size: 0,
+                allocated: 0,
+            },
+            GFP_KERNEL,
+        )?;
+        let slot = match mount
+            .entries
+            .binary_search_by(|record| (record.parent, mount.label(record)).cmp(&(parent, name)))
+        {
+            Ok(_) => return Err(EEXIST),
+            Err(slot) => slot,
+        };
+        let record = |entry: &Name| DirectoryRecord {
+            parent: entry.parent,
+            inode: entry.inode,
+            name: mount.label(entry),
+        };
+        let mut entries = KVVec::new();
+        for row in mount.entries[..slot]
+            .iter()
+            .map(record)
+            .chain([DirectoryRecord {
+                parent,
+                inode: number,
+                name,
+            }])
+            .chain(mount.entries[slot..].iter().map(record))
+        {
+            entries.push(row, GFP_KERNEL)?;
+        }
+        let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
+        let mut free = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
+        let mut scratch = Buffer::new(PAGE)?;
+        let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+        let (inode_root, directory_root) = pack_namespace(
+            geometry,
+            &inodes,
+            &entries,
+            scratch.bytes_mut().try_into().map_err(|_| EUCLEAN)?,
+            || free.next().ok_or(ENOSPC),
+            |offset, page| {
+                // SAFETY: The reservations come from verified aligned free ranges.
+                unsafe { super::write_blocks(sb, offset, page) }
+            },
+        )?;
+        let next = IndexedCheckpoint {
+            sequence,
+            next_inode,
+            inode_root,
+            directory_root,
+            ..current
+        };
+        drop(entries);
+        // SAFETY: C pins the device and holds the exclusive publication lock.
+        unsafe {
+            finish_indexed(sb, mount, next, &mut scratch, failure_stage)?;
+        }
+        // SAFETY: The caller lends a separate writable accounting slot.
+        unsafe {
             free_blocks.write(mount.space.free_bytes / PAGE as u64);
         }
         Ok(())
