@@ -138,6 +138,10 @@ struct cfs_sb {
 	u32 max_folio_order;
 	bool pair_readahead;
 	struct rw_semaphore snapshot_lock;
+	struct mutex space_stats_lock;
+	struct cfs_space_stats space_stats;
+	u64 space_stats_sequence;
+	bool space_stats_valid;
 	wait_queue_head_t checkpoint_wait;
 	bool private_checkpoint;
 	u8 *metadata;
@@ -2008,9 +2012,24 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 	if (!root && !S_ISREG(inode->i_mode))
 		return -ENODATA;
 	seq_buf_init(&report, value, sizeof(value));
+	if (root)
+		mutex_lock(&s->space_stats_lock);
 	down_read(&s->snapshot_lock);
-	ret = cfs_space_stats(&s->commit, s->metadata, s->length, s->info.image_len,
-			      index, &stats);
+	/* Cache committed totals only. Pending reservations and mount state
+	 * can change without publishing a new checkpoint.
+	 */
+	if (root && s->space_stats_valid && s->space_stats_sequence == s->commit.sequence) {
+		stats = s->space_stats;
+		ret = 0;
+	} else {
+		ret = cfs_space_stats(&s->commit, s->metadata, s->length, s->info.image_len,
+				      index, &stats);
+		if (!ret && root) {
+			s->space_stats = stats;
+			s->space_stats_sequence = s->commit.sequence;
+			s->space_stats_valid = true;
+		}
+	}
 	if (!ret)
 		seq_buf_printf(&report,
 				"version=1\nformat=%u\nsequence=%llu\n"
@@ -2062,6 +2081,8 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 				 (unsigned int)-s->checkpoint_error, s->checkpoint_error_stage);
 	}
 	up_read(&s->snapshot_lock);
+	if (root)
+		mutex_unlock(&s->space_stats_lock);
 	if (ret)
 		return ret;
 	if (seq_buf_has_overflowed(&report))
@@ -2254,6 +2275,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (!s)
 		return -ENOMEM;
 	sb->s_fs_info = s;
+	mutex_init(&s->space_stats_lock);
 	get_random_bytes(s->mount_id, sizeof(s->mount_id));
 	for (unsigned int i = 0; i < CFS_METRICS; i++)
 		atomic64_set(&s->metrics[i], 0);

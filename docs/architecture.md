@@ -223,7 +223,9 @@ The report is UTF-8 text with one decimal `key=value` field per line.
 Compare stored bytes with mapped bytes to separate hole savings from
 payload size. Current payload totals exclude metadata and payloads reachable exclusively
 from the older checkpoint. Accounting survives remount because
-it comes from checkpoint metadata.
+it comes from checkpoint metadata. The first volume report for a
+checkpoint scans its metadata. Subsequent reads reuse the committed
+totals and sample pending reservations and mount state again.
 
 ## Checkpoint allocation indexes
 
