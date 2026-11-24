@@ -1902,6 +1902,18 @@ fn fsck_repairs_indexed_from_either_surviving_checkpoint() {
         assert_eq!(scratch.fsck(&["-n", "damaged"]).status.code(), Some(4));
 
         let output = format!("repaired-{damaged_sequence}");
+        let inspection = run(&["inspect", "damaged"]);
+        assert!(inspection.status.success(), "{:?}", inspection.stderr);
+        let report = String::from_utf8_lossy(&inspection.stdout);
+        assert!(report
+            .lines()
+            .any(|line| line == format!("sequence={}", 1 - damaged_sequence)));
+        assert!(report.lines().any(|line| line == "checkpoint_degraded=1"));
+        assert!(!report.contains("free_data_bytes="));
+        let chunk = run(&["read-chunk", "damaged", "2", "0"]);
+        assert!(chunk.status.success(), "{:?}", chunk.stderr);
+        assert_eq!(chunk.stdout, [b'Z'; 131072]);
+
         let repaired = scratch.fsck(&["--repair-copy", &output, "damaged"]);
         assert_eq!(repaired.status.code(), Some(1), "{:?}", repaired.stderr);
         let surviving_sequence = 1 - damaged_sequence;

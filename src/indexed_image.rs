@@ -408,9 +408,14 @@ fn chmod(path: &Path, number: u64, mode: u16) -> io::Result<()> {
 
 fn read_chunk(source: &Path, inode: u64, chunk: u32) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(source, false)?;
-    let retained = indexed_check::load_readable(&file, capacity)?;
-    indexed_check::verify_layout(&file, &retained, |_| Ok(()))?;
+    let (retained, _, _) = indexed_check::readable_layout(&file, capacity)?;
     let current = retained.current;
+    if retained.degraded {
+        eprintln!(
+            "reading indexed chunk from surviving checkpoint {}",
+            current.sequence
+        );
+    }
     let extent = extent_tree::lookup(
         current.extent_root,
         DATA_START,
@@ -581,8 +586,7 @@ fn trim(path: &Path, device: bool) -> io::Result<()> {
 
 fn inspect(source: &Path) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(source, false)?;
-    let retained = indexed_check::load_readable(&file, capacity)?;
-    let (totals, usage) = indexed_check::verify_layout(&file, &retained, |_| Ok(()))?;
+    let (retained, totals, usage) = indexed_check::readable_layout(&file, capacity)?;
     let current = retained.current;
     let previous = usize::from(retained.previous.is_some());
     let payload = usage.payload_per_root[previous];

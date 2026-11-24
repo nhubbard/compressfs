@@ -410,7 +410,9 @@ an unreadable older tree also degrades the mount while retaining
 the newest readable generation. Reports omit free-space and retained-space
 totals until checkpoint redundancy is repaired. Offline indexed
 `inspect` and `read-chunk` can also use the surviving checkpoint
-when a header read returns an I/O error.
+when a header read returns an I/O error or exactly one metadata tree
+passes verification. A cross-checkpoint allocation conflict with two
+individually valid trees still fails inspection.
 
 `mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY`
 builds an offline-testable indexed image from a directory tree.

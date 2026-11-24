@@ -158,7 +158,7 @@ pub(crate) fn load(file: &File, capacity: u64) -> io::Result<IndexedCheckpoints>
 
 // Read-only recovery may examine a surviving slot after a device read error.
 // A failed read must never be mistaken for a blank alternate slot.
-pub(crate) fn load_readable(file: &File, capacity: u64) -> io::Result<IndexedCheckpoints> {
+fn load_readable(file: &File, capacity: u64) -> io::Result<IndexedCheckpoints> {
     let mut unreadable = None;
     let selected =
         IndexedCheckpoints::load(capacity, &mut [0; PAGE_SIZE], |offset, page| {
@@ -301,17 +301,59 @@ pub(crate) fn check(file: &File, capacity: u64) -> io::Result<u8> {
     }
 }
 
+fn recoverable(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+    ) || error.raw_os_error() == Some(libc::EIO)
+}
+
+fn surviving(checkpoint: IndexedCheckpoint) -> IndexedCheckpoints {
+    IndexedCheckpoints {
+        current: checkpoint,
+        previous: None,
+        degraded: true,
+    }
+}
+
+pub(crate) fn readable_layout(
+    file: &File,
+    capacity: u64,
+) -> io::Result<(
+    IndexedCheckpoints,
+    NamespaceTotals,
+    extent_tree::AllocationUsage,
+)> {
+    let retained = load_readable(file, capacity)?;
+    let layout = |roots: &IndexedCheckpoints| verify_layout(file, roots, |_| Ok(()));
+    let error = match layout(&retained) {
+        Ok((totals, usage)) => return Ok((retained, totals, usage)),
+        Err(error) if recoverable(&error) => error,
+        Err(error) => return Err(error),
+    };
+    let Some(older) = retained.previous else {
+        return Err(error);
+    };
+    let newer = surviving(retained.current);
+    let older = surviving(older);
+    let check = |roots: &IndexedCheckpoints| match layout(roots) {
+        Ok(layout) => Ok(Some(layout)),
+        Err(error) if recoverable(&error) => Ok(None),
+        Err(error) => Err(error),
+    };
+    match (check(&newer)?, check(&older)?) {
+        (Some((totals, usage)), None) => Ok((newer, totals, usage)),
+        (None, Some((totals, usage))) => Ok((older, totals, usage)),
+        // Two individually valid layouts may conflict over ownership.
+        _ => Err(error),
+    }
+}
+
 pub(crate) fn repair(
     file: &File,
     capacity: u64,
     output: Option<&std::path::Path>,
 ) -> io::Result<u8> {
-    let recoverable = |error: &io::Error| {
-        matches!(
-            error.kind(),
-            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
-        ) || error.raw_os_error() == Some(libc::EIO)
-    };
     let retained = load_readable(file, capacity)?;
     if !retained.degraded {
         match verify(file, &retained) {
@@ -324,16 +366,11 @@ pub(crate) fn repair(
             Err(error) => return Err(error),
         }
     }
-    let single = |current| IndexedCheckpoints {
-        current,
-        previous: None,
-        degraded: true,
-    };
-    let (checkpoint, usage) = match verify(file, &single(retained.current)) {
+    let (checkpoint, usage) = match verify(file, &surviving(retained.current)) {
         Ok((_, usage)) => (retained.current, usage),
         Err(error) if recoverable(&error) => {
             let older = retained.previous.ok_or(error)?;
-            let (_, usage) = verify(file, &single(older))?;
+            let (_, usage) = verify(file, &surviving(older))?;
             (older, usage)
         }
         Err(error) => return Err(error),
