@@ -4353,6 +4353,56 @@ static void partition_range_copy(void)
 	      unlink(ROOT "/work/range-copy") == 0, "remove the range copy fixture");
 }
 
+static uint64_t monotonic_ns(void);
+
+static void verify_partition_artifact(int fd, unsigned int generation)
+{
+	unsigned char bytes[16];
+	struct stat st;
+
+	check(fstat(fd, &st) == 0 && st.st_size == CHUNK + 8 &&
+	      pread(fd, bytes, sizeof(bytes), CHUNK - 8) == sizeof(bytes),
+	      "read across a published build artifact chunk boundary");
+	for (size_t i = 0; i < sizeof(bytes); i++)
+		check(bytes[i] == (i < 8 ? 'A' : 'a') + generation,
+		      "verify the expected build artifact generation");
+}
+
+static void partition_artifact_churn(void)
+{
+	const char *published = ROOT "/work/artifact";
+	const char *staged = ROOT "/work/artifact.tmp";
+	unsigned char *data = malloc(CHUNK + 8);
+	int directory = open_file(ROOT "/work");
+	int previous = -1;
+	uint64_t start = monotonic_ns();
+
+	check(data != NULL, "allocate a multi-chunk build artifact");
+	for (unsigned int generation = 0; generation < 8; generation++) {
+		int fd = open(staged, O_CREAT | O_EXCL | O_RDWR, 0600);
+
+		memset(data, 'A' + generation, CHUNK);
+		memset(data + CHUNK, 'a' + generation, 8);
+		check(fd >= 0 && write(fd, data, CHUNK + 8) == CHUNK + 8 && fsync(fd) == 0 &&
+		      rename(staged, published) == 0 && fsync(directory) == 0,
+		      "write and atomically publish a build artifact");
+		int current = open_file(published);
+
+		verify_partition_artifact(current, generation);
+		if (previous >= 0) {
+			verify_partition_artifact(previous, generation - 1);
+			close(previous);
+		}
+		previous = current;
+		close(fd);
+	}
+	printf("VM: published and verified 8 replacement build artifacts in %llu ms\n",
+	       (unsigned long long)((monotonic_ns() - start) / 1000000));
+	close(previous);
+	close(directory);
+	free(data);
+}
+
 static void partition_file_commands(void)
 {
 	char *copy[] = {"/bin/cp", ROOT "/sample", ROOT "/work/copied", NULL};
@@ -5248,6 +5298,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	struct stat dir;
 
 	partition_namespace_churn(device);
+	partition_artifact_churn();
 	partition_sparse_copy();
 	check(utimensat(AT_FDCWD, ROOT "/work/sparse-copy", indexed_boundary_times, 0) == 0,
 	      "commit both timestamp endpoints on the sparse partition file");
@@ -5340,6 +5391,9 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	      reopened.st_ctim.tv_sec == after_attrs.st_ctim.tv_sec &&
 	      reopened.st_ctim.tv_nsec == after_attrs.st_ctim.tv_nsec,
 	      "remount preserved ctime from chmod with the existing mode");
+	fd = open_file(ROOT "/work/artifact");
+	verify_partition_artifact(fd, 7);
+	close(fd);
 	verify_indexed_partition_file(0600);
 	verify_live_indexed_symlink();
 	verify_published_tmpfile();

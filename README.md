@@ -110,8 +110,12 @@ written with timestamps require an updated module
 and offline tools.
 The suite also checks `copy_file_range` over a compression chunk
 boundary, including a cached destination, and `sendfile` to another
-filesystem. Indexed writes continue across chunk boundaries within one
-syscall. Each chunk has its own checkpoint, so a later error can return
+filesystem. A synthetic build-artifact test repeatedly writes and syncs
+a multi-chunk temporary file, renames it over the published artifact,
+and syncs the directory. Open readers verify the replaced generation,
+and a remount verifies the final generation. Indexed writes continue
+across chunk boundaries within one syscall. Each chunk has its own
+checkpoint, so a later error can return
 the already committed prefix as a short write.
 `make vm-nvme-indexed-write-enospc` verifies that behavior on a full
 volume, including the file offset, failed retry, remount, and offline fsck.
