@@ -97,6 +97,8 @@ struct cfs_sb {
 	size_t length;
 	struct cfs_mount_info info;
 	struct cfs_commit_state commit;
+	u32 checkpoint_error_stage;
+	int checkpoint_error;
 	bool v2;
 	bool mounted_writable;
 	bool remounting_ro;
@@ -148,20 +150,31 @@ bool cfs_recompress_cold(struct super_block *sb, u32 index, u32 level)
 	return time_after_eq64(get_jiffies_64(), touched + (u64)seconds * HZ);
 }
 
+/* Called under the exclusive snapshot lock after publication has failed. */
+static void cfs_checkpoint_failed(struct cfs_sb *s, int error, u32 stage)
+{
+	s->checkpoint_error = error;
+	s->checkpoint_error_stage = stage;
+	s->commit.frozen = true;
+	pr_err_ratelimited("compressfs (%s): checkpoint after sequence %llu failed at stage %u: %d\n",
+			   s->read.sb->s_id, s->commit.sequence, stage, error);
+}
+
 /* Keep the prepared update private until both flushes have completed. */
 static int cfs_publish_checkpoint(struct cfs_sb *s, struct cfs_prepared *prepared)
 {
+	u32 stage;
 	int ret;
 
 	WRITE_ONCE(s->private_checkpoint, true);
 	up_write(&s->snapshot_lock);
-	ret = cfs_write_pending(s->read.sb, &s->commit, prepared);
+	ret = cfs_write_pending(s->read.sb, &s->commit, prepared, &stage);
 	down_write(&s->snapshot_lock);
 	if (!ret)
 		ret = cfs_apply_pending(&s->commit, &s->metadata, &s->length, prepared,
 					&s->info.free_blocks);
 	if (ret)
-		s->commit.frozen = true;
+		cfs_checkpoint_failed(s, ret, stage);
 	WRITE_ONCE(s->private_checkpoint, false);
 	wake_up_all(&s->checkpoint_wait);
 	cfs_drop_pending(prepared);
@@ -577,6 +590,7 @@ static void cfs_writeback_work(struct work_struct *work)
 	struct cfs_prepared *finished = NULL;
 	struct inode *inode = NULL;
 	unsigned int nofs;
+	u32 stage;
 	int ret;
 
 	/* Freeze drains sync_fs before blocking internal writers. */
@@ -588,13 +602,13 @@ static void cfs_writeback_work(struct work_struct *work)
 		 * publishers. Readers may use the immutable overlay during I/O.
 		 */
 		up_write(&s->snapshot_lock);
-		ret = cfs_write_pending(sb, &s->commit, s->pending);
+		ret = cfs_write_pending(sb, &s->commit, s->pending, &stage);
 		down_write(&s->snapshot_lock);
 		if (!ret)
 			ret = cfs_apply_pending(&s->commit, &s->metadata, &s->length,
 						s->pending, &s->info.free_blocks);
 		if (ret) {
-			s->commit.frozen = true;
+			cfs_checkpoint_failed(s, ret, stage);
 			mapping_set_error(s->pending_inode->i_mapping, ret);
 		} else {
 			finished = s->pending;
@@ -1616,9 +1630,11 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 
 		ret += scnprintf(value + ret, sizeof(value) - ret,
 				 "retained_only_bytes=%llu\npending_reserved_bytes=%llu\n"
-				 "free_data_bytes=%llu\ncheckpoint_roots=%u\ncheckpoint_degraded=%u\n",
+				 "free_data_bytes=%llu\ncheckpoint_roots=%u\ncheckpoint_degraded=%u\n"
+				 "checkpoint_error=%u\ncheckpoint_error_stage=%u\n",
 				 stats.retained, stats.committed_free - min(stats.committed_free, available),
-				 available, s->commit.previous ? 2 : 1, s->commit.degraded);
+				 available, s->commit.previous ? 2 : 1, s->commit.degraded,
+				 (unsigned int)-s->checkpoint_error, s->checkpoint_error_stage);
 	}
 	up_read(&s->snapshot_lock);
 	if (ret < 0 || !buffer)

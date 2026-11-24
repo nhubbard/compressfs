@@ -379,6 +379,9 @@ static void verify_v2_uuid(int root)
 	check(report_metric(root, STATS_XATTR, "volume_uuid_hi") == UINT64_C(0x9bed3714e9094210) &&
 	      report_metric(root, STATS_XATTR, "volume_uuid_lo") == UINT64_C(0xba329a1c2859876f),
 	      "statistics identify the checkpoint volume");
+	check(!report_metric(root, STATS_XATTR, "checkpoint_error") &&
+	      !report_metric(root, STATS_XATTR, "checkpoint_error_stage"),
+	      "healthy mount reports no checkpoint error");
 }
 
 static void verify_v2(const char *name, const char *fixture, size_t tail_mapped, int degraded)
@@ -2234,6 +2237,13 @@ static void powercut(int inject_error, int reclaim_error, int failed_flush)
 		      "frozen accounting retains durable checkpoint");
 		int root = open_file(ROOT);
 
+		uint64_t stage = report_metric(root, STATS_XATTR, "checkpoint_error_stage");
+
+		check(report_metric(root, STATS_XATTR, "checkpoint_error") == EIO,
+		      "checkpoint diagnostics retain the original errno");
+		check(failed_flush ? stage == (failed_flush == 1 ? 4 : 6) :
+				     (stage == 2 || stage == 5),
+		      "checkpoint diagnostics identify the failing stage");
 		if (failed_flush)
 			check(io_metric(root, "flush_calls") == (unsigned int)failed_flush &&
 			      io_metric(root, "flush_errors") == 1 &&
@@ -2275,7 +2285,9 @@ static void powercut(int inject_error, int reclaim_error, int failed_flush)
 			check(stats.frozen && stats.sequence == 2 && !stats.pending &&
 			      stats.zstd == 1 && stats.raw == 1,
 			      "reclaim failure preserves published compressed checkpoint");
-			check(!io_metric(root, "recompress_reclaims") &&
+			check(report_metric(root, STATS_XATTR, "checkpoint_error") == EIO &&
+			      report_metric(root, STATS_XATTR, "checkpoint_error_stage") == 3 &&
+			      !io_metric(root, "recompress_reclaims") &&
 			      io_metric(root, "write_errors") > 0 &&
 			      io_metric(root, "recompress_errors") == 1 &&
 			      report_metric(root, STATS_XATTR, "retained_only_bytes") == CHUNK,

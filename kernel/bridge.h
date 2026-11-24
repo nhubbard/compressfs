@@ -174,7 +174,7 @@ int cfs_prepare_file(struct cfs_read_state *state, const struct cfs_commit_state
 		    u64 offset, const u8 *input, size_t len, u64 hole_end, u64 mtime_ns,
 		    struct cfs_write_result *output, struct cfs_prepared **pending);
 int cfs_write_pending(struct super_block *sb, const struct cfs_commit_state *commit,
-		      const struct cfs_prepared *pending);
+		      const struct cfs_prepared *pending, u32 *stage);
 int cfs_apply_pending(struct cfs_commit_state *commit,
 		      u8 **metadata, size_t *length, struct cfs_prepared *pending,
 		      u64 *free_blocks);

@@ -173,6 +173,8 @@ The report is UTF-8 text with one decimal `key=value` field per line.
 | `checkpoint_degraded` | Checkpointed volume root only. One if mounting fell back to a single checkpoint. A fresh sequence-zero volume with a blank alternate slot reports zero. The first successful publication restores redundancy. |
 | `retained_only_bytes` | Checkpointed volume root only. Allocations reachable exclusively from the older checkpoint. |
 | `pending_reserved_bytes` | Checkpointed volume root only. Data space reserved by accepted writeback, including pending data after a commit failure. |
+| `checkpoint_error` | Checkpointed volume root only. Positive errno for the failure that froze publication. Zero on a healthy mount. |
+| `checkpoint_error_stage` | Checkpointed volume root only. Zero on a healthy mount. Stages 1 through 7 are validation, payload write, metadata write, first flush, checkpoint slot write, final flush, and in-memory installation. |
 | `free_data_bytes` | Checkpointed volume root only. Bytes free of current allocations, retained allocations, and pending reservations. A frozen or read-only mount cannot allocate them. |
 
 Compare stored bytes with mapped bytes to separate hole savings from

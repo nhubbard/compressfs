@@ -1090,9 +1090,26 @@ fn prepare_snapshot(
     })
 }
 
+// Error stages are reported as integers in system.compressfs.stats.
+#[repr(u32)]
+enum CheckpointStage {
+    Validate = 1,
+    Payload,
+    Metadata,
+    Preflush,
+    Slot,
+    FinalFlush,
+    Install,
+}
+
 // SAFETY: The caller supplies a live superblock, pins both retained roots,
 // and reserves the prepared allocations.
-unsafe fn write_prepared(sb: *mut c_void, commit: &CommitState, prepared: &Prepared) -> Result {
+unsafe fn write_prepared(
+    sb: *mut c_void,
+    commit: &CommitState,
+    prepared: &Prepared,
+    stage: &mut CheckpointStage,
+) -> Result {
     let checkpoint = &prepared.checkpoint;
     let snapshot = prepared.snapshot.as_ref().ok_or(EIO)?;
     let len = checkpoint.length;
@@ -1100,6 +1117,7 @@ unsafe fn write_prepared(sb: *mut c_void, commit: &CommitState, prepared: &Prepa
     // SAFETY: The allocated payload, bank, and checkpoint are block-aligned.
     unsafe {
         if !prepared.payloads.is_empty() {
+            *stage = CheckpointStage::Payload;
             let mut segments = [WriteSegment::new(0, &[]); MAX_BATCH_CHUNKS];
             for (segment, payload) in segments.iter_mut().zip(prepared.payloads.iter()) {
                 *segment = WriteSegment::new(payload.record.extent.offset, payload.data.bytes());
@@ -1110,6 +1128,7 @@ unsafe fn write_prepared(sb: *mut c_void, commit: &CommitState, prepared: &Prepa
                 prepared.payloads.len(),
             ))?;
         }
+        *stage = CheckpointStage::Metadata;
         let padded = &snapshot.bytes()[..disk_v2::blocks(len as u64) as usize];
         if commit.inactive.is_null() {
             write_blocks(sb, checkpoint.bank(), padded)?;
@@ -1121,12 +1140,15 @@ unsafe fn write_prepared(sb: *mut c_void, commit: &CommitState, prepared: &Prepa
                 write_blocks(sb, checkpoint.bank() + run.start as u64, &padded[run])?;
             }
         }
+        *stage = CheckpointStage::Preflush;
         kernel::error::to_result(cfs_flush(sb))?;
+        *stage = CheckpointStage::Slot;
         write_blocks(
             sb,
             checkpoint.slot() * disk_v2::BLOCK,
             prepared.block.bytes(),
         )?;
+        *stage = CheckpointStage::FinalFlush;
         kernel::error::to_result(cfs_flush(sb))?;
     }
     Ok(())
@@ -1608,15 +1630,26 @@ unsafe extern "C" fn cfs_write_pending(
     sb: *mut c_void,
     commit: *const CommitState,
     pending: *const Prepared,
+    stage_out: *mut u32,
 ) -> i32 {
     // SAFETY: C keeps the prepared job alive and gates every publisher
     // until this worker returns. Readers only borrow these objects.
     let (commit, pending) = unsafe { (&*commit, &*pending) };
-    if commit.frozen || commit.sequence.checked_add(1) != Some(pending.checkpoint.sequence) {
-        return EIO.to_errno();
+    let mut stage = CheckpointStage::Validate;
+    let result = if commit.frozen
+        || commit.sequence.checked_add(1) != Some(pending.checkpoint.sequence)
+    {
+        Err(EIO)
+    } else {
+        // SAFETY: The live job pins the roots and reserves its allocations.
+        unsafe { write_prepared(sb, commit, pending, &mut stage) }
+    };
+    if result.is_ok() {
+        stage = CheckpointStage::Install;
     }
-    // SAFETY: The live writeback job pins the roots and reserves its allocations.
-    unsafe { write_prepared(sb, commit, pending) }.map_or_else(|error| error.to_errno(), |()| 0)
+    // SAFETY: C lends its local output slot exclusively for the call.
+    unsafe { stage_out.write(stage as u32) };
+    result.map_or_else(|error| error.to_errno(), |()| 0)
 }
 
 #[no_mangle]
