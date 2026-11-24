@@ -501,6 +501,10 @@ impl<D: Device> Volume<D> {
         Ok(())
     }
 
+    pub(super) fn checkpoint_count(&self) -> usize {
+        1 + usize::from(self.previous.is_some())
+    }
+
     pub fn verify(&self) -> io::Result<(u64, usize, usize)> {
         let ranges = live_ranges(
             &self.snapshot,
@@ -508,11 +512,7 @@ impl<D: Device> Volume<D> {
             data_start(self.current.version),
         )?;
         self.verify_payloads(ranges.values().map(|entry| &entry.payload))?;
-        Ok((
-            self.current.sequence,
-            1 + usize::from(self.previous.is_some()),
-            ranges.len(),
-        ))
+        Ok((self.current.sequence, self.checkpoint_count(), ranges.len()))
     }
 
     pub(super) fn scan_payloads(&self) -> io::Result<PayloadScan> {
@@ -524,7 +524,7 @@ impl<D: Device> Volume<D> {
         let mut packed = vec![0; MAX_STORED as usize];
         let mut decoded = vec![0; CHUNK];
         let mut scan = PayloadScan {
-            checkpoints: 1 + usize::from(self.previous.is_some()),
+            checkpoints: self.checkpoint_count(),
             unique_payloads: ranges.len(),
             findings: Vec::new(),
             read_errors: false,

@@ -248,6 +248,8 @@ fn fsck_repairs_from_whichever_checkpoint_has_complete_payloads() {
         let mut damaged = healthy.clone();
         damaged[offset] ^= 1;
         fs::write(&source, &damaged).unwrap();
+        let info = scratch.expect(&["inspect", name]);
+        assert!(String::from_utf8_lossy(&info).contains("sequence=2\ncheckpoint_roots=2"));
         let check = scratch.fsck(&["-n", name]);
         assert_eq!(check.status.code(), Some(4));
         assert!(String::from_utf8_lossy(&check.stderr).contains(&format!(
@@ -339,6 +341,11 @@ fn grow_copy_preserves_checkpoints_and_refuses_invalid_destinations() {
     }
     let source = scratch.0.join("source");
     let original = fs::read(&source).unwrap();
+    let info = scratch.expect(&["inspect", "source"]);
+    assert_eq!(
+        String::from_utf8(info).unwrap(),
+        "format=2\nvolume_uuid=a9707dedcdf5462d9006e74319bc23da\nsequence=2\ncheckpoint_roots=2\nfilesystem_bytes=802816\nbacking_device_bytes=802816\nextents=1\n"
+    );
     for invalid_size in ["798720", "802816", "802817"] {
         assert!(!scratch
             .run(&["grow-copy", "source", "invalid", invalid_size])

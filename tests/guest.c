@@ -1243,6 +1243,7 @@ static void verify_block_format(void)
 	check(statfs(ROOT, &space) == 0 && space.f_blocks == 512, "old geometry remains active");
 	verify_capacity_report(2 * 1024 * 1024, 3 * 1024 * 1024);
 	check(umount(ROOT) == 0, "unmount before offline growth");
+	expect_device_maintenance(LOOP, "inspect", 0);
 	expect_device_maintenance(LOOP, "grow", 0);
 	expect_fsck_status("-n", 0);
 	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0, "mount grown device");

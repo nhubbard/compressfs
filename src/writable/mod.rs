@@ -69,7 +69,7 @@ fn now() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-const USAGE: &str = "Usage: mkcompressfs <--v2|--v3|--v4> <command>\n  format IMAGE CAPACITY UUID [NAME ...]\n  format-device DEVICE --force UUID [NAME ...]\n  create IMAGE NAME (v3 or v4)\n  mkdir IMAGE PATH (v3 or v4)\n  rename IMAGE OLD NEW (v3 or v4)\n  remove IMAGE NAME (v3 or v4)\n  exchange IMAGE FIRST SECOND (v3 or v4)\n  write IMAGE NAME OFFSET SOURCE\n  truncate IMAGE NAME SIZE\n  read IMAGE NAME [OFFSET LENGTH]\n  verify IMAGE\n  grow DEVICE_OR_ENLARGED_IMAGE\n  reclaim DEVICE_OR_IMAGE\n  trim-image IMAGE\n  trim-device DEVICE --force\n  grow-copy IMAGE OUTPUT CAPACITY\n  upgrade-v4 IMAGE OUTPUT (v2 or v3)\n  recompress IMAGE NAME CHUNK LEVEL";
+const USAGE: &str = "Usage: mkcompressfs <--v2|--v3|--v4> <command>\n  format IMAGE CAPACITY UUID [NAME ...]\n  format-device DEVICE --force UUID [NAME ...]\n  create IMAGE NAME (v3 or v4)\n  mkdir IMAGE PATH (v3 or v4)\n  rename IMAGE OLD NEW (v3 or v4)\n  remove IMAGE NAME (v3 or v4)\n  exchange IMAGE FIRST SECOND (v3 or v4)\n  write IMAGE NAME OFFSET SOURCE\n  truncate IMAGE NAME SIZE\n  read IMAGE NAME [OFFSET LENGTH]\n  verify IMAGE\n  inspect DEVICE_OR_IMAGE\n  grow DEVICE_OR_ENLARGED_IMAGE\n  reclaim DEVICE_OR_IMAGE\n  trim-image IMAGE\n  trim-device DEVICE --force\n  grow-copy IMAGE OUTPUT CAPACITY\n  upgrade-v4 IMAGE OUTPUT (v2 or v3)\n  recompress IMAGE NAME CHUNK LEVEL";
 
 pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
@@ -108,6 +108,32 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
         let (sequence, roots, payloads) = Volume::open(ImageFile(&file), capacity)?.verify()?;
         if (sequence, roots, payloads) != (0, 1, 0) {
             return Err(io::Error::other("unexpected checkpoint after format"));
+        }
+        return Ok(());
+    }
+
+    if command == "inspect" && params.is_empty() {
+        let (file, capacity) = open_source(Path::new(path), false)?;
+        let (volume, unreadable) = Volume::open_for_inspection(ImageFile(&file), capacity)?;
+        let root = &volume.current;
+        if root.version != version {
+            return Err(invalid("image format does not match the selected version"));
+        }
+        let uuid = root
+            .uuid
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        println!(
+            "format={}\nvolume_uuid={uuid}\nsequence={}\ncheckpoint_roots={}\nfilesystem_bytes={}\nbacking_device_bytes={capacity}\nextents={}",
+            root.version,
+            root.sequence,
+            volume.checkpoint_count(),
+            root.capacity,
+            volume.snapshot.extents.len()
+        );
+        if let Some(slot) = unreadable {
+            println!("unreadable_checkpoint_slot={slot}");
         }
         return Ok(());
     }
