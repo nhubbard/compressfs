@@ -73,6 +73,12 @@ pub(crate) fn valid(input: &[u8], decoded: usize) -> bool {
     frame(input, decoded).is_some()
 }
 
+/// Report whether verification also needs the platform decoder.
+#[allow(dead_code, reason = "used by the offline checker")]
+pub(crate) fn verification_needs_decode(input: &[u8], decoded: usize) -> Option<bool> {
+    Some(frame(input, decoded)?.is_none_or(|frame| frame.checksum.is_some()))
+}
+
 #[allow(dead_code, reason = "used by the native kernel decoder")]
 pub(crate) enum SimpleDecode {
     Fallback,

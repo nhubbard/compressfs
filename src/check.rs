@@ -238,7 +238,7 @@ fn verify_or_copy_paged(
     let mut output = vec![0; format::CHUNK];
     let mut decoder = codec::Decoder::default();
     checkpoints.verify_extents(read, |extent| {
-        read_paged_payload_with_decoder(file, extent, &mut packed, &mut output, &mut decoder)?;
+        verify_paged_payload(file, extent, &mut packed, &mut output, &mut decoder)?;
         if let Some(destination) = destination {
             destination.write_all_at(&packed[..extent.stored as usize], extent.offset)?;
         }
@@ -310,7 +310,7 @@ fn salvage_paged(file: &File, capacity: u64, output: &Path) -> io::Result<u8> {
         crate::extent_tree::walk(
             selected.extent_root, DATA_START, selected.capacity, selected.sequence, read,
             |key, extent| {
-                match read_paged_payload_with_decoder(
+                match verify_paged_payload(
                     file, extent, &mut packed, &mut decoded, &mut decoder,
                 ) {
                     Ok(()) => {}
@@ -498,6 +498,35 @@ pub(super) fn read_paged_payload_with_decoder(
     output: &mut [u8],
     decoder: &mut codec::Decoder,
 ) -> io::Result<()> {
+    let frame = read_checked_paged_payload(file, extent, packed)?;
+    let data = &mut output[..extent.logical as usize];
+    if extent.codec == crate::disk_v2::ZSTD {
+        decoder.decode(frame, data)
+    } else {
+        data.copy_from_slice(frame);
+        Ok(())
+    }
+}
+
+pub(super) fn verify_paged_payload(
+    file: &File,
+    extent: crate::extent_tree::Extent,
+    packed: &mut [u8],
+    scratch: &mut [u8],
+    decoder: &mut codec::Decoder,
+) -> io::Result<()> {
+    let frame = read_checked_paged_payload(file, extent, packed)?;
+    if extent.codec == crate::disk_v2::ZSTD {
+        decoder.verify(frame, &mut scratch[..extent.logical as usize])?;
+    }
+    Ok(())
+}
+
+fn read_checked_paged_payload<'a>(
+    file: &File,
+    extent: crate::extent_tree::Extent,
+    packed: &'a mut [u8],
+) -> io::Result<&'a [u8]> {
     let frame = &mut packed[..extent.stored as usize];
     file.read_exact_at(frame, extent.offset)?;
     if format::crc32(frame) != extent.crc {
@@ -506,13 +535,7 @@ pub(super) fn read_paged_payload_with_decoder(
             format!("paged payload checksum mismatch at byte {}", extent.offset),
         ));
     }
-    let data = &mut output[..extent.logical as usize];
-    if extent.codec == crate::disk_v2::ZSTD {
-        decoder.decode(frame, data)
-    } else {
-        data.copy_from_slice(frame);
-        Ok(())
-    }
+    Ok(frame)
 }
 
 pub(super) fn open_source(path: &Path, writable: bool) -> io::Result<(File, u64)> {
@@ -612,7 +635,7 @@ fn check_v1_payloads(file: &File, metadata: &[u8], capacity: u64) -> io::Result<
                         "payload checksum mismatch",
                     ));
                 }
-                decoder.decode(frame, &mut logical[..extent.logical])
+                decoder.verify(frame, &mut logical[..extent.logical])
             });
             if let Err(error) = result {
                 if error.raw_os_error() == Some(libc::EIO) {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 use crate::{
-    check::read_paged_payload_with_decoder,
+    check::verify_paged_payload,
     directory_page::{DirectoryLeaf, DirectoryRecord},
     extent_tree::{self, PAGE_SIZE},
     extent_wire::{Geometry, PayloadTotals},
@@ -262,7 +262,7 @@ pub(crate) fn verify(
         sequences[0] = previous.sequence;
     }
     usage.verify_payloads(sequences, |extent| {
-        read_paged_payload_with_decoder(file, extent, &mut packed, &mut decoded, &mut decoder)
+        verify_paged_payload(file, extent, &mut packed, &mut decoded, &mut decoder)
     })?;
     Ok((totals, usage))
 }
@@ -823,7 +823,7 @@ pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> i
                     read_link_target(file, *inode, chunk, extent, &mut target)
                         .map(|length| &target[..length])
                 } else {
-                    read_paged_payload_with_decoder(file, extent, &mut packed, &mut decoded, &mut decoder)
+                    verify_paged_payload(file, extent, &mut packed, &mut decoded, &mut decoder)
                         .map(|()| &packed[..extent.stored as usize])
                 };
                 let bytes = match bytes {

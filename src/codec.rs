@@ -118,6 +118,14 @@ impl Decoder {
         }
     }
 
+    pub(crate) fn verify(&mut self, src: &[u8], scratch: &mut [u8]) -> io::Result<()> {
+        match zstd_frame::verification_needs_decode(src, scratch.len()) {
+            Some(false) => Ok(()),
+            Some(true) => self.decode_platform(src, scratch),
+            None => Err(invalid_frame()),
+        }
+    }
+
     fn decode_platform(&mut self, src: &[u8], dst: &mut [u8]) -> io::Result<()> {
         let context = match self.0 {
             Some(context) => context,
@@ -211,6 +219,11 @@ mod tests {
             decoder.decode(&frame[..length], &mut output).unwrap();
             assert_eq!(output, input);
             assert!(decoder.0.is_none());
+
+            output.fill(0x89);
+            decoder.verify(&frame[..length], &mut output).unwrap();
+            assert!(decoder.0.is_none() && output.iter().all(|&byte| byte == 0x89));
+            assert!(decoder.verify(&frame[..length - 1], &mut output).is_err());
             length
         };
         for size in [11, 255, 256, 65791, 65792, crate::format::CHUNK] {
@@ -230,6 +243,20 @@ mod tests {
         let literals: Vec<_> = (0..8192).map(|index| (index % 251) as u8).collect();
         assert!(zstd_frame::encode_simple(&literals, &mut frame).is_none());
         assert!(zstd_frame::encode_simple(&input, &mut frame[..10]).is_none());
+    }
+
+    #[test]
+    fn verification_checks_content_checksum_when_present() {
+        let input = [b'R'; 128];
+        let mut frame = [0; 32];
+        let length = zstd_frame::encode_simple(&input, &mut frame).unwrap();
+        frame[4] |= 4;
+        let frame = &frame[..length + 4];
+        assert_eq!(zstd_frame::verification_needs_decode(frame, input.len()), Some(true));
+        let mut decoder = Decoder::default();
+        let error = decoder.verify(frame, &mut [0; 128]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(decoder.0.is_some());
     }
 
     #[test]
