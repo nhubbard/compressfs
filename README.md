@@ -539,7 +539,8 @@ compression test. It needs about 21 GiB of workspace storage and a
 
 Run `make check-nvme-qualification` for the guarded partition workload
 with 1,024 additional files on both logical sector sizes, the indexed
-`syncfs` and freeze abrupt-stop cases, and the 700 GB compressed fixture.
+`syncfs` and freeze abrupt-stop cases, sustained overwrites near full
+capacity on both sector sizes, and the 700 GB compressed fixture.
 Use QEMU 11.1 or later for the injected flush-delay cases. The partition
 portion also accepts the optional Lean toolchain settings above.
 

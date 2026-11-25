@@ -139,6 +139,11 @@ per 1,073,741,824 committed user bytes. The guest verified every pass
 after remount. Offline fsck and full-file comparisons verified
 sequences 3071 and 3072. Growth took 55 seconds and the two overwrite
 passes took 60 and 45 seconds under QEMU.
+The qualification target `make vm-nvme-indexed-space-pressure` uses a
+256 MiB file and three passes on each sector size. In one QEMU run each
+overwrite left 4,980,736 bytes allocatable and transferred 294,649,856
+backing bytes for 268,435,456 logical bytes. Both retained generations
+passed offline byte-for-byte verification on both sector sizes.
 The original 256 MiB QEMU run published 2,048 checkpoints per pass.
 The indexed writer now stages up to eight chunks and publishes 256
 checkpoints per pass on the same workload. Each edit updates private

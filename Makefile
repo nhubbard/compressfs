@@ -268,10 +268,20 @@ check-full: test vm-fsck-block vm-powercut vm-writeback-fault vm-flush-fault vm-
 	vm-nvme-indexed-powercut vm-nvme-indexed-punch-powercut vm-nvme-indexed-punch-flush-fault vm-nvme-indexed-write-flush-fault vm-nvme-indexed-unlink-powercut vm-nvme-indexed-tmpfile-powercut vm-nvme-indexed-symlink-powercut \
 	vm-nvme-paged-powercut vm-nvme-paged-unlink-powercut vm-nvme-paged-flush-fault vm-nvme-concurrent vm-nvme-wide vm-nvme-concurrent-rw vm-nvme-indexed-concurrent-rw vm-nvme-indexed-mixed-truncate vm-nvme-trim vm-nvme-fitrim vm-nvme-paged-fitrim vm-nvme-fitrim-4kn
 
+.PHONY: vm-nvme-indexed-space-pressure
+vm-nvme-indexed-space-pressure: tools module
+	for sector in 512 4096; do \
+		VM_NVME_LOGICAL_SECTOR=$$sector VM_CONCURRENT_RW_FORMAT=indexed \
+			VM_INDEXED_SUSTAINED_MIB=256 VM_INDEXED_SUSTAINED_PASSES=3 VM_INDEXED_SUSTAINED_PRESSURE=1 \
+			VM_TIMEOUT="$${VM_TIMEOUT:-300}" \
+			VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme-indexed}-space-pressure-$$sector.log" \
+			./tests/run-vm.sh --nvme-concurrent-rw || exit $$?; \
+	done
+
 # Keep the longer qualification probes separate from the routine regression matrix.
 .PHONY: check-nvme-qualification
 .NOTPARALLEL: check-nvme-qualification
-check-nvme-qualification: vm-nvme-indexed-qualification vm-nvme-indexed-sync-lifecycle vm-nvme-indexed-scale
+check-nvme-qualification: vm-nvme-indexed-qualification vm-nvme-indexed-sync-lifecycle vm-nvme-indexed-space-pressure vm-nvme-indexed-scale
 
 clean:
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" clean
