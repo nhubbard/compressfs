@@ -855,7 +855,7 @@ import sys
 
 chunk = 131072
 if sys.argv[2] == "write":
-    expected = b"A" * chunk + b"B" * chunk + b"new-data" + b"C" * (chunk - 8)
+    expected = b"A" * chunk + b"B" * (chunk - 4) + b"new-data" + b"C" * (chunk - 4)
 else:
     expected = b"A" * (chunk - 4) + bytes(chunk + 8) + b"C" * (chunk - 4)
 assert pathlib.Path(sys.argv[1]).read_bytes() == expected

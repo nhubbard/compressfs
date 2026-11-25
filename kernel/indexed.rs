@@ -1089,7 +1089,7 @@ unsafe extern "C" fn cfs_load_indexed(
                 subdirs: root.links - 2,
                 max_stored: format::MAX_STORED,
                 chunk_size: format::CHUNK,
-                write_batch: 0,
+                write_batch: super::MAX_BATCH_CHUNKS * format::CHUNK,
                 name_max: directory_page::NAME_MAX,
             });
             metadata.write(KBox::into_raw(boxed).cast());
@@ -1332,7 +1332,7 @@ unsafe fn finish_indexed(
     failure_stage: *mut u32,
 ) -> Result {
     // SAFETY: C pins the device and serializes validation and publication.
-    let updated = unsafe { validate_indexed_update(sb, mount, next, extent_edit, scratch)? };
+    let updated = unsafe { validate_indexed_update(sb, mount, next, extent_edit, scratch, None)? };
     unsafe { publish_indexed_checkpoint(sb, mount.checkpoint, next, scratch, failure_stage)? };
     apply_indexed_update(mount, updated);
     Ok(())
@@ -1345,6 +1345,7 @@ unsafe fn validate_indexed_update(
     next: IndexedCheckpoint,
     extent_edit: Option<&IndexedExtentEdit>,
     scratch: &mut Buffer,
+    retained: Option<&PagedClaims>,
 ) -> Result<IndexedMount> {
     let current = mount.checkpoint;
     let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
@@ -1364,7 +1365,7 @@ unsafe fn validate_indexed_update(
             )?;
         // SAFETY: The device is pinned for checkpoint validation.
         let (space, gaps) =
-            unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity) }?;
+            unsafe { verify_retained_claims(sb, &claims, retained.unwrap_or(current_claims), next.capacity) }?;
         updated.space = space;
         updated.allocator = Some((claims, gaps));
         updated.update_totals();
@@ -1441,7 +1442,37 @@ struct IndexedWrite {
     current: IndexedCheckpoint,
     updated: IndexedMount,
     slot: Buffer,
+    deferred_chunks: usize,
     deferred_bytes: usize,
+}
+
+// Both maps are sorted disjoint free ranges. A private update may reuse
+// space from earlier private roots, provided neither published root owns it.
+fn indexed_write_gaps<'a>(
+    current: &'a PagedGaps,
+    published: Option<&'a PagedGaps>,
+) -> impl Iterator<Item = core::ops::Range<u64>> + 'a {
+    let mut current = current.iter().peekable();
+    let mut published = published.map(|gaps| gaps.iter().peekable());
+    core::iter::from_fn(move || {
+        let Some(published) = &mut published else {
+            return current.next().cloned();
+        };
+        loop {
+            let a = *current.peek()?;
+            let b = *published.peek()?;
+            let intersection = a.start.max(b.start)..a.end.min(b.end);
+            if a.end <= b.end {
+                current.next();
+            }
+            if b.end <= a.end {
+                published.next();
+            }
+            if !intersection.is_empty() {
+                return Some(intersection);
+            }
+        }
+    })
 }
 
 struct StagedIndexedChunk {
@@ -1463,6 +1494,7 @@ unsafe fn stage_indexed_chunk(
     input: &[u8],
     now_ns: i64,
     raw_budget: u64,
+    published_gaps: Option<&PagedGaps>,
 ) -> Result<StagedIndexedChunk> {
     use super::{disk_v2, kernel_crc32};
     const CHUNK: usize = format::CHUNK;
@@ -1484,7 +1516,14 @@ unsafe fn stage_indexed_chunk(
         .checked_add(length as u64)
         .filter(|&end| end <= disk_v2::MAX_SIZE)
         .ok_or(EFBIG)?;
-    let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
+    let (sequence, generation) = if published_gaps.is_some() {
+        (current.sequence, extent_wire::EditGeneration::Staged)
+    } else {
+        (
+            current.sequence.checked_add(1).ok_or(ENOSPC)?,
+            extent_wire::EditGeneration::Successor,
+        )
+    };
     let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
     let read = |offset, page: &mut extent_wire::Page| {
         // SAFETY: The transaction pins sb and exclusively lends the scratch page.
@@ -1528,6 +1567,7 @@ unsafe fn stage_indexed_chunk(
     };
     let raw_bytes = disk_v2::blocks(visible as u64);
     let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
+    let free_gaps = || indexed_write_gaps(gaps, published_gaps);
     // A normal update copies exactly one page per inode level.
     // Legacy repacking always changes at least the leaf containing this inode.
     let inode_pages = if fits_timestamps { u64::from(mount.inode_height) } else { 1 };
@@ -1535,7 +1575,9 @@ unsafe fn stage_indexed_chunk(
     let defer = raw_bytes > PAGE as u64
         && fits_timestamps
         && raw_bytes / PAGE as u64 + metadata_pages <= raw_budget
-        && mount.space.largest_free_range >= raw_bytes;
+        && mount.space.largest_free_range >= raw_bytes
+        && (published_gaps.is_none()
+            || extent_wire::Reservation::plan(free_gaps(), raw_bytes, path.required()).is_some());
     let packed = if !defer && raw_bytes > PAGE as u64 {
         // SAFETY: The transaction pins the device and owns the encoder workspace.
         unsafe { encode_indexed_payload(sb, &mut mount.encoder, &mut mount.encode_output, data)? }
@@ -1577,8 +1619,9 @@ unsafe fn stage_indexed_chunk(
     let (extent_root, edit, mut batch) = unsafe {
         stage_indexed_extent(
             sb,
-            gaps,
+            free_gaps(),
             path,
+            generation,
             sibling,
             extent,
             payload,
@@ -1586,9 +1629,7 @@ unsafe fn stage_indexed_chunk(
         )?
     };
     let plan = &edit.reservation;
-    let mut free = gaps
-        .iter()
-        .cloned()
+    let mut free = free_gaps()
         .flat_map(|range| range.step_by(PAGE))
         .filter(|address| {
             !plan.metadata().contains(address)
@@ -1646,9 +1687,11 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
     raw_budget: u64,
     logical: *mut u64,
     allocated: *mut u64,
+    written: *mut usize,
     prepared: *mut *mut IndexedWrite,
 ) -> i32 {
-    if length == 0 {
+    let within = (offset % format::CHUNK as u64) as usize;
+    if length == 0 || length > super::MAX_BATCH_CHUNKS * format::CHUNK - within {
         return EINVAL.to_errno();
     }
     // SAFETY: C holds the exclusive snapshot lock and lends the decoder and input.
@@ -1663,24 +1706,72 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
         WALK_PAGES.max(2 + usize::from(extent_wire::MAX_LEVEL)),
         |mount, scratch| -> Result {
             let current = mount.checkpoint;
+            let mut accepted = input.len().min(format::CHUNK - within);
             // SAFETY: The snapshot lock pins both published generations and their allocator.
-            let chunk = unsafe {
-                stage_indexed_chunk(mount, scratch, state, number, offset, input, now_ns, raw_budget)?
+            let mut chunk = unsafe {
+                stage_indexed_chunk(
+                    mount, scratch, state, number, offset, &input[..accepted],
+                    now_ns, raw_budget, None,
+                )?
             };
             // SAFETY: C pins the device and serializes the live transaction.
-            let updated = unsafe {
-                validate_indexed_update(state.sb, mount, chunk.checkpoint, Some(&chunk.edit), scratch)?
+            let mut updated = unsafe {
+                validate_indexed_update(
+                    state.sb, mount, chunk.checkpoint, Some(&chunk.edit), scratch, None,
+                )?
             };
+            let mut deferred_bytes = chunk.deferred_bytes;
+            let mut deferred_chunks = usize::from(deferred_bytes != 0);
+            let (published_claims, published_gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
+            while accepted < input.len() {
+                let size = (input.len() - accepted).min(format::CHUNK);
+                let next_offset = offset + accepted as u64;
+                // Reuse the encoder without moving the live allocator or checkpoint.
+                core::mem::swap(&mut updated.encoder, &mut mount.encoder);
+                core::mem::swap(&mut updated.encode_output, &mut mount.encode_output);
+                // SAFETY: The private root's free ranges are intersected with the
+                // published free ranges during every allocation.
+                let next = unsafe {
+                    stage_indexed_chunk(
+                        &mut updated, scratch, state, number, next_offset,
+                        &input[accepted..accepted + size], now_ns,
+                        raw_budget.saturating_sub(deferred_bytes.div_ceil(PAGE) as u64),
+                        Some(published_gaps),
+                    )
+                };
+                core::mem::swap(&mut updated.encoder, &mut mount.encoder);
+                core::mem::swap(&mut updated.encode_output, &mut mount.encode_output);
+                let Ok(next) = next else { break };
+                // SAFETY: The draft and both published roots stay pinned. The
+                // retained map must describe the published predecessor.
+                let validated = unsafe {
+                    validate_indexed_update(
+                        state.sb, &updated, next.checkpoint, Some(&next.edit), scratch,
+                        Some(published_claims),
+                    )
+                };
+                let Ok(mut validated) = validated else { break };
+                if validated.recompressible_offsets.is_none() {
+                    validated.recompressible_offsets = updated.recompressible_offsets.take();
+                }
+                updated = validated;
+                deferred_chunks += usize::from(next.deferred_bytes != 0);
+                deferred_bytes += next.deferred_bytes;
+                chunk = next;
+                accepted += size;
+            }
             let staged = KBox::new(IndexedWrite {
                 current,
                 updated,
                 slot: Buffer::new(PAGE)?,
-                deferred_bytes: chunk.deferred_bytes,
+                deferred_chunks,
+                deferred_bytes,
             }, GFP_KERNEL)?;
             // SAFETY: C lends distinct writable outputs and takes ownership of staged.
             unsafe {
                 logical.write(chunk.size);
                 allocated.write(chunk.allocated);
+                written.write(accepted);
                 prepared.write(KBox::into_raw(staged));
             }
             Ok(())
@@ -1714,7 +1805,7 @@ unsafe extern "C" fn cfs_apply_write_indexed(
     // SAFETY: C transfers its owned job back exactly once.
     let staged = unsafe { KBox::from_raw(prepared) };
     if published {
-        let IndexedWrite { updated, deferred_bytes, .. } = KBox::into_inner(staged);
+        let IndexedWrite { updated, deferred_chunks, deferred_bytes, .. } = KBox::into_inner(staged);
         // SAFETY: The exclusive lock has been reacquired and pins the live mount.
         let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
         apply_indexed_update(mount, updated);
@@ -1722,7 +1813,7 @@ unsafe extern "C" fn cfs_apply_write_indexed(
         unsafe {
             free_blocks.write(mount.space.free_bytes / PAGE as u64);
             if deferred_bytes != 0 {
-                super::cfs_account_indexed_raw_deferral(sb, deferred_bytes);
+                super::cfs_account_indexed_raw_deferral(sb, deferred_chunks, deferred_bytes);
             }
         }
     }
@@ -1874,15 +1965,16 @@ impl<'a> IndexedWriteBatch<'a> {
 /// SAFETY: The caller pins the device and serializes allocation until publication.
 unsafe fn stage_indexed_extent<'a>(
     sb: *mut c_void,
-    gaps: &PagedGaps,
+    gaps: impl Iterator<Item = core::ops::Range<u64>>,
     path: extent_wire::UpdatePath<'_>,
+    generation: extent_wire::EditGeneration,
     sibling: &mut extent_wire::Page,
     mut extent: extent_wire::Extent,
     payload: &'a [u8],
     inode_pages: usize,
 ) -> Result<(u64, IndexedExtentEdit, IndexedWriteBatch<'a>)> {
     let plan =
-        extent_wire::Reservation::plan(gaps.iter().cloned(), payload.len() as u64, path.required())
+        extent_wire::Reservation::plan(gaps, payload.len() as u64, path.required())
             .ok_or(ENOSPC)?;
     extent.offset = plan.payload;
     let mut batch = IndexedWriteBatch::new(plan.metadata().len() + inode_pages, Some((plan.payload, payload)))?;
@@ -1892,7 +1984,7 @@ unsafe fn stage_indexed_extent<'a>(
     let mut obsolete_count = 0;
     let root = path.replace(
         extent,
-        extent_wire::EditGeneration::Successor,
+        generation,
         plan.metadata(),
         sibling,
         |offset, page| {
@@ -2673,7 +2765,8 @@ unsafe extern "C" fn cfs_add_indexed_name(
             let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
             // SAFETY: The device and gaps remain pinned under the checkpoint lock.
             let (root, edit, batch) = unsafe {
-                stage_indexed_extent(sb, gaps, path, sibling, extent, payload.bytes(), 0)?
+                stage_indexed_extent(sb, gaps.iter().cloned(), path, extent_wire::EditGeneration::Successor,
+                    sibling, extent, payload.bytes(), 0)?
             };
             // SAFETY: The aligned payload and staged metadata are reserved through completion.
             unsafe { batch.submit(sb)? };
@@ -3494,7 +3587,8 @@ unsafe extern "C" fn cfs_recompress_publish_indexed(
         // SAFETY: The snapshot lock protects the gaps and pins the transaction.
         let (extent_root, edit, mut batch) = unsafe {
             stage_indexed_extent(
-                sb, gaps, path, sibling, replacement, payload,
+                sb, gaps.iter().cloned(), path, extent_wire::EditGeneration::Successor,
+                sibling, replacement, payload,
                 usize::from(mount.inode_height),
             )?
         };

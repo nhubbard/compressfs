@@ -79,21 +79,22 @@ The host then checks both retained checkpoints offline. The volume
 grows with the requested size, which can be set from 1 to 4096 MiB.
 This measures indexed commit costs on QEMU with a fixed sync cadence
 and deterministic data.
-A 256 MiB QEMU run verified growth and overwrite after remount. Each
-pass published 2,048 checkpoints. The indexed write iterator currently
-publishes each 128 KiB chunk separately even for a 1 MiB write. Bounded
-multi-chunk publication should keep existing short-write behavior on
-copy faults and ENOSPC, and retain the checkpoint flush ordering.
+The original 256 MiB QEMU run published 2,048 checkpoints per pass.
+The indexed writer now stages up to eight chunks and publishes 256
+checkpoints per pass on the same workload. Each edit still validates
+its private root and updates the inode and extent paths. The validation
+cost at high extent counts remains a target for batching.
 The partition suite checks a faulting `writev` that first crosses a
 chunk boundary. It verifies the exact byte count, file position,
 `EFAULT` with zero progress, and durable prefix after remount. The
 separate `vm-nvme-indexed-write-enospc` fixture leaves enough space for
 only the first chunk and verifies its committed prefix and retry behavior.
-A batched writer must reserve new payload and metadata outside both
-published generations before touching either checkpoint slot. It can
-publish a shorter staged prefix if a later allocation fails. A slot or
-final-flush failure still needs the existing uncertain-publication
-handling.
+Draft allocations exclude ranges owned by either published checkpoint
+and the current private root. The writer can publish a shorter staged
+prefix if a later edit fails. The indexed NVMe flush-fault suite writes
+across a chunk boundary and verifies that recovery sees the entire
+old or new range. A slot or final-flush failure retains the existing
+uncertain-publication handling.
 
 The `vm-nvme-indexed-wide` probe mounts an indexed volume with 131,073
 extents by default, appends one more, and grows an existing extent. In

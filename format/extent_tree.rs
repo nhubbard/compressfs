@@ -556,7 +556,7 @@ pub(crate) const MAX_UPDATE_PAGES: usize = 2 * (MAX_LEVEL as usize + 1);
 pub(crate) enum EditGeneration {
     Successor,
     /// The input root is already private to the successor being built.
-    #[allow(dead_code, reason = "used when composing staged edits")]
+    #[allow(dead_code, reason = "used by the indexed kernel writer")]
     Staged,
 }
 
@@ -732,9 +732,8 @@ impl UpdatePath<'_> {
         }
         if root != 0 {
             let payload = replacement.offset..payload_end;
-            let mut path = core::iter::once(leaf.offset)
-                .chain(parents[..depth].iter().map(|(node, _)| node.offset));
-            if path.any(|address| metadata.contains(&address) || payload.contains(&address)) {
+            let overlaps = |address| metadata.contains(&address) || payload.contains(&address);
+            if overlaps(leaf.offset) || parents[..depth].iter().any(|(node, _)| overlaps(node.offset)) {
                 return Err(Invalid("replacement reservation overlaps the old path").into());
             }
             if let Some(previous) = old {

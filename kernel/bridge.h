@@ -200,7 +200,7 @@ struct cfs_write_segment {
 int cfs_write_segments(struct super_block *sb, const struct cfs_write_segment *segments,
 		       size_t count);
 void cfs_account_paged_raw_deferral(struct super_block *sb, size_t bytes);
-void cfs_account_indexed_raw_deferral(struct super_block *sb, size_t bytes);
+void cfs_account_indexed_raw_deferral(struct super_block *sb, size_t chunks, size_t bytes);
 void cfs_account_encode(struct super_block *sb, size_t bytes, size_t old_workspace,
 			size_t workspace, u64 start, bool simple);
 int cfs_flush(struct super_block *sb, bool final);
@@ -268,7 +268,8 @@ int cfs_overwrite_paged(struct cfs_read_state *read, u8 *state, u64 offset,
 struct cfs_indexed_write;
 int cfs_prepare_write_indexed(struct cfs_read_state *read, u8 *state, u64 number,
 			      u64 offset, const u8 *input, size_t length, s64 now_ns, u64 raw_budget,
-			      u64 *logical, u64 *allocated, struct cfs_indexed_write **prepared);
+			      u64 *logical, u64 *allocated, size_t *written,
+			      struct cfs_indexed_write **prepared);
 int cfs_publish_write_indexed(struct super_block *sb, struct cfs_indexed_write *prepared,
 			      u32 *failure_stage);
 void cfs_apply_write_indexed(struct super_block *sb, u8 *state, struct cfs_indexed_write *prepared,

@@ -655,11 +655,11 @@ void cfs_account_paged_raw_deferral(struct super_block *sb, size_t bytes)
 	atomic64_add(bytes, &s->metrics[CFS_PAGED_RAW_DEFERRED_BYTES]);
 }
 
-void cfs_account_indexed_raw_deferral(struct super_block *sb, size_t bytes)
+void cfs_account_indexed_raw_deferral(struct super_block *sb, size_t chunks, size_t bytes)
 {
 	struct cfs_sb *s = sb->s_fs_info;
 
-	atomic64_inc(&s->metrics[CFS_INDEXED_RAW_DEFERRALS]);
+	atomic64_add(chunks, &s->metrics[CFS_INDEXED_RAW_DEFERRALS]);
 	atomic64_add(bytes, &s->metrics[CFS_INDEXED_RAW_DEFERRED_BYTES]);
 }
 
@@ -1956,6 +1956,7 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 	bool mark_foreground = !indexed || !input;
 	struct timespec64 now;
 	u64 logical, allocated;
+	size_t written = len;
 	u32 failure_stage = 0;
 	unsigned int nofs;
 	int ret;
@@ -1999,7 +2000,7 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 
 			ret = cfs_prepare_write_indexed(&s->read, s->metadata, inode->i_ino, offset,
 						input, len, now_ns, raw_budget, &logical, &allocated,
-						&prepared);
+						&written, &prepared);
 			if (!ret) {
 				/* Readers can keep using the old roots during slot publication. */
 				WRITE_ONCE(s->private_checkpoint, true);
@@ -2052,7 +2053,7 @@ unlock_mapping:
 	filemap_invalidate_unlock(inode->i_mapping);
 	if (mark_foreground)
 		atomic_dec(&s->foreground);
-	return ret ? ret : (ssize_t)len;
+	return ret ? ret : (ssize_t)written;
 }
 
 static ssize_t cfs_rw_write(struct kiocb *iocb, struct iov_iter *from)
@@ -2071,8 +2072,7 @@ static ssize_t cfs_rw_write(struct kiocb *iocb, struct iov_iter *from)
 	if (ret <= 0)
 		goto unlock;
 	remaining = ret;
-	buffer_size = min_t(size_t, remaining, indexed ? s->info.chunk_size :
-			    s->info.write_batch - (iocb->ki_pos % s->info.chunk_size));
+	buffer_size = min_t(size_t, remaining, s->info.write_batch - (iocb->ki_pos % s->info.chunk_size));
 	input = kvmalloc(buffer_size, GFP_NOFS);
 	if (!input) {
 		ret = -ENOMEM;
@@ -2085,7 +2085,7 @@ static ssize_t cfs_rw_write(struct kiocb *iocb, struct iov_iter *from)
 		size_t copied;
 
 		if (indexed)
-			limit = min(limit, s->info.chunk_size - (iocb->ki_pos % s->info.chunk_size));
+			limit = min(limit, s->info.write_batch - (iocb->ki_pos % s->info.chunk_size));
 		copied = copy_from_iter(input, limit, from);
 		if (!copied) {
 			ret = -EFAULT;
@@ -3629,7 +3629,8 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (!s->v2 && !sb_rdonly(sb)) {
 		if (!s->verify_allocations)
 			return -EROFS;
-		s->info.write_batch = s->info.chunk_size;
+		if (s->commit.version == CFS_PAGED_VERSION)
+			s->info.write_batch = s->info.chunk_size;
 	}
 	if (s->v2 || s->commit.version == CFS_PAGED_VERSION ||
 	    s->commit.version == CFS_INDEXED_VERSION)

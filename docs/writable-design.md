@@ -409,7 +409,7 @@ chunk fails verification, stdout can contain the verified prefix.
 A writable indexed mount can opt into the cold-data worker with
 `recompress=SECONDS`. With free space for a contiguous raw payload and
 both metadata paths, hot writes can defer encoding. Otherwise they use
-inline compression. The I/O report counts durable deferred writes and
+inline compression. The I/O report counts durably deferred chunks and
 their logical bytes as `indexed_raw_deferrals` and
 `indexed_raw_deferred_bytes`. The `cfsstat` SQLite recorder captures these
 counters with the other mount metrics. The worker copies the decoded candidate under the

@@ -6020,7 +6020,7 @@ static void verify_recovered_indexed_overwrite(void)
 	for (unsigned int chunk = 0; chunk < 3; chunk++)
 		memset(expected + chunk * CHUNK, 'A' + chunk, CHUNK);
 	if (sequence[0] == '1')
-		memcpy(expected + 2 * CHUNK, "new-data", 8);
+		memcpy(expected + 2 * CHUNK - 4, "new-data", 8);
 	for (size_t offset = 0; offset < 3 * CHUNK; offset += 4096)
 		check_window(fd, expected, 3 * CHUNK, offset, 4096);
 	close(fd);
@@ -6056,7 +6056,7 @@ static void indexed_punch_powercut(bool fault, bool final)
 	bool write_fault = getenv("compressfs_indexed_fault_write") != NULL;
 
 	check(fd >= 0, "open indexed punch power-cut file");
-	ssize_t operation = write_fault ? pwrite(fd, "new-data", 8, 2 * CHUNK) :
+	ssize_t operation = write_fault ? pwrite(fd, "new-data", 8, 2 * CHUNK - 4) :
 		fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, CHUNK - 4, CHUNK + 8);
 	int error = errno;
 
@@ -6073,15 +6073,16 @@ static void indexed_punch_powercut(bool fault, bool final)
 		      !memcmp(edges, "AAAAAAAA", sizeof(edges)) &&
 		      pread(fd, edges, sizeof(edges), CHUNK) == sizeof(edges) &&
 		      !memcmp(edges, "BBBBBBBB", sizeof(edges)) &&
-		      pread(fd, edges, sizeof(edges), 2 * CHUNK) == sizeof(edges) &&
-		      !memcmp(edges, "CCCCCCCC", sizeof(edges)),
+		      pread(fd, edges, sizeof(edges), 2 * CHUNK - 4) == sizeof(edges) &&
+		      !memcmp(edges, "BBBBCCCC", sizeof(edges)),
 		      "failed indexed data change leaves original data visible");
 		if (write_fault && final)
 			check(pwrite(fd, "retry", 5, 0) < 0 && errno == EIO,
 			      "uncertain indexed write freezes further publication");
 	} else if (write_fault) {
 		check(operation == 8 && fsync(fd) == 0 &&
-		      pread(fd, edges, sizeof(edges), 2 * CHUNK) == sizeof(edges) &&
+		      report_metric(root, STATS_XATTR, "sequence") == 1 &&
+		      pread(fd, edges, sizeof(edges), 2 * CHUNK - 4) == sizeof(edges) &&
 		      !memcmp(edges, "new-data", sizeof(edges)), "sync indexed write before abrupt stop");
 	} else {
 		check(operation == 0 && fsync(fd) == 0,
@@ -7035,6 +7036,7 @@ static void sustained_nvme_writes(const char *device, unsigned long mib)
 		}
 		elapsed = monotonic_ns() - start;
 		commits = report_metric(root, STATS_XATTR, "sequence") - sequence;
+		check(commits == mib, "publish one indexed checkpoint per aligned 1 MiB batch");
 		printf("VM: indexed NVMe %s %lu MiB with 1 MiB fsync cadence in %llu ns, "
 		       "%llu checkpoints\n", pass == 1 ? "growth" : "overwrite", mib,
 		       (unsigned long long)elapsed, commits);
