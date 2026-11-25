@@ -514,21 +514,83 @@ fn verify_layout_with_attributes(
     Ok((totals, usage))
 }
 
+fn attribute_layout(
+    file: &File,
+    current: AttributeCheckpoint,
+    previous: Option<AttributeCheckpoint>,
+    degraded: bool,
+) -> io::Result<(IndexedCheckpoints, NamespaceTotals, extent_tree::AllocationUsage)> {
+    let roots = previous.map_or([current.root, 0], |previous| [previous.root, current.root]);
+    let retained = IndexedCheckpoints {
+        current: current.base,
+        previous: previous.map(|checkpoint| checkpoint.base),
+        degraded,
+    };
+    let (totals, usage) =
+        verify_layout_with_attributes(file, &retained, true, FileSelection::None, roots)?;
+    Ok((retained, totals, usage))
+}
+
 fn verify_attributes(
     file: &File,
     current: AttributeCheckpoint,
     previous: Option<AttributeCheckpoint>,
 ) -> io::Result<(NamespaceTotals, extent_tree::AllocationUsage)> {
-    let roots = previous.map_or([current.root, 0], |previous| [previous.root, current.root]);
-    let retained = IndexedCheckpoints {
-        current: current.base,
-        previous: previous.map(|checkpoint| checkpoint.base),
-        degraded: false,
-    };
-    let (totals, usage) =
-        verify_layout_with_attributes(file, &retained, true, FileSelection::None, roots)?;
+    let (retained, totals, usage) = attribute_layout(file, current, previous, false)?;
     verify_payloads(file, &retained, &usage)?;
     Ok((totals, usage))
+}
+
+pub(crate) fn inspect_layout(
+    file: &File,
+    capacity: u64,
+) -> io::Result<(IndexedCheckpoints, NamespaceTotals, extent_tree::AllocationUsage, bool)> {
+    match readable_layout(file, capacity) {
+        Ok((retained, totals, usage)) => return Ok((retained, totals, usage, false)),
+        Err(error) if unsupported_fields(&error) => {}
+        Err(error) => return Err(error),
+    }
+    let (current, previous, degraded) = load_attributes(file, capacity, false)?;
+    let (retained, totals, usage) = match (attribute_layout(file, current, previous, degraded), previous) {
+        (Err(error), Some(previous)) if recoverable(&error) => {
+            let candidate = |checkpoint| match attribute_layout(file, checkpoint, None, true) {
+                Ok(layout) => Ok(Some(layout)),
+                Err(error) if recoverable(&error) => Ok(None),
+                Err(error) => Err(error),
+            };
+            match (candidate(current)?, candidate(previous)?) {
+                (Some(layout), None) | (None, Some(layout)) => Ok(layout),
+                _ => Err(error),
+            }
+        }
+        (result, _) => result,
+    }?;
+    Ok((retained, totals, usage, true))
+}
+
+pub(crate) fn trim_layout(
+    file: &File,
+    capacity: u64,
+) -> io::Result<(u64, extent_tree::AllocationUsage)> {
+    let repair = || crate::invalid("repair indexed checkpoints before trimming");
+    match load(file, capacity) {
+        Err(error) if unsupported_fields(&error) => {
+            let (current, previous, degraded) = load_attributes(file, capacity, true)?;
+            if degraded {
+                return Err(repair());
+            }
+            let (_, usage) = verify_attributes(file, current, previous)?;
+            Ok((current.base.capacity, usage))
+        }
+        result => {
+            let retained = result?;
+            if retained.degraded {
+                return Err(repair());
+            }
+            let (_, usage) = verify(file, &retained)?;
+            Ok((retained.current.capacity, usage))
+        }
+    }
 }
 
 pub(crate) fn load_attributes(
@@ -1286,7 +1348,16 @@ mod tests {
             file.write_all_at(&page, base.slot_offset()).unwrap();
         }
         assert_eq!(check(&file, capacity).unwrap(), 0);
+        let (_, totals, usage, attribute_capable) = inspect_layout(&file, capacity).unwrap();
+        assert!(attribute_capable);
+        assert_eq!(totals.retained_only_bytes, 0);
+        let free: Vec<_> = usage.free_ranges(DATA_START, capacity).collect();
+        assert_eq!(free, [value_offset + BLOCK..capacity]);
+        let (trim_capacity, usage) = trim_layout(&file, capacity).unwrap();
+        assert_eq!(trim_capacity, capacity);
+        assert_eq!(usage.free_ranges(DATA_START, capacity).collect::<Vec<_>>(), free);
         file.write_all_at(&[0], value_offset).unwrap();
+        assert!(trim_layout(&file, capacity).is_err());
         assert!(check(&file, capacity).unwrap_err().to_string().contains("invalid attribute value checksum"));
         write_leaf(root, DATA_START, b"user.test");
         assert!(check(&file, capacity).unwrap_err().to_string().contains("overlaps"));
@@ -1301,8 +1372,19 @@ mod tests {
         write_leaf(root, value_offset, b"user.test");
         file.write_all_at(&data, value_offset).unwrap();
         assert_eq!(check(&file, capacity).unwrap(), 0);
+        let (retained, totals, usage, _) = inspect_layout(&file, capacity).unwrap();
+        assert!(!retained.degraded);
+        assert_eq!(totals.retained_only_bytes, 2 * BLOCK);
+        assert_eq!(
+            usage.free_ranges(DATA_START, capacity).collect::<Vec<_>>(),
+            [alternate_value + BLOCK..capacity]
+        );
         file.write_all_at(&[0], alternate_value).unwrap();
         assert_eq!(check(&file, capacity).unwrap(), 4);
+        let (retained, ..) = inspect_layout(&file, capacity).unwrap();
+        assert!(retained.degraded);
+        assert_eq!(retained.current.sequence, 0);
+        assert!(trim_layout(&file, capacity).is_err());
         verify_checkpoint(&file, capacity, true).unwrap();
         assert!(verify_checkpoint(&file, capacity, false)
             .unwrap_err()

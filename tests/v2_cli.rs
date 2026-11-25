@@ -2468,9 +2468,15 @@ fn indexed_formatter_publishes_two_attribute_capable_checkpoints() {
         assert_eq!(&bytes[offset + 72..offset + 80], b"CFSATTR1");
         assert_eq!(&bytes[offset + 80..offset + 88], &[0; 8]);
     }
-    let legacy = scratch.run_version("--indexed", &["inspect", "first"]);
-    assert!(!legacy.status.success());
-    assert!(String::from_utf8_lossy(&legacy.stderr).contains("unsupported indexed checkpoint fields"));
+    let inspect = scratch.run_version("--indexed", &["inspect", "first", "--require-healthy"]);
+    assert!(inspect.status.success());
+    assert!(String::from_utf8_lossy(&inspect.stdout).contains("indexed_format=attributes"));
+    let legacy_writer = scratch.run_version("--indexed", &["reclaim", "first"]);
+    assert!(!legacy_writer.status.success());
+    assert!(String::from_utf8_lossy(&legacy_writer.stderr).contains("unsupported indexed checkpoint fields"));
+    let trim = scratch.run_version("--indexed", &["trim-image", "first"]);
+    assert!(trim.status.success(), "{}", String::from_utf8_lossy(&trim.stderr));
+    assert_eq!(scratch.fsck(&["-n", "first"]).status.code(), Some(0));
     for (sequence, flag) in [(1, &[][..]), (0, &["--previous"][..])] {
         let args = [&["verify-checkpoint", "first"][..], flag].concat();
         let output = scratch.run_version("--indexed", &args);

@@ -938,13 +938,9 @@ fn trim(path: &Path, device: bool) -> io::Result<()> {
     } else {
         crate::writable::open_image(path, true)?
     };
-    let retained = indexed_check::load(&file, capacity)?;
-    if retained.degraded {
-        return Err(invalid("repair indexed checkpoints before trimming"));
-    }
-    let (_, usage) = indexed_check::verify(&file, &retained)?;
+    let (filesystem_capacity, usage) = indexed_check::trim_layout(&file, capacity)?;
     let mut trimmed = 0;
-    for range in usage.free_ranges(DATA_START, retained.current.capacity) {
+    for range in usage.free_ranges(DATA_START, filesystem_capacity) {
         let length = range.end - range.start;
         if device {
             crate::writable::discard_device_range(&file, range.start, length)?;
@@ -975,7 +971,7 @@ fn write_inspection(
     output: &mut dyn Write,
 ) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(source, false)?;
-    let (retained, totals, usage) = indexed_check::readable_layout(&file, capacity)?;
+    let (retained, totals, usage, attribute_capable) = indexed_check::inspect_layout(&file, capacity)?;
     if require_healthy && retained.degraded {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -998,9 +994,10 @@ fn write_inspection(
         )?;
     } else {
         let uuid: String = current.uuid.iter().map(|byte| format!("{byte:02x}")).collect();
-        let format = match current.format {
-            IndexedFormat::Classic => "classic",
-            IndexedFormat::Extended => "extended",
+        let format = match (current.format, attribute_capable) {
+            (_, true) => "attributes",
+            (IndexedFormat::Classic, false) => "classic",
+            (IndexedFormat::Extended, false) => "extended",
         };
         writeln!(output, "volume_uuid={uuid}\nindexed_format={format}")?;
     }
