@@ -70,8 +70,13 @@ length, and allocation claims cover the block-rounded range.
 The codec is tested independently. Checkpoint roots and VFS operations
 still need to integrate it before a volume can store attributes.
 
-Use an incompatible checkpoint field for the attribute index. The
-existing indexed loader rejects either intact slot with nonzero
+The attribute-capable header keeps the extended indexed magic and
+stores `CFSATTR1` at byte 72 followed by a little-endian 64-bit root at
+byte 80. A zero root denotes an empty attribute index. Remaining
+reserved bytes stay zero, and the checkpoint checksum covers the tag
+and root. A nonzero root must be aligned, in bounds, and distinct from
+the inode, directory, and extent roots. The existing indexed loader
+rejects either intact slot with nonzero
 unknown fields, even if the peer would otherwise mount. That behavior
 must hold for both older modules and older offline tools. Use the
 existing copy-and-verify upgrade workflow to produce both slots in the
