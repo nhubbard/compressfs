@@ -122,9 +122,10 @@ needs the kernel decoder. Raw extents and simple Zstd frames use no
 Zstd workspace. A failed initialization
 releases partial allocations and lets the next read retry. Different
 workspaces can decode at the same time. Initially read-only
-mounts have immutable metadata. Mounts opened writable take a shared snapshot
-lock before the workspace mutex and hold both through the folio copy. That
-pins the metadata, referenced blocks and any pending write payload. The
+mounts have immutable metadata. On mounts opened writable, the reader
+acquires the workspace mutex and initializes the slot before taking the
+shared snapshot lock. It holds both locks through the folio copy, pinning
+metadata, referenced blocks, and any pending write payload. The
 cache keys decoded data by physical offset and immutable extent ID. Raw
 extents are read and checksum-verified directly in the decoded buffer,
 so they need no scratch-to-scratch copy. Metadata

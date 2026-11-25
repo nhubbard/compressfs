@@ -1303,6 +1303,27 @@ static void cfs_end_read(struct cfs_sb *s, struct cfs_read_workspace *workspace)
 	mutex_unlock(&workspace->lock);
 }
 
+static int cfs_prepare_read_workspace(struct cfs_sb *s, struct cfs_read_workspace *workspace)
+{
+	unsigned int nofs;
+	int ret;
+
+	if (workspace->state.decoder)
+		return 0;
+
+	/* The locked folio still prohibits filesystem reclaim. */
+	nofs = memalloc_nofs_save();
+	ret = cfs_init_read_state(s, &workspace->state);
+	if (ret) {
+		cfs_free_read_state(&workspace->state);
+		memset(&workspace->state, 0, sizeof(workspace->state));
+	} else {
+		atomic64_inc(&s->metrics[CFS_READ_WORKSPACE_INITS]);
+	}
+	memalloc_nofs_restore(nofs);
+	return ret;
+}
+
 static struct cfs_read_workspace *cfs_begin_read(struct cfs_sb *s, struct inode *inode,
 						  loff_t offset, bool readahead)
 {
@@ -1311,46 +1332,36 @@ static struct cfs_read_workspace *cfs_begin_read(struct cfs_sb *s, struct inode 
 	u64 key = inode->i_ino + (chunk ^ (chunk >> ilog2(s->read_workspaces)));
 	unsigned int slot = key & (s->read_workspaces - 1);
 	struct cfs_read_workspace *workspace = &s->parallel_reads[slot];
+	int ret;
 
 	if (readahead) {
 		if (!mutex_trylock(&workspace->lock))
 			return NULL;
-		if (s->mounted_writable && !down_read_trylock(&s->snapshot_lock)) {
+	} else {
+		workspace = cfs_lock_read_span(s, slot);
+	}
+
+	/* Scratch allocation and reclaim need no on-disk snapshot. */
+	ret = cfs_prepare_read_workspace(s, workspace);
+	if (ret) {
+		mutex_unlock(&workspace->lock);
+		return ERR_PTR(ret);
+	}
+
+	if (s->mounted_writable && !down_read_trylock(&s->snapshot_lock)) {
+		u64 start, wait;
+
+		if (readahead) {
 			mutex_unlock(&workspace->lock);
 			return NULL;
 		}
-		goto prepare;
-	}
-
-	/* A reader queued for scratch must not pin the checkpoint. */
-	workspace = cfs_lock_read_span(s, slot);
-	if (s->mounted_writable && !down_read_trylock(&s->snapshot_lock)) {
-		u64 start = ktime_get_ns();
-		u64 wait;
-
+		start = ktime_get_ns();
 		down_read(&s->snapshot_lock);
 		wait = ktime_get_ns() - start;
 		atomic64_inc(&s->metrics[CFS_READ_LOCK_CONTENTIONS]);
 		atomic64_add(wait, &s->metrics[CFS_READ_LOCK_WAIT_NS]);
 		atomic64_inc(&s->metrics[CFS_SNAPSHOT_READ_CONTENTIONS]);
 		atomic64_add(wait, &s->metrics[CFS_SNAPSHOT_READ_WAIT_NS]);
-	}
-prepare:
-	if (!workspace->state.decoder) {
-		/* The folio and snapshot locks prohibit filesystem reclaim here. */
-		unsigned int nofs = memalloc_nofs_save();
-		int ret = cfs_init_read_state(s, &workspace->state);
-
-		if (ret) {
-			cfs_free_read_state(&workspace->state);
-			memset(&workspace->state, 0, sizeof(workspace->state));
-		}
-		memalloc_nofs_restore(nofs);
-		if (ret) {
-			cfs_end_read(s, workspace);
-			return ERR_PTR(ret);
-		}
-		atomic64_inc(&s->metrics[CFS_READ_WORKSPACE_INITS]);
 	}
 	return workspace;
 }
@@ -3601,10 +3612,10 @@ static int cfs_load_v1(struct super_block *sb, struct cfs_sb *s, u64 size, u64 *
 static int cfs_init_read_state(struct cfs_sb *s, struct cfs_read_state *state)
 {
 	state->sb = s->read.sb;
-	state->version = s->commit.version;
+	state->version = s->read.version;
 	state->decoder = cfs_decoder_create();
-	state->stored = (s->commit.version == CFS_PAGED_VERSION ||
-			 s->commit.version == CFS_INDEXED_VERSION) ?
+	state->stored = (state->version == CFS_PAGED_VERSION ||
+			 state->version == CFS_INDEXED_VERSION) ?
 			vzalloc(s->info.max_stored) : vmalloc(s->info.max_stored);
 	state->decoded = vmalloc(s->info.chunk_size);
 	return state->decoder && state->stored && state->decoded ? 0 : -ENOMEM;
@@ -3708,6 +3719,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	s->mounted_writable = !sb_rdonly(sb);
 	atomic_set(&s->foreground, 0);
 	s->read.sb = sb;
+	s->read.version = s->commit.version;
 	if (opts && opts->writeback) {
 		INIT_DELAYED_WORK(&s->writeback_work, cfs_writeback_work);
 		s->writeback = true;
