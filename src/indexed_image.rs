@@ -387,7 +387,7 @@ fn read_source_attributes(
     path: &Path,
     mut visit: impl FnMut(&[u8], &[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
-    use crate::attribute_page::{valid_name, VALUE_MAX};
+    use crate::attribute_page::{is_acl, valid_name, VALUE_MAX};
 
     let path = CString::new(path.as_os_str().as_bytes())?;
     // SAFETY: The path is NUL-terminated and this call only returns the list size.
@@ -415,7 +415,7 @@ fn read_source_attributes(
     let names = names.strip_suffix(&[0])
         .ok_or_else(|| invalid("source attribute list changed during import"))?;
     let mut names: Vec<_> = names.split(|&byte| byte == 0)
-        .filter(|name| name.starts_with(b"user.") || name.starts_with(b"trusted."))
+        .filter(|name| name.starts_with(b"user.") || name.starts_with(b"trusted.") || is_acl(name))
         .collect();
     names.sort_unstable();
     let mut value = Vec::new();

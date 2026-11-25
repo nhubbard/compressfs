@@ -417,36 +417,21 @@ ATTRIBUTES
   printf 'Y' | dd of="$work/bad-attributes.cfs" bs=4096 seek=254 conv=notrunc status=none
   if [[ "${VM_ATTRIBUTE_FAULT:-none}" == none ]]; then
     chmod 0640 "$work/tree/sample"
-    "$mkfs" --indexed format "$work/acl.cfs" 1048576 \
-      829e2b2fcbcd49d7a1dfbd492dfb4321 "$work/tree" --attribute-format
-    python3 - "$work/acl.cfs" <<'ACL'
+    python3 - "$work/tree" <<'ACL'
+import os
 import struct
 import sys
-import zlib
 
-block = 4096
-address = 253 * block
-name = b"system.posix_acl_access"
+root = sys.argv[1]
 value = struct.pack("<I", 2) + b"".join(
     struct.pack("<HHI", tag, perm, uid & 0xffffffff)
-    for tag, perm, uid in ((1, 6, -1), (2, 4, 1234), (4, 0, -1), (16, 4, -1), (32, 0, -1))
+    for tag, perm, uid in ((1, 6, -1), (4, 0, -1), (8, 4, os.getgid()), (16, 4, -1), (32, 0, -1))
 )
-leaf = bytearray(block)
-struct.pack_into("<8sQH", leaf, 0, b"CFSXAT01", address, 1)
-struct.pack_into("<HQQIIH", leaf, 32, 34, 2, 0, len(value), 0, len(name))
-leaf[62:62 + len(name) + len(value)] = name + value
-struct.pack_into("<I", leaf, block - 4, zlib.crc32(leaf[:-4]))
-with open(sys.argv[1], "r+b") as image:
-    for offset in (0, block):
-        image.seek(offset)
-        slot = bytearray(image.read(block))
-        struct.pack_into("<Q", slot, 80, address)
-        struct.pack_into("<I", slot, block - 4, zlib.crc32(slot[:-4]))
-        image.seek(offset)
-        image.write(slot)
-    image.seek(address)
-    image.write(leaf)
+os.setxattr(os.path.join(root, "sample"), "system.posix_acl_access", value)
+os.setxattr(root, "system.posix_acl_default", value)
 ACL
+    "$mkfs" --indexed format "$work/acl.cfs" 1048576 \
+      829e2b2fcbcd49d7a1dfbd492dfb4321 "$work/tree" --attribute-format
     "$fsck" -n "$work/acl.cfs"
   fi
 elif [[ "$mode" == --indexed-format ]]; then

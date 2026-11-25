@@ -9412,18 +9412,29 @@ static void verify_indexed_attributes(void)
 	check(fgetxattr(fd, "system.posix_acl_access", value, sizeof(value)) == 44,
 	      "read access ACL through Linux VFS");
 	check(close(fd) == 0, "close ACL sample");
-	for (uid_t uid = 1234; uid <= 1235; uid++) {
+	root = open_file(ROOT);
+	check(fgetxattr(root, "system.posix_acl_default", value, sizeof(value)) == 44 &&
+	      close(root) == 0, "read imported default directory ACL through Linux VFS");
+	/* The formatter fixture uses a named group that is mapped on the host. */
+	uint32_t named_group = (unsigned char)value[24] |
+		(uint32_t)(unsigned char)value[25] << 8 |
+		(uint32_t)(unsigned char)value[26] << 16 |
+		(uint32_t)(unsigned char)value[27] << 24;
+	struct stat acl_owner;
+	check(stat(ROOT "/sample", &acl_owner) == 0, "read imported ACL inode ownership");
+	for (int allowed = 0; allowed <= 1; allowed++) {
 		pid_t reader = fork();
 		int result;
 		check(reader >= 0, "fork ACL reader");
 		if (!reader) {
-			if (setgroups(0, NULL) || setgid(2345) || setuid(uid))
+			if (setgroups(0, NULL) || setgid(named_group + !allowed) ||
+			    setuid(acl_owner.st_uid == 1234 ? 1235 : 1234))
 				_exit(1);
 			int file = open(ROOT "/sample", O_RDONLY);
-			_exit(uid == 1234 ? file < 0 : file >= 0 || errno != EACCES);
+			_exit(allowed ? file < 0 : file >= 0 || errno != EACCES);
 		}
 		check(waitpid(reader, &result, 0) == reader && WIFEXITED(result) &&
-		      !WEXITSTATUS(result), "enforce named-user ACL during path permission check");
+		      !WEXITSTATUS(result), "enforce named-group ACL during path permission check");
 	}
 	check(umount(ROOT) == 0, "unmount POSIX ACL volume");
 	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
