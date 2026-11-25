@@ -9,7 +9,7 @@ use kernel::{
     alloc::{flags::{GFP_KERNEL, GFP_NOWAIT}, KBox, KVVec},
     error::{
         code::{
-            EEXIST, EFBIG, EINVAL, EIO, ENOENT, ENOSPC, ENXIO, EOVERFLOW, EROFS,
+            E2BIG, EEXIST, EFBIG, EINVAL, EIO, ENODATA, ENOENT, ENOSPC, ENXIO, EOVERFLOW, ERANGE, EROFS,
         },
         Result,
     },
@@ -138,6 +138,7 @@ struct IndexedReport {
 struct IndexedMount {
     verified: bool,
     checkpoint: IndexedCheckpoint,
+    attribute_root: Option<u64>,
     inodes: KVVec<MountedInode>,
     inode_height: u8,
     entries: KVVec<Name>,
@@ -783,6 +784,7 @@ fn load_namespace(
     let mut mount = IndexedMount {
         verified: verify,
         checkpoint,
+        attribute_root: None,
         inodes: KVVec::new(),
         inode_height: 0,
         entries: KVVec::new(),
@@ -1139,17 +1141,18 @@ const ATTRIBUTE_VALUE_CLAIM: u32 = 4;
 fn load_mount_namespace(
     sb: *mut c_void,
     checkpoint: IndexedCheckpoint,
-    attribute_root: u64,
+    attribute_root: Option<u64>,
     verify: bool,
     writable: bool,
     pages: &mut [extent_wire::Page],
 ) -> Result<(IndexedMount, PagedClaims, KVVec<AttributeAllocation>)> {
     use super::attribute_page::{self, Value};
 
-    let (mount, mut claims) =
+    let (mut mount, mut claims) =
         load_namespace(sb, checkpoint, verify, writable, None, &[], true, None, pages)?;
     let mut values = KVVec::new();
-    if attribute_root != 0 {
+    mount.attribute_root = attribute_root;
+    if let Some(attribute_root) = attribute_root.filter(|&root| root != 0) {
         let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
         let mut scratch = Buffer::new(64 * 1024)?;
         let mut metadata = KVVec::new();
@@ -1249,14 +1252,14 @@ unsafe extern "C" fn cfs_load_indexed(
             }
         };
         let slot = pages.first_mut().ok_or(euclean())?;
-        let mut current_attributes = 0;
-        let mut previous_attributes = 0;
+        let mut current_attributes = None;
+        let mut previous_attributes = None;
         let mut retained = match IndexedCheckpoints::load(capacity, slot, &mut read) {
             Err(error) if error == eopnotsupp() && !writable && verify => {
                 let (current, previous, degraded) =
                     load_attribute_pair(capacity, slot, &mut read)?;
-                current_attributes = current.root;
-                previous_attributes = previous.map_or(0, |slot| slot.root);
+                current_attributes = Some(current.root);
+                previous_attributes = previous.map(|slot| slot.root);
                 IndexedCheckpoints {
                     current: current.base,
                     previous: previous.map(|slot| slot.base),
@@ -3501,6 +3504,100 @@ unsafe extern "C" fn cfs_indexed_is_compressed(bytes: *const u8, number: u64) ->
     mount
         .inode_index(number)
         .is_ok_and(|index| mount.inodes[index].payload.zstd != 0)
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_indexed_user_xattr(
+    sb: *mut c_void,
+    metadata: *const u8,
+    inode: u64,
+    name: *const u8,
+    name_len: usize,
+    output: *mut u8,
+    capacity: usize,
+) -> i32 {
+    use super::attribute_page::{AttributeLeaf, Value};
+
+    let result = (|| -> Result<i32> {
+        // SAFETY: The caller pins the indexed snapshot and owns the buffers.
+        let mount = unsafe { &*metadata.cast::<IndexedMount>() };
+        let Some(root) = mount.attribute_root else {
+            return if name.is_null() { Ok(0) } else { Err(eopnotsupp()) };
+        };
+        // SAFETY: A nonnull name points to name_len readable bytes.
+        let requested = (!name.is_null()).then(|| unsafe { slice::from_raw_parts(name, name_len) });
+        // SAFETY: A nonnull output points to capacity exclusively writable bytes.
+        let mut output = (!output.is_null()).then(|| unsafe {
+            slice::from_raw_parts_mut(output, capacity)
+        });
+        if root == 0 {
+            return if requested.is_some() { Err(ENODATA) } else { Ok(0) };
+        }
+        let checkpoint = mount.checkpoint;
+        let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
+        let mut scratch = Buffer::new(PAGE * WALK_PAGES)?;
+        let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
+        let read = |at, bytes: &mut [u8]| {
+            // SAFETY: The caller pins sb and bytes is exclusive through I/O.
+            kernel::error::to_result(unsafe {
+                cfs_read_bytes(sb, at, bytes.as_mut_ptr(), bytes.len())
+            })
+        };
+        let mut found = false;
+        let mut count = 0usize;
+        namespace_tree::walk_attributes(root, geometry, inode, pages, |at, page| read(at, page),
+            |at, page| {
+                let leaf = AttributeLeaf::decode(page, at, geometry).ok_or(euclean())?;
+                for entry in leaf.records().filter(|entry| entry.inode == inode) {
+                    let Some(suffix) = entry.name.strip_prefix(b"user.") else { continue; };
+                    if let Some(requested) = requested {
+                        if requested != suffix {
+                            continue;
+                        }
+                        found = true;
+                        count = match entry.value {
+                            Value::Inline(value) => {
+                                if let Some(out) = output.as_deref_mut() {
+                                    out.get_mut(..value.len()).ok_or(ERANGE)?.copy_from_slice(value);
+                                }
+                                value.len()
+                            }
+                            value @ Value::External { offset, len, .. } => {
+                                if let Some(out) = output.as_deref_mut() {
+                                    let out = out.get_mut(..len as usize).ok_or(ERANGE)?;
+                                    let range = value.external_range(geometry).ok_or(euclean())?;
+                                    let mut scratch = Buffer::new((range.end - range.start) as usize)?;
+                                    read(offset, scratch.bytes_mut())?;
+                                    let data = value.verify_external(geometry, scratch.bytes_mut())
+                                        .ok_or(euclean())?;
+                                    out.copy_from_slice(data);
+                                }
+                                len as usize
+                            }
+                        };
+                    } else {
+                        let end = count.checked_add(entry.name.len() + 1).ok_or(EOVERFLOW)?;
+                        if end > 65536 {
+                            return Err(E2BIG);
+                        }
+                        if let Some(out) = output.as_deref_mut() {
+                            let (nul, full_name) = out.get_mut(count..end).ok_or(ERANGE)?
+                                .split_last_mut().ok_or(euclean())?;
+                            full_name.copy_from_slice(entry.name);
+                            *nul = 0;
+                        }
+                        count = end;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        if requested.is_some() && !found {
+            return Err(ENODATA);
+        }
+        i32::try_from(count).map_err(|_| EOVERFLOW)
+    })();
+    result.unwrap_or_else(|error| error.to_errno())
 }
 
 #[no_mangle]

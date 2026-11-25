@@ -257,6 +257,20 @@ pub(crate) fn walk_directory<E: From<Invalid>>(
     )
 }
 
+/// Visit attribute leaves whose key ranges may contain records for this inode.
+#[allow(dead_code, reason = "used by the kernel xattr reader")]
+pub(crate) fn walk_attributes<E: From<Invalid>>(
+    root: u64,
+    geometry: Geometry,
+    inode: u64,
+    scratch: &mut [Page],
+    read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+    mut visit: impl FnMut(u64, &Page) -> Result<(), E>,
+) -> Result<(), E> {
+    walk_selected(root, Index::Attribute, geometry, Some(inode), scratch, read,
+        |address, _, leaf| leaf.map_or(Ok(()), |page| visit(address, page)))
+}
+
 fn walk_selected<E: From<Invalid>>(
     root: u64,
     index: Index,

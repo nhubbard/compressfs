@@ -377,10 +377,21 @@ block = 4096
 address, value_offset = 253 * block, 254 * block
 name, value = b"user.fixture", b"X" * 4097
 leaf = bytearray(block)
-struct.pack_into("<8sQH", leaf, 0, b"CFSXAT01", address, 1)
-struct.pack_into("<H", leaf, 32, 34)
-struct.pack_into("<QQIIH", leaf, 34, 2, value_offset, len(value), zlib.crc32(value), len(name))
-leaf[62:62 + len(name)] = name
+struct.pack_into("<8sQH", leaf, 0, b"CFSXAT01", address, 2)
+cursor = 36
+for index, (key, offset, data) in enumerate((
+    (name, value_offset, value),
+    (b"user.inline", 0, b"a\0b"),
+)):
+    struct.pack_into("<H", leaf, 32 + 2 * index, cursor)
+    struct.pack_into("<QQIIH", leaf, cursor, 2, offset, len(data),
+                     zlib.crc32(data) if offset else 0, len(key))
+    cursor += 28
+    leaf[cursor:cursor + len(key)] = key
+    cursor += len(key)
+    if not offset:
+        leaf[cursor:cursor + len(data)] = data
+        cursor += len(data)
 
 def seal(page):
     struct.pack_into("<I", page, block - 4, zlib.crc32(page[:-4]))

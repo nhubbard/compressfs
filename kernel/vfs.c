@@ -1850,6 +1850,8 @@ static int cfs_fileattr_get(struct dentry *dentry, struct file_kattr *fa)
 static int cfs_fiemap(struct inode *inode, struct fiemap_extent_info *info,
 			   u64 start, u64 length);
 
+static ssize_t cfs_indexed_listxattr(struct dentry *dentry, char *buffer, size_t size);
+
 static const struct inode_operations cfs_rw_iops = {
 	.fiemap = cfs_fiemap,
 	.getattr = cfs_getattr,
@@ -2054,7 +2056,7 @@ static const struct inode_operations cfs_indexed_file_iops = {
 	.getattr = cfs_getattr,
 	.fileattr_get = cfs_fileattr_get,
 	.setattr = cfs_indexed_setattr,
-	.listxattr = generic_listxattr,
+	.listxattr = cfs_indexed_listxattr,
 };
 
 static const struct inode_operations cfs_indexed_symlink_iops = {
@@ -3163,7 +3165,7 @@ static int cfs_indexed_link(struct dentry *source, struct inode *dir, struct den
 static const struct inode_operations cfs_indexed_dir_iops = {
 	.getattr = cfs_getattr,
 	.setattr = cfs_indexed_setattr,
-	.listxattr = generic_listxattr,
+	.listxattr = cfs_indexed_listxattr,
 	.lookup = cfs_lookup,
 	.create = cfs_create,
 	.mkdir = cfs_mkdir,
@@ -3731,9 +3733,56 @@ static const struct xattr_handler cfs_io_stats_xattr = {
 	.get = cfs_get_io_stats,
 };
 
+static int cfs_get_user_xattr(const struct xattr_handler *handler, struct dentry *dentry,
+			      struct inode *inode, const char *name, void *buffer, size_t size)
+{
+	struct cfs_sb *s = inode->i_sb->s_fs_info;
+	int ret;
+
+	if (s->commit.version != CFS_INDEXED_VERSION)
+		return -EOPNOTSUPP;
+	down_read(&s->snapshot_lock);
+	ret = cfs_indexed_user_xattr(inode->i_sb, s->metadata, inode->i_ino,
+				    name, strlen(name), size ? buffer : NULL, size);
+	up_read(&s->snapshot_lock);
+	return ret;
+}
+
+/* Generic listing handles the fixed accounting names. The index lists user names. */
+static bool cfs_hide_user_handler(struct dentry *dentry)
+{
+	return false;
+}
+
+static const struct xattr_handler cfs_user_xattr = {
+	.prefix = XATTR_USER_PREFIX,
+	.list = cfs_hide_user_handler,
+	.get = cfs_get_user_xattr,
+};
+
+static ssize_t cfs_indexed_listxattr(struct dentry *dentry, char *buffer, size_t size)
+{
+	struct inode *inode = d_inode(dentry);
+	struct cfs_sb *s = inode->i_sb->s_fs_info;
+	ssize_t fixed = generic_listxattr(dentry, buffer, size);
+	int ret;
+
+	if (fixed < 0)
+		return fixed;
+	down_read(&s->snapshot_lock);
+	ret = cfs_indexed_user_xattr(inode->i_sb, s->metadata, inode->i_ino,
+				    NULL, 0, buffer ? buffer + fixed : NULL,
+				    buffer ? size - fixed : 0);
+	up_read(&s->snapshot_lock);
+	if (ret < 0)
+		return ret;
+	return fixed + ret > XATTR_LIST_MAX ? -E2BIG : fixed + ret;
+}
+
 static const struct xattr_handler * const cfs_xattrs[] = {
 	&cfs_stats_xattr,
 	&cfs_io_stats_xattr,
+	&cfs_user_xattr,
 	NULL,
 };
 

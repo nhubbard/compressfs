@@ -9316,6 +9316,8 @@ static void verify_indexed_salvage_volume(const char *device)
 static void verify_indexed_attributes(void)
 {
 	char contents[16];
+	char value[4097], names[128];
+	const char expected_names[] = "system.compressfs.stats\0user.fixture\0user.inline";
 	const char *device = "/dev/vda";
 	int fd;
 
@@ -9329,6 +9331,21 @@ static void verify_indexed_attributes(void)
 	check(read(fd, contents, sizeof(contents)) == sizeof(contents) &&
 	      !memcmp(contents, "attribute volume", sizeof(contents)),
 	      "read a regular file from the attribute volume");
+	check(fgetxattr(fd, "user.fixture", NULL, 0) == sizeof(value) &&
+	      fgetxattr(fd, "user.fixture", value, sizeof(value)) == sizeof(value),
+	      "query and read an external attribute");
+	for (size_t i = 0; i < sizeof(value); i++)
+		check(value[i] == 'X', "external attribute bytes");
+	check(fgetxattr(fd, "user.inline", value, sizeof(value)) == 3 &&
+	      !memcmp(value, "a\0b", 3), "read binary inline attribute");
+	check(fgetxattr(fd, "user.inline", value, 2) == -1 && errno == ERANGE &&
+	      fgetxattr(fd, "user.absent", value, sizeof(value)) == -1 && errno == ENODATA,
+	      "report short xattr buffer and missing name");
+	check(flistxattr(fd, NULL, 0) == sizeof(expected_names) &&
+	      flistxattr(fd, names, sizeof(names)) == sizeof(expected_names) &&
+	      !memcmp(names, expected_names, sizeof(expected_names)) &&
+	      flistxattr(fd, names, sizeof(expected_names) - 1) == -1 && errno == ERANGE,
+	      "list accounting and persistent attribute names");
 	check(close(fd) == 0 && umount(ROOT) == 0, "unmount attribute volume");
 	check(mount("/dev/vdb", ROOT, "compressfs", MS_RDONLY, "verify_allocations") == -1 &&
 	      errno == EUCLEAN, "reject damaged attribute values in both checkpoints");

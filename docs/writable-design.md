@@ -76,8 +76,10 @@ attribute-capable checkpoints with empty attribute indexes. It imports
 the source tree using the existing extended-format importer. Source
 xattr import and salvage are pending. Attribute-capable volumes mount
 with `-o ro,verify_allocations`. Mount checks the attribute index
-and external values in each retained generation. VFS access to the
-stored attributes and writable mounts are pending.
+and external values in each retained generation. On those mounts,
+`getxattr` and `listxattr` expose persistent `user.*` attributes on
+regular files and directories alongside the accounting names. Writable
+mounts and access to other persistent namespaces are pending.
 
 The attribute-capable header keeps the extended indexed magic and
 stores `CFSATTR1` at byte 72 followed by a little-endian 64-bit root at
