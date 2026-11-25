@@ -48,6 +48,43 @@ this design. A v1 image keeps its read-only mount path.
 
 ## Buffered writes and writeback
 
+### Preallocation and zero range
+
+Indexed hole punching removes allocations and preserves file size.
+`fallocate` preallocation and `FALLOC_FL_ZERO_RANGE` need durable
+reservations for future data. A hole or a compressed zero frame alone
+cannot provide the raw data space a later incompressible write needs.
+
+Represent unwritten logical ranges explicitly and include their reserved
+physical blocks in the allocation claims of every checkpoint that
+references them. Reads return zero without reading those blocks. Offline
+fsck validates reservation ownership, alignment, bounds, and size, and
+includes the ranges when checking overlap with metadata, payloads, and
+the other retained root. Gate the representation with an incompatible
+format change so older tools cannot reclaim those blocks.
+
+The allocator must also guarantee enough temporary space for a
+copy-on-write replacement and its metadata. Reserve raw chunk capacity
+and metadata credits before accepting the operation, including partially
+covered chunks. A write can consume an unwritten reservation only if
+publishing the data keeps both retained roots readable. After a crash,
+an older root that describes the range as unwritten must still return
+zeros even if bytes reached its reserved blocks. Test the allocator's
+ownership rules for both checkpoint generations before sharing physical
+storage across those two record types.
+
+`ZERO_RANGE` needs to preserve untouched bytes at both edges. Without
+`KEEP_SIZE`, it extends EOF to the requested end when needed. With
+`KEEP_SIZE`, it can reserve beyond EOF without exposing the reserved
+bytes. Clear affected cached folios under the mapping invalidation lock
+and publish new mappings, reservations, and size in one checkpoint.
+Test writes from an incompressible source after filling the rest of the
+volume, repeated reservation and release, and power cuts before and
+after the checkpoint slot write. Verify remount behavior, file size,
+and free-space accounting against offline fsck.
+
+### Dirty folios
+
 Reads and writes share the inode page cache. Before admitting modified
 bytes, reserve worst-case raw data allocation and metadata credits. Partial
 writes initialize untouched bytes from an uptodate folio, the committed
