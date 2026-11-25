@@ -621,6 +621,10 @@ fn write_delta(database: &Path, from: i64, to: i64, output: &mut dyn Write) -> i
         "allocated_bytes",
         "metadata_allocated_bytes",
         "retained_only_bytes",
+        "retained_metadata_bytes",
+        "retained_payload_bytes",
+        "orphan_inodes",
+        "orphan_allocated_bytes",
         "free_data_bytes",
         "allocatable_data_bytes",
     ] {

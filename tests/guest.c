@@ -3003,6 +3003,14 @@ static void verify_indexed(void)
 		      "SQLite history preserves the reclaimed orphan accounting");
 		check(getline(&line, &capacity, history) < 0 && feof(history),
 		      "exactly two orphan accounting samples");
+		check(fclose(history) == 0, "close the orphan accounting history");
+		export_stats("/indexed-orphans.sqlite", "/indexed-orphans-delta.jsonl", true);
+		history = fopen("/indexed-orphans-delta.jsonl", "r");
+		snprintf(expected, sizeof(expected), "\"orphan_allocated_bytes\":\"-%llu\"",
+			 (unsigned long long)orphan_bytes);
+		check(history && getline(&line, &capacity, history) > 0 &&
+		      strstr(line, "\"space_delta\":{") && strstr(line, "\"orphan_inodes\":\"-1\"") &&
+		      strstr(line, expected), "SQLite delta records released orphan allocations");
 		free(line);
 		fclose(history);
 	}
