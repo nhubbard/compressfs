@@ -2471,6 +2471,12 @@ fn indexed_formatter_publishes_two_attribute_capable_checkpoints() {
     let legacy = scratch.run_version("--indexed", &["inspect", "first"]);
     assert!(!legacy.status.success());
     assert!(String::from_utf8_lossy(&legacy.stderr).contains("unsupported indexed checkpoint fields"));
+    for (sequence, flag) in [(1, &[][..]), (0, &["--previous"][..])] {
+        let args = [&["verify-checkpoint", "first"][..], flag].concat();
+        let output = scratch.run_version("--indexed", &args);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).contains(&format!("sequence {sequence},")));
+    }
 }
 
 #[test]

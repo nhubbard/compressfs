@@ -70,7 +70,9 @@ length, and allocation claims cover the block-rounded range.
 Read-only fsck verifies attribute-capable checkpoint pairs, including
 inode ownership, checksums, and allocation conflicts across retained
 checkpoints. Repair can rebuild a damaged peer in place or publish a
-verified copy with the surviving attribute allocations. The indexed
+verified copy with the surviving attribute allocations.
+`mkcompressfs --indexed verify-checkpoint` verifies the selected
+generation, including its attribute data. The indexed
 formatter's experimental `--attribute-format` option creates two
 attribute-capable checkpoints with empty attribute indexes. It imports
 the source tree using the existing extended-format importer. Source

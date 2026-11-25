@@ -635,21 +635,38 @@ pub(crate) fn check(file: &File, capacity: u64) -> io::Result<u8> {
 }
 
 pub(crate) fn verify_checkpoint(file: &File, capacity: u64, previous: bool) -> io::Result<()> {
-    let retained = load(file, capacity)?;
-    if retained.degraded {
-        return Err(malformed("indexed checkpoint slots are degraded; use fsck to identify a survivor"));
-    }
-    let checkpoint = if previous {
-        retained.previous.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "no previous indexed checkpoint")
-        })?
-    } else {
-        retained.current
+    let degraded = || malformed("indexed checkpoint slots are degraded; use fsck to identify a survivor");
+    let no_previous = || io::Error::new(io::ErrorKind::NotFound, "no previous indexed checkpoint");
+    let (sequence, totals, usage) = match load(file, capacity) {
+        Err(error) if unsupported_fields(&error) => {
+            let (current, older, is_degraded) =
+                load_attribute_pair(capacity, &mut [0; PAGE_SIZE], |offset, page| {
+                    file.read_exact_at(page, offset)
+                })?;
+            if is_degraded {
+                return Err(degraded());
+            }
+            let selected = if previous { older.ok_or_else(no_previous)? } else { current };
+            let (totals, usage) = verify_attributes(file, selected, None)?;
+            (selected.base.sequence, totals, usage)
+        }
+        result => {
+            let retained = result?;
+            if retained.degraded {
+                return Err(degraded());
+            }
+            let selected = if previous {
+                retained.previous.ok_or_else(no_previous)?
+            } else {
+                retained.current
+            };
+            let (totals, usage) = verify(file, &surviving(selected))?;
+            (selected.sequence, totals, usage)
+        }
     };
-    let (totals, usage) = verify(file, &surviving(checkpoint))?;
     println!(
         "Verified indexed sequence {}, {} inode(s), {} unique payload(s)",
-        checkpoint.sequence, totals.inodes, usage.payloads,
+        sequence, totals.inodes, usage.payloads,
     );
     Ok(())
 }
@@ -1286,6 +1303,11 @@ mod tests {
         assert_eq!(check(&file, capacity).unwrap(), 0);
         file.write_all_at(&[0], alternate_value).unwrap();
         assert_eq!(check(&file, capacity).unwrap(), 4);
+        verify_checkpoint(&file, capacity, true).unwrap();
+        assert!(verify_checkpoint(&file, capacity, false)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid attribute value checksum"));
         assert_eq!(repair(&file, capacity, Some(&path)).unwrap(), 1);
         let copy = File::open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
