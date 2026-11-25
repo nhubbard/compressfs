@@ -688,6 +688,30 @@ fn write_delta(database: &Path, from: i64, to: i64, output: &mut dyn Write) -> i
     if !ratios.is_empty() {
         ratios = format!(",\"backing_per_user_bps\":{{{ratios}}}");
     }
+    let mut timings = String::new();
+    for (name, elapsed, calls) in [
+        ("read_window", "read_ns", "read_windows"),
+        ("write_window", "write_ns", "write_windows"),
+        ("flush", "flush_ns", "flush_calls"),
+        ("payload_crc", "payload_crc_ns", "payload_crc_calls"),
+        ("encode", "encode_ns", "encode_attempts"),
+        ("decode", "decode_ns", "decode_attempts"),
+        ("indexed_validation", "indexed_validation_ns", "indexed_validation_calls"),
+        ("recompress_run", "recompress_run_ns", "recompress_runs"),
+    ] {
+        let Some((&elapsed, &calls)) = increments.get(elapsed).zip(increments.get(calls)) else {
+            continue;
+        };
+        if let Some(mean) = elapsed.checked_div(calls) {
+            if !timings.is_empty() {
+                timings.push(',');
+            }
+            write!(timings, r#""{name}":"{mean}""#).unwrap();
+        }
+    }
+    if !timings.is_empty() {
+        timings = format!(r#","mean_operation_ns":{{{timings}}}"#);
+    }
     let [before, after] = read_sample_metrics(&db, "space_json", from, to)?;
     let mut space = String::new();
     for key in [
@@ -717,7 +741,7 @@ fn write_delta(database: &Path, from: i64, to: i64, output: &mut dyn Write) -> i
     }
     writeln!(
         output,
-        "{{\"from_id\":\"{from}\",\"to_id\":\"{to}\",\"io_delta\":{}{ratios}{space}}}",
+        "{{\"from_id\":\"{from}\",\"to_id\":\"{to}\",\"io_delta\":{}{ratios}{timings}{space}}}",
         report_json(delta.as_bytes(), false)?
     )
 }
@@ -1310,6 +1334,24 @@ mod tests {
         write_delta(&db, 2, 3, &mut result).unwrap();
         assert!(std::str::from_utf8(&result).unwrap().contains(
             r#""backing_per_user_bps":{"read":"0"}"#,
+        ));
+    }
+
+    #[test]
+    fn delta_reports_mean_operation_times_for_nonzero_counts() {
+        let scratch = scratch();
+        let db = scratch.0.join("timings.sqlite");
+        for (timestamp, counters) in [
+            (1, "read_ns=10\nread_windows=1\nflush_ns=2\nflush_calls=1\nwrite_ns=3\n"),
+            (2, "read_ns=40\nread_windows=3\nflush_ns=2\nflush_calls=1\nwrite_ns=4\n"),
+        ] {
+            let io = format!("version=1\nmount_id_hi=1\nmount_id_lo=2\n{counters}");
+            save_sample(&db, Path::new("/volume"), timestamp, b"version=1\n", Some(io.as_bytes())).unwrap();
+        }
+        let mut result = Vec::new();
+        write_delta(&db, 1, 2, &mut result).unwrap();
+        assert!(std::str::from_utf8(&result).unwrap().contains(
+            r#""mean_operation_ns":{"read_window":"15"}"#,
         ));
     }
 
