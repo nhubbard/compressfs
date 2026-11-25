@@ -1816,6 +1816,7 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	const unsigned int allowed = changes | ATTR_CTIME | ATTR_FORCE | ATTR_KILL_PRIV |
 				     ATTR_KILL_SUID | ATTR_KILL_SGID | ATTR_ATIME_SET |
 				     ATTR_MTIME_SET | ATTR_TIMES_SET | ATTR_TOUCH;
+	struct cfs_indexed_update *prepared;
 	struct timespec64 atime, mtime, ctime;
 	bool set_atime = attr->ia_valid & ATTR_ATIME;
 	bool set_mtime = attr->ia_valid & ATTR_MTIME;
@@ -1871,10 +1872,11 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	else if (s->commit.frozen)
 		ret = -EIO;
 	else
-		ret = cfs_set_indexed_attrs(inode->i_sb, s->metadata, inode->i_ino,
-					mode, uid, gid, set_atime, set_mtime,
-					    atime_ns, mtime_ns, ctime_ns,
-					    &s->info.free_blocks, &failure_stage);
+		ret = cfs_prepare_set_indexed_attrs(inode->i_sb, s->metadata, inode->i_ino,
+						    mode, uid, gid, set_atime, set_mtime,
+						    atime_ns, mtime_ns, ctime_ns, &prepared);
+	if (ret > 0)
+		ret = cfs_publish_indexed_update(s, prepared, &failure_stage) ?: ret;
 	if (ret > 0) {
 		s->commit.sequence++;
 		i_uid_write(inode, uid);

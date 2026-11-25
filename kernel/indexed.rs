@@ -1148,7 +1148,7 @@ unsafe extern "C" fn cfs_load_indexed(
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_set_indexed_attrs(
+unsafe extern "C" fn cfs_prepare_set_indexed_attrs(
     sb: *mut c_void,
     metadata: *mut u8,
     number: u64,
@@ -1160,8 +1160,7 @@ unsafe extern "C" fn cfs_set_indexed_attrs(
     atime_ns: i64,
     mtime_ns: i64,
     ctime_ns: i64,
-    free_blocks: *mut u64,
-    failure_stage: *mut u32,
+    prepared: *mut *mut IndexedUpdate,
 ) -> i32 {
     let result = (|| -> Result<i32> {
         // SAFETY: The caller pins the mount and holds the snapshot lock for write.
@@ -1225,15 +1224,13 @@ unsafe extern "C" fn cfs_set_indexed_attrs(
             // SAFETY: The caller pins the device and serializes the transaction.
             unsafe {
                 if repack {
-                    finish_indexed(sb, mount, next, None, scratch, failure_stage)?;
+                    prepare_indexed_update(sb, mount, next, &[], scratch, prepared)?;
                 } else {
                     let mut expected = inode;
                     edit(&mut expected);
-                    finish_indexed_attrs(sb, mount, next, expected, scratch, failure_stage)?;
+                    prepare_indexed_attrs(sb, mount, next, expected, scratch, prepared)?;
                 }
             }
-            // SAFETY: C lends this output slot exclusively.
-            unsafe { free_blocks.write(mount.space.free_bytes / PAGE as u64) };
             Ok(1)
         })
     })();
@@ -1259,14 +1256,14 @@ unsafe fn verify_retained_claims(
     Ok((space?, gaps))
 }
 
-// SAFETY: The caller pins the device and serializes validation and publication.
-unsafe fn finish_indexed_attrs(
+// SAFETY: The caller pins the device, serializes staging, and lends the output.
+unsafe fn prepare_indexed_attrs(
     sb: *mut c_void,
-    mount: &mut IndexedMount,
+    mount: &IndexedMount,
     next: IndexedCheckpoint,
     expected: InodeRecord,
     scratch: &mut Buffer,
-    failure_stage: *mut u32,
+    prepared: *mut *mut IndexedUpdate,
 ) -> Result {
     let current = mount.checkpoint;
     let edited = mount.inode_index(expected.number)?;
@@ -1349,36 +1346,18 @@ unsafe fn finish_indexed_attrs(
     unsafe { super::cfs_account_indexed_checkpoint(sb, started, true) };
     let (claims, gaps, space, last_inode_page) = checked?;
     let new_leaf = new_leaf.ok_or(EUCLEAN)?;
-    // SAFETY: The transaction pins the device, scratch, and result slot.
-    unsafe { publish_indexed_checkpoint(sb, current, next, scratch, failure_stage)? };
-    mount.checkpoint = next;
-    mount.last_inode_page = last_inode_page;
-    mount.inodes[edited].record = expected;
-    for inode in &mut mount.inodes {
-        if inode.leaf == old_leaf {
-            inode.leaf = new_leaf;
-        }
-    }
-    mount.allocator = Some((claims, gaps));
-    mount.space = space;
-    mount.roots = 2;
-    Ok(())
-}
-
-// SAFETY: C pins the device, owns the failure output, and serializes publication.
-// Staged extent claims must describe the tree emitted by the locked path edit.
-unsafe fn finish_indexed(
-    sb: *mut c_void,
-    mount: &mut IndexedMount,
-    next: IndexedCheckpoint,
-    extent_edit: Option<&IndexedExtentEdit>,
-    scratch: &mut Buffer,
-    failure_stage: *mut u32,
-) -> Result {
-    // SAFETY: C pins the device and serializes validation and publication.
-    let updated = unsafe { validate_indexed_update(sb, mount, next, extent_edit.map_or(&[], core::slice::from_ref), scratch)? };
-    unsafe { publish_indexed_checkpoint(sb, mount.checkpoint, next, scratch, failure_stage)? };
-    apply_indexed_update(mount, updated);
+    let staged = KBox::new(IndexedUpdate {
+        current,
+        next,
+        changes: IndexedChanges::Attributes(IndexedAttributeEdits {
+            edited, old_leaf, new_leaf, expected, last_inode_page, claims, gaps, space,
+        }),
+        slot: Buffer::new(PAGE)?,
+        deferred_chunks: 0,
+        deferred_bytes: 0,
+    }, GFP_KERNEL)?;
+    // SAFETY: The caller owns the exclusive output slot and takes ownership.
+    unsafe { prepared.write(KBox::into_raw(staged)) };
     Ok(())
 }
 
@@ -1490,8 +1469,20 @@ struct IndexedUpdate {
     deferred_bytes: usize,
 }
 
+struct IndexedAttributeEdits {
+    edited: usize,
+    old_leaf: u64,
+    new_leaf: u64,
+    expected: InodeRecord,
+    last_inode_page: u64,
+    claims: PagedClaims,
+    gaps: PagedGaps,
+    space: PagedSpace,
+}
+
 enum IndexedChanges {
     Replace(IndexedMount),
+    Attributes(IndexedAttributeEdits),
     Reclaim { gaps: PagedGaps, space: PagedSpace },
 }
 
@@ -1937,6 +1928,19 @@ unsafe extern "C" fn cfs_apply_update_indexed(
         let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
         match changes {
             IndexedChanges::Replace(updated) => apply_indexed_update(mount, updated),
+            IndexedChanges::Attributes(attrs) => {
+                mount.checkpoint = next;
+                mount.last_inode_page = attrs.last_inode_page;
+                mount.inodes[attrs.edited].record = attrs.expected;
+                for inode in &mut mount.inodes {
+                    if inode.leaf == attrs.old_leaf {
+                        inode.leaf = attrs.new_leaf;
+                    }
+                }
+                mount.allocator = Some((attrs.claims, attrs.gaps));
+                mount.space = attrs.space;
+                mount.roots = 2;
+            }
             IndexedChanges::Reclaim { gaps, space } => {
                 // Preparation verified the allocator, and the reserved slot
                 // prevents another writer from replacing it before this install.
