@@ -458,8 +458,15 @@ fn chmod(path: &Path, number: u64, mode: u16) -> io::Result<()> {
     }
     let (_, usage) = indexed_check::verify(&file, &retained)?;
     let current = retained.current;
-    if find_inode(&file, current, number)?.mode & 0o3777 == mode {
+    let inode = find_inode(&file, current, number)?;
+    if inode.mode & 0o3777 == mode {
         return Ok(());
+    }
+    if inode.is_symlink() {
+        return Err(invalid("cannot change indexed symbolic link permissions"));
+    }
+    if inode.mode & 0o170000 == 0o100000 && mode & 0o3000 != 0 {
+        return Err(invalid("indexed regular files do not support sticky or setgid permissions"));
     }
     let sequence = current
         .sequence

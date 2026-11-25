@@ -2089,6 +2089,9 @@ fn indexed_formatter_builds_branches_beyond_both_leaf_limits() {
     }
     let missing = scratch.run_version("--indexed", &["chmod", "branched", "999", "600"]);
     assert!(!missing.status.success());
+    let unsupported = scratch.run_version("--indexed", &["chmod", "branched", "251", "2600"]);
+    assert!(!unsupported.status.success());
+    assert!(String::from_utf8_lossy(&unsupported.stderr).contains("sticky or setgid permissions"));
     assert_eq!(fs::read(scratch.0.join("branched")).unwrap(), bytes);
     let updated = scratch.run_version("--indexed", &["chmod", "branched", "251", "600"]);
     assert!(
@@ -2319,11 +2322,17 @@ fn indexed_formatter_imports_links_only_in_the_extended_format() {
     assert!(read.status.success());
     assert_eq!(read.stdout, target);
     assert!(!run(&["readlink", "index", "1"]).status.success());
+    let path = scratch.0.join("index");
+    let initial = fs::read(&path).unwrap();
+    let refused = run(&["chmod", "index", "2", "700"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("symbolic link permissions"));
+    assert!(run(&["chmod", "index", "2", "777"]).status.success());
+    assert_eq!(fs::read(&path).unwrap(), initial);
     assert!(run(&["chmod", "index", "1", "700"]).status.success());
     let previous = run(&["readlink", "index", "2", "--previous"]);
     assert!(previous.status.success());
     assert_eq!(previous.stdout, target);
-    let path = scratch.0.join("index");
     let mut bytes = fs::read(&path).unwrap();
 
     // Give the newest checkpoint a separate link target so its corruption
