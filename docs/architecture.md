@@ -32,6 +32,13 @@ A workspace-only probe with matching GCC and local errno conversions
 also found missing `blk_plug.h` and `fs_dirent.h` headers, a different
 `ilookup5_nowait` signature, older mmap descriptor flag helpers, and
 a VFS `create` callback that takes an additional `bool` argument.
+A follow-up adapted those interfaces in a disposable workspace copy of
+`ee2e79a`. It built with GCC 16.2.1 and Arch Rust 1.100.0 and passed the
+loop and block-device smoke suite and the 4 KiB NVMe partition workload
+on the matching LTS guest. The LTS NVMe stack required `hkdf.ko` before
+`nvme-auth.ko`. Objtool reported a fall-through warning in a Rust slice
+sort specialization. The compatibility edits remain experimental, and
+the standard module build still targets the 7.3 headers.
 
 The matching signed Arch compiler and signed QEMU packages were unpacked
 locally. `/dev/kvm` was absent, so the VM used TCG. The host's static C
