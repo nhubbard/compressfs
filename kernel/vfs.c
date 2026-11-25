@@ -1906,6 +1906,11 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	uid_t uid;
 	gid_t gid;
 	u32 failure_stage = 0;
+	void *acl_value = NULL;
+	size_t acl_len = 0;
+#ifdef CONFIG_FS_POSIX_ACL
+	struct posix_acl *acl = NULL;
+#endif
 	int ret;
 
 	if (attr->ia_valid & ATTR_SIZE) {
@@ -1937,18 +1942,6 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	if (uid == (uid_t)-1 || gid == (gid_t)-1)
 		return -EOVERFLOW;
 
-#ifdef CONFIG_FS_POSIX_ACL
-	if (IS_POSIXACL(inode) && ((mode ^ inode->i_mode) & 0777)) {
-		struct posix_acl *acl = get_inode_acl(inode, ACL_TYPE_ACCESS);
-
-		if (IS_ERR(acl))
-			return PTR_ERR(acl);
-		if (acl) {
-			posix_acl_release(acl);
-			return -EOPNOTSUPP;
-		}
-	}
-#endif
 	atime = set_atime ? attr->ia_atime : (struct timespec64){};
 	mtime = set_mtime ? attr->ia_mtime : (struct timespec64){};
 	ctime = current_time(inode);
@@ -1958,6 +1951,27 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 		return -EOVERFLOW;
 
 	nofs = memalloc_nofs_save();
+#ifdef CONFIG_FS_POSIX_ACL
+	if (IS_POSIXACL(inode) && ((mode ^ inode->i_mode) & 0777)) {
+		acl = get_inode_acl(inode, ACL_TYPE_ACCESS);
+		if (IS_ERR(acl)) {
+			ret = PTR_ERR(acl);
+			acl = NULL;
+			goto out_acl;
+		}
+		if (acl) {
+			ret = __posix_acl_chmod(&acl, GFP_NOFS, mode);
+			if (ret)
+				goto out_acl;
+			acl_value = posix_acl_to_xattr(i_user_ns(inode), acl, &acl_len, GFP_NOFS);
+			if (IS_ERR(acl_value)) {
+				ret = PTR_ERR(acl_value);
+				acl_value = NULL;
+				goto out_acl;
+			}
+		}
+	}
+#endif
 	cfs_lock_checkpoint(s);
 	if (s->remounting_ro || sb_rdonly(inode->i_sb))
 		ret = -EROFS;
@@ -1966,7 +1980,8 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	else
 		ret = cfs_prepare_set_indexed_attrs(inode->i_sb, s->metadata, inode->i_ino,
 						    mode, uid, gid, set_atime, set_mtime,
-						    atime_ns, mtime_ns, ctime_ns, &prepared);
+						    atime_ns, mtime_ns, ctime_ns,
+						    acl_value, acl_len, &prepared);
 	if (ret > 0)
 		ret = cfs_publish_indexed_update(s, prepared, &failure_stage) ?: ret;
 	if (ret > 0) {
@@ -1979,12 +1994,21 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 		if (set_mtime)
 			inode_set_mtime_to_ts(inode, mtime);
 		inode_set_ctime_to_ts(inode, ctime);
+#ifdef CONFIG_FS_POSIX_ACL
+		if (acl)
+			set_cached_acl(inode, ACL_TYPE_ACCESS, acl);
+#endif
 		ret = 0;
 	} else if (ret < 0 && failure_stage) {
 		cfs_checkpoint_failed(s, ret, failure_stage);
 		mapping_set_error(inode->i_mapping, ret);
 	}
 	up_write(&s->snapshot_lock);
+#ifdef CONFIG_FS_POSIX_ACL
+out_acl:
+	posix_acl_release(acl);
+#endif
+	kfree(acl_value);
 	memalloc_nofs_restore(nofs);
 	return ret;
 }

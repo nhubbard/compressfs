@@ -1413,6 +1413,8 @@ unsafe extern "C" fn cfs_prepare_set_indexed_attrs(
     atime_ns: i64,
     mtime_ns: i64,
     ctime_ns: i64,
+    acl: *const u8,
+    acl_len: usize,
     prepared: *mut *mut IndexedUpdate,
 ) -> i32 {
     let result = (|| -> Result<i32> {
@@ -1423,6 +1425,21 @@ unsafe extern "C" fn cfs_prepare_set_indexed_attrs(
         let inode = mounted_inode.record;
         let atime_ns = if set_atime { atime_ns } else { inode.atime_ns };
         let mtime_ns = if set_mtime { mtime_ns } else { inode.mtime_ns };
+        if !acl.is_null() {
+            // SAFETY: C pins the serialized ACL for acl_len bytes.
+            let value = unsafe { slice::from_raw_parts(acl, acl_len) };
+            let updated = InodeRecord {
+                mode: (inode.mode & !0o3777) | mode, uid, gid, atime_ns, mtime_ns, ctime_ns, ..inode
+            };
+            let edit = AttributeEdit {
+                name: b"system.posix_acl_access", value: Some(value), create: false, replace: true,
+            };
+            mount.with_write_scratch(WALK_PAGES, |mount, scratch| {
+                // SAFETY: C pins the device, serializes updates, and lends the output.
+                unsafe { stage_attribute_edit(sb, mount, updated, edit, scratch, prepared) }
+            })?;
+            return Ok(1);
+        }
         let mode_or_owner_changed =
             inode.mode & 0o3777 != mode || inode.uid != uid || inode.gid != gid;
         let update_times =
@@ -3863,10 +3880,11 @@ unsafe extern "C" fn cfs_prepare_indexed_xattr(
         full_name[prefix.len()..].copy_from_slice(unsafe { slice::from_raw_parts(name, name_len) });
         // SAFETY: C pins a nonnull input for len bytes throughout preparation.
         let value = (!input.is_null()).then(|| unsafe { slice::from_raw_parts(input, len) });
-        let edit = AttributeEdit { name: full_name, value, create, replace, ctime_ns, mode: None };
+        let updated = InodeRecord { ctime_ns, ..mount.inode(inode)? };
+        let edit = AttributeEdit { name: full_name, value, create, replace };
         mount.with_write_scratch(WALK_PAGES, |mount, scratch| {
             // SAFETY: C pins the device, serializes the transaction, and owns the output.
-            unsafe { stage_attribute_edit(sb, mount, inode, edit, scratch, prepared) }
+            unsafe { stage_attribute_edit(sb, mount, updated, edit, scratch, prepared) }
         })
     })();
     result.map_or_else(|error| error.to_errno(), |()| 0)
@@ -3896,13 +3914,16 @@ unsafe extern "C" fn cfs_prepare_indexed_acl(
     } else {
         b"system.posix_acl_access".as_slice()
     };
-    let edit = AttributeEdit {
-        name, value, create: false, replace: false, ctime_ns, mode: Some(mode),
-    };
-    let result = mount.with_write_scratch(WALK_PAGES, |mount, scratch| {
-        // SAFETY: C pins the device and owns the exclusive output slot.
-        unsafe { stage_attribute_edit(sb, mount, inode, edit, scratch, prepared) }
-    });
+    let result = (|| -> Result {
+        let old = mount.inode(inode)?;
+        let mode = (old.mode & 0o170000) | (mode & 0o7777);
+        let updated = InodeRecord { mode, ctime_ns, ..old };
+        let edit = AttributeEdit { name, value, create: false, replace: false };
+        mount.with_write_scratch(WALK_PAGES, |mount, scratch| {
+            // SAFETY: C pins the device and owns the exclusive output slot.
+            unsafe { stage_attribute_edit(sb, mount, updated, edit, scratch, prepared) }
+        })
+    })();
     result.map_or_else(|error| error.to_errno(), |()| 0)
 }
 
@@ -3911,16 +3932,13 @@ struct AttributeEdit<'a> {
     value: Option<&'a [u8]>,
     create: bool,
     replace: bool,
-    ctime_ns: i64,
-    /// Effective permissions returned by the VFS ACL helper.
-    mode: Option<u16>,
 }
 
 // SAFETY: The caller pins sb, serializes the transaction, and lends an exclusive output slot.
 unsafe fn stage_attribute_edit(
     sb: *mut c_void,
     mount: &mut IndexedMount,
-    inode: u64,
+    updated: InodeRecord,
     edit: AttributeEdit<'_>,
     scratch: &mut Buffer,
     prepared: *mut *mut IndexedUpdate,
@@ -3928,13 +3946,12 @@ unsafe fn stage_attribute_edit(
     use super::attribute_page;
 
     let root = mount.attribute_root.ok_or(eopnotsupp())?;
-    let old_mode = mount.inode(inode)?.mode;
-    let mode = edit.mode.map_or(old_mode, |mode| (old_mode & 0o170000) | (mode & 0o7777));
+    let inode = updated.number;
     if !attribute_page::valid_name(edit.name) {
         return Err(EINVAL);
     }
     if let Some(value) = edit.value {
-        if value.len() > attribute_page::VALUE_MAX || !attribute_page::valid_acl(edit.name, mode, value) {
+        if value.len() > attribute_page::VALUE_MAX || !attribute_page::valid_acl(edit.name, updated.mode, value) {
             return Err(EINVAL);
         }
     }
@@ -3973,10 +3990,7 @@ unsafe fn stage_attribute_edit(
         geometry, &records, pages.first_mut().ok_or(euclean())?, &mut reserve, &mut put,
     )?;
     let inode_root = edit_inode_tree(
-        mount, geometry, inode, true, |record| {
-            record.mode = mode;
-            record.ctime_ns = edit.ctime_ns;
-        }, pages,
+        mount, geometry, inode, true, |record| *record = updated, pages,
         |offset, page| {
             // SAFETY: The current checkpoint pins the inode pages during the read.
             kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })

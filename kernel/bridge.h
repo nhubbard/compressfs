@@ -68,6 +68,7 @@ struct cfs_indexed_update;
 int cfs_prepare_set_indexed_attrs(struct super_block *sb, u8 *metadata, u64 number,
 				  u16 mode, u32 uid, u32 gid, bool set_atime, bool set_mtime,
 				  s64 atime_ns, s64 mtime_ns, s64 ctime_ns,
+				  const u8 *acl, size_t acl_len,
 				  struct cfs_indexed_update **prepared);
 int cfs_indexed_next_inode(const u8 *metadata, u64 *number);
 struct cfs_inherited_acls {

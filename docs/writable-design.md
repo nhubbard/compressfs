@@ -165,8 +165,8 @@ and expose stored ACLs through its ACL interface. Writable mounts enforce
 the same rules and use Linux's inheritance helper before allocating the
 new inode. Access and default ACL edits use the VFS ACL handlers.
 An access ACL edit publishes the ACL, the effective inode mode, and
-ctime together. Permission-changing chmod on inodes with access ACLs
-is pending.
+ctime together. For inodes with an access ACL, chmod stages the ACL
+mask and inode mode in the same checkpoint.
 
 ## Buffered writes and writeback
 

@@ -9443,8 +9443,13 @@ static void verify_indexed_attributes(void)
 	check(fd >= 0 && fstat(fd, &inherited) == 0 &&
 	      (inherited.st_mode & 0777) == 0640 &&
 	      fgetxattr(fd, "system.posix_acl_access", value, sizeof(value)) == 44 &&
-	      fchmod(fd, 0600) == -1 && errno == EOPNOTSUPP &&
 	      close(fd) == 0, "new file inherits access ACL and matching mode");
+	fd = open_file(ROOT "/inherited");
+	check(fchmod(fd, 0600) == 0 && fstat(fd, &inherited) == 0 &&
+	      (inherited.st_mode & 0777) == 0600 &&
+	      fgetxattr(fd, "system.posix_acl_access", value, sizeof(value)) == 44 &&
+	      value[30] == 0 && close(fd) == 0,
+	      "chmod publishes the access ACL mask and mode together");
 	check(mkdir(ROOT "/child", 0777) == 0 &&
 	      getxattr(ROOT "/child", "system.posix_acl_access", value, sizeof(value)) == 44 &&
 	      getxattr(ROOT "/child", "system.posix_acl_default", value, sizeof(value)) == 44,
@@ -9467,6 +9472,8 @@ static void verify_indexed_attributes(void)
 	      getxattr(ROOT "/sample", "system.posix_acl_access", value, sizeof(value)) == 44 &&
 	      value[30] == 0 &&
 	      getxattr(ROOT "/inherited", "system.posix_acl_access", value, sizeof(value)) == 44 &&
+	      value[30] == 0 &&
+	      stat(ROOT "/inherited", &inherited) == 0 && (inherited.st_mode & 0777) == 0600 &&
 	      getxattr(ROOT "/child", "system.posix_acl_default", value, sizeof(value)) == 44 &&
 	      umount(ROOT) == 0, "inherited ACLs survive remount");
 	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
