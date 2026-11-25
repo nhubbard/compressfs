@@ -64,7 +64,7 @@ mappings are outside the current compatibility envelope. Recursive copies
 and archives involving those features can fail to preserve the source
 tree. Keep the original data on a mature filesystem while evaluating
 CompressFS. Physical-drive qualification and validation at the scale of
-the Lean workload are still pending.
+the Lean workload are still pending. [Physical NVMe qualification runbook](docs/nvme-qualification.md)
 
 For an integrity workload on an already mounted disposable volume, point
 the following commands at a fresh scratch directory. Run the verification
