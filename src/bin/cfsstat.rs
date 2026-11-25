@@ -594,6 +594,14 @@ fn check_indexed_space(database: &Path, mounted: i64, offline: i64) -> io::Resul
             ));
         }
     }
+    if let (Some(a), Some(b)) = (live.get("indexed_extended"), disk.get("indexed_extended")) {
+        if a != b || *a > 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("indexed format differs or is invalid: mounted {a}, offline {b}"),
+            ));
+        }
+    }
     check_space_totals(&live)
 }
 

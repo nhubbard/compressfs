@@ -352,7 +352,8 @@ is 1 for a degraded set and 0 for a valid pair or a fresh volume with
 an empty alternate slot.
 For indexed volumes, `mkcompressfs --indexed inspect DEVICE_OR_IMAGE`
 reports `indexed_format=classic` or `indexed_format=extended`. Extended
-volumes support symbolic links.
+volumes support symbolic links. Mounted root reports and offline volume
+samples record the same distinction as `indexed_extended` (0 or 1).
 The `growable_bytes` field matches the mounted report and is zero when
 the backing size is unaligned or already fully incorporated. Degraded
 paged and indexed volumes report zero until checkpoint repair.

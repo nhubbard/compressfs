@@ -3381,6 +3381,7 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 			if (s->commit.version == CFS_INDEXED_VERSION) {
 				seq_buf_printf(&report, "inodes=%llu\norphan_inodes=%llu\n",
 					       (u64)s->info.entries + 1, indexed.orphans.inodes);
+				seq_buf_printf(&report, "indexed_extended=%u\n", indexed.extended_format);
 				seq_buf_printf(&report, "checkpoint_fallback_error=%u\n",
 					       (unsigned int)-s->indexed_fallback_error);
 				if (s->verify_allocations)

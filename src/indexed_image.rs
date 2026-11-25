@@ -948,8 +948,9 @@ fn write_inspection(
         let uuid = u128::from_be_bytes(current.uuid);
         writeln!(
             output,
-            "version=1\nformat=6\noffline=1\ninode_number=1\nvolume_uuid_hi={}\nvolume_uuid_lo={}",
+            "version=1\nformat=6\noffline=1\ninode_number=1\nvolume_uuid_hi={}\nvolume_uuid_lo={}\nindexed_extended={}",
             (uuid >> 64) as u64, uuid as u64,
+            u8::from(current.format == IndexedFormat::Extended),
         )?;
     } else {
         let uuid: String = current.uuid.iter().map(|byte| format!("{byte:02x}")).collect();

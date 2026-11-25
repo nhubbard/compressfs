@@ -8885,7 +8885,8 @@ static void verify_indexed_mkfs(void)
 		}
 		int root = open_file(ROOT);
 
-		check(report_metric(root, STATS_XATTR, "raw_extents") > 0 &&
+		check(report_metric(root, STATS_XATTR, "indexed_extended") == 1 &&
+		      report_metric(root, STATS_XATTR, "raw_extents") > 0 &&
 		      report_metric(root, STATS_XATTR, "zstd_extents") > 0 && close(root) == 0,
 		      "qualification committed both raw and compressed extents");
 		run_partition_command(mounted_sample);
@@ -9167,7 +9168,8 @@ static void verify_indexed_write_enospc(void)
 	int metadata_root = open_file(ROOT);
 
 	expect_partition_command(chown_command, 1);
-	check(report_metric(metadata_root, STATS_XATTR, "retained_metadata_bytes") == 4096 &&
+	check(report_metric(metadata_root, STATS_XATTR, "indexed_extended") == 0 &&
+	      report_metric(metadata_root, STATS_XATTR, "retained_metadata_bytes") == 4096 &&
 	      report_metric(metadata_root, STATS_XATTR, "retained_payload_bytes") == 0 &&
 	      report_metric(metadata_root, STATS_XATTR, "free_data_bytes") == 8192 &&
 	      close(metadata_root) == 0 && umount(ROOT) == 0,

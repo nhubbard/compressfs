@@ -129,6 +129,7 @@ struct IndexedOrphans {
 struct IndexedReport {
     orphans: IndexedOrphans,
     recompress_candidates: u64,
+    extended_format: bool,
 }
 
 struct IndexedMount {
@@ -3307,6 +3308,7 @@ unsafe extern "C" fn cfs_indexed_totals(
             allocated.write(blocks);
             stats.write(space);
             report.write(IndexedReport {
+                extended_format: mount.checkpoint.format == indexed_checkpoint::IndexedFormat::Extended,
                 orphans: if number == 1 { mount.orphans } else { IndexedOrphans::default() },
                 recompress_candidates: mount
                     .recompressible_offsets

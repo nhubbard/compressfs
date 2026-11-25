@@ -297,6 +297,7 @@ struct cfs_indexed_orphans {
 struct cfs_indexed_report {
 	struct cfs_indexed_orphans orphans;
 	u64 recompress_candidates;
+	bool extended_format;
 };
 
 int cfs_indexed_totals(const u8 *state, u64 number, u64 *logical, u64 *allocated,
