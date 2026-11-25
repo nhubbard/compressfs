@@ -97,6 +97,9 @@ pub fn uuid(value: &OsStr) -> io::Result<[u8; 16]> {
             .ok_or_else(bad_uuid)?;
         *byte = ((high << 4) | low) as u8;
     }
+    if result == [0; 16] {
+        return Err(invalid("UUID must be nonzero"));
+    }
     Ok(result)
 }
 

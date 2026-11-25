@@ -23,16 +23,8 @@ fn run() -> io::Result<()> {
             return Ok(());
         }
         [force, device] if force == "--force" => (device, random_uuid()?),
-        [force, option, uuid, device] if force == "--force" && option == "--uuid" => {
-            let id = compressfs::parse_uuid(uuid)?;
-            if id == [0; 16] {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "UUID must be nonzero",
-                ));
-            }
-            (device, id)
-        }
+        [force, option, uuid, device] if force == "--force" && option == "--uuid" =>
+            (device, compressfs::parse_uuid(uuid)?),
         _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
     };
     compressfs::format_empty_device(Path::new(device), id)

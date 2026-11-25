@@ -59,6 +59,20 @@ impl Drop for Scratch {
 }
 
 #[test]
+fn writable_formatters_reject_the_nil_uuid() {
+    let scratch = Scratch::create();
+    fs::create_dir(scratch.0.join("tree")).unwrap();
+    for version in ["--v2", "--v3", "--v4", "--paged", "--indexed"] {
+        for id in ["00000000000000000000000000000000", "00000000-0000-0000-0000-000000000000"] {
+            let result = scratch.run_version(version, &["format", "volume", "2097152", id, "tree"]);
+            assert!(!result.status.success(), "{version}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains("UUID must be nonzero"));
+        }
+    }
+    assert!(!scratch.0.join("volume").exists());
+}
+
+#[test]
 fn writable_image_round_trip_across_processes() {
     let scratch = Scratch::create();
     let format = [
