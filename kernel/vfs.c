@@ -877,6 +877,13 @@ void cfs_account_indexed_directory_reads(struct super_block *sb, u64 pages)
 	atomic64_add(pages, &s->metrics[CFS_INDEXED_DIRECTORY_PAGE_READS]);
 }
 
+void cfs_account_indexed_claim_reuse(struct super_block *sb)
+{
+	struct cfs_sb *s = sb->s_fs_info;
+
+	atomic64_inc(&s->metrics[CFS_INDEXED_CLAIM_BUFFER_REUSES]);
+}
+
 void cfs_account_indexed_claims(struct super_block *sb, u64 start, bool reserve)
 {
 	struct cfs_sb *s = sb->s_fs_info;

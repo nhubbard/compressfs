@@ -7781,6 +7781,11 @@ static void sustained_nvme_writes(const char *device, unsigned long mib)
 		       io_metric(root, "write_bytes"), (unsigned long long)length);
 		if (pressure) {
 			unsigned long long free_bytes = report_metric(root, STATS_XATTR, "free_data_bytes");
+			unsigned long long reuses = io_metric(root, "indexed_claim_buffer_reuses");
+
+			if (pass > 1 && mib == 256)
+				check(reuses > 0, "reuse staged claim capacity during sustained overwrite");
+			printf("VM: indexed NVMe pressure pass %u reused %llu claim buffers\n", pass, reuses);
 
 			check(report_metric(fd, STATS_XATTR, "allocated_bytes") == length &&
 			      free_bytes > 0 && free_bytes < 8 * batch,

@@ -188,6 +188,7 @@ void cfs_account_chunk_cache(struct super_block *sb, bool hit);
 u64 cfs_measure_start(void);
 void cfs_account_indexed_checkpoint(struct super_block *sb, u64 start, bool validation);
 void cfs_account_indexed_directory_reads(struct super_block *sb, u64 pages);
+void cfs_account_indexed_claim_reuse(struct super_block *sb);
 void cfs_account_indexed_claims(struct super_block *sb, u64 start, bool reserve);
 void cfs_account_indexed_sort(struct super_block *sb, bool compact, bool packed);
 void cfs_account_indexed_retained_merge(struct super_block *sb, u64 start);

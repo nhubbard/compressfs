@@ -39,6 +39,8 @@ use inode_page::{InodeLeaf, InodeRecord};
 use namespace_tree::{Branch, Child, Index, Key};
 
 const PAGE: usize = extent_wire::PAGE_SIZE;
+// Retain one bounded spare map per writable mount.
+const CLAIM_CACHE_LIMIT: usize = 8 * 1024 * 1024 / core::mem::size_of::<PagedClaim>();
 const WALK_PAGES: usize = if namespace_tree::MAX_LEVEL > extent_wire::MAX_LEVEL {
     namespace_tree::MAX_LEVEL as usize + 1
 } else {
@@ -149,6 +151,7 @@ struct IndexedMount {
     recompressible_offsets: Option<KVVec<u64>>,
     roots: u32,
     allocator: Option<(PagedClaims, PagedGaps)>,
+    claim_cache: KVVec<PagedClaim>,
     encoder: super::zstd::Encoder,
     encode_output: Option<Buffer>,
     write_scratch: Option<Buffer>,
@@ -753,6 +756,7 @@ fn load_namespace(
     verified_mount: Option<&IndexedMount>,
     extent_edits: &[IndexedExtentEdit],
     count_claims: bool,
+    claim_cache: Option<&mut KVVec<PagedClaim>>,
     pages: &mut [extent_wire::Page],
 ) -> Result<(IndexedMount, PagedClaims)> {
     let mut claims = PagedClaims::default();
@@ -773,6 +777,7 @@ fn load_namespace(
         recompressible_offsets: None,
         roots: 1,
         allocator: None,
+        claim_cache: KVVec::new(),
         encoder: super::zstd::Encoder::default(),
         encode_output: None,
         write_scratch: None,
@@ -959,7 +964,13 @@ fn load_namespace(
                 .checked_sub(removals).ok_or(EUCLEAN)?;
             // SAFETY: The clock takes no arguments and sb remains pinned for validation.
             let started = unsafe { super::cfs_measure_start() };
-            let reserved = KVVec::with_capacity(capacity, GFP_KERNEL);
+            let reserved = if let Some(cache) = claim_cache.filter(|cache| cache.capacity() >= capacity) {
+                // SAFETY: Validation owns a live superblock for metric accounting.
+                unsafe { super::cfs_account_indexed_claim_reuse(sb) };
+                Ok(core::mem::take(cache))
+            } else {
+                KVVec::with_capacity(capacity, GFP_KERNEL)
+            };
             // SAFETY: Validation owns a live superblock for metric accounting.
             unsafe { super::cfs_account_indexed_claims(sb, started, true) };
             claims.sorted = reserved?;
@@ -1143,12 +1154,12 @@ unsafe extern "C" fn cfs_load_indexed(
         };
         let recoverable = |error| !writable && (error == EUCLEAN || error == EIO);
         let (mut mount, claims) = match load_namespace(
-            sb, retained.current, verify, writable, None, &[], true, pages,
+            sb, retained.current, verify, writable, None, &[], true, None, pages,
         ) {
             Ok(loaded) => loaded,
             Err(error) if recoverable(error) => {
                 let previous = retained.previous.take().ok_or(error)?;
-                let loaded = load_namespace(sb, previous, verify, false, None, &[], true, pages)?;
+                let loaded = load_namespace(sb, previous, verify, false, None, &[], true, None, pages)?;
                 retained.current = previous;
                 retained.degraded = true;
                 fallback = error.to_errno();
@@ -1160,7 +1171,7 @@ unsafe extern "C" fn cfs_load_indexed(
         let previous = if verify {
             match retained
                 .previous
-                .map(|previous| load_namespace(sb, previous, true, false, None, &[], true, pages))
+                .map(|previous| load_namespace(sb, previous, true, false, None, &[], true, None, pages))
                 .transpose()
             {
                 Ok(previous) => previous,
@@ -1457,16 +1468,17 @@ unsafe fn prepare_indexed_attrs(
 // SAFETY: The device and current snapshot stay pinned through validation.
 unsafe fn validate_indexed_update(
     sb: *mut c_void,
-    mount: &IndexedMount,
+    mount: &mut IndexedMount,
     next: IndexedCheckpoint,
     extent_edits: &[IndexedExtentEdit],
     scratch: &mut Buffer,
 ) -> Result<IndexedMount> {
     let current = mount.checkpoint;
-    let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
+    let mut claim_cache = core::mem::take(&mut mount.claim_cache);
     // SAFETY: The measurement helper takes no pointers.
     let started = unsafe { super::cfs_measure_start() };
     let checked = (|| -> Result<IndexedMount> {
+        let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
         // The prior totals cover unchanged extent claims. A path edit supplies
         // the precise removal and insertion; other tree edits require a walk.
         let verified_mount = (next.capacity == current.capacity
@@ -1476,7 +1488,7 @@ unsafe fn validate_indexed_update(
         let (mut updated, claims) =
             load_namespace(
                 sb, next, true, true, verified_mount,
-                extent_edits, false, pages,
+                extent_edits, false, Some(&mut claim_cache), pages,
             )?;
         // SAFETY: The device is pinned for checkpoint validation.
         let (space, gaps) =
@@ -1489,6 +1501,7 @@ unsafe fn validate_indexed_update(
     })();
     // SAFETY: C keeps the device pinned across validation and accounting.
     unsafe { super::cfs_account_indexed_checkpoint(sb, started, true) };
+    mount.claim_cache = claim_cache;
     checked
 }
 
@@ -1499,6 +1512,14 @@ fn apply_indexed_update(mount: &mut IndexedMount, mut updated: IndexedMount) {
         updated.entries = core::mem::take(&mut mount.entries);
         updated.names = core::mem::take(&mut mount.names);
         core::mem::swap(&mut updated.directory_branches, &mut mount.directory_branches);
+    }
+    updated.claim_cache = core::mem::take(&mut mount.claim_cache);
+    if let Some((claims, _)) = mount.allocator.take() {
+        let mut old = claims.sorted;
+        if old.capacity() <= CLAIM_CACHE_LIMIT && old.capacity() > updated.claim_cache.capacity() {
+            old.truncate(0);
+            updated.claim_cache = old;
+        }
     }
     updated.encoder = core::mem::take(&mut mount.encoder);
     updated.encode_output = mount.encode_output.take();
@@ -1590,7 +1611,7 @@ enum IndexedChanges {
 // lends an exclusive output slot that takes ownership of the update.
 unsafe fn prepare_indexed_update(
     sb: *mut c_void,
-    mount: &IndexedMount,
+    mount: &mut IndexedMount,
     next: IndexedCheckpoint,
     extent_edits: &[IndexedExtentEdit],
     scratch: &mut Buffer,

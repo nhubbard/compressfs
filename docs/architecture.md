@@ -393,8 +393,10 @@ a volume sample.
 - `indexed_retained_merge_ns` is the part of `indexed_validation_ns` spent
   reconciling staged claims with the retained checkpoint and rebuilding
   the free-space ranges. It covers indexed write and attribute publication.
-- `indexed_claim_buffer_reuses` is retained for existing accounting
-  consumers. It stays at zero with one validation per write batch.
+- `indexed_claim_buffer_reuses` counts staged claim maps built in a
+  recycled allocation. Each writable mount keeps at most one spare map
+  with up to 8 MiB of claim capacity. The old map becomes eligible only
+  after the successor checkpoint is durable.
 - `indexed_directory_page_reads` counts directory tree page read attempts
   during indexed checkpoint validation, including the mount walk. Cached
   directory reuse adds zero. Use the backing read counters to measure
