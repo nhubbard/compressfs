@@ -47,6 +47,23 @@ pub(crate) struct AttributeCheckpoint {
 
 #[allow(dead_code, reason = "used once callers validate attribute allocations")]
 impl AttributeCheckpoint {
+    pub(crate) fn publish_successor<E: From<InvalidIndexedCheckpoint>>(
+        self,
+        previous: Self,
+        page: &mut [u8; PAGE_SIZE],
+        write: impl FnMut(u64, &[u8; PAGE_SIZE]) -> Result<(), E>,
+        flush: impl FnMut() -> Result<(), E>,
+    ) -> Result<(), crate::paged_wire::PublishFailure<E>> {
+        publish_successor(
+            self.base,
+            previous.base,
+            page,
+            |page| self.encode(page),
+            write,
+            flush,
+        )
+    }
+
     fn validate(self) -> Result<(), InvalidIndexedCheckpoint> {
         let geometry = Geometry::new(DATA_START, self.base.capacity, self.base.sequence)
             .map_err(|_| InvalidIndexedCheckpoint::Invalid)?;
@@ -146,16 +163,7 @@ impl IndexedCheckpoint {
         write: impl FnMut(u64, &[u8; PAGE_SIZE]) -> Result<(), E>,
         flush: impl FnMut() -> Result<(), E>,
     ) -> Result<(), crate::paged_wire::PublishFailure<E>> {
-        use crate::paged_wire::{publish_slot, PublishFailure};
-
-        if !self.follows(previous) {
-            return Err(PublishFailure::BeforeSlot(
-                InvalidIndexedCheckpoint::Invalid.into(),
-            ));
-        }
-        self.encode(page)
-            .map_err(|error| PublishFailure::BeforeSlot(error.into()))?;
-        publish_slot(self.slot_offset(), page, write, flush)
+        publish_successor(self, previous, page, |page| self.encode(page), write, flush)
     }
 
     fn validate(self, device_capacity: u64) -> Result<(), InvalidIndexedCheckpoint> {
@@ -238,6 +246,25 @@ impl IndexedCheckpoint {
         checkpoint.validate(device_capacity)?;
         Ok(checkpoint)
     }
+}
+
+fn publish_successor<E: From<InvalidIndexedCheckpoint>>(
+    next: IndexedCheckpoint,
+    previous: IndexedCheckpoint,
+    page: &mut [u8; PAGE_SIZE],
+    encode: impl FnOnce(&mut [u8; PAGE_SIZE]) -> Result<(), InvalidIndexedCheckpoint>,
+    write: impl FnMut(u64, &[u8; PAGE_SIZE]) -> Result<(), E>,
+    flush: impl FnMut() -> Result<(), E>,
+) -> Result<(), crate::paged_wire::PublishFailure<E>> {
+    use crate::paged_wire::{publish_slot, PublishFailure};
+
+    if !next.follows(previous) {
+        return Err(PublishFailure::BeforeSlot(
+            InvalidIndexedCheckpoint::Invalid.into(),
+        ));
+    }
+    encode(page).map_err(|error| PublishFailure::BeforeSlot(error.into()))?;
+    publish_slot(next.slot_offset(), page, write, flush)
 }
 
 /// A header-level selection. Callers also validate all reachable index pages.
@@ -341,6 +368,63 @@ mod tests {
             *page = pages[(offset / PAGE_SIZE as u64) as usize];
             Ok(())
         })
+    }
+
+    #[test]
+    fn attribute_successor_publishes_root_after_data_flush() {
+        use crate::paged_wire::PublishFailure;
+        use core::cell::Cell;
+
+        let first = AttributeCheckpoint {
+            base: IndexedCheckpoint {
+                format: IndexedFormat::Extended,
+                ..FIRST
+            },
+            root: 0,
+        };
+        let next = AttributeCheckpoint {
+            base: IndexedCheckpoint {
+                sequence: 1,
+                ..first.base
+            },
+            root: 3 * PAGE_SIZE as u64,
+        };
+        for fail_at in [0, 1, 3] {
+            let stage = Cell::new(0);
+            let result = next.publish_successor(
+                first,
+                &mut [0; PAGE_SIZE],
+                |at, page| {
+                    assert_eq!(stage.replace(2), 1);
+                    assert_eq!(
+                        AttributeCheckpoint::decode(page, at, FIRST.capacity),
+                        Ok(next)
+                    );
+                    assert_eq!(
+                        IndexedCheckpoint::decode(page, at, FIRST.capacity),
+                        Err(InvalidIndexedCheckpoint::UnsupportedFields)
+                    );
+                    Ok(())
+                },
+                || {
+                    let now = stage.get() + 1;
+                    stage.set(now);
+                    if now == fail_at {
+                        Err(InvalidIndexedCheckpoint::Invalid)
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            match fail_at {
+                1 => {
+                    assert_eq!(stage.get(), 1);
+                    assert!(matches!(result, Err(PublishFailure::BeforeSlot(_))));
+                }
+                3 => assert!(matches!(result, Err(PublishFailure::SlotUncertain(_)))),
+                _ => assert!(result.is_ok()),
+            }
+        }
     }
 
     #[test]

@@ -819,7 +819,12 @@ fn repair_attributes(
         ).map_err(crate::paged_wire::PublishFailure::into_error)
     };
     let finish = |destination: &File, backing_capacity| -> io::Result<()> {
-        publish(destination, successor)?;
+        successor.publish_successor(
+            survivor,
+            &mut [0; PAGE_SIZE],
+            |offset, page| destination.write_all_at(page, offset),
+            || destination.sync_all(),
+        ).map_err(crate::paged_wire::PublishFailure::into_error)?;
         let pair = load_attributes(destination, backing_capacity, true)?;
         if pair != (successor, Some(survivor), false) {
             return Err(malformed("indexed attribute repair readback mismatch"));

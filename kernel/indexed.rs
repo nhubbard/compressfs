@@ -35,7 +35,7 @@ pub(super) mod namespace_tree;
 
 use super::compat_errno::{enotempty, eopnotsupp, euclean};
 use directory_page::{DirectoryLeaf, DirectoryRecord};
-use indexed_checkpoint::{load_attribute_pair, IndexedCheckpoint, IndexedCheckpoints};
+use indexed_checkpoint::{load_attribute_pair, AttributeCheckpoint, IndexedCheckpoint, IndexedCheckpoints};
 use inode_page::{InodeLeaf, InodeRecord};
 use namespace_tree::{Branch, Child, Index, Key};
 
@@ -1581,6 +1581,7 @@ unsafe fn prepare_indexed_attrs(
     let staged = KBox::new(IndexedUpdate {
         current,
         next,
+        attribute_roots: mount.attribute_root.map(|root| (root, root)),
         changes: IndexedChanges::Attributes(IndexedAttributeEdits {
             edited, old_leaf, new_leaf, expected, inode_pages, claims, gaps, space,
         }),
@@ -1663,6 +1664,7 @@ unsafe fn publish_indexed_checkpoint(
     sb: *mut c_void,
     current: IndexedCheckpoint,
     next: IndexedCheckpoint,
+    attribute_roots: Option<(u64, u64)>,
     scratch: &mut Buffer,
     failure_stage: *mut u32,
 ) -> Result {
@@ -1677,21 +1679,22 @@ unsafe fn publish_indexed_checkpoint(
     let mut reached_final_flush = false;
     // SAFETY: The measurement helper takes no pointers.
     let started = unsafe { super::cfs_measure_start() };
-    let result = next.publish_successor(
-        current,
-        page,
-        |offset, page| {
-            // SAFETY: The device is pinned and the checkpoint slot is aligned.
-            unsafe { super::write_blocks(sb, offset, page) }
-        },
-        || {
-            reached_final_flush = final_flush;
-            // SAFETY: The transaction pins the block device.
-            let result = kernel::error::to_result(unsafe { super::cfs_flush(sb, final_flush) });
-            final_flush = true;
-            result
-        },
-    );
+    let write = |offset, page: &[u8; PAGE]| {
+        // SAFETY: The device is pinned and the checkpoint slot is aligned.
+        unsafe { super::write_blocks(sb, offset, page) }
+    };
+    let flush = || {
+        reached_final_flush = final_flush;
+        // SAFETY: The transaction pins the block device.
+        let result = kernel::error::to_result(unsafe { super::cfs_flush(sb, final_flush) });
+        final_flush = true;
+        result
+    };
+    let result = match attribute_roots {
+        Some((current_root, next_root)) => AttributeCheckpoint { base: next, root: next_root }
+            .publish_successor(AttributeCheckpoint { base: current, root: current_root }, page, write, flush),
+        None => next.publish_successor(current, page, write, flush),
+    };
     // SAFETY: C keeps the device pinned across publication and accounting.
     unsafe { super::cfs_account_indexed_checkpoint(sb, started, false) };
     if let Err(failure) = result {
@@ -1712,6 +1715,7 @@ unsafe fn publish_indexed_checkpoint(
 struct IndexedUpdate {
     current: IndexedCheckpoint,
     next: IndexedCheckpoint,
+    attribute_roots: Option<(u64, u64)>,
     changes: IndexedChanges,
     slot: Buffer,
     deferred_chunks: usize,
@@ -1749,6 +1753,7 @@ unsafe fn prepare_indexed_update(
     let staged = KBox::new(IndexedUpdate {
         current: mount.checkpoint,
         next,
+        attribute_roots: mount.attribute_root.map(|root| (root, root)),
         changes: IndexedChanges::Replace(updated),
         slot: Buffer::new(PAGE)?,
         deferred_chunks: 0,
@@ -2138,6 +2143,7 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
             let staged = KBox::new(IndexedUpdate {
                 current,
                 next: updated.checkpoint,
+                attribute_roots: mount.attribute_root.map(|root| (root, root)),
                 changes: IndexedChanges::Replace(updated),
                 slot: Buffer::new(PAGE)?,
                 deferred_chunks,
@@ -2166,7 +2172,7 @@ unsafe extern "C" fn cfs_publish_update_indexed(
     let staged = unsafe { &mut *prepared };
     // No reference to the live mount crosses the unlocked I/O phase.
     unsafe { publish_indexed_checkpoint(
-        sb, staged.current, staged.next, &mut staged.slot, failure_stage,
+        sb, staged.current, staged.next, staged.attribute_roots, &mut staged.slot, failure_stage,
     ) }.map_or_else(|error| error.to_errno(), |()| 0)
 }
 
@@ -3839,6 +3845,7 @@ unsafe extern "C" fn cfs_prepare_reclaim_indexed(
         let staged = KBox::new(IndexedUpdate {
             current,
             next,
+            attribute_roots: mount.attribute_root.map(|root| (root, root)),
             changes: IndexedChanges::Reclaim { gaps, space },
             slot: Buffer::new(PAGE)?,
             deferred_chunks: 0,
