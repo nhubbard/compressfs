@@ -145,6 +145,15 @@ overwrite left 4,980,736 bytes allocatable and transferred 294,649,856
 backing bytes for 268,435,456 logical bytes. Both retained generations
 passed offline byte-for-byte verification on both sector sizes.
 The original 256 MiB QEMU run published 2,048 checkpoints per pass.
+For claim-buffer reuse, four QEMU runs compared `896faa4` and
+`fcd5707` in baseline, reuse, reuse, baseline order. Each used a 64 MiB
+incompressible file, 4 KiB logical sectors, and an fsync per MiB. The
+reuse build avoided a fresh claim-map allocation in 63 of 64 overwrite
+commits in each run. Overwrite elapsed times were 2.43, 3.88, 2.46, and
+2.06 seconds, respectively. This sample establishes fewer allocations
+and shows no elapsed-time improvement for this fixture. Offline byte
+comparisons passed for both retained checkpoints in all four runs.
+
 The indexed writer now stages up to eight chunks and publishes 256
 checkpoints per pass on the same workload. Each edit updates private
 inode and extent paths. The batch validates the combined changes once
