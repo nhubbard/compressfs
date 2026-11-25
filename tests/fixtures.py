@@ -452,6 +452,7 @@ source.unlink()
 
 v3("format", out / "v3-orphans", 2 * 1024 * 1024,
    "ee2146de93ac45a182c35f184d6fe9cc")
+save("v3-orphan-cold", (out / "v3-orphans").read_bytes())
 v3("format", out / "v3-orphan-full", 794624 + 4096,
    "31fe41a124bd47acbfe95f38802f06ba", "sample", "next")
 orphan_rotation(out / "v3-orphan-rotation")

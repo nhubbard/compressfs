@@ -3566,6 +3566,10 @@ unsafe extern "C" fn cfs_recompress_pick(
             if cold == 0 {
                 continue;
             }
+            let (name, size, _) = view.file(index as usize).map_err(|_| EUCLEAN)?;
+            if name.is_empty() {
+                continue;
+            }
             attempt.levels |= bit;
             let decode = ChunkRead {
                 id: extent.id,
@@ -3582,7 +3586,6 @@ unsafe extern "C" fn cfs_recompress_pick(
                 }
                 return Err(error);
             }
-            let (_, size, _) = view.file(index as usize).map_err(|_| EUCLEAN)?;
             // SAFETY: C lends the exclusive result slot. The decoded prefix
             // stays in worker-owned scratch for encoding after unlocking.
             unsafe {
@@ -3788,7 +3791,10 @@ unsafe extern "C" fn cfs_prepare_recompress(
         let view =
             View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| EUCLEAN)?;
         let index = candidate.index as usize;
-        let (_, size, stamp) = view.file(index).map_err(|_| EUCLEAN)?;
+        let (name, size, stamp) = view.file(index).map_err(|_| EUCLEAN)?;
+        if name.is_empty() {
+            return Ok(false);
+        }
         let key = (u32::try_from(candidate.index).map_err(|_| EUCLEAN)?, candidate.chunk);
         let slot =
             find_index(view.extents, key, |i| Ok(view.extent(i)?.key)).map_err(|_| EUCLEAN)?;

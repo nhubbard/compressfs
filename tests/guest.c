@@ -1970,6 +1970,37 @@ static struct space_stats wait_for_orphan_bytes(int root, unsigned long long log
 	return stats;
 }
 
+static void verify_orphan_recompression(void)
+{
+	int loop = attach("v3-orphan-cold", 1);
+	unsigned char *data = malloc(CHUNK);
+
+	check(data && mount(LOOP, ROOT, "compressfs", 0, "recompress=60") == 0,
+	      "mount the fixed-table orphan recompression fixture");
+	memset(data, 'O', CHUNK);
+	int orphan = open(ROOT "/orphan", O_CREAT | O_EXCL | O_RDWR, 0600);
+	check(orphan >= 0 && write(orphan, data, CHUNK) == CHUNK && fsync(orphan) == 0 &&
+	      unlink(ROOT "/orphan") == 0, "keep a raw orphan open");
+	int live = open(ROOT "/live", O_CREAT | O_EXCL | O_RDWR, 0600);
+	check(live >= 0 && write(live, data, CHUNK) == CHUNK && fsync(live) == 0 &&
+	      space_stats(orphan).raw == 1 && space_stats(live).raw == 1,
+	      "start with both orphaned and linked extents stored raw");
+	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT, "recompress=1") == 0,
+	      "enable the cold scan for the orphan fixture");
+	for (int attempt = 0; attempt < 100 && !space_stats(live).zstd; attempt++)
+		usleep(100000);
+	check(space_stats(live).zstd == 1 && space_stats(orphan).raw == 1 &&
+	      !space_stats(orphan).zstd, "compress a linked extent and leave the cold orphan raw");
+	check_window(orphan, data, CHUNK, 0, 4096);
+	close(live);
+	close(orphan);
+	free(data);
+	check(umount(ROOT) == 0, "unmount the fixed-table orphan recompression fixture");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 0);
+	detach(loop);
+}
+
 static void verify_live_unlink(void)
 {
 	int loop = attach("v3-orphans", 1);
@@ -4016,6 +4047,7 @@ static void run(void)
 	verify_v3();
 	verify_retired_inode();
 	verify_live_unlink();
+	verify_orphan_recompression();
 	verify_orphan_space_reuse();
 	verify_tail_backfill();
 	verify_punch_hole();
