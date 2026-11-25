@@ -6685,8 +6685,17 @@ static ssize_t indexed_write_during_sync(int fd, int root, const char *probe)
 	int clean = open_file(ROOT "/tail");
 	char byte;
 
-	check(pread(clean, &byte, 1, 0) == 1 && byte == 'D' && close(clean) == 0,
+	check(pread(clean, &byte, 1, 0) == 1 && byte == 'D',
 	      "read an unrelated inode while the checkpoint slot is held");
+	if (fiemap) {
+		struct fiemap map = { .fm_length = UINT64_MAX, .fm_flags = FIEMAP_FLAG_SYNC };
+
+		check(ioctl(clean, FS_IOC_FIEMAP, &map) == 0 && map.fm_mapped_extents &&
+		      io_metric(root, "checkpoint_slot_busy") == 1 &&
+		      report_metric(root, STATS_XATTR, "sequence") == 0,
+		      "synchronized FIEMAP on a clean inode does not wait for another writer");
+	}
+	check(close(clean) == 0, "close the unrelated file");
 	if (freeze)
 		check(ioctl(root, FIFREEZE, 0) == 0, "freeze drains the delayed indexed write");
 	else if (fiemap) {
