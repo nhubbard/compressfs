@@ -4,14 +4,12 @@
 
 use crate::{
     extent_wire::{valid_offset, Geometry, Page, PAGE_SIZE},
+    format::crc32,
     slotted_leaf::{u16_at, SlottedLeaf},
 };
 
 #[cfg(test)]
-use crate::{
-    format::crc32,
-    slotted_leaf::{CRC, HEADER, SLOT},
-};
+use crate::slotted_leaf::{CRC, HEADER, SLOT};
 
 const MAGIC: &[u8; 8] = b"CFSXAT01";
 const PREFIX: usize = 28;
@@ -27,6 +25,37 @@ pub(crate) enum Value<'a> {
         len: u32,
         checksum: u32,
     },
+}
+
+impl Value<'_> {
+    /// The entire physical range to claim, including the last block's padding.
+    pub(crate) fn external_range(self, geometry: Geometry) -> Option<core::ops::Range<u64>> {
+        let Self::External { offset, len, .. } = self else {
+            return None;
+        };
+        if !(INLINE_MAX + 1..=VALUE_MAX).contains(&(len as usize)) {
+            return None;
+        }
+        let allocated = u64::from(len).next_multiple_of(PAGE_SIZE as u64);
+        if !valid_offset(offset, allocated, geometry.start, geometry.capacity) {
+            return None;
+        }
+        Some(offset..offset.checked_add(allocated)?)
+    }
+
+    /// Verify bytes from a complete allocation and return only the logical value.
+    #[allow(dead_code)] // Used once checkpoint validation consumes this index.
+    pub(crate) fn verify_external(self, geometry: Geometry, bytes: &[u8]) -> Option<&[u8]> {
+        let Self::External { len, checksum, .. } = self else {
+            return None;
+        };
+        let range = self.external_range(geometry)?;
+        if bytes.len() as u64 != range.end - range.start {
+            return None;
+        }
+        let value = bytes.get(..len as usize)?;
+        (crc32(value) == checksum).then_some(value)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -47,14 +76,10 @@ impl<'a> Attribute<'a> {
         }
         match self.value {
             Value::Inline(bytes) => bytes.len() <= INLINE_MAX,
-            Value::External { offset, len, .. } => {
-                if !(INLINE_MAX + 1..=VALUE_MAX).contains(&(len as usize)) {
-                    return false;
-                }
-                let allocated = u64::from(len).next_multiple_of(PAGE_SIZE as u64);
-                valid_offset(offset, allocated, geometry.start, geometry.capacity)
-                    && !(offset..offset + allocated).contains(&leaf)
-            }
+            Value::External { .. } => self
+                .value
+                .external_range(geometry)
+                .is_some_and(|range| !range.contains(&leaf)),
         }
     }
 
@@ -182,6 +207,28 @@ mod tests {
 
     const BLOCK: u64 = PAGE_SIZE as u64;
     const LEAF: u64 = 2 * BLOCK;
+
+    #[test]
+    fn external_value_claims_padding_and_checks_only_logical_bytes() {
+        let geometry = Geometry::new(LEAF, 32 * BLOCK, 1).unwrap();
+        let offset = 30 * BLOCK;
+        let len = PAGE_SIZE + 1;
+        let mut allocation = [39; 2 * PAGE_SIZE];
+        let value = Value::External {
+            offset,
+            len: len as u32,
+            checksum: crc32(&allocation[..len]),
+        };
+        assert_eq!(value.external_range(geometry), Some(offset..32 * BLOCK));
+        allocation[len] ^= 1;
+        assert_eq!(
+            value.verify_external(geometry, &allocation),
+            Some(&allocation[..len])
+        );
+        assert!(value.verify_external(geometry, &allocation[..len]).is_none());
+        allocation[len - 1] ^= 1;
+        assert!(value.verify_external(geometry, &allocation).is_none());
+    }
 
     #[test]
     fn attribute_leaf_round_trip_including_maximum_and_empty_values() {
