@@ -281,8 +281,11 @@ impl IndexedMount {
 }
 
 impl From<indexed_checkpoint::InvalidIndexedCheckpoint> for kernel::error::Error {
-    fn from(_: indexed_checkpoint::InvalidIndexedCheckpoint) -> Self {
-        euclean()
+    fn from(error: indexed_checkpoint::InvalidIndexedCheckpoint) -> Self {
+        match error {
+            indexed_checkpoint::InvalidIndexedCheckpoint::Invalid => euclean(),
+            indexed_checkpoint::InvalidIndexedCheckpoint::UnsupportedFields => eopnotsupp(),
+        }
     }
 }
 

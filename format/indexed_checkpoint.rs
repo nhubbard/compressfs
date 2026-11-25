@@ -47,7 +47,10 @@ pub struct IndexedCheckpoint {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct InvalidIndexedCheckpoint;
+pub enum InvalidIndexedCheckpoint {
+    Invalid,
+    UnsupportedFields,
+}
 
 fn u64_at(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
@@ -87,7 +90,7 @@ impl IndexedCheckpoint {
         use crate::paged_wire::{publish_slot, PublishFailure};
 
         if !self.follows(previous) {
-            return Err(PublishFailure::BeforeSlot(InvalidIndexedCheckpoint.into()));
+            return Err(PublishFailure::BeforeSlot(InvalidIndexedCheckpoint::Invalid.into()));
         }
         self.encode(page)
             .map_err(|error| PublishFailure::BeforeSlot(error.into()))?;
@@ -100,17 +103,17 @@ impl IndexedCheckpoint {
             || !self.capacity.is_multiple_of(PAGE_SIZE as u64)
             || self.next_inode < 2
         {
-            return Err(InvalidIndexedCheckpoint);
+            return Err(InvalidIndexedCheckpoint::Invalid);
         }
         let geometry = Geometry::new(DATA_START, self.capacity, self.sequence)
-            .map_err(|_| InvalidIndexedCheckpoint)?;
+            .map_err(|_| InvalidIndexedCheckpoint::Invalid)?;
         let (inode, dir, extents) = (self.inode_root, self.directory_root, self.extent_root);
         if !geometry.contains_page(inode)
             || (dir != 0 && (!geometry.contains_page(dir) || dir == inode))
             || (extents != 0
                 && (!geometry.contains_page(extents) || extents == inode || extents == dir))
         {
-            return Err(InvalidIndexedCheckpoint);
+            return Err(InvalidIndexedCheckpoint::Invalid);
         }
         Ok(())
     }
@@ -141,9 +144,12 @@ impl IndexedCheckpoint {
         offset: u64,
         device_capacity: u64,
     ) -> Result<Self, InvalidIndexedCheckpoint> {
-        let format = IndexedFormat::from_header(page).ok_or(InvalidIndexedCheckpoint)?;
-        if page[FIELDS_END..CRC].iter().any(|&byte| byte != 0) || !checksum_valid(page) {
-            return Err(InvalidIndexedCheckpoint);
+        let format = IndexedFormat::from_header(page).ok_or(InvalidIndexedCheckpoint::Invalid)?;
+        if !checksum_valid(page) {
+            return Err(InvalidIndexedCheckpoint::Invalid);
+        }
+        if page[FIELDS_END..CRC].iter().any(|&byte| byte != 0) {
+            return Err(InvalidIndexedCheckpoint::UnsupportedFields);
         }
         let checkpoint = Self {
             format,
@@ -156,7 +162,7 @@ impl IndexedCheckpoint {
             next_inode: u64_at(page, 64),
         };
         if checkpoint.slot_offset() != offset {
-            return Err(InvalidIndexedCheckpoint);
+            return Err(InvalidIndexedCheckpoint::Invalid);
         }
         checkpoint.validate(device_capacity)?;
         Ok(checkpoint)
@@ -179,7 +185,7 @@ impl IndexedCheckpoints {
     ) -> Result<Self, E> {
         read(0, scratch)?;
         if has_unknown_fields(scratch) {
-            return Err(InvalidIndexedCheckpoint.into());
+            return Err(InvalidIndexedCheckpoint::UnsupportedFields.into());
         }
         let left = IndexedCheckpoint::decode(scratch, 0, device_capacity).ok();
         let right_offset = PAGE_SIZE as u64;
@@ -187,7 +193,7 @@ impl IndexedCheckpoints {
         // A recognizable, intact checkpoint may require a newer implementation.
         // Recovery from its peer would discard metadata that we cannot interpret.
         if has_unknown_fields(scratch) {
-            return Err(InvalidIndexedCheckpoint.into());
+            return Err(InvalidIndexedCheckpoint::UnsupportedFields.into());
         }
         let right_blank = scratch.iter().all(|&byte| byte == 0);
         let right = IndexedCheckpoint::decode(scratch, right_offset, device_capacity).ok();
@@ -199,7 +205,7 @@ impl IndexedCheckpoints {
                     (right, left)
                 };
                 if !current.follows(previous) {
-                    return Err(InvalidIndexedCheckpoint.into());
+                    return Err(InvalidIndexedCheckpoint::Invalid.into());
                 }
                 Ok(Self {
                     current,
@@ -212,7 +218,7 @@ impl IndexedCheckpoints {
                 previous: None,
                 degraded: current.sequence != 0 || !right_blank,
             }),
-            (None, None) => Err(InvalidIndexedCheckpoint.into()),
+            (None, None) => Err(InvalidIndexedCheckpoint::Invalid.into()),
         }
     }
 }
@@ -273,7 +279,7 @@ mod tests {
             unsupported[FIELDS_END] = 1;
             let checksum = crc32(&unsupported[..CRC]);
             unsupported[CRC..].copy_from_slice(&checksum.to_le_bytes());
-            assert!(load(&pages).is_err());
+            assert_eq!(load(&pages), Err(InvalidIndexedCheckpoint::UnsupportedFields));
 
             pages[unsupported_slot][CRC] ^= 1;
             let selected = load(&pages).unwrap();
@@ -350,7 +356,7 @@ mod tests {
                     let now = stage.get() + 1;
                     stage.set(now);
                     if now == failing_flush {
-                        Err(InvalidIndexedCheckpoint)
+                        Err(InvalidIndexedCheckpoint::Invalid)
                     } else {
                         Ok(())
                     }

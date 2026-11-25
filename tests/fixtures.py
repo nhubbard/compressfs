@@ -751,6 +751,12 @@ indexed[4096] = 1
 indexed.extend(bytes(4096))
 save("indexed-degraded", indexed)
 indexed = bytearray((out / "indexed").read_bytes())
+indexed[4096:8192] = indexed[:4096]
+struct.pack_into("<Q", indexed, 4096 + 32, 1)
+indexed[4096 + 72] = 1
+set32(indexed, 8192 - 4, zlib.crc32(indexed[4096:8192 - 4]))
+save("indexed-unsupported-fields", indexed)
+indexed = bytearray((out / "indexed").read_bytes())
 directory_root = struct.unpack_from("<Q", indexed, 48)[0]
 indexed[directory_root] ^= 1
 save("indexed-bad-directory", indexed)

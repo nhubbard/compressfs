@@ -2646,7 +2646,9 @@ fn indexed_offline_tools_preserve_intact_checkpoints_with_unknown_fields() {
     file.write_all_at(&slot, 4096).unwrap();
     let before = fs::read(&path).unwrap();
 
-    assert_eq!(scratch.fsck(&["-n", "index"]).status.code(), Some(4));
+    let checked = scratch.fsck(&["-n", "index"]);
+    assert_eq!(checked.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&checked.stderr).contains("unsupported indexed checkpoint fields"));
     assert!(!scratch
         .fsck(&["--repair-copy", "repaired", "index"])
         .status

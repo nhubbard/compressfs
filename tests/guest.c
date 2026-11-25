@@ -2767,6 +2767,8 @@ static void verify_indexed(void)
 		expect_device_maintenance_format(LOOP, "grow", "--indexed", NULL, 1);
 	}
 	detach(loop);
+	reject_mount("indexed-unsupported-fields", MS_RDONLY, EOPNOTSUPP);
+	reject_mount("indexed-unsupported-fields", 0, EOPNOTSUPP);
 	loop = attach("indexed-bad-owner", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) < 0 && errno == EUCLEAN,
 	      "reject invalid indexed ownership with a valid inode-page checksum");

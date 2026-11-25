@@ -20,8 +20,11 @@ fn malformed(message: &str) -> io::Error {
 }
 
 impl From<InvalidIndexedCheckpoint> for io::Error {
-    fn from(_: InvalidIndexedCheckpoint) -> Self {
-        malformed("invalid indexed checkpoint set")
+    fn from(error: InvalidIndexedCheckpoint) -> Self {
+        malformed(match error {
+            InvalidIndexedCheckpoint::Invalid => "invalid indexed checkpoint set",
+            InvalidIndexedCheckpoint::UnsupportedFields => "unsupported indexed checkpoint fields",
+        })
     }
 }
 
