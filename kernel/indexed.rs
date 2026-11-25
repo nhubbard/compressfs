@@ -1667,13 +1667,17 @@ unsafe fn stage_indexed_chunk(
     // Legacy repacking always changes at least the leaf containing this inode.
     let inode_pages = if fits_timestamps { u64::from(mount.inode_height) } else { 1 };
     let metadata_pages = path.required() as u64 + inode_pages;
+    let free_blocks = mount.space.free_bytes / PAGE as u64;
+    if free_blocks <= metadata_pages {
+        return Err(ENOSPC);
+    }
     let raw_blocks = raw_bytes / PAGE as u64;
     let reserve_blocks = (CHUNK / PAGE + 1) as u64;
     let required_blocks = raw_blocks + metadata_pages + reserve_blocks;
     let allow_raw = defer_raw
         && raw_blocks > 1
         && fits_timestamps
-        && required_blocks <= mount.space.free_bytes / PAGE as u64
+        && required_blocks <= free_blocks
         && mount.space.largest_free_range >= raw_bytes;
     let defer = allow_raw && if !reservations.is_empty() {
         // Check the remainder after all private allocations, including both
@@ -1695,22 +1699,24 @@ unsafe fn stage_indexed_chunk(
     } else {
         None
     };
-    let mut padded_raw;
-    let (payload, stored, blocks, codec) = if let Some((stored, blocks)) = packed {
-        let buffer = mount.encode_output.as_ref().ok_or(EUCLEAN)?;
-        (&buffer.bytes()[..blocks as usize], stored, blocks, disk_v2::ZSTD)
-    } else if raw_bytes == visible as u64 {
-        (data, visible, raw_bytes, disk_v2::RAW)
-    } else {
-        padded_raw = Buffer::new(raw_bytes as usize)?;
-        padded_raw.bytes_mut()[..visible].copy_from_slice(data);
-        (padded_raw.bytes(), visible, raw_bytes, disk_v2::RAW)
-    };
+    let blocks = packed.map_or(raw_bytes, |(_, blocks)| blocks);
     if blocks > mount.space.largest_free_range
         || blocks + metadata_pages * PAGE as u64 > mount.space.free_bytes
     {
         return Err(ENOSPC);
     }
+
+    let mut padded_raw;
+    let (payload, stored, codec) = if let Some((stored, _)) = packed {
+        let buffer = mount.encode_output.as_ref().ok_or(EUCLEAN)?;
+        (&buffer.bytes()[..blocks as usize], stored, disk_v2::ZSTD)
+    } else if raw_bytes == visible as u64 {
+        (data, visible, disk_v2::RAW)
+    } else {
+        padded_raw = Buffer::new(raw_bytes as usize)?;
+        padded_raw.bytes_mut()[..visible].copy_from_slice(data);
+        (padded_raw.bytes(), visible, disk_v2::RAW)
+    };
     let extent = extent_wire::Extent {
         offset: 0,
         generation: sequence,
