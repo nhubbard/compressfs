@@ -531,18 +531,37 @@ fn verify_attributes(
     Ok((totals, usage))
 }
 
-fn check_attributes(file: &File, capacity: u64) -> io::Result<u8> {
+fn load_attributes(
+    file: &File,
+    capacity: u64,
+    strict: bool,
+) -> io::Result<(AttributeCheckpoint, Option<AttributeCheckpoint>, bool)> {
     let mut unreadable = None;
     let selected = load_attribute_pair(capacity, &mut [0; PAGE_SIZE], |offset, page| {
-        read_checkpoint(file, offset, page, &mut unreadable)
+        if !strict {
+            return read_checkpoint(file, offset, page, &mut unreadable);
+        }
+        file.read_exact_at(page, offset)?;
+        if let Ok(checkpoint) = AttributeCheckpoint::decode(page, offset, u64::MAX) {
+            if checkpoint.base.capacity > capacity {
+                return Err(malformed(
+                    "indexed checkpoint extends beyond the backing device; restore its size before in-place repair",
+                ));
+            }
+        }
+        Ok(())
     });
-    let (current, previous, degraded) = selected.map_err(|error| {
+    selected.map_err(|error| {
         if unsupported_fields(&error) {
             error
         } else {
             unreadable.unwrap_or(error)
         }
-    })?;
+    })
+}
+
+fn check_attributes(file: &File, capacity: u64) -> io::Result<u8> {
+    let (current, previous, degraded) = load_attributes(file, capacity, false)?;
     let (totals, usage) = match verify_attributes(file, current, previous) {
         Ok(verified) => verified,
         Err(error) if previous.is_some() && recoverable(&error) => {
@@ -747,13 +766,88 @@ fn repair_candidate(
     }
 }
 
+fn repair_attributes(
+    file: &File,
+    capacity: u64,
+    output: Option<&std::path::Path>,
+) -> io::Result<u8> {
+    let (current, previous, degraded) = load_attributes(file, capacity, output.is_none())?;
+    let joint_error = if degraded {
+        None
+    } else {
+        match verify_attributes(file, current, previous) {
+            Ok(_) => return Err(crate::invalid("indexed checkpoints and payloads are healthy")),
+            Err(error) if recoverable(&error) => Some(error),
+            Err(error) => return Err(error),
+        }
+    };
+    let (survivor, usage) = match verify_attributes(file, current, None) {
+        Ok((_, usage)) => {
+            if let (None, Some(previous), Some(joint_error)) = (output, previous, joint_error) {
+                match verify_attributes(file, previous, None) {
+                    Ok(_) => return Err(crate::check::ambiguous_checkpoint_repair("indexed", joint_error)),
+                    Err(error) if recoverable(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            (current, usage)
+        }
+        Err(error) if recoverable(&error) => {
+            let previous = previous.ok_or(error)?;
+            let (_, usage) = verify_attributes(file, previous, None)?;
+            (previous, usage)
+        }
+        Err(error) => return Err(error),
+    };
+    let successor = AttributeCheckpoint {
+        base: IndexedCheckpoint {
+            sequence: survivor.base.sequence.checked_add(1)
+                .ok_or_else(|| crate::invalid("indexed checkpoint sequence exhausted"))?,
+            next_inode: current.base.next_inode.max(survivor.base.next_inode),
+            ..survivor.base
+        },
+        ..survivor
+    };
+    let publish = |destination: &File, checkpoint: AttributeCheckpoint| -> io::Result<()> {
+        let mut page = [0; PAGE_SIZE];
+        checkpoint.encode(&mut page)?;
+        crate::paged_wire::publish_slot(
+            checkpoint.base.slot_offset(),
+            &page,
+            |offset, page| destination.write_all_at(page, offset),
+            || destination.sync_all(),
+        ).map_err(crate::paged_wire::PublishFailure::into_error)
+    };
+    let finish = |destination: &File, backing_capacity| -> io::Result<()> {
+        publish(destination, successor)?;
+        let pair = load_attributes(destination, backing_capacity, true)?;
+        if pair != (successor, Some(survivor), false) {
+            return Err(malformed("indexed attribute repair readback mismatch"));
+        }
+        verify_attributes(destination, successor, Some(survivor))?;
+        Ok(())
+    };
+    if let Some(output) = output {
+        crate::publish(output, |destination| {
+            destination.set_len(survivor.base.capacity)?;
+            copy_allocations(file, destination, &usage)?;
+            publish(destination, survivor)?;
+            finish(destination, survivor.base.capacity)
+        })?;
+    } else {
+        finish(file, capacity)?;
+    }
+    println!("Repaired indexed attribute checkpoints from sequence {}", survivor.base.sequence);
+    Ok(1)
+}
+
 pub(crate) fn repair(
     file: &File,
     capacity: u64,
     output: Option<&std::path::Path>,
 ) -> io::Result<u8> {
-    let retained = if output.is_some() {
-        load_readable(file, capacity)?
+    let selected = if output.is_some() {
+        load_readable(file, capacity)
     } else {
         IndexedCheckpoints::load(capacity, &mut [0; PAGE_SIZE], |offset, page| {
             file.read_exact_at(page, offset)?;
@@ -765,7 +859,11 @@ pub(crate) fn repair(
                 }
             }
             Ok(())
-        })?
+        })
+    };
+    let retained = match selected {
+        Err(error) if unsupported_fields(&error) => return repair_attributes(file, capacity, output),
+        result => result?,
     };
     let joint_error = if retained.degraded {
         None
@@ -1124,7 +1222,7 @@ mod tests {
             .join("target")
             .join(format!("fsck-attributes-{}", std::process::id()));
         let file = OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(&path).unwrap();
         let capacity = 16 * BLOCK;
         file.set_len(capacity).unwrap();
         let base = IndexedCheckpoint {
@@ -1183,6 +1281,14 @@ mod tests {
         assert_eq!(check(&file, capacity).unwrap(), 0);
         file.write_all_at(&[0], alternate_value).unwrap();
         assert_eq!(check(&file, capacity).unwrap(), 4);
+        assert_eq!(repair(&file, capacity, Some(&path)).unwrap(), 1);
+        let copy = File::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(check(&copy, capacity).unwrap(), 0);
+        assert_eq!(check(&file, capacity).unwrap(), 4);
+        assert_eq!(repair(&file, capacity, None).unwrap(), 1);
+        assert_eq!(check(&file, capacity).unwrap(), 0);
+        assert_eq!(load_attributes(&file, capacity, true).unwrap().0.root, root);
     }
 
     #[test]
