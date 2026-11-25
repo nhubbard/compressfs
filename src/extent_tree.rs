@@ -191,15 +191,7 @@ impl AllocationUsage {
         for allocation in self.occupied.values() {
             if let Some((key, extent)) = allocation.payload {
                 let sequence = sequences[allocation.first_root as usize];
-                verify(extent).map_err(|error| {
-                    if error.raw_os_error() == Some(libc::EIO) {
-                        let (inode, chunk) = key;
-                        return IndexedReadIo::context(
-                            error, sequence, format!("inode {inode}, chunk {chunk}"), extent.offset,
-                        );
-                    }
-                    payload_error(error, sequence, key, extent.offset)
-                })?;
+                verify(extent).map_err(|error| indexed_payload_error(error, sequence, key, extent.offset))?;
             }
         }
         Ok(())
@@ -314,6 +306,15 @@ impl std::error::Error for IndexedReadIo {
     }
 }
 
+fn indexed_payload_error(error: io::Error, sequence: u64, key: Key, offset: u64) -> io::Error {
+    if error.raw_os_error() == Some(libc::EIO) {
+        let (inode, chunk) = key;
+        IndexedReadIo::context(error, sequence, format!("inode {inode}, chunk {chunk}"), offset)
+    } else {
+        payload_error(error, sequence, key, offset)
+    }
+}
+
 fn payload_error(error: io::Error, sequence: u64, (inode, chunk): Key, offset: u64) -> io::Error {
     match error.kind() {
         io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => io::Error::new(
@@ -357,7 +358,13 @@ pub(crate) fn verify_root_allocations(
                     }
                     Item::Payload(key, extent) => {
                         verify_record(root_index, key, extent)
-                            .map_err(|error| payload_error(error, sequence, key, extent.offset))?;
+                            .map_err(|error| {
+                                if contextualize_reads {
+                                    indexed_payload_error(error, sequence, key, extent.offset)
+                                } else {
+                                    payload_error(error, sequence, key, extent.offset)
+                                }
+                            })?;
                         usage.payload_per_root[root_index]
                             .add(crate::extent_wire::PayloadTotals::from_extent(extent))?;
                         (
@@ -1422,6 +1429,29 @@ mod tests {
             usage.copy_ranges().collect::<Vec<_>>(),
             [4096..12289, 20480..20481]
         );
+    }
+
+    #[test]
+    fn indexed_record_validation_preserves_payload_device_error_context() {
+        let root = page(4096, 0, &[((5, 0), 12288)]);
+        let error = verify_root_allocations(
+            &[(4096, 7, 16384)],
+            4096,
+            true,
+            |_, dest| {
+                *dest = root;
+                Ok(())
+            },
+            |_, _, _| Err(io::Error::from_raw_os_error(libc::EIO)),
+            |_| Ok(()),
+        )
+        .err()
+        .expect("record verifier failed");
+
+        assert!(error.to_string().starts_with(
+            "checkpoint sequence 7, inode 5, chunk 0, byte offset 12288: "
+        ));
+        assert!(crate::indexed_check::recoverable(&error));
     }
 
     #[test]
