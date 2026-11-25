@@ -1501,6 +1501,7 @@ static void cfs_readahead(struct readahead_control *ractl)
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	loff_t end = readahead_pos(ractl) + readahead_length(ractl);
 	struct folio *folio = readahead_folio(ractl);
+	struct cfs_prefetch_hint next = {};
 	bool tree = s->commit.version == CFS_INDEXED_VERSION ||
 		    s->commit.version == CFS_PAGED_VERSION;
 	bool prefetch_pair = READ_ONCE(s->pair_readahead) && (!s->mounted_writable || tree);
@@ -1521,11 +1522,16 @@ static void cfs_readahead(struct readahead_control *ractl)
 			folio_unlock(folio);
 			return;
 		}
+		if (next.inode) {
+			/* Rust checks the inode, chunk and checkpoint before using it. */
+			workspace->state.prefetched = next;
+			next.inode = 0;
+		}
 		if (prefetch_pair && end - start > span) {
 			u64 physical;
 			size_t bytes = cfs_prefetch_pair(&workspace->state, s->commit.version,
 						s->metadata, s->length,
-						inode->i_ino - CFS_FIRST_INO, start, &physical);
+						inode->i_ino - CFS_FIRST_INO, start, &physical, &next);
 
 			if (bytes) {
 				u64 submit_start = ktime_get_ns();

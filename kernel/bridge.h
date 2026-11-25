@@ -161,6 +161,13 @@ struct cfs_prefetched_extent {
 	u32 crc;
 };
 
+struct cfs_prefetch_hint {
+	u64 inode;
+	u64 sequence;
+	u32 chunk;
+	struct cfs_prefetched_extent extent;
+};
+
 struct cfs_read_state {
 	struct super_block *sb;
 	struct cfs_decoder *decoder;
@@ -169,10 +176,7 @@ struct cfs_read_state {
 	u64 cached_offset;
 	u64 cached_id;
 	u32 version;
-	u32 prefetched_chunk;
-	u64 prefetched_inode;
-	u64 prefetched_sequence;
-	struct cfs_prefetched_extent prefetched_extent;
+	struct cfs_prefetch_hint prefetched;
 };
 
 int cfs_prepare_reclaim(const struct cfs_commit_state *commit, u64 capacity,
@@ -352,6 +356,6 @@ ssize_t cfs_read_span(bool v2, struct cfs_read_state *state, const u8 *bytes,
 		      size_t length, size_t index, u64 offset, size_t span_len,
 		      const u8 **out);
 size_t cfs_prefetch_pair(struct cfs_read_state *read, u32 version, const u8 *bytes, size_t length, size_t index,
-			   u64 offset, u64 *physical);
+			   u64 offset, u64 *physical, struct cfs_prefetch_hint *next);
 
 #endif

@@ -3520,6 +3520,7 @@ pub(super) unsafe fn prefetch_pair(
     bytes: *const u8,
     index: usize,
     offset: u64,
+    next_hint: &mut super::PrefetchHint,
 ) -> Option<(u64, usize)> {
     // SAFETY: The caller pins indexed metadata and owns the read workspace.
     let mount = unsafe { &*bytes.cast::<IndexedMount>() };
@@ -3533,8 +3534,8 @@ pub(super) unsafe fn prefetch_pair(
     // SAFETY: The metadata pins the extent root and device during this lookup.
     unsafe {
         super::prefetch_tree_pair(
-            state, checkpoint.extent_root, geometry, checkpoint.sequence, number, inode.size,
-            offset, |_, _| true,
+            state, checkpoint.extent_root, geometry, number, inode.size,
+            offset, next_hint, |_, _| true,
         )
     }
 }

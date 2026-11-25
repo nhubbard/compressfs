@@ -5572,8 +5572,8 @@ static void indexed_readahead_probe(const char *device, bool paired)
 	      io_metric(root, "readahead_pairs") == (paired ? 1 : 0) &&
 	      io_metric(root, "readahead_pair_bytes") == (paired ? 4100 : 0),
 	      "indexed readahead honors the pair option");
-	check(io_metric(root, "read_windows") - windows == 4,
-	      "paired readahead avoids an extra metadata read window");
+	check(io_metric(root, "read_windows") - windows == (paired ? 3 : 4),
+	      "paired readahead reuses one metadata read for both chunks");
 	check(pread(fd, data, sizeof(data), CHUNK - 4) == sizeof(data) &&
 	      !memcmp(data, "IIIItail", sizeof(data)), "read the indexed chunk boundary");
 	check(io_metric(root, "read_workspace_inits") == 2 &&

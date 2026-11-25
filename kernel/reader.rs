@@ -150,6 +150,14 @@ struct MountInfo {
 }
 
 #[repr(C)]
+struct PrefetchHint {
+    inode: u64,
+    sequence: u64,
+    chunk: u32,
+    extent: extent_wire::Extent,
+}
+
+#[repr(C)]
 struct ReadState {
     sb: *mut c_void,
     decoder: *mut zstd::Decoder,
@@ -158,17 +166,14 @@ struct ReadState {
     cached_offset: u64,
     cached_id: u64,
     version: u32,
-    prefetched_chunk: u32,
-    prefetched_inode: u64,
-    prefetched_sequence: u64,
-    prefetched_extent: extent_wire::Extent,
+    prefetched: PrefetchHint,
 }
 
 impl ReadState {
     fn take_prefetched(&mut self, sequence: u64, key: extent_wire::Key) -> Option<extent_wire::Extent> {
-        let inode = core::mem::take(&mut self.prefetched_inode);
-        (inode == key.0 && self.prefetched_chunk == key.1 && self.prefetched_sequence == sequence)
-            .then_some(self.prefetched_extent)
+        let inode = core::mem::take(&mut self.prefetched.inode);
+        (inode == key.0 && self.prefetched.chunk == key.1 && self.prefetched.sequence == sequence)
+            .then_some(self.prefetched.extent)
     }
 }
 
@@ -1692,13 +1697,14 @@ unsafe extern "C" fn cfs_prefetch_pair(
     index: usize,
     offset: u64,
     physical: *mut u64,
+    next: *mut PrefetchHint,
 ) -> usize {
     let pair = if version == INDEXED_VERSION {
-        // SAFETY: The caller pins indexed metadata and owns the read workspace.
-        unsafe { indexed::prefetch_pair(&mut *state, bytes, index, offset) }
+        // SAFETY: The caller pins indexed metadata and lends the workspace and next hint.
+        unsafe { indexed::prefetch_pair(&mut *state, bytes, index, offset, &mut *next) }
     } else if version == PAGED_VERSION {
-        // SAFETY: The snapshot and workspace stay pinned during lookup.
-        unsafe { paged_prefetch_pair(&mut *state, bytes, index, offset) }
+        // SAFETY: The caller pins the snapshot and exclusively lends both mutable slots.
+        unsafe { paged_prefetch_pair(&mut *state, bytes, index, offset, &mut *next) }
     } else {
         // SAFETY: The flat-format mount supplies live metadata.
         let bytes = unsafe { slice::from_raw_parts(bytes, length) };
@@ -1721,6 +1727,7 @@ unsafe fn paged_prefetch_pair(
     bytes: *const u8,
     index: usize,
     offset: u64,
+    next_hint: &mut PrefetchHint,
 ) -> Option<(u64, usize)> {
     if index != 0 {
         return None;
@@ -1736,7 +1743,7 @@ unsafe fn paged_prefetch_pair(
     // SAFETY: The mount pins the root and device throughout the lookup.
     unsafe {
         prefetch_tree_pair(
-            state, checkpoint.extent_root, geometry, checkpoint.sequence, 1, inode.size, offset,
+            state, checkpoint.extent_root, geometry, 1, inode.size, offset, next_hint,
             |chunk, extent| checkpoint.validate_extent((1, chunk), extent).is_ok(),
         )
     }
@@ -1747,10 +1754,10 @@ unsafe fn prefetch_tree_pair(
     state: &mut ReadState,
     root: u64,
     geometry: extent_wire::Geometry,
-    sequence: u64,
     inode: u64,
     size: u64,
     offset: u64,
+    next_hint: &mut PrefetchHint,
     validate: impl Fn(u32, extent_wire::Extent) -> bool,
 ) -> Option<(u64, usize)> {
     if offset >= size {
@@ -1780,10 +1787,9 @@ unsafe fn prefetch_tree_pair(
     {
         return None;
     }
-    state.prefetched_inode = inode;
-    state.prefetched_sequence = sequence;
-    state.prefetched_chunk = chunk;
-    state.prefetched_extent = first;
+    let sequence = geometry.sequence;
+    state.prefetched = PrefetchHint { inode, sequence, chunk, extent: first };
+    *next_hint = PrefetchHint { inode, sequence, chunk: next, extent: second };
     Some((first.offset, (second.offset - first.offset) as usize + second.stored as usize))
 }
 
