@@ -117,9 +117,12 @@ and root. A nonzero root must be aligned, in bounds, and distinct from
 the inode, directory, and extent roots. The existing indexed loader
 rejects either intact slot with nonzero
 unknown fields, even if the peer would otherwise mount. That behavior
-must hold for both older modules and older offline tools. Use the
-existing copy-and-verify upgrade workflow to produce both slots in the
-new representation before enabling attribute mutations. Fault tests
+must hold for both older modules and older offline tools.
+`mkcompressfs --indexed convert-copy SOURCE OUTPUT --attribute-format`
+verifies the source and publishes both slots in the new representation
+with empty attribute roots. It preserves both source generations when
+present. A freshly formatted source with only its initial checkpoint
+gets a second slot referencing the same roots. Fault tests
 must also present the old reader with one new slot and one old slot.
 
 Attribute updates need the same copy-on-write publication and flush

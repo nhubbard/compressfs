@@ -1068,10 +1068,11 @@ fn copy_allocations(
     Ok(())
 }
 
-pub(crate) fn convert_to_extended(
+pub(crate) fn convert_copy(
     file: &File,
     capacity: u64,
     output: &std::path::Path,
+    attributes: bool,
 ) -> io::Result<()> {
     let retained = load(file, capacity)?;
     if retained.degraded {
@@ -1079,7 +1080,7 @@ pub(crate) fn convert_to_extended(
             "repair indexed checkpoints before converting",
         ));
     }
-    if retained.current.format == IndexedFormat::Extended {
+    if !attributes && retained.current.format == IndexedFormat::Extended {
         return Err(crate::invalid(
             "indexed volume already uses the extended format",
         ));
@@ -1102,6 +1103,27 @@ pub(crate) fn convert_to_extended(
         let write = |offset, page: &[u8; PAGE_SIZE]| destination.write_all_at(page, offset);
         let flush = || destination.sync_all();
         let first = expected.previous.unwrap_or(expected.current);
+        if attributes {
+            let first = AttributeCheckpoint { base: first, root: 0 };
+            let current = AttributeCheckpoint {
+                base: if expected.previous.is_some() {
+                    expected.current
+                } else {
+                    IndexedCheckpoint { sequence: 1, ..expected.current }
+                },
+                root: 0,
+            };
+            first.encode(&mut page)?;
+            crate::paged_wire::publish_slot(first.base.slot_offset(), &page, write, flush)
+                .map_err(crate::paged_wire::PublishFailure::into_error)?;
+            current.publish_successor(first, &mut page, write, flush)
+                .map_err(crate::paged_wire::PublishFailure::into_error)?;
+            if load_attributes(destination, capacity, true)? != (current, Some(first), false) {
+                return Err(malformed("indexed attribute conversion checkpoint readback mismatch"));
+            }
+            verify_attributes(destination, current, Some(first))?;
+            return Ok(());
+        }
         first.encode(&mut page)?;
         crate::paged_wire::publish_slot(first.slot_offset(), &page, write, flush)
             .map_err(crate::paged_wire::PublishFailure::into_error)?;

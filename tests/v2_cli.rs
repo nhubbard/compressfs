@@ -2439,10 +2439,44 @@ fn indexed_conversion_preserves_both_checkpoints_and_source() {
         .success());
     assert!(!scratch.0.join("duplicate").exists());
     assert_eq!(fs::read(scratch.0.join("extended")).unwrap(), extended);
+    for source in ["classic", "extended"] {
+        let target = format!("{source}-attributes");
+        let converted = run(&["convert-copy", source, &target, "--attribute-format"]);
+        assert!(converted.status.success(), "{:?}", converted.stderr);
+        assert_eq!(scratch.fsck(&["-n", &target]).status.code(), Some(0));
+        for (options, expected) in [
+            (&[][..], &b"2\trenamed\n"[..]),
+            (&["--previous"][..], &b"2\tsample\n"[..]),
+        ] {
+            let listed = run(&[&["ls", target.as_str()][..], options].concat());
+            assert!(listed.status.success());
+            assert_eq!(listed.stdout, expected);
+        }
+        let converted = fs::read(scratch.0.join(&target)).unwrap();
+        for offset in [0, 4096] {
+            assert_eq!(&converted[offset + 72..offset + 88], b"CFSATTR1\0\0\0\0\0\0\0\0");
+        }
+    }
+    assert_eq!(fs::read(&classic).unwrap(), before);
+    assert_eq!(fs::read(scratch.0.join("extended")).unwrap(), extended);
+    let mut fresh = before.clone();
+    fresh[4096..8192].fill(0);
+    fs::write(scratch.0.join("fresh"), fresh).unwrap();
+    let converted = run(&["convert-copy", "fresh", "fresh-attributes", "--attribute-format"]);
+    assert!(converted.status.success(), "{:?}", converted.stderr);
+    for options in [&[][..], &["--previous"][..]] {
+        let listed = run(&[&["ls", "fresh-attributes"][..], options].concat());
+        assert!(listed.status.success());
+        assert_eq!(listed.stdout, b"2\tsample\n");
+    }
     let mut damaged = before;
     damaged[4096] ^= 1;
     fs::write(scratch.0.join("damaged"), damaged).unwrap();
     assert!(!run(&["convert-copy", "damaged", "unverified"])
+        .status
+        .success());
+    assert!(!scratch.0.join("unverified").exists());
+    assert!(!run(&["convert-copy", "damaged", "unverified", "--attribute-format"])
         .status
         .success());
     assert!(!scratch.0.join("unverified").exists());
