@@ -20,6 +20,19 @@ The formatter checks logical sector compatibility and zeroed checkpoint
 slots under an exclusive device claim. Confirm the partition identity
 and intended contents separately before formatting.
 
+## Initial format
+
+If the dedicated partition is blank, run these commands with device
+access after confirming its identity and that it is unmounted. This
+creates an indexed volume with extended attribute support. An existing
+CompressFS test volume can start at the durability checks if its root
+has no `qualification` directory.
+
+```sh
+target/release/mkfs-compressfs --check "$DEVICE" &&
+    target/release/mkfs-compressfs --force --attribute-format "$DEVICE"
+```
+
 ## Durability and accounting
 
 Run the checks below with device access and mount privileges. Use a fresh
@@ -61,10 +74,11 @@ trap 'if [ "$mounted" = 1 ]; then umount "$mount_path"; fi' EXIT
 RESULTS=$results_path
 
 TMPDIR="$RESULTS" rustc --edition=2021 -O tests/partition-workload.rs -o "$RESULTS/partition-workload"
-target/release/mkfs-compressfs --check "$DEVICE"
-target/release/mkfs-compressfs --force "$DEVICE"
+target/release/fsck-compressfs -n "$DEVICE" > "$RESULTS/fsck-before-write.log" 2>&1
 mount -t compressfs -o pair_readahead "$DEVICE" "$mount_path"
 mounted=1
+test ! -e "$mount_path/qualification"
+test ! -L "$mount_path/qualification"
 target/release/cfsstat --record "$RESULTS/history.sqlite" "$mount_path"
 "$RESULTS/partition-workload" write "$mount_path/qualification" 4 32 4 24 > "$RESULTS/write.json"
 target/release/cfsstat --record "$RESULTS/history.sqlite" "$mount_path"
@@ -121,7 +135,7 @@ workload counts and that read-only verification issued no backing writes.
 Divide `backing_per_user_bps.indexed_write` from
 the write delta by 10,000 to report write amplification as a ratio.
 Each fsck writes a separate log, and
-either failure stops the qualification. The environment log captures the
+any failure stops the qualification. The environment log captures the
 installed module vermagic and partition details. It includes controller identifying
 fields from the parent device. Record the loaded module build if it
 differs from the installed one. Retain any kernel I/O errors
