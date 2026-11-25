@@ -2523,6 +2523,44 @@ static void verify_indexed_fiemap(int fd)
 	free(map);
 }
 
+static void verify_indexed_unaligned_batch(void)
+{
+	const size_t size = 16 * CHUNK;
+	unsigned char *data = malloc(size);
+	struct stat info;
+	int fd, root;
+	unsigned long long sequence;
+
+	check(data != NULL, "allocate indexed unaligned write pattern");
+	for (size_t offset = 0; offset < size; offset += CHUNK)
+		memset(data + offset, 'A' + offset / CHUNK, CHUNK);
+	data[0] = 'n';
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount indexed volume for an unaligned multi-batch write");
+	root = open_file(ROOT);
+	sequence = report_metric(root, STATS_XATTR, "sequence");
+	fd = open(ROOT "/container/alias", O_RDWR);
+	check(fd >= 0 && pwrite(fd, data + 1, size - 1, 1) == size - 1 && fsync(fd) == 0,
+	      "write through two indexed batch boundaries from an unaligned offset");
+	check(report_metric(root, STATS_XATTR, "sequence") == sequence + 2,
+	      "use one short first batch and one full subsequent batch");
+	close(fd);
+	close(root);
+	check(umount(ROOT) == 0 &&
+	      mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "remount the indexed unaligned write");
+	fd = open_file(ROOT "/container/alias");
+	check(fstat(fd, &info) == 0 && info.st_size == size, "verify unaligned indexed file size");
+	for (size_t offset = 0; offset < size; offset += 8192)
+		check_window(fd, data, size, offset, 8192);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount the verified unaligned indexed write");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 0);
+	free(data);
+	puts("VM: indexed unaligned write used two checkpoints and survived remount");
+}
+
 static void verify_indexed(void)
 {
 	int loop = attach("indexed", 1);
@@ -3001,6 +3039,7 @@ static void verify_indexed(void)
 	      "indexed replacement and its remaining hard link survive remount");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount indexed replacement readback");
+	verify_indexed_unaligned_batch();
 	detach(loop);
 	const char *const damaged_roots[] = {"indexed-bad-newest-root", "indexed-bad-older-root"};
 	for (unsigned int i = 0; i < 2; i++) {

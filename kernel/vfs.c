@@ -2059,7 +2059,7 @@ static ssize_t cfs_rw_write(struct kiocb *iocb, struct iov_iter *from)
 	struct inode *inode = file_inode(iocb->ki_filp);
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	bool indexed = s->commit.version == CFS_INDEXED_VERSION;
-	size_t buffer_size, remaining, written = 0;
+	size_t buffer_size, batch_size, remaining, written = 0;
 	ssize_t ret;
 	u8 *input;
 
@@ -2070,7 +2070,11 @@ static ssize_t cfs_rw_write(struct kiocb *iocb, struct iov_iter *from)
 	if (ret <= 0)
 		goto unlock;
 	remaining = ret;
-	buffer_size = min_t(size_t, remaining, s->info.write_batch - (iocb->ki_pos % s->info.chunk_size));
+	batch_size = s->info.write_batch;
+	if (!indexed)
+		batch_size -= iocb->ki_pos % s->info.chunk_size;
+	/* Indexed writes can reach a full batch after their unaligned prefix. */
+	buffer_size = min(remaining, batch_size);
 	input = kvmalloc(buffer_size, GFP_NOFS);
 	if (!input) {
 		ret = -ENOMEM;

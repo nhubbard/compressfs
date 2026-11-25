@@ -98,7 +98,10 @@ The original 256 MiB QEMU run published 2,048 checkpoints per pass.
 The indexed writer now stages up to eight chunks and publishes 256
 checkpoints per pass on the same workload. Each edit updates private
 inode and extent paths. The batch validates the combined changes once
-before publishing.
+before publishing. The write buffer can hold a full batch after an
+unaligned first batch. A VM test writes from offset one through the
+2 MiB boundary and requires exactly two checkpoints and intact data
+after remount.
 The partition suite checks a faulting `writev` that first crosses a
 chunk boundary. It verifies the exact byte count, file position,
 `EFAULT` with zero progress, and durable prefix after remount. The
