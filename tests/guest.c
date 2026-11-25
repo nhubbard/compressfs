@@ -9073,10 +9073,16 @@ static void inspect_vfio_partition(void)
 	      ioctl(fd, BLKROSET, &read_only) == 0 && close(fd) == 0,
 	      "make the passed-through namespace read-only in the guest");
 	fd = open_file(partition);
-	check(ioctl(fd, BLKGETSIZE64, &capacity) == 0 &&
-	      capacity == 64ULL * 1024 * 1024 * 1024 &&
-	      ioctl(fd, BLKROSET, &read_only) == 0 && close(fd) == 0,
-	      "confirm the 64 GiB test partition and make it read-only");
+	const char *expected = getenv("compressfs_vfio_partition_bytes");
+
+	check(ioctl(fd, BLKGETSIZE64, &capacity) == 0, "read the VFIO partition capacity");
+	printf("VM: VFIO partition %s has %llu bytes, expected %s\n", partition,
+	       (unsigned long long)capacity, expected ? expected : "(missing)");
+	errno = 0;
+	check(expected && capacity == strtoull(expected, NULL, 10),
+	      "confirm the exact test partition capacity");
+	check(ioctl(fd, BLKROSET, &read_only) == 0 && close(fd) == 0,
+	      "make the test partition read-only");
 	expect_offline_check(partition, "-n", NULL, 0);
 	load("/compressfs.ko", "");
 	check(mount(partition, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
