@@ -445,6 +445,28 @@ with open(sys.argv[1], "r+b") as image:
         image.seek(offset)
         image.write(slot)
 BAD_UUID
+  if (( !nvme )) && [[ "$attribute_fault" == none ]]; then
+    cp --sparse=always "$work/powercut.cfs" "$work/security-attributes.cfs"
+    python3 - "$work/security-attributes.cfs" <<'SECURITY_ATTR'
+import struct
+import sys
+import zlib
+
+block = 4096
+address = 253 * block
+name = b"security.example"
+value = b"label"
+leaf = bytearray(block)
+struct.pack_into("<8sQH", leaf, 0, b"CFSXAT01", address, 1)
+struct.pack_into("<HQQIIH", leaf, 32, 34, 2, 0, len(value), 0, len(name))
+leaf[62:62 + len(name) + len(value)] = name + value
+struct.pack_into("<I", leaf, block - 4, zlib.crc32(leaf[:-4]))
+with open(sys.argv[1], "r+b") as image:
+    image.seek(address)
+    image.write(leaf)
+SECURITY_ATTR
+    "$fsck" -n "$work/security-attributes.cfs"
+  fi
   if [[ "$attribute_fault" == none || "$attribute_fault" == acl-* ]]; then
     chmod 0640 "$work/tree/sample"
     python3 - "$work/tree" <<'ACL'
@@ -1502,6 +1524,7 @@ RULE
     if [[ "$attribute_fault" == none ]]; then
       qemu_args+=(-drive "if=virtio,index=1,format=raw,file=$work/bad-attributes.cfs")
       qemu_args+=(-drive "if=virtio,index=2,format=raw,file=$work/acl.cfs")
+      qemu_args+=(-drive "if=virtio,index=3,format=raw,file=$work/security-attributes.cfs")
     fi
   fi
 elif [[ "$mode" == --indexed-salvage ]]; then

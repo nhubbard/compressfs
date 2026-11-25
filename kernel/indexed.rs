@@ -1184,8 +1184,12 @@ fn load_attribute_claims(
                 })
             },
             |entry| {
-                if !enforce_acl && attribute_page::is_acl(entry.name) {
-                    // Writable ACLs require atomic updates and inheritance.
+                if !(entry.name.starts_with(b"user.")
+                    || entry.name.starts_with(b"trusted.")
+                    || (enforce_acl && attribute_page::is_acl(entry.name)))
+                {
+                    // An older kernel must never mount a volume while ignoring
+                    // metadata that can affect VFS or LSM permission decisions.
                     return Err(eopnotsupp());
                 }
                 mount.inode(entry.inode).map(|record| record.mode).map_err(|_| euclean())

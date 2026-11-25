@@ -105,8 +105,12 @@ inode's ctime. Unchanged external values retain their existing blocks.
 Extent path edits reuse verified attribute claims when the root, inode
 identities, and modes are unchanged.
 File writes preserve the attribute tree, and inode retirement removes
-its attribute records in the same checkpoint. Access to other
-persistent namespaces is pending.
+its attribute records in the same checkpoint. The kernel refuses
+volumes with unsupported persistent attribute namespaces, including
+`security.*`. Offline inspection and recovery can still verify and
+copy the stored values. Supporting LSM labels requires publishing the
+labels from `security_inode_init_security` in the same transaction
+that creates the inode and its directory entry.
 
 `make vm-indexed-attributes` exercises normal mutations and injects an
 I/O error at each checkpoint flush. It checks the live value, ctime,

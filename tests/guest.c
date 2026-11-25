@@ -9551,6 +9551,11 @@ static void verify_indexed_attributes(void)
 	check(close(fd) == 0 && umount(ROOT) == 0, "unmount attribute volume");
 	check(mount(bad_device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == -1 &&
 	      errno == EUCLEAN, "reject damaged attribute values in both checkpoints");
+	if (!nvme)
+		check(mount("/dev/vdd", ROOT, "compressfs", MS_RDONLY, "verify_allocations") == -1 &&
+		      errno == EOPNOTSUPP &&
+		      mount("/dev/vdd", ROOT, "compressfs", 0, NULL) == -1 && errno == EOPNOTSUPP,
+		      "reject a volume with a security label the filesystem cannot enforce");
 	check(mount(acl_device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "mount persistent POSIX ACLs read-only");
 	fd = open_file(ROOT "/sample");
