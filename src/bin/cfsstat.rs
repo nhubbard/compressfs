@@ -17,6 +17,7 @@ const USAGE: &str = "Usage: cfsstat PATH | cfsstat --summary PATH | cfsstat --io
                      cfsstat --record DATABASE MOUNT-ROOT | \
                      cfsstat --record-file DATABASE FILE | \
                      cfsstat --record-offline-file DATABASE SOURCE INODE | \
+                     cfsstat --record-offline-volume DATABASE SOURCE | \
                      cfsstat --history DATABASE [--after-id ID] [--limit COUNT] [--file UUID:INODE | --volume UUID] | \
                      cfsstat --delta DATABASE FROM-ID TO-ID";
 const SQLITE_READONLY: c_int = 0x01;
@@ -26,6 +27,9 @@ const IO: &CStr = c"system.compressfs.io_stats";
 const INDEXED_FILE_SAMPLE: &str = "io_json='{}'
     AND (json_extract(space_json, '$.format')='6'
          OR json_extract(space_json, '$.offline')='1')";
+
+const OFFLINE_VOLUME_SAMPLE: &str = "json_extract(space_json, '$.offline')='1'
+    AND json_extract(space_json, '$.inode_number')='1'";
 
 #[link(name = "sqlite3")]
 extern "C" {
@@ -277,6 +281,12 @@ fn save_sample(
              json_extract(space_json, '$.volume_uuid_lo'),
              id
          ) WHERE io_json<>'{{}}';
+         CREATE INDEX IF NOT EXISTS compressfs_offline_volume_history_v1
+         ON compressfs_samples_v1 (
+             json_extract(space_json, '$.volume_uuid_hi'),
+             json_extract(space_json, '$.volume_uuid_lo'),
+             id
+         ) WHERE {OFFLINE_VOLUME_SAMPLE};
          INSERT INTO compressfs_samples_v1 (captured_ns, mount_path, space_json, io_json)
          VALUES ({captured_ns}, {path}, CAST({space} AS TEXT), CAST({counters} AS TEXT));
          COMMIT;"
@@ -366,7 +376,10 @@ fn write_history(
                 "{INDEXED_FILE_SAMPLE} AND json_extract(space_json, '$.inode_number')='{inode}'"
             ),
             ),
-            HistoryFilter::Volume(uuid) => (uuid, "io_json<>'{}'".to_owned()),
+            HistoryFilter::Volume(uuid) => (
+                uuid,
+                format!("(io_json<>'{{}}' OR ({OFFLINE_VOLUME_SAMPLE}))"),
+            ),
         };
         format!(
             " AND {scope}
@@ -504,6 +517,14 @@ fn run() -> io::Result<()> {
                 io_stats.as_deref(),
             )
         }
+        [flag, db, source] if flag == "--record-offline-volume" => {
+            let source = Path::new(source);
+            let space = compressfs::inspect_indexed_volume(source)?;
+            let captured = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(io::Error::other)?;
+            save_sample(Path::new(db), source, captured.as_nanos(), space.as_bytes(), None)
+        }
         [flag, db, source, inode] if flag == "--record-offline-file" => {
             let inode = inode
                 .to_str()
@@ -590,6 +611,7 @@ fn run() -> io::Result<()> {
                 && path != "--record"
                 && path != "--record-file"
                 && path != "--record-offline-file"
+                && path != "--record-offline-volume"
                 && path != "--history"
                 && path != "--delta" =>
         {
@@ -772,8 +794,8 @@ mod tests {
     fn volume_history_follows_uuid_across_mounts() {
         let scratch = scratch();
         let db = scratch.0.join("history.sqlite");
-        let same = b"volume_uuid_hi=1\nvolume_uuid_lo=2\n";
-        let other = b"volume_uuid_hi=1\nvolume_uuid_lo=3\n";
+        let same: &[u8] = b"volume_uuid_hi=1\nvolume_uuid_lo=2\n";
+        let other: &[u8] = b"volume_uuid_hi=1\nvolume_uuid_lo=3\n";
         for (id, path, report, io) in [
             (1, "/old-mount", same, Some(b"mount_id_lo=4\n".as_slice())),
             (
@@ -784,6 +806,8 @@ mod tests {
             ),
             (3, "/file", same, None),
             (4, "/new-mount", same, Some(b"mount_id_lo=6\n".as_slice())),
+            (5, "/source", b"volume_uuid_hi=1\nvolume_uuid_lo=2\noffline=1\ninode_number=1\n".as_slice(), None),
+            (6, "/source", b"volume_uuid_hi=1\nvolume_uuid_lo=2\noffline=1\ninode_number=2\n".as_slice(), None),
         ] {
             save_sample(&db, Path::new(path), id, report, io).unwrap();
         }
@@ -796,9 +820,11 @@ mod tests {
         let mut output = Vec::new();
         write_history(&db, 0, None, filter, &mut output).unwrap();
         let rows: Vec<_> = std::str::from_utf8(&output).unwrap().lines().collect();
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         assert!(rows[0].contains(r#""id":"1""#));
         assert!(rows[1].contains(r#""id":"4""#));
+        assert!(rows[2].contains(r#""id":"5""#));
+        assert!(rows[2].contains(r#""source_path_hex":"2f736f75726365""#));
         let mut paged = Vec::new();
         write_history(&db, 1, Some(1), filter, &mut paged).unwrap();
         assert_eq!(std::str::from_utf8(&paged).unwrap().trim_end(), rows[1]);

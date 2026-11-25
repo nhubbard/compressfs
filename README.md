@@ -546,8 +546,10 @@ save a regular file’s compression accounting. File samples carry
 Use `cfsstat --record-offline-file history.sqlite SOURCE INODE` to
 append a file sample from an unmounted indexed volume to the same
 database. Offline samples carry `source_path_hex`, an `offline` marker,
-and the checkpoint sequence and inode number. They include space and
-compression savings from metadata. Live and offline samples from
+and the checkpoint sequence and inode number. Use
+`cfsstat --record-offline-volume history.sqlite SOURCE` to capture
+volume totals from an unmounted indexed filesystem. Offline samples
+include compression savings from metadata and an empty I/O report. Live and offline samples from
 checkpointed formats also report whether the selected checkpoint set
 is degraded.
 The userspace build of `cfsstat` links against SQLite.
@@ -564,7 +566,8 @@ bytes in `mount_path_hex`. To resume an export, pass
 `id` for that database.
 Add `--limit COUNT` to export at most that many rows per invocation.
 Add `--volume UUID` to export volume samples for one checkpointed
-filesystem across remounts and mount paths. Both UUID filters accept
+filesystem across remounts and mount paths, including offline volume
+samples. Both UUID filters accept
 hyphenated and 32-digit hexadecimal forms.
 Add `--file UUID:INODE` to select live and offline samples for one
 indexed file regardless of the recorded path. Use the volume UUID from

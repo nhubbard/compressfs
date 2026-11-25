@@ -5865,6 +5865,15 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	unsigned long long live[sizeof(fields) / sizeof(fields[0])];
 	char offline[1024], inode[32];
 	int sample = open_file(ROOT "/sample");
+	unsigned long long live_volume[sizeof(fields) / sizeof(fields[0])];
+	int volume_fd = open_file(ROOT);
+	struct stat volume_stat;
+
+	check(fstat(volume_fd, &volume_stat) == 0, "read the mounted volume root identity");
+	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
+		live_volume[i] = !strcmp(fields[i], "inode_number") ? volume_stat.st_ino :
+			report_metric(volume_fd, STATS_XATTR, fields[i]);
+	close(volume_fd);
 
 	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
 		live[i] = report_metric(sample, STATS_XATTR, fields[i]);
@@ -5877,21 +5886,35 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	char *record[] = {"/cfsstat", "--record-offline-file", "/offline.sqlite",
 			  (char *)device, inode, NULL};
 	run_partition_command(record);
+	char *record_volume[] = {"/cfsstat", "--record-offline-volume", "/offline.sqlite",
+				 (char *)device, NULL};
+	run_partition_command(record_volume);
 	export_stats("/offline.sqlite", "/offline.jsonl", false);
 	FILE *history = fopen("/offline.jsonl", "r");
 	char row[2048];
 	check(history && fgets(row, sizeof(row), history) &&
 	      strstr(row, "\"source_path_hex\":\"2f6465762f6e766d65306e317031\"") &&
-	      strstr(row, "\"offline\":\"1\"") && strstr(row, "\"io\":{}") &&
-	      fgetc(history) == EOF && fclose(history) == 0,
-	      "export one offline SQLite sample with its source identity");
+	      strstr(row, "\"offline\":\"1\"") && strstr(row, "\"io\":{}"),
+	      "export the offline file sample with its source identity");
 	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
 		char field[64];
 
 		snprintf(field, sizeof(field), "\"%s\":\"%llu\"", fields[i], live[i]);
 		check(strstr(row, field) != NULL, fields[i]);
 	}
-	puts("VM: mounted and offline indexed file accounting agree");
+	check(fgets(row, sizeof(row), history) &&
+	      strstr(row, "\"source_path_hex\":\"2f6465762f6e766d65306e317031\"") &&
+	      strstr(row, "\"offline\":\"1\"") && strstr(row, "\"io\":{}") &&
+	      fgetc(history) == EOF && fclose(history) == 0,
+	      "export the offline volume sample with its source identity");
+	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+		char field[64];
+
+		snprintf(field, sizeof(field), "\"%s\":\"%llu\"", fields[i], live_volume[i]);
+		check(strstr(row, field) != NULL, fields[i]);
+	}
+
+	puts("VM: mounted and offline indexed file and volume accounting agree");
 }
 
 enum symlink_probe {

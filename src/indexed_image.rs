@@ -859,7 +859,22 @@ fn trim(path: &Path, device: bool) -> io::Result<()> {
     Ok(())
 }
 
+pub fn inspect_indexed_volume(source: &Path) -> io::Result<String> {
+    let mut output = Vec::new();
+    write_inspection(source, false, true, &mut output)?;
+    String::from_utf8(output).map_err(io::Error::other)
+}
+
 fn inspect(source: &Path, require_healthy: bool) -> io::Result<()> {
+    write_inspection(source, require_healthy, false, &mut io::stdout().lock())
+}
+
+fn write_inspection(
+    source: &Path,
+    require_healthy: bool,
+    accounting: bool,
+    output: &mut dyn Write,
+) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(source, false)?;
     let (retained, totals, usage) = indexed_check::readable_layout(&file, capacity)?;
     if require_healthy && retained.degraded {
@@ -874,35 +889,44 @@ fn inspect(source: &Path, require_healthy: bool) -> io::Result<()> {
     let current = retained.current;
     let previous = usize::from(retained.previous.is_some());
     let payload = usage.payload_per_root[previous];
-    let uuid: String = current
-        .uuid
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    if accounting {
+        let uuid = u128::from_be_bytes(current.uuid);
+        writeln!(
+            output,
+            "version=1\nformat=6\noffline=1\ninode_number=1\nvolume_uuid_hi={}\nvolume_uuid_lo={}",
+            (uuid >> 64) as u64, uuid as u64,
+        )?;
+    } else {
+        let uuid: String = current.uuid.iter().map(|byte| format!("{byte:02x}")).collect();
+        writeln!(output, "volume_uuid={uuid}")?;
+    }
     let growable = if !retained.degraded && capacity.is_multiple_of(PAGE_SIZE as u64) {
         capacity - current.capacity
     } else {
         0
     };
 
-    println!(
-        "volume_uuid={uuid}\nsequence={}\ncheckpoint_roots={}\ncheckpoint_degraded={}\nfilesystem_bytes={}\nbacking_device_bytes={capacity}\ngrowable_bytes={growable}\ninodes={}\norphan_inodes={}\norphan_allocated_bytes={}\nrecompress_candidates={}",
+    writeln!(
+        output,
+        "sequence={}\ncheckpoint_roots={}\ncheckpoint_degraded={}\nfilesystem_bytes={}\nbacking_device_bytes={capacity}\ngrowable_bytes={growable}\ninodes={}\norphan_inodes={}\norphan_allocated_bytes={}\nrecompress_candidates={}",
         current.sequence, 1 + previous, u8::from(retained.degraded), current.capacity,
         totals.inodes, totals.orphan_inodes, totals.orphan_allocated_bytes, totals.recompress_candidates,
-    );
+    )?;
     if let Some(logical) = totals.logical_bytes {
-        println!("logical_bytes={logical}");
+        writeln!(output, "logical_bytes={logical}")?;
     }
-    println!(
+    writeln!(
+        output,
         "mapped_bytes={}\nstored_bytes={}\nallocated_bytes={}\nraw_extents={}\nzstd_extents={}",
         payload.mapped, payload.stored, payload.allocated, payload.raw, payload.zstd,
-    );
+    )?;
     if !retained.degraded {
         let retained_payload = usage.payload_bytes - payload.allocated;
-        println!(
+        writeln!(
+            output,
             "retained_only_bytes={}\nretained_metadata_bytes={}\nretained_payload_bytes={retained_payload}",
             totals.retained_only_bytes, totals.retained_only_bytes - retained_payload,
-        );
+        )?;
         let (free, ranges, largest) = usage.free_ranges(DATA_START, current.capacity).fold(
             (0, 0, 0),
             |(free, count, largest), gap| {
@@ -912,9 +936,10 @@ fn inspect(source: &Path, require_healthy: bool) -> io::Result<()> {
         );
         let metadata =
             current.capacity - DATA_START - free - payload.allocated - totals.retained_only_bytes;
-        println!(
+        writeln!(
+            output,
             "metadata_allocated_bytes={metadata}\ncheckpoint_slot_bytes={DATA_START}\nfree_data_bytes={free}\nfree_data_ranges={ranges}\nlargest_free_data_range_bytes={largest}"
-        );
+        )?;
     }
     Ok(())
 }
