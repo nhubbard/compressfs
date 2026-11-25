@@ -926,6 +926,57 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_extent_lookup_reuses_the_first_leaf() {
+        let block = PAGE_SIZE as u64;
+        let leaf = |address, chunks: &[u32]| {
+            let records: Vec<_> = chunks
+                .iter()
+                .map(|&chunk| ((5, chunk), (8 + u64::from(chunk)) * block))
+                .collect();
+            let mut result = page(address, 0, &records);
+            for (row, &(key, offset)) in result[HEADER..].chunks_mut(LEAF_ROW).zip(&records) {
+                let visible = crate::format::CHUNK as u32;
+                crate::extent_wire::put_extent(row, key, Extent {
+                    offset,
+                    generation: 0,
+                    stored: 1,
+                    logical: visible,
+                    visible,
+                    codec: crate::disk_v2::ZSTD,
+                    crc: 0,
+                });
+            }
+            let sum = crc32(&result[..CRC_OFFSET]);
+            result[CRC_OFFSET..].copy_from_slice(&sum.to_le_bytes());
+            result
+        };
+        let root = page(block, 1, &[((5, 0), 2 * block), ((5, 2), 3 * block)]);
+        let first = leaf(2 * block, &[0, 1]);
+        let second = leaf(3 * block, &[2, 4]);
+        for (chunk, expected_second, read_count) in [(0, Some(9), 2), (1, Some(10), 4), (2, None, 2)] {
+            let mut reads = 0;
+            let pair = crate::extent_wire::lookup_pair(
+                block,
+                Geometry::new(block, 16 * block, 0).unwrap(),
+                (5, chunk),
+                &mut [0; PAGE_SIZE],
+                |address, output| -> io::Result<()> {
+                    reads += 1;
+                    *output = match address / block {
+                        1 => root,
+                        2 => first,
+                        3 => second,
+                        _ => panic!("unexpected extent node"),
+                    };
+                    Ok(())
+                },
+            ).unwrap();
+            assert_eq!(pair.map(|(_, second)| second.offset / block), expected_second);
+            assert_eq!(reads, read_count);
+        }
+    }
+
+    #[test]
     fn sparse_seek_skips_a_gap_between_leaves() {
         let root = page(4096, 1, &[((5, 0), 8192), ((5, 10), 12288)]);
         let first = page(8192, 0, &[((5, 0), 16384)]);

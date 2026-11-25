@@ -289,18 +289,63 @@ pub(crate) fn lookup<E: From<Invalid>>(
     page: &mut Page,
     mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
 ) -> Result<Option<Extent>, E> {
-    let geometry = Geometry::new(start, capacity, sequence)?;
+    with_leaf(root, Geometry::new(start, capacity, sequence)?, target, page, &mut read, |node, _| {
+        node.rows().find(|row| key(row) == target).map(decode_extent)
+    }).map(Option::flatten)
+}
+
+/// Find consecutive extents with one descent when they share a leaf.
+#[allow(dead_code, reason = "kernel readahead")]
+pub(crate) fn lookup_pair<E: From<Invalid>>(
+    root: u64,
+    geometry: Geometry,
+    target: Key,
+    page: &mut Page,
+    mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+) -> Result<Option<(Extent, Extent)>, E> {
+    let Some(next_chunk) = target.1.checked_add(1) else {
+        return Ok(None);
+    };
+    let next = (target.0, next_chunk);
+    let Some((first, second, cross_leaf)) = with_leaf(
+        root, geometry, target, page, &mut read, |node, upper| {
+            let mut rows = node.rows().skip_while(|row| key(row) < target);
+            let first = rows.next().filter(|row| key(row) == target).map(decode_extent);
+            let second = rows.next().filter(|row| key(row) == next).map(decode_extent);
+            (first, second, upper == Some(next))
+        },
+    )? else {
+        return Ok(None);
+    };
+    let Some(first) = first.filter(|extent| extent.visible as usize == crate::format::CHUNK) else {
+        return Ok(None);
+    };
+    let second = if cross_leaf {
+        with_leaf(root, geometry, next, page, &mut read, |node, _| {
+            node.rows().next().filter(|row| key(row) == next).map(decode_extent)
+        })?.flatten()
+    } else {
+        second
+    };
+    Ok(second.map(|second| (first, second)))
+}
+
+fn with_leaf<E: From<Invalid>, T>(
+    root: u64,
+    geometry: Geometry,
+    target: Key,
+    page: &mut Page,
+    read: &mut impl FnMut(u64, &mut Page) -> Result<(), E>,
+    visit: impl FnOnce(Node<'_>, Option<Key>) -> T,
+) -> Result<Option<T>, E> {
     let mut reference = NodeRef {
         offset: root,
         ..NodeRef::default()
     };
     while reference.offset != 0 {
-        let node = read_node(page, reference, geometry, &mut read)?;
+        let node = read_node(page, reference, geometry, read)?;
         if node.level == 0 {
-            return Ok(node
-                .rows()
-                .find(|row| key(row) == target)
-                .map(decode_extent));
+            return Ok(Some(visit(node, reference.upper)));
         }
         let Some(child) = node
             .children(reference.upper)

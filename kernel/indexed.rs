@@ -3530,24 +3530,24 @@ pub(super) unsafe fn prefetch_pair(
         return None;
     }
     let checkpoint = mount.checkpoint;
-    super::prefetch_extent_pair(inode.size, offset, |chunk| {
-        extent_wire::lookup::<kernel::error::Error>(
-            checkpoint.extent_root,
-            START,
-            checkpoint.capacity,
-            checkpoint.sequence,
-            (number, chunk),
-            page,
-            |at, page| {
-                // SAFETY: The mount is live and the page is exclusive.
-                kernel::error::to_result(unsafe {
-                    cfs_read_bytes(state.sb, at, page.as_mut_ptr(), PAGE)
-                })
-            },
-        )
-        .ok()
-        .flatten()
-    })
+    if offset >= inode.size {
+        return None;
+    }
+    let chunk = u32::try_from(offset / format::CHUNK as u64).ok()?;
+    let next_offset = (u64::from(chunk) + 1) * format::CHUNK as u64;
+    if next_offset >= inode.size {
+        return None;
+    }
+    let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence).ok()?;
+    let (first, second) = extent_wire::lookup_pair::<kernel::error::Error>(
+        checkpoint.extent_root, geometry, (number, chunk), page, |at, page| {
+            // SAFETY: The mount is live and the page is exclusive.
+            kernel::error::to_result(unsafe {
+                cfs_read_bytes(state.sb, at, page.as_mut_ptr(), PAGE)
+            })
+        },
+    ).ok().flatten()?;
+    super::prefetch_pair_range(inode.size, next_offset, first, second)
 }
 
 // SAFETY: The caller pins indexed metadata and owns the read workspace.

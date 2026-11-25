@@ -1747,6 +1747,15 @@ fn prefetch_extent_pair(
         return None;
     }
     let second = lookup(next)?;
+    prefetch_pair_range(size, next_offset, first, second)
+}
+
+fn prefetch_pair_range(
+    size: u64,
+    next_offset: u64,
+    first: extent_wire::Extent,
+    second: extent_wire::Extent,
+) -> Option<(u64, usize)> {
     if next_offset + u64::from(second.visible) > size
         || first.offset + disk_v2::blocks(u64::from(first.stored)) != second.offset
     {
