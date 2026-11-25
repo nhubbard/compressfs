@@ -896,20 +896,27 @@ fn load_namespace(
                 }
             }
         }
-        if let Some(previous) = verified_extents {
-            // The previous map includes its namespace and any replaced claims.
-            // Counting them gives an upper bound without scanning the map.
+        let mut expected_claims = None;
+        if let (Some(previous), Some(prior_mount)) = (verified_extents, verified_mount) {
+            // Additions and removals include private nodes that were created
+            // and then superseded within this transaction. They cancel out.
             let additions = extent_edits.iter().map(|edit| edit.reservation.metadata().len() + 1).sum();
-            let capacity = previous.sorted.len()
+            let removals: usize = extent_edits.iter()
+                .map(|edit| edit.obsolete_count + usize::from(edit.replaced.is_some()))
+                .sum();
+            let old_namespace = prior_mount.inode_pages.len() + prior_mount.directory_pages.len();
+            let capacity = previous.sorted.len().checked_sub(old_namespace).ok_or(EUCLEAN)?
                 .checked_add(namespace.len())
                 .and_then(|count| count.checked_add(additions))
-                .ok_or(EOVERFLOW)?;
+                .ok_or(EOVERFLOW)?
+                .checked_sub(removals).ok_or(EUCLEAN)?;
             // SAFETY: The clock takes no arguments and sb remains pinned for validation.
             let started = unsafe { super::cfs_measure_start() };
             let reserved = KVVec::with_capacity(capacity, GFP_KERNEL);
             // SAFETY: Validation owns a live superblock for metric accounting.
             unsafe { super::cfs_account_indexed_claims(sb, started, true) };
             claims.sorted = reserved?;
+            expected_claims = Some(capacity);
         }
         if let Some(previous) = verified_mount {
             let mut staged = mount.inodes.iter_mut();
@@ -1003,6 +1010,9 @@ fn load_namespace(
             // SAFETY: Validation owns a live superblock for metric accounting.
             unsafe { super::cfs_account_indexed_claims(sb, started, false) };
             staged?;
+            if expected_claims != Some(claims.sorted.len()) {
+                return Err(EUCLEAN);
+            }
         } else {
             extent_wire::walk_items(checkpoint.extent_root, geometry, pages, read, |item| {
                 match item {
