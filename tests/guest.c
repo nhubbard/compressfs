@@ -7088,12 +7088,17 @@ static void compare_sequential_nvme_folios(const char *device, dev_t dev)
 }
 
 static void fill_sustained_batch(unsigned char *buffer, size_t bytes,
-				 uint64_t offset, unsigned int pass)
+				 uint64_t offset, unsigned int pass, const unsigned char *noise)
 {
 	for (size_t i = 0; i < bytes; i += 4096) {
 		uint64_t sector = htole64((offset + i) / 4096);
 
-		memset(buffer + i, pass, 4096);
+		if (noise) {
+			memcpy(buffer + i, noise + i % CHUNK, 4096);
+			buffer[i + sizeof(sector)] = pass;
+		} else {
+			memset(buffer + i, pass, 4096);
+		}
 		memcpy(buffer + i, &sector, sizeof(sector));
 	}
 }
@@ -7101,11 +7106,26 @@ static void fill_sustained_batch(unsigned char *buffer, size_t bytes,
 static void sustained_nvme_writes(const char *device, unsigned long mib)
 {
 	const size_t batch = 1024 * 1024;
+	bool pressure = getenv("compressfs_sustained_pressure") != NULL;
 	const uint64_t length = (uint64_t)mib * batch;
 	unsigned char *expected = malloc(batch);
 	unsigned char *actual = malloc(batch);
 
-	check(expected && actual, "allocate sustained NVMe I/O buffers");
+	unsigned char *noise = pressure ? malloc(CHUNK) : NULL;
+
+	check(expected && actual && (!pressure || noise), "allocate sustained NVMe I/O buffers");
+	if (noise) {
+		uint32_t state = 0x6d2b79f5;
+
+		for (size_t offset = 0; offset < CHUNK; offset += sizeof(state)) {
+			state ^= state << 13;
+			state ^= state >> 17;
+			state ^= state << 5;
+			uint32_t encoded = htole32(state);
+
+			memcpy(noise + offset, &encoded, sizeof(encoded));
+		}
+	}
 	for (unsigned int pass = 1; pass <= 2; pass++) {
 		uint64_t start, elapsed;
 		unsigned long long sequence, commits;
@@ -7120,7 +7140,7 @@ static void sustained_nvme_writes(const char *device, unsigned long mib)
 		check(fd >= 0, "open sustained writer");
 		start = monotonic_ns();
 		for (uint64_t offset = 0; offset < length; offset += batch) {
-			fill_sustained_batch(expected, batch, offset, pass);
+			fill_sustained_batch(expected, batch, offset, pass, noise);
 			check(pwrite(fd, expected, batch, offset) == (ssize_t)batch,
 			      "write full sustained batch");
 			check(fsync(fd) == 0, "sync sustained batch");
@@ -7131,6 +7151,15 @@ static void sustained_nvme_writes(const char *device, unsigned long mib)
 		printf("VM: indexed NVMe %s %lu MiB with 1 MiB fsync cadence in %llu ns, "
 		       "%llu checkpoints\n", pass == 1 ? "growth" : "overwrite", mib,
 		       (unsigned long long)elapsed, commits);
+		if (pressure) {
+			unsigned long long free_bytes = report_metric(root, STATS_XATTR, "free_data_bytes");
+
+			check(report_metric(fd, STATS_XATTR, "allocated_bytes") == length &&
+			      free_bytes > 0 && free_bytes < 8 * batch,
+			      "reach low free space with fully allocated raw data");
+			printf("VM: indexed NVMe pressure pass %u left %llu allocatable bytes\n",
+			       pass, free_bytes);
+		}
 		close(root);
 		check(close(fd) == 0, "close sustained writer");
 		check(umount(ROOT) == 0, "unmount after sustained writes");
@@ -7142,13 +7171,14 @@ static void sustained_nvme_writes(const char *device, unsigned long mib)
 		check(report_metric(fd, STATS_XATTR, "mapped_bytes") == length,
 		      "sustained file has no sparse holes");
 		for (uint64_t offset = 0; offset < length; offset += batch) {
-			fill_sustained_batch(expected, batch, offset, pass);
+			fill_sustained_batch(expected, batch, offset, pass, noise);
 			check(pread(fd, actual, batch, offset) == (ssize_t)batch &&
 			      !memcmp(expected, actual, batch), "verify sustained batch after remount");
 		}
 		close(fd);
 		check(umount(ROOT) == 0, "unmount verified sustained volume");
 	}
+	free(noise);
 	free(actual);
 	free(expected);
 }

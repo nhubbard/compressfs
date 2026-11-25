@@ -81,7 +81,14 @@ still contain the first-pass data in the final MiB, while the current
 generation contains second-pass data throughout. The volume grows
 with the requested size, which can be set from 1 to 4096 MiB.
 This measures indexed commit costs on QEMU with a fixed sync cadence
-and deterministic data.
+and deterministic data. Set `VM_INDEXED_SUSTAINED_PRESSURE=1` to use
+deterministic incompressible chunks and a device only 8 MiB larger
+than the writer file. The guest checks that the file occupies its full
+logical size on disk and that fewer than 8 MiB remain allocatable after
+each pass. The offline reader still compares both generations. A
+1 GiB QEMU run passed growth, overwrite, remount, and verification of
+sequences 2047 and 2048. The overwrite left 4,354,048 bytes allocatable
+on a 1,032 MiB emulated NVMe device.
 The original 256 MiB QEMU run published 2,048 checkpoints per pass.
 The indexed writer now stages up to eight chunks and publishes 256
 checkpoints per pass on the same workload. Each edit updates private

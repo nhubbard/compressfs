@@ -74,6 +74,17 @@ if [[ "$sustained_mib" != 0 ]]; then
     exit 2
   fi
 fi
+sustained_pressure=${VM_INDEXED_SUSTAINED_PRESSURE:-0}
+case "$sustained_pressure" in
+  0) sustained_headroom=72 ;;
+  1)
+    if (( !sustained_mib )); then
+      printf 'VM_INDEXED_SUSTAINED_PRESSURE=1 requires VM_INDEXED_SUSTAINED_MIB\n' >&2
+      exit 2
+    fi
+    sustained_headroom=8 ;;
+  *) printf 'VM_INDEXED_SUSTAINED_PRESSURE must be 0 or 1\n' >&2; exit 2 ;;
+esac
 nvme_sector=${VM_NVME_LOGICAL_SECTOR:-512}
 case "$nvme_sector:$mode" in
   512:*|4096:--indexed-format|4096:--indexed-mkfs|4096:--indexed-power-cut|4096:--indexed-punch-power-cut|4096:--paged-power-cut) ;;
@@ -207,7 +218,7 @@ print(f"{crc:08x}")' "$work/file0" > "$work/root/fixtures/nvme-file0.crc"
     mkdir "$work/tree"
     mv "$work/"file{0..3} "$work/tree/"
     touch "$work/tree/"writer{,2}
-    "$mkfs" --indexed format "$work/powercut.cfs" $(((72 + sustained_mib) * 1024 * 1024)) \
+    "$mkfs" --indexed format "$work/powercut.cfs" $(((sustained_headroom + sustained_mib) * 1024 * 1024)) \
       1f43bf7fc46843c0a82cfca781a438cc "$work/tree"
   elif [[ "$mode" == --concurrent-rw ]]; then
     "$mkfs" --v2 format "$work/powercut.cfs" $((72 * 1024 * 1024)) \
@@ -1289,6 +1300,7 @@ elif [[ "$mode" == --concurrent-rw ]]; then
   cmdline+=" compressfs_io_probe=concurrent-rw"
   if [[ "$concurrent_format" == indexed ]]; then
     cmdline+=" compressfs_concurrent_indexed=1 compressfs_sustained_mib=$sustained_mib"
+    if (( sustained_pressure )); then cmdline+=" compressfs_sustained_pressure=1"; fi
   fi
   probe_marker=COMPRESSFS_CONCURRENT_NVME_PASS
 elif [[ "$mode" == --trim || "$mode" == --fitrim || "$mode" == --paged-fitrim ]]; then
@@ -1361,16 +1373,27 @@ fi
 if (( sustained_mib )); then
   inode=$("$mkfs" --indexed ls "$work/powercut.cfs" | awk -F '\t' '$2 == "writer" {print $1}')
   [[ "$inode" =~ ^[1-9][0-9]*$ ]]
-  python3 - "$mkfs" "$work/powercut.cfs" "$inode" "$sustained_mib" <<'PYTHON' | tee -a "$log"
+  python3 - "$mkfs" "$work/powercut.cfs" "$inode" "$sustained_mib" "$sustained_pressure" <<'PYTHON' | tee -a "$log"
 import struct
 import subprocess
 import sys
 
-mkfs, source, inode, mib = sys.argv[1:]
+mkfs, source, inode, mib, pressure = sys.argv[1:]
+pressure = pressure == "1"
 mib = int(mib)
 batch_size = 1024 * 1024
 command = [mkfs, "--indexed", "read", source, inode, "0", str(mib * batch_size)]
-templates = {value: bytes([value]) * batch_size for value in (1, 2)}
+if pressure:
+    chunk = bytearray(128 * 1024)
+    state = 0x6d2b79f5
+    for offset in range(0, len(chunk), 4):
+        state ^= (state << 13) & 0xffffffff
+        state ^= state >> 17
+        state ^= (state << 5) & 0xffffffff
+        struct.pack_into("<I", chunk, offset, state)
+    templates = {value: chunk * (batch_size // len(chunk)) for value in (1, 2)}
+else:
+    templates = {value: bytes([value]) * batch_size for value in (1, 2)}
 for previous in (False, True):
     label = "previous" if previous else "current"
     with subprocess.Popen(command + (["--previous"] if previous else []),
@@ -1381,6 +1404,8 @@ for previous in (False, True):
             for offset in range(0, batch_size, 4096):
                 sector = (batch * batch_size + offset) // 4096
                 struct.pack_into("<Q", expected, offset, sector)
+                if pressure:
+                    expected[offset + 8] = value
             if reader.stdout.read(batch_size) != expected:
                 raise SystemExit(f"{label} checkpoint data mismatch at MiB {batch}")
         if reader.stdout.read(1) or reader.wait() != 0:
