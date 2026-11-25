@@ -4603,9 +4603,13 @@ static void partition_namespace_churn(const char *device)
 		 * two directory branches, and the checkpoint slot.
 		 */
 		if (i == FILES - 1) {
-			check(io_metric(root, "write_bytes") - written <= 7 * 4096,
+			written = io_metric(root, "write_bytes") - written;
+			windows = io_metric(root, "write_windows") - windows;
+			printf("VM: indexed namespace append wrote %llu bytes in %llu windows\n",
+			       written, windows);
+			check(written <= 7 * 4096,
 			      "appending a name reuses unchanged inode leaves, directory leaves, and a branch");
-			check(io_metric(root, "write_windows") - windows <= 2,
+			check(windows <= 2,
 			      "appending a name batches its namespace pages before publishing the slot");
 		}
 	}

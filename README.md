@@ -230,6 +230,9 @@ output bytes occupying 90,112 allocated bytes. The module recorded
 892,928 backing write bytes across the three builds. The outputs passed
 the guest RAM comparison and the remount and repair checks. This
 fixture covers two modules and runs independently of the full proof.
+On CachyOS 6.18 LTS, the same three-build fixture passed on both emulated
+sector sizes, including RAM-reference comparison, remount, and both
+repair modes. Both runs reported the same output and allocation sizes.
 
 For the larger compiler probe, set the same toolchain and runtime paths
 and run:
