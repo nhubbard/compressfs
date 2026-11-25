@@ -1177,6 +1177,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     match command.to_str() {
         Some("format") => {
             let capacity = number(capacity_or_force)?;
+            check_format_capacity(capacity)?;
             let parent = target
                 .parent()
                 .filter(|path| !path.as_os_str().is_empty())
@@ -1192,21 +1193,26 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             })
         }
         Some("format-device") if capacity_or_force == "--force" => {
-            let (device, capacity) = crate::check::open_blank_format_device(target)?;
+            let (device, capacity) = open_empty_format_device(target)?;
             format(&device, capacity, id, source, preserve_mtime, disk_format)
         }
         _ => Err(invalid(USAGE)),
     }
 }
 
-fn open_empty_format_device(device: &Path) -> io::Result<(File, u64)> {
-    let (image, capacity) = crate::check::open_blank_format_device(device)?;
+fn check_format_capacity(capacity: u64) -> io::Result<()> {
     if !capacity.is_multiple_of(PAGE_SIZE as u64) {
         return Err(invalid("backing storage size must be aligned to 4096 bytes"));
     }
     if capacity < DATA_START + PAGE_SIZE as u64 {
         return Err(io::ErrorKind::StorageFull.into());
     }
+    Ok(())
+}
+
+fn open_empty_format_device(device: &Path) -> io::Result<(File, u64)> {
+    let (image, capacity) = crate::check::open_blank_format_device(device)?;
+    check_format_capacity(capacity)?;
     Ok((image, capacity))
 }
 
@@ -1268,11 +1274,19 @@ fn write_image(
         .filter_map(|input| input.source.as_ref())
         .flat_map(|(_, _, runs)| runs)
         .map(|run| run.end - run.start)
-        .sum();
-    let metadata_end = DATA_START + extent_tree::pages_for_records(chunk_count) * PAGE_SIZE as u64;
-    if metadata_end > capacity {
+        .try_fold(0u64, |count, length| count.checked_add(length))
+        .ok_or(io::ErrorKind::StorageFull)?;
+    let extent_pages = extent_tree::pages_for_records(chunk_count);
+    let inode_leaves = tree.inputs.len().div_ceil(crate::inode_page::MAX_RECORDS) as u64;
+    // Every mapped chunk uses at least one block, even after compression.
+    let minimum_pages = extent_pages
+        .checked_add(chunk_count)
+        .and_then(|count| count.checked_add(inode_leaves))
+        .ok_or(io::ErrorKind::StorageFull)?;
+    if minimum_pages > capacity.saturating_sub(DATA_START) / PAGE_SIZE as u64 {
         return Err(io::ErrorKind::StorageFull.into());
     }
+    let metadata_end = DATA_START + extent_pages * PAGE_SIZE as u64;
     let mut checkpoint = IndexedCheckpoint {
         format: disk_format,
         uuid: id,
@@ -1440,6 +1454,25 @@ mod tests {
             chmod(&target, 2, 0o600).unwrap();
             assert_eq!(fs::read(&target).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn indexed_formatter_rejects_an_impossible_capacity_before_opening_payloads() {
+        let scratch = crate::tests::Scratch::new();
+        let source = scratch.0.join("source");
+        fs::create_dir(&source).unwrap();
+        let sample = source.join("sample");
+        fs::write(&sample, b"payload").unwrap();
+        let mut tree = SourceTree::default();
+        tree.collect(&source).unwrap();
+        fs::remove_file(sample).unwrap();
+
+        let output = File::create(scratch.0.join("image.cfs")).unwrap();
+        let capacity = 4 * PAGE_SIZE as u64;
+        let error = write_image(&output, capacity, [1; 16], tree, IndexedFormat::Classic)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(output.metadata().unwrap().len(), 0);
     }
 
     #[test]
