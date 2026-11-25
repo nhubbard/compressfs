@@ -143,8 +143,11 @@ fi
 cc=${GUEST_CC:-cc}
 log=${VM_LOG:-build/vm.log}
 module=${MODULE:-kernel/compressfs.ko}
-mkfs=${MKFS:-target/release/mkcompressfs}
-fsck=${FSCK:-target/release/fsck-compressfs}
+tools_dir=${CARGO_TARGET_DIR:-target}/release
+mkfs=${MKFS:-$tools_dir/mkcompressfs}
+fsck=${FSCK:-$tools_dir/fsck-compressfs}
+mkfs_helper=${MKFS_HELPER:-$tools_dir/mkfs-compressfs}
+cfsstat=${CFSSTAT:-$tools_dir/cfsstat}
 mkdir -p "$(dirname "$log")" build
 : > "$log"
 work=$(mktemp -d "$PWD/build/vm.XXXXXXXX")
@@ -341,7 +344,7 @@ elif [[ "$mode" == --indexed-format ]]; then
   stage_tool "$mkfs" /mkcompressfs
   stage_tool "$fsck" /sbin/fsck.compressfs
   ln -s /sbin/fsck.compressfs "$work/root/fsck.compressfs"
-  stage_tool "${CFSSTAT:-target/release/cfsstat}" /cfsstat
+  stage_tool "$cfsstat" /cfsstat
   for tool in chmod cp fsck install ln modprobe mount mv rm tar touch; do
     guest_path=/bin/$tool
     if [[ "$tool" == modprobe ]]; then guest_path=/sbin/modprobe; fi
@@ -366,12 +369,12 @@ elif [[ "$mode" == --indexed-mkfs ]]; then
     "${WORKLOAD_RUSTC:-rustc}" --edition=2021 -O -D warnings tests/partition-workload.rs \
       -o "$work/partition-workload"
     stage_tool "$work/partition-workload" /partition-workload
-    stage_tool "${CFSSTAT:-target/release/cfsstat}" /cfsstat
+    stage_tool "$cfsstat" /cfsstat
     if [[ -n "${VM_LEAN_TOOLCHAIN:-}" ]]; then
       stage_partition_lean 4096
     fi
   fi
-  stage_tool "${MKFS_HELPER:-target/release/mkfs-compressfs}" /mkfs.compressfs
+  stage_tool "$mkfs_helper" /mkfs.compressfs
   stage_tool "$fsck" /fsck.compressfs
   if [[ "${VM_PARTITION_WORKLOAD:-0}" == 1 ]]; then
     make_nvme_partition 64
@@ -428,7 +431,7 @@ elif [[ "$mode" == --indexed-symlink-power-cut ]]; then
     "$mkfs" --indexed format "$work/$fixture.cfs" "$capacity" 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/tree" --extended-format
   done
 elif [[ "$mode" == --indexed-tmpfile-power-cut ]]; then
-  stage_tool "${CFSSTAT:-target/release/cfsstat}" /cfsstat
+  stage_tool "$cfsstat" /cfsstat
   mkdir "$work/tree"
   printf 'keep' > "$work/tree/keep"
   "$mkfs" --indexed format "$work/powercut.cfs" 524288 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/tree" --extended-format
@@ -442,7 +445,7 @@ elif [[ "$mode" == --paged-unlink-power-cut ]]; then
   "$mkfs" --paged format "$work/powercut.cfs" 524288 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/sample"
 elif [[ "$mode" == --indexed-punch-power-cut ]]; then
   if [[ "${VM_INDEXED_DATA_OP:-}" == write && "${VM_INDEXED_PUNCH_FAULT:-}" == final ]]; then
-    stage_tool "${CFSSTAT:-target/release/cfsstat}" /cfsstat
+    stage_tool "$cfsstat" /cfsstat
   fi
   mkdir "$work/tree"
   python3 - "$work/tree/sample" <<'PYTHON'
@@ -477,7 +480,7 @@ elif [[ "$mode" == --indexed-checkpoint-read-fault ]]; then
   stage_tool "$mkfs" /mkcompressfs
   stage_module "$LOOP_MODULE" "$work/root/loop.ko"
   stage_tool "$fsck" /fsck.compressfs
-  stage_tool "${CFSSTAT:-target/release/cfsstat}" /cfsstat
+  stage_tool "$cfsstat" /cfsstat
   mkdir "$work/tree"
   printf 'indexed recovery payload' > "$work/tree/sample"
   capacity=65536
@@ -583,9 +586,9 @@ else
   if [[ "${GUEST_FSCK:-0}" == 1 ]]; then
     stage_tool "$fsck" /fsck.compressfs
     stage_tool "$mkfs" /mkcompressfs
-    stage_tool "${MKFS_HELPER:-target/release/mkfs-compressfs}" /mkfs.compressfs
+    stage_tool "$mkfs_helper" /mkfs.compressfs
     truncate -s 2M "$work/root/fixtures/format-device"
-    stage_tool "${CFSSTAT:-target/release/cfsstat}" /cfsstat
+    stage_tool "$cfsstat" /cfsstat
   fi
   python3 tests/fixtures.py "$work/root/fixtures" "$mkfs"
   if [[ "${GUEST_FSCK:-0}" == 1 ]]; then

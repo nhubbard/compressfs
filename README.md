@@ -323,7 +323,8 @@ its compressed contents, and refusal of the offline check while mounted.
 Install a userspace Rust toolchain, Cargo, and the libzstd and SQLite development files.
 The Makefile defaults build and test scratch files to `build/scratch`.
 VMs use a separate disposable workspace under `build/` that the runner
-removes after each run.
+removes after each run. The VM runner also honors `CARGO_TARGET_DIR`
+when it stages the userspace tools.
 Inputs must be regular files and should stay stable while the image is built.
 The builder checks each input's identity, size, and modification and
 change timestamps before and after reading it. The indexed formatter also

@@ -93,6 +93,12 @@ NVME_MODULES="$nvme/common/nvme-auth.ko.zst:$nvme/common/nvme-keyring.ko.zst:$nv
 make check-full KDIR="$release/build" KERNEL_RUSTC="$deps/tools/rustc"
 ```
 
+The CachyOS 7.3.5 run based on `c143fab` completed successfully with
+75 guest pass markers. It included the writable and read-only splice
+changes, paired readahead, and SQLite discard timing. The later
+checkpoint compatibility changes were separately checked with the
+block-device suite and the 4 KiB namespace power-cut target.
+
 The complete matrix needs the partition runtime because it stages
 `mount`, `modprobe`, and other system tools along with the SQLite
 collector. The smaller `fsck-runtime` directory suffices for the NVMe
