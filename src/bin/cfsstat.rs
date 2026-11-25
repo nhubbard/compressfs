@@ -835,12 +835,32 @@ fn write_delta(database: &Path, from: i64, to: i64, output: &mut dyn Write) -> i
     )
 }
 
+fn series_mount(report: &[u8], expected: Option<[u64; 2]>) -> io::Result<[u64; 2]> {
+    let number = |key| std::str::from_utf8(report_field(report, key)?).ok()?.parse().ok();
+    let mount = number(b"mount_id_hi=")
+        .zip(number(b"mount_id_lo="))
+        .map(|(high, low)| [high, low])
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "accounting series requires a mount identifier",
+            )
+        })?;
+    if expected.is_some_and(|previous| previous != mount) {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "mount changed during accounting series",
+        ));
+    }
+    Ok(mount)
+}
+
 fn record_mounted_sample(
     database: &Path,
     path: &Path,
     file_sample: bool,
-    expected_mount: Option<[u64; 2]>,
-) -> io::Result<Option<[u64; 2]>> {
+    series: Option<&mut Option<[u64; 2]>>,
+) -> io::Result<()> {
     let file = open_target(path.as_os_str())?;
     if file_sample && !file.metadata()?.is_file() {
         return Err(io::Error::new(
@@ -849,19 +869,14 @@ fn record_mounted_sample(
         ));
     }
     let (space, counters) = sample_reports(&file, file_sample)?;
-    let mount = counters.as_deref().and_then(|report| {
-        let number = |key| std::str::from_utf8(report_field(report, key)?).ok()?.parse().ok();
-        Some([number(b"mount_id_hi=")?, number(b"mount_id_lo=")?])
-    });
-    if expected_mount.is_some() && expected_mount != mount {
-        return Err(io::Error::new(io::ErrorKind::WouldBlock, "mount changed during accounting series"));
+    if let Some(expected) = series {
+        *expected = Some(series_mount(counters.as_deref().unwrap_or_default(), *expected)?);
     }
     let captured = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?;
     drop(file);
-    save_sample(database, path, captured.as_nanos(), &space, counters.as_deref())?;
-    Ok(mount)
+    save_sample(database, path, captured.as_nanos(), &space, counters.as_deref())
 }
 
 fn run() -> io::Result<()> {
@@ -873,7 +888,6 @@ fn run() -> io::Result<()> {
         }
         [flag, db, path] if flag == "--record" || flag == "--record-file" => {
             record_mounted_sample(Path::new(db), Path::new(path), flag == "--record-file", None)
-                .map(|_| ())
         }
         [flag, db, path, count, interval] if flag == "--record-series" => {
             let positive = |value: &std::ffi::OsStr| {
@@ -891,7 +905,7 @@ fn run() -> io::Result<()> {
                 if sample != 0 {
                     thread::sleep(interval);
                 }
-                mount = record_mounted_sample(Path::new(db), Path::new(path), false, mount)?;
+                record_mounted_sample(Path::new(db), Path::new(path), false, Some(&mut mount))?;
             }
             Ok(())
         }
@@ -1146,6 +1160,20 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(reads, 16);
+    }
+
+    #[test]
+    fn series_requires_complete_stable_mount_identity() {
+        let report = b"mount_id_hi=1\nmount_id_lo=2\n";
+        assert_eq!(series_mount(report, None).unwrap(), [1, 2]);
+        assert_eq!(series_mount(report, Some([1, 2])).unwrap(), [1, 2]);
+        assert_eq!(
+            series_mount(report, Some([1, 3])).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        for report in [b"".as_slice(), b"mount_id_hi=1\n", b"mount_id_hi=1\nmount_id_lo=wrong\n"] {
+            assert_eq!(series_mount(report, None).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
     }
 
     #[test]
