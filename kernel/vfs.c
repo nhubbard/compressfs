@@ -2063,7 +2063,7 @@ static const struct inode_operations cfs_indexed_symlink_iops = {
 	.get_link = page_get_link,
 	.getattr = cfs_getattr,
 	.setattr = cfs_indexed_setattr,
-	.listxattr = generic_listxattr,
+	.listxattr = cfs_indexed_listxattr,
 };
 
 /* Called with snapshot_lock held exclusively after synchronous publication. */
@@ -3733,7 +3733,7 @@ static const struct xattr_handler cfs_io_stats_xattr = {
 	.get = cfs_get_io_stats,
 };
 
-static int cfs_get_user_xattr(const struct xattr_handler *handler, struct dentry *dentry,
+static int cfs_get_indexed_xattr(const struct xattr_handler *handler, struct dentry *dentry,
 			      struct inode *inode, const char *name, void *buffer, size_t size)
 {
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
@@ -3742,13 +3742,13 @@ static int cfs_get_user_xattr(const struct xattr_handler *handler, struct dentry
 	if (s->commit.version != CFS_INDEXED_VERSION)
 		return -EOPNOTSUPP;
 	down_read(&s->snapshot_lock);
-	ret = cfs_indexed_user_xattr(inode->i_sb, s->metadata, inode->i_ino,
-				    name, strlen(name), size ? buffer : NULL, size);
+	ret = cfs_indexed_xattr(inode->i_sb, s->metadata, inode->i_ino,
+				    name, strlen(name), handler->flags, size ? buffer : NULL, size);
 	up_read(&s->snapshot_lock);
 	return ret;
 }
 
-static int cfs_set_user_xattr(const struct xattr_handler *handler, struct mnt_idmap *idmap,
+static int cfs_set_indexed_xattr(const struct xattr_handler *handler, struct mnt_idmap *idmap,
 			      struct dentry *dentry, struct inode *inode, const char *name,
 			      const void *value, size_t size, int flags)
 {
@@ -3774,8 +3774,8 @@ static int cfs_set_user_xattr(const struct xattr_handler *handler, struct mnt_id
 	else if (s->commit.frozen)
 		ret = -EIO;
 	else
-		ret = cfs_prepare_indexed_user_xattr(inode->i_sb, s->metadata, inode->i_ino,
-						    name, strlen(name), value, size,
+		ret = cfs_prepare_indexed_xattr(inode->i_sb, s->metadata, inode->i_ino,
+						    name, strlen(name), handler->flags, value, size,
 						    flags & XATTR_CREATE, flags & XATTR_REPLACE,
 						    (s64)ctime_ns, &prepared);
 	if (!ret)
@@ -3792,17 +3792,25 @@ static int cfs_set_user_xattr(const struct xattr_handler *handler, struct mnt_id
 	return ret;
 }
 
-/* Generic listing handles the fixed accounting names. The index lists user names. */
-static bool cfs_hide_user_handler(struct dentry *dentry)
+/* Generic listing handles fixed accounting names. The index lists persistent names. */
+static bool cfs_hide_indexed_handler(struct dentry *dentry)
 {
 	return false;
 }
 
 static const struct xattr_handler cfs_user_xattr = {
 	.prefix = XATTR_USER_PREFIX,
-	.list = cfs_hide_user_handler,
-	.get = cfs_get_user_xattr,
-	.set = cfs_set_user_xattr,
+	.list = cfs_hide_indexed_handler,
+	.get = cfs_get_indexed_xattr,
+	.set = cfs_set_indexed_xattr,
+};
+
+static const struct xattr_handler cfs_trusted_xattr = {
+	.prefix = XATTR_TRUSTED_PREFIX,
+	.flags = 1,
+	.list = cfs_hide_indexed_handler,
+	.get = cfs_get_indexed_xattr,
+	.set = cfs_set_indexed_xattr,
 };
 
 static ssize_t cfs_indexed_listxattr(struct dentry *dentry, char *buffer, size_t size)
@@ -3815,8 +3823,8 @@ static ssize_t cfs_indexed_listxattr(struct dentry *dentry, char *buffer, size_t
 	if (fixed < 0)
 		return fixed;
 	down_read(&s->snapshot_lock);
-	ret = cfs_indexed_user_xattr(inode->i_sb, s->metadata, inode->i_ino,
-				    NULL, 0, buffer ? buffer + fixed : NULL,
+	ret = cfs_indexed_xattr(inode->i_sb, s->metadata, inode->i_ino,
+				    NULL, 0, capable(CAP_SYS_ADMIN), buffer ? buffer + fixed : NULL,
 				    buffer ? size - fixed : 0);
 	up_read(&s->snapshot_lock);
 	if (ret < 0)
@@ -3828,6 +3836,7 @@ static const struct xattr_handler * const cfs_xattrs[] = {
 	&cfs_stats_xattr,
 	&cfs_io_stats_xattr,
 	&cfs_user_xattr,
+	&cfs_trusted_xattr,
 	NULL,
 };
 

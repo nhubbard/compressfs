@@ -9427,6 +9427,8 @@ static void verify_indexed_attributes(void)
 	      fremovexattr(fd, "user.empty") == 0 &&
 	      fremovexattr(fd, "user.empty") == -1 && errno == ENODATA,
 	      "replace an external value and remove an empty attribute");
+	check(fsetxattr(fd, "trusted.fixture", "private", 7, XATTR_CREATE) == 0,
+	      "create a trusted attribute");
 	check(fsync(fd) == 0 && close(fd) == 0 && close(root) == 0 && umount(ROOT) == 0 &&
 	      mount(device, ROOT, "compressfs", 0, NULL) == 0,
 	      "remount after xattr mutation");
@@ -9441,6 +9443,28 @@ static void verify_indexed_attributes(void)
 	      "reopen the replacement attribute, removal, and updated ctime");
 	for (size_t i = 0; i < sizeof(value); i++)
 		check(value[i] == 'Z', "persist replacement bytes");
+	check(fgetxattr(fd, "trusted.fixture", value, sizeof(value)) == 7 &&
+	      !memcmp(value, "private", 7), "read trusted attribute after remount");
+	const char trusted_name[] = "trusted.fixture";
+	ssize_t listed = flistxattr(fd, names, sizeof(names));
+	check(listed > 0 && memmem(names, listed, trusted_name, sizeof(trusted_name)),
+	      "privileged listing includes trusted attribute");
+	pid_t child = fork();
+	check(child >= 0, "fork unprivileged xattr reader");
+	if (!child) {
+		if (setgroups(0, NULL) || setgid(2345) || setuid(1234))
+			_exit(1);
+		listed = flistxattr(fd, names, sizeof(names));
+		_exit(listed != sizeof(expected_names) ||
+		      memcmp(names, expected_names, sizeof(expected_names)) ||
+		      fgetxattr(fd, trusted_name, value, sizeof(value)) != -1 ||
+		      errno != ENODATA ||
+		      fsetxattr(fd, trusted_name, "change", 6, XATTR_REPLACE) != -1 ||
+		      errno != EPERM);
+	}
+	int status;
+	check(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status),
+	      "unprivileged process cannot list, read, or change trusted attributes");
 	check(link(ROOT "/sample", ROOT "/alias") == 0 &&
 	      rename(ROOT "/sample", ROOT "/moved") == 0 &&
 	      unlink(ROOT "/alias") == 0 && unlink(ROOT "/moved") == 0 &&

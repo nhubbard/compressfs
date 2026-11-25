@@ -321,12 +321,12 @@ struct cfs_indexed_report {
 	bool extended_format;
 };
 
-int cfs_prepare_indexed_user_xattr(struct super_block *sb, u8 *state, u64 inode,
-				  const u8 *name, size_t name_len, const u8 *value, size_t size,
+int cfs_prepare_indexed_xattr(struct super_block *sb, u8 *state, u64 inode,
+				  const u8 *name, size_t name_len, bool trusted, const u8 *value, size_t size,
 				  bool create, bool replace, s64 ctime_ns,
 				  struct cfs_indexed_update **prepared);
-int cfs_indexed_user_xattr(struct super_block *sb, const u8 *state, u64 inode,
-			  const u8 *name, size_t name_len, u8 *output, size_t capacity);
+int cfs_indexed_xattr(struct super_block *sb, const u8 *state, u64 inode,
+			  const u8 *name, size_t name_len, bool trusted, u8 *output, size_t capacity);
 int cfs_indexed_totals(const u8 *state, u64 number, u64 *logical, u64 *allocated,
 		       struct cfs_paged_space *space, struct cfs_indexed_report *report);
 s64 cfs_seek_paged(struct super_block *sb, const u8 *state, u64 offset, bool data);

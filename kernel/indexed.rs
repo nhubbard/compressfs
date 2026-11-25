@@ -3720,13 +3720,18 @@ unsafe extern "C" fn cfs_indexed_is_compressed(bytes: *const u8, number: u64) ->
         .is_ok_and(|index| mount.inodes[index].payload.zstd != 0)
 }
 
+fn xattr_prefix(trusted: bool) -> &'static [u8] {
+    if trusted { b"trusted." } else { b"user." }
+}
+
 #[no_mangle]
-unsafe extern "C" fn cfs_prepare_indexed_user_xattr(
+unsafe extern "C" fn cfs_prepare_indexed_xattr(
     sb: *mut c_void,
     metadata: *mut u8,
     inode: u64,
     name: *const u8,
     name_len: usize,
+    trusted: bool,
     input: *const u8,
     len: usize,
     create: bool,
@@ -3742,11 +3747,12 @@ unsafe extern "C" fn cfs_prepare_indexed_user_xattr(
         let root = mount.attribute_root.ok_or(eopnotsupp())?;
         mount.inode(inode)?;
         let mut full_name = [0; attribute_page::NAME_MAX];
-        let name_end = 5usize.checked_add(name_len).ok_or(EOVERFLOW)?;
+        let prefix = xattr_prefix(trusted);
+        let name_end = prefix.len().checked_add(name_len).ok_or(EOVERFLOW)?;
         let full_name = full_name.get_mut(..name_end).ok_or(ERANGE)?;
-        full_name[..5].copy_from_slice(b"user.");
+        full_name[..prefix.len()].copy_from_slice(prefix);
         // SAFETY: The VFS name is live and contains the specified number of suffix bytes.
-        full_name[5..].copy_from_slice(unsafe { slice::from_raw_parts(name, name_len) });
+        full_name[prefix.len()..].copy_from_slice(unsafe { slice::from_raw_parts(name, name_len) });
         if !attribute_page::valid_name(full_name) || len > attribute_page::VALUE_MAX {
             return Err(EINVAL);
         }
@@ -3816,12 +3822,13 @@ unsafe extern "C" fn cfs_prepare_indexed_user_xattr(
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_indexed_user_xattr(
+unsafe extern "C" fn cfs_indexed_xattr(
     sb: *mut c_void,
     metadata: *const u8,
     inode: u64,
     name: *const u8,
     name_len: usize,
+    trusted: bool,
     output: *mut u8,
     capacity: usize,
 ) -> i32 {
@@ -3852,15 +3859,16 @@ unsafe extern "C" fn cfs_indexed_user_xattr(
                 cfs_read_bytes(sb, at, bytes.as_mut_ptr(), bytes.len())
             })
         };
+        let list_user = requested.is_none()
+            && mount.inode(inode).is_ok_and(|record| matches!(record.mode & 0o170000, 0o100000 | 0o040000));
         let mut found = false;
         let mut count = 0usize;
         namespace_tree::walk_attributes(root, geometry, inode, pages, |at, page| read(at, page),
             |at, page| {
                 let leaf = AttributeLeaf::decode(page, at, geometry).ok_or(euclean())?;
                 for entry in leaf.records().filter(|entry| entry.inode == inode) {
-                    let Some(suffix) = entry.name.strip_prefix(b"user.") else { continue; };
                     if let Some(requested) = requested {
-                        if requested != suffix {
+                        if entry.name.strip_prefix(xattr_prefix(trusted)) != Some(requested) {
                             continue;
                         }
                         found = true;
@@ -3885,6 +3893,11 @@ unsafe extern "C" fn cfs_indexed_user_xattr(
                             }
                         };
                     } else {
+                        if !(list_user && entry.name.starts_with(b"user.")
+                            || trusted && entry.name.starts_with(b"trusted."))
+                        {
+                            continue;
+                        }
                         let end = count.checked_add(entry.name.len() + 1).ok_or(EOVERFLOW)?;
                         if end > 65536 {
                             return Err(E2BIG);

@@ -81,6 +81,8 @@ generation. On those mounts,
 `getxattr` and `listxattr` expose persistent `user.*` attributes on
 regular files and directories alongside the accounting names. Writable
 mounts also support setting, replacing, and removing `user.*` attributes.
+Persistent `trusted.*` attributes use the same storage and honor VFS
+permission checks. Listing hides their names without `CAP_SYS_ADMIN`.
 Each mutation rebuilds the index and publishes its root with the
 inode's ctime. Unchanged external values retain their existing blocks.
 File writes preserve the attribute tree, and inode retirement removes
