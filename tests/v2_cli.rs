@@ -2329,6 +2329,31 @@ fn indexed_formatter_imports_links_only_in_the_extended_format() {
     assert!(String::from_utf8_lossy(&refused.stderr).contains("symbolic link permissions"));
     assert!(run(&["chmod", "index", "2", "777"]).status.success());
     assert_eq!(fs::read(&path).unwrap(), initial);
+    let ownership = scratch.0.join("ownership");
+    fs::copy(&path, &ownership).unwrap();
+    let refused = run(&["chown", "ownership", "2", "4294967295", "23456"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("invalid UID"));
+    assert_eq!(fs::read(&ownership).unwrap(), initial);
+    let change = ["chown", "ownership", "2", "12345", "23456"];
+    assert!(run(&change).status.success());
+    assert_eq!(scratch.fsck(&["-n", "ownership"]).status.code(), Some(0));
+    let after = fs::read(&ownership).unwrap();
+    assert_eq!(&after[..4096], &initial[..4096]);
+    let inode = |slot: usize| {
+        let root = u64::from_le_bytes(after[slot + 40..slot + 48].try_into().unwrap());
+        let page = &after[root as usize..root as usize + 4096];
+        compressfs::inode_page::InodeLeaf::decode(page.try_into().unwrap(), root, 8192, 65536)
+            .unwrap().lookup(2).unwrap()
+    };
+    let original = inode(0);
+    let updated = inode(4096);
+    assert_eq!(updated, compressfs::inode_page::InodeRecord {
+        uid: 12345, gid: 23456, ..original
+    });
+    assert_eq!(run(&["readlink", "ownership", "2"]).stdout, target);
+    assert!(run(&change).status.success());
+    assert_eq!(fs::read(&ownership).unwrap(), after);
     assert!(run(&["chmod", "index", "1", "700"]).status.success());
     let previous = run(&["readlink", "index", "2", "--previous"]);
     assert!(previous.status.success());

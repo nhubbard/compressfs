@@ -31,7 +31,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed inspect-file SOURCE INODE\n       mkcompressfs --indexed convert-copy SOURCE OUTPUT\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous] [--output FILE]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed readlink SOURCE INODE [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed inspect-file SOURCE INODE\n       mkcompressfs --indexed convert-copy SOURCE OUTPUT\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous] [--output FILE]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed readlink SOURCE INODE [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed chown SOURCE INODE UID GID\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
 
 struct Input {
     inode: InodeRecord,
@@ -449,24 +449,40 @@ fn publish_verified(file: &File, capacity: u64, expected: IndexedCheckpoints) ->
 }
 
 fn chmod(path: &Path, number: u64, mode: u16) -> io::Result<()> {
+    edit_attributes(path, number, |inode| {
+        if inode.mode & 0o3777 == mode {
+            return Ok(());
+        }
+        if inode.is_symlink() {
+            return Err(invalid("cannot change indexed symbolic link permissions"));
+        }
+        if inode.mode & 0o170000 == 0o100000 && mode & 0o3000 != 0 {
+            return Err(invalid("indexed regular files do not support sticky or setgid permissions"));
+        }
+        inode.mode = (inode.mode & !0o3777) | mode;
+        Ok(())
+    })
+}
+
+fn edit_attributes(
+    path: &Path,
+    number: u64,
+    edit: impl FnOnce(&mut InodeRecord) -> io::Result<()>,
+) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(path, true)?;
     let retained = indexed_check::load(&file, capacity)?;
     if retained.degraded {
         return Err(invalid(
-            "repair indexed checkpoints before changing permissions",
+            "repair indexed checkpoints before changing inode attributes",
         ));
     }
     let (_, usage) = indexed_check::verify(&file, &retained)?;
     let current = retained.current;
     let inode = find_inode(&file, current, number)?;
-    if inode.mode & 0o3777 == mode {
+    let mut updated = inode;
+    edit(&mut updated)?;
+    if updated == inode {
         return Ok(());
-    }
-    if inode.is_symlink() {
-        return Err(invalid("cannot change indexed symbolic link permissions"));
-    }
-    if inode.mode & 0o170000 == 0o100000 && mode & 0o3000 != 0 {
-        return Err(invalid("indexed regular files do not support sticky or setgid permissions"));
     }
     let sequence = current
         .sequence
@@ -476,11 +492,11 @@ fn chmod(path: &Path, number: u64, mode: u16) -> io::Result<()> {
         .free_ranges(DATA_START, current.capacity)
         .flat_map(|range| range.step_by(PAGE_SIZE));
     let mut scratch = vec![[0; PAGE_SIZE]; usize::from(MAX_LEVEL) + 1];
-    let inode_root = namespace_tree::update_inode_mode(
+    let inode_root = namespace_tree::update_inode(
         current.inode_root,
         Geometry::new(DATA_START, current.capacity, current.sequence)?,
         number,
-        mode,
+        |inode| *inode = updated,
         &mut scratch,
         |offset, page| file.read_exact_at(page, offset),
         || free.next().ok_or(io::ErrorKind::StorageFull.into()),
@@ -1040,6 +1056,23 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
                 .filter(|&value| value <= 0o3777)
                 .ok_or_else(|| invalid("invalid octal mode"))?;
             return chmod(Path::new(target), number(inode)?, mode);
+        }
+    }
+    if let [command, target, inode, uid, gid] = args.as_slice() {
+        if command == "chown" {
+            let owner = |value: &OsString, message| {
+                value
+                    .to_str()
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .filter(|&id| id != u32::MAX)
+                    .ok_or_else(|| invalid(message))
+            };
+            let (uid, gid) = (owner(uid, "invalid UID")?, owner(gid, "invalid GID")?);
+            return edit_attributes(Path::new(target), number(inode)?, |inode| {
+                inode.uid = uid;
+                inode.gid = gid;
+                Ok(())
+            });
         }
     }
     if let [command, target, inode, offset, length, options @ ..] = args.as_slice() {

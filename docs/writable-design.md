@@ -524,8 +524,11 @@ indexed mount, `FITRIM` uses the same verified free-space map. Checkpoint
 publication waits for each discard batch to complete, and reads can
 continue during the batch.
 `mkcompressfs --indexed chmod SOURCE INODE MODE` updates octal
-permissions on a detached volume. It copies only the inode leaf and
-its ancestors into blocks free under both checkpoints, verifies the
+permissions on a detached volume. `mkcompressfs --indexed chown SOURCE
+INODE UID GID` sets numeric ownership on that volume, including on
+symbolic links. Both preserve existing timestamps and skip publication
+when the requested attributes already match. An update copies only the
+inode leaf and its ancestors into blocks free under both checkpoints, verifies the
 proposed roots, and publishes the new inode root with ordered flushes.
 Mounted permission and ownership changes use the same path-copy
 logic and update the live inode after the final flush. Indexed

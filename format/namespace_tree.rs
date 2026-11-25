@@ -368,33 +368,8 @@ fn walk_selected<E: From<Invalid>>(
     Ok(())
 }
 
-/// Copy the inode leaf and its ancestors. Each write supplies an unused,
-/// aligned block outside both retained checkpoints and returns its address.
-pub(crate) fn update_inode_mode<E: From<Invalid>>(
-    root: u64,
-    geometry: Geometry,
-    number: u64,
-    mode: u16,
-    scratch: &mut [Page],
-    read: impl FnMut(u64, &mut Page) -> Result<(), E>,
-    reserve: impl FnMut() -> Result<u64, E>,
-    write: impl FnMut(u64, &Page) -> Result<(), E>,
-) -> Result<Option<u64>, E> {
-    if mode & !0o3777 != 0 {
-        return Err(Invalid("invalid inode permissions").into());
-    }
-    update_inode(
-        root,
-        geometry,
-        number,
-        |inode| inode.mode = (inode.mode & !0o3777) | mode,
-        scratch,
-        read,
-        reserve,
-        write,
-    )
-}
-
+/// Copy the inode leaf and its ancestors into unused, aligned blocks
+/// outside both retained checkpoints.
 pub(crate) fn update_inode<E: From<Invalid>>(
     root: u64,
     geometry: Geometry,
