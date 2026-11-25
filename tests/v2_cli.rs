@@ -1922,6 +1922,19 @@ fn fsck_checks_indexed_namespace_and_extents_together() {
     let older = run(&["read-chunk", "indexed", "3", "0", "--previous"]);
     assert!(older.status.success(), "{:?}", older.stderr);
     assert_eq!(older.stdout, raw.stdout);
+    let export = run(&["read", "indexed", "3", "0", "8192", "--output", "exported"]);
+    assert!(!export.status.success());
+    assert!(export.stdout.is_empty());
+    assert!(!scratch.0.join("exported").exists());
+    let diagnostic = String::from_utf8_lossy(&export.stderr);
+    assert!(diagnostic.contains(&format!(
+        "checkpoint sequence 1, inode 3, chunk 0, byte offset {}", replacement.offset,
+    )));
+    let export = run(&[
+        "read", "indexed", "3", "0", "8192", "--previous", "--output", "exported",
+    ]);
+    assert!(export.status.success(), "{:?}", export.stderr);
+    assert_eq!(fs::read(scratch.0.join("exported")).unwrap(), raw.stdout);
     let damaged_recompression = run(&["recompress", "indexed", "3", "0", "19"]);
     assert!(!damaged_recompression.status.success());
     assert!(String::from_utf8_lossy(&damaged_recompression.stderr).contains("checksum mismatch"));
