@@ -26,21 +26,19 @@ The module at `ee2e79a` also builds against the installed
 matching kernel and NVMe drivers passed the two partition qualification
 workloads under QEMU with 512-byte and 4 KiB logical sectors.
 
-The local `6.18.65-1-cachyos-lts` headers enable Rust but need a port.
-Their Rust `error::code` omits `ENOTEMPTY`, `EUCLEAN`, and `EOPNOTSUPP`.
-A workspace-only probe with matching GCC and local errno conversions
-also found missing `blk_plug.h` and `fs_dirent.h` headers, a different
-`ilookup5_nowait` signature, older mmap descriptor flag helpers, and
-a VFS `create` callback that takes an additional `bool` argument.
-A follow-up adapted those interfaces in a disposable workspace copy of
-`ee2e79a`. It built with GCC 16.2.1 and Arch Rust 1.100.0 and passed the
-loop and block-device smoke suite and the 4 KiB NVMe partition workload
-on the matching LTS guest. The LTS NVMe stack required `hkdf.ko` before
-`nvme-auth.ko`. Objtool reported a fall-through warning in a Rust slice
-sort specialization. Incremental insertion into the already sorted
-batch reservations removed that warning on rebuild. The compatibility
-edits remain experimental, and the standard module build still targets
-the 7.3 headers.
+The build selects a compatibility path for 6.18 headers. It adapts the
+block plug and directory headers, `ilookup5_nowait`, mmap descriptor
+flags, and the VFS `create` callback. Rust uses checked errno conversion
+for three constants absent from the 6.18 API. The C build checks those
+numeric values against the target headers.
+
+For `6.18.65-1-cachyos-lts`, pass `LLVM=` to `make module` and use the
+matching GCC 16.2.1 and Arch Rust 1.100.0 toolchain. For its NVMe guest,
+stage `hkdf.ko` in `NVME_MODULES` before `nvme-auth.ko`. Incremental
+insertion into the batch reservations removed an objtool fall-through
+warning observed with the earlier Rust sort specialization.
+The integrated build passed the loop and block-device smoke suite and
+indexed NVMe partition qualification on both 512-byte and 4 KiB sectors.
 
 The matching signed Arch compiler and signed QEMU packages were unpacked
 locally. `/dev/kvm` was absent, so the VM used TCG. The host's static C

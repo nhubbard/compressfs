@@ -2,11 +2,13 @@
 
 #include <linux/atomic.h>
 #include <linux/blkdev.h>
+#ifndef COMPRESSFS_LINUX_6_18
 #include <linux/blk_plug.h>
+#include <linux/fs_dirent.h>
+#endif
 #include <linux/capability.h>
 #include <linux/buffer_head.h>
 #include <linux/fs_context.h>
-#include <linux/fs_dirent.h>
 #include <linux/falloc.h>
 #include <linux/fileattr.h>
 #include <linux/fs_parser.h>
@@ -40,6 +42,10 @@
 #include <linux/xattr.h>
 #include <linux/fiemap.h>
 #include "bridge.h"
+
+#ifdef COMPRESSFS_LINUX_6_18
+static_assert(ENOTEMPTY == 39 && EUCLEAN == 117 && EOPNOTSUPP == 95);
+#endif
 
 #define CFS_BLOCK 4096
 /* Include a full packed frame even when it crosses both block edges. */
@@ -550,7 +556,13 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 			bool isnew;
 
 			/* A later iget reads the new checkpoint if no inode is cached. */
+#ifdef COMPRESSFS_LINUX_6_18
+			inode = ilookup5_nowait(sb, ino, cfs_match_ino, &ino);
+			/* Lookup and inode initialization are serialized by snapshot_lock. */
+			isnew = inode && (inode_state_read_once(inode) & I_NEW);
+#else
 			inode = ilookup5_nowait(sb, ino, cfs_match_ino, &ino, &isnew);
+#endif
 			if (inode && !isnew)
 				inode_sub_bytes(inode, saved);
 			s->recompress_sequence = s->commit.sequence;
@@ -2361,12 +2373,20 @@ static int cfs_file_open(struct inode *inode, struct file *file)
 
 static int cfs_mmap_prepare(struct vm_area_desc *desc)
 {
+#ifdef COMPRESSFS_LINUX_6_18
+	if (desc->vm_flags & VM_SHARED) {
+		if (desc->vm_flags & VM_WRITE)
+			return -EINVAL;
+		desc->vm_flags &= ~VM_MAYWRITE;
+	}
+#else
 	if (vma_desc_test(desc, VMA_SHARED_BIT)) {
 		if (vma_desc_test(desc, VMA_WRITE_BIT))
 			return -EINVAL;
 		/* Shared dirty folios cannot be committed by the write path. */
 		vma_desc_clear_flags(desc, VMA_MAYWRITE_BIT);
 	}
+#endif
 	return generic_file_readonly_mmap_prepare(desc);
 }
 
@@ -2790,7 +2810,11 @@ static int cfs_indexed_tmpfile(struct mnt_idmap *idmap, struct inode *dir,
 }
 
 static int cfs_create(struct mnt_idmap *idmap, struct inode *dir,
-		      struct dentry *dentry, umode_t mode)
+		      struct dentry *dentry, umode_t mode
+#ifdef COMPRESSFS_LINUX_6_18
+		      , bool excl
+#endif
+		      )
 {
 	struct cfs_sb *s = dir->i_sb->s_fs_info;
 

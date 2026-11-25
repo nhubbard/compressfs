@@ -10,10 +10,13 @@ use core::{
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox, KVVec, KVec},
     error::code::{
-        EAGAIN, EEXIST, EFBIG, EINVAL, EIO, ENOMEM, ENOSPC, ENOTEMPTY, ENXIO, EUCLEAN,
+        EAGAIN, EEXIST, EFBIG, EINVAL, EIO, ENOMEM, ENOSPC, ENXIO,
     },
     prelude::*,
 };
+
+mod compat_errno;
+use compat_errno::{enotempty, euclean};
 
 #[path = "../format/v1.rs"]
 mod format;
@@ -38,7 +41,7 @@ use checkpoint_family::CheckpointFamily;
 impl From<extent_wire::Invalid> for kernel::error::Error {
     fn from(error: extent_wire::Invalid) -> Self {
         let _ = error.0;
-        EUCLEAN
+        euclean()
     }
 }
 
@@ -158,7 +161,7 @@ struct ReadState {
 }
 
 fn status(_: format::Invalid) -> i32 {
-    EUCLEAN.to_errno()
+    euclean().to_errno()
 }
 
 // SAFETY for callbacks: vfs.c supplies live buffers of the stated sizes and
@@ -267,15 +270,15 @@ fn find_index<K: Ord>(
 }
 
 fn seek_extent(view: &View<'_>, index: usize, offset: u64, data: bool) -> Result<u64> {
-    let (_, size, _) = view.file(index).map_err(|_| EUCLEAN)?;
+    let (_, size, _) = view.file(index).map_err(|_| euclean())?;
     if offset >= size {
         return Err(ENXIO);
     }
     let key = (index as u32, (offset / CHUNK as u64) as u32);
-    let first = find_index(view.extents, key, |i| Ok(view.extent(i)?.key)).map_err(|_| EUCLEAN)?;
+    let first = find_index(view.extents, key, |i| Ok(view.extent(i)?.key)).map_err(|_| euclean())?;
     let mut cursor = offset;
     for slot in first..view.extents {
-        let mapping = view.extent(slot).map_err(|_| EUCLEAN)?;
+        let mapping = view.extent(slot).map_err(|_| euclean())?;
         if mapping.key.0 != key.0 {
             break;
         }
@@ -322,7 +325,7 @@ unsafe extern "C" fn cfs_seek_extent(
         &snapshot.bytes()[..pending.checkpoint.length]
     };
     View::tables(bytes, u64::MAX, u64::MAX, version)
-        .map_err(|_| EUCLEAN)
+        .map_err(|_| euclean())
         .and_then(|view| seek_extent(&view, index, offset, data))
         .map_or_else(|error| error.to_errno() as i64, |offset| offset as i64)
 }
@@ -361,19 +364,19 @@ unsafe extern "C" fn cfs_fiemap_fixed(
         } else {
             bytes
         };
-        let view = View::tables(bytes, u64::MAX, u64::MAX, version).map_err(|_| EUCLEAN)?;
-        let (_, size, _) = view.file(index).map_err(|_| EUCLEAN)?;
+        let view = View::tables(bytes, u64::MAX, u64::MAX, version).map_err(|_| euclean())?;
+        let (_, size, _) = view.file(index).map_err(|_| euclean())?;
         let end = end.min(size);
         if start >= end {
             return Ok(0);
         }
         let key = (index as u32, (start / CHUNK as u64) as u32);
         let get_key = |slot| Ok(view.extent(slot)?.key);
-        let first = find_index(view.extents, key, get_key).map_err(|_| EUCLEAN)?;
-        let last = find_index(view.extents, (key.0 + 1, 0), get_key).map_err(|_| EUCLEAN)?;
+        let first = find_index(view.extents, key, get_key).map_err(|_| euclean())?;
+        let last = find_index(view.extents, (key.0 + 1, 0), get_key).map_err(|_| euclean())?;
         let mut emitted = 0;
         for slot in first..last {
-            let mapping = view.extent(slot).map_err(|_| EUCLEAN)?;
+            let mapping = view.extent(slot).map_err(|_| euclean())?;
             let logical = u64::from(mapping.key.1) * CHUNK as u64;
             let length = u64::from(mapping.extent.visible);
             if logical >= end || (limit != 0 && emitted == limit) {
@@ -502,7 +505,7 @@ unsafe fn seek_extent_tree(
     size: u64, offset: u64, data: bool,
 ) -> Result<u64> {
     let mut scratch = Buffer::new(extent_wire::PAGE_SIZE)?;
-    let page = scratch.bytes_mut().try_into().map_err(|_| EUCLEAN)?;
+    let page = scratch.bytes_mut().try_into().map_err(|_| euclean())?;
     extent_wire::seek(root, geometry, inode, size, offset, data, page, |offset, page| {
         // SAFETY: The caller pins sb and this lookup exclusively lends the page.
         kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), page.len()) })
@@ -695,7 +698,7 @@ fn paged_claims(sb: *mut c_void, checkpoint: &paged_wire::Checkpoint) -> Result<
             };
             // Every allocation must fit within its own checkpoint even
             // before exact ownership and cross-root sharing are checked.
-            unclaimed = unclaimed.checked_sub(claim.allocated()).ok_or(EUCLEAN)?;
+            unclaimed = unclaimed.checked_sub(claim.allocated()).ok_or(euclean())?;
             claims.sorted.push(claim, GFP_KERNEL).map_err(|_| ENOMEM)?;
             Ok(())
         },
@@ -704,11 +707,11 @@ fn paged_claims(sb: *mut c_void, checkpoint: &paged_wire::Checkpoint) -> Result<
         || checkpoint.inode.and_then(|inode| inode.allocated_bytes)
             .is_some_and(|bytes| bytes != claims.payload.allocated)
     {
-        return Err(EUCLEAN);
+        return Err(euclean());
     }
     sort_paged_claims(&mut claims.sorted);
     if claims.sorted.windows(2).any(|pair| pair[0].end() > pair[1].offset) {
-        return Err(EUCLEAN);
+        return Err(euclean());
     }
     Ok(claims)
 }
@@ -766,7 +769,7 @@ fn replace_paged_claims(
     let expected_removed = obsolete.len() + usize::from(replaced.is_some());
     let capacity = previous.sorted.len().checked_sub(expected_removed)
         .and_then(|kept| kept.checked_add(added.len()))
-        .ok_or(EUCLEAN)?;
+        .ok_or(euclean())?;
     let mut updated = PagedClaims {
         sorted: KVVec::with_capacity(capacity, GFP_KERNEL)?,
         payload: previous.payload,
@@ -774,7 +777,7 @@ fn replace_paged_claims(
     if let Some((_, extent)) = replaced.and_then(|claim| claim.as_payload()) {
         updated.payload.remove(extent_wire::PayloadTotals::from_extent(extent))?;
     }
-    let (_, extent) = payload.as_payload().ok_or(EUCLEAN)?;
+    let (_, extent) = payload.as_payload().ok_or(euclean())?;
     updated.payload.add(extent_wire::PayloadTotals::from_extent(extent))?;
     let mut added = added.iter().copied().peekable();
     let mut removed = 0;
@@ -784,7 +787,7 @@ fn replace_paged_claims(
             continue;
         }
         while added.peek().is_some_and(|next| next.offset < claim.offset) {
-            updated.sorted.push(added.next().ok_or(EUCLEAN)?, GFP_KERNEL).map_err(|_| ENOMEM)?;
+            updated.sorted.push(added.next().ok_or(euclean())?, GFP_KERNEL).map_err(|_| ENOMEM)?;
         }
         updated.sorted.push(claim, GFP_KERNEL).map_err(|_| ENOMEM)?;
     }
@@ -795,7 +798,7 @@ fn replace_paged_claims(
     if removed != expected_removed
         || updated.sorted.windows(2).any(|pair| pair[0].end() > pair[1].offset)
     {
-        return Err(EUCLEAN);
+        return Err(euclean());
     }
     Ok(updated)
 }
@@ -814,7 +817,7 @@ fn merge_paged_claims(
         let claim = match (left, right) {
             ([a, later @ ..], [b, prior @ ..]) if a.offset == b.offset => {
                 if !a.same_allocation(b) {
-                    return Err(EUCLEAN);
+                    return Err(euclean());
                 }
                 left = later;
                 right = prior;
@@ -840,7 +843,7 @@ fn merge_paged_claims(
             ([], []) => break,
         };
         if claim.offset < cursor {
-            return Err(EUCLEAN);
+            return Err(euclean());
         }
         if cursor < claim.offset {
             gap(cursor..claim.offset)?;
@@ -860,7 +863,7 @@ fn paged_write_pages(scratch: &mut Option<Buffer>) -> Result<&mut [extent_wire::
     if scratch.is_none() {
         *scratch = Some(Buffer::new(PAGES * extent_wire::PAGE_SIZE)?);
     }
-    let buffer = scratch.as_mut().ok_or(EUCLEAN)?;
+    let buffer = scratch.as_mut().ok_or(euclean())?;
     Ok(buffer.bytes_mut().as_chunks_mut::<{ extent_wire::PAGE_SIZE }>().0)
 }
 
@@ -897,7 +900,7 @@ unsafe extern "C" fn cfs_overwrite_paged(
         let key = (1, (offset / CHUNK as u64) as u32);
         let pages = paged_write_pages(&mut mount.write_scratch)?;
         let (path_pages, staged) = pages.split_at_mut(2 + extent_wire::MAX_LEVEL as usize);
-        let [page, sibling, ancestors @ ..] = path_pages else { return Err(EUCLEAN); };
+        let [page, sibling, ancestors @ ..] = path_pages else { return Err(euclean()); };
         let read = |offset, page: &mut extent_wire::Page| {
             // SAFETY: The caller pins the mount and the page is writable.
             kernel::error::to_result(unsafe {
@@ -940,7 +943,7 @@ unsafe extern "C" fn cfs_overwrite_paged(
         if mount.packed.is_none() {
             mount.packed = Some(Buffer::new(disk_v2::blocks(format::MAX_STORED as u64) as usize)?);
         }
-        let packed = mount.packed.as_mut().ok_or(EUCLEAN)?;
+        let packed = mount.packed.as_mut().ok_or(euclean())?;
         let raw_bytes = disk_v2::blocks(new_visible as u64);
         let defer = raw_bytes > disk_v2::BLOCK
             && raw_bytes / disk_v2::BLOCK + path.required() as u64 <= raw_budget
@@ -1011,7 +1014,7 @@ unsafe fn publish_paged_extent(
     let current = index.retained.current;
     let bytes = disk_v2::blocks(u64::from(replacement.stored));
     if bytes != payload.len() as u64 {
-        return Err(EUCLEAN);
+        return Err(euclean());
     }
     let plan = extent_wire::Reservation::plan(
         index.gaps.iter().cloned(), bytes, path.required(),
@@ -1030,7 +1033,7 @@ unsafe fn publish_paged_extent(
             })
         },
         |offset, page| {
-            let buffer = staged.get_mut(count - 1).ok_or(EUCLEAN)?;
+            let buffer = staged.get_mut(count - 1).ok_or(euclean())?;
             buffer.copy_from_slice(page);
             segments[count] = WriteSegment::new(offset, buffer);
             count += 1;
@@ -1042,7 +1045,7 @@ unsafe fn publish_paged_extent(
         },
     )?;
     if count != plan.metadata().len() + 1 {
-        return Err(EUCLEAN);
+        return Err(euclean());
     }
     let updated = paged_wire::Checkpoint {
         extent_root, sequence: replacement.generation, extent_pages: None,
@@ -1131,7 +1134,7 @@ unsafe extern "C" fn cfs_reclaim_paged(
         successor.sequence = successor.sequence.checked_add(1).ok_or(ENOSPC)?;
         successor.extent_pages = None;
         let mut scratch = Buffer::new(extent_wire::PAGE_SIZE)?;
-        let page: &mut extent_wire::Page = scratch.bytes_mut().try_into().map_err(|_| EUCLEAN)?;
+        let page: &mut extent_wire::Page = scratch.bytes_mut().try_into().map_err(|_| euclean())?;
         // SAFETY: The device and mount remain pinned through publication.
         let space = unsafe { finish_paged(sb, &mut mount.index, successor, None, page, failure_stage)? };
         // SAFETY: C lends a separate writable accounting output.
@@ -1158,7 +1161,7 @@ unsafe extern "C" fn cfs_unlink_paged(
         updated.sequence = updated.sequence.checked_add(1).ok_or(ENOSPC)?;
         updated.extent_pages = None;
         let mut scratch = Buffer::new(extent_wire::PAGE_SIZE)?;
-        let page = scratch.bytes_mut().try_into().map_err(|_| EUCLEAN)?;
+        let page = scratch.bytes_mut().try_into().map_err(|_| euclean())?;
         // SAFETY: The mount stays pinned and locked through publication.
         let space = unsafe { finish_paged(sb, &mut mount.index, updated, None, page, failure_stage)? };
         // SAFETY: C lends the separate accounting slot exclusively.
@@ -1187,7 +1190,7 @@ unsafe extern "C" fn cfs_retire_paged_orphan(
             inode: None, extent_root: 0, extent_pages: None, ..current
         };
         let mut scratch = Buffer::new(extent_wire::PAGE_SIZE)?;
-        let page = scratch.bytes_mut().try_into().map_err(|_| EUCLEAN)?;
+        let page = scratch.bytes_mut().try_into().map_err(|_| euclean())?;
         // SAFETY: C pins the device and serializes publication. The old
         // orphan root remains protected by the retained checkpoint.
         let space = unsafe {
@@ -1219,7 +1222,7 @@ unsafe extern "C" fn cfs_name_paged(
         let mut updated = mount.index.retained.current;
         let old = match (create, updated.inode) {
             (true, None) if updated.extent_root == 0 => None,
-            (true, None) => return Err(EUCLEAN),
+            (true, None) => return Err(euclean()),
             (true, Some(_)) => return Err(ENOSPC),
             (false, Some(inode)) => Some(inode),
             (false, None) => return Err(ENXIO),
@@ -1231,7 +1234,7 @@ unsafe extern "C" fn cfs_name_paged(
         updated.sequence = updated.sequence.checked_add(1).ok_or(ENOSPC)?;
         updated.extent_pages = None;
         let mut scratch = Buffer::new(extent_wire::PAGE_SIZE)?;
-        let page: &mut extent_wire::Page = scratch.bytes_mut().try_into().map_err(|_| EUCLEAN)?;
+        let page: &mut extent_wire::Page = scratch.bytes_mut().try_into().map_err(|_| euclean())?;
         // SAFETY: VFS pins the device and serializes the transaction.
         let space = unsafe { finish_paged(sb, &mut mount.index, updated, None, page, failure_stage)? };
         // SAFETY: The caller lends the accounting output exclusively.
@@ -1261,7 +1264,7 @@ unsafe extern "C" fn cfs_truncate_paged(
         updated.sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
         updated.extent_pages = None;
         let mut scratch = Buffer::new(extent_wire::PAGE_SIZE)?;
-        let page: &mut extent_wire::Page = scratch.bytes_mut().try_into().map_err(|_| EUCLEAN)?;
+        let page: &mut extent_wire::Page = scratch.bytes_mut().try_into().map_err(|_| euclean())?;
         if size < inode.size {
             let geometry = extent_wire::Geometry::new(
                 paged_wire::DATA_START, current.capacity, current.sequence,
@@ -1295,7 +1298,7 @@ unsafe extern "C" fn cfs_truncate_paged(
                 let mut count = 0;
                 updated.extent_root = extent_wire::prune(
                     current.extent_root, geometry, size, page, read, |_, page| {
-                        let address = *reservations[..needed].get(count).ok_or(EUCLEAN)?;
+                        let address = *reservations[..needed].get(count).ok_or(euclean())?;
                         extent_wire::write_relocated_page(page, address, &mut |_, relocated| {
                             staged[count].copy_from_slice(relocated);
                             Ok::<_, kernel::error::Error>(())
@@ -1305,7 +1308,7 @@ unsafe extern "C" fn cfs_truncate_paged(
                     },
                 )?;
                 if count != needed {
-                    return Err(EUCLEAN);
+                    return Err(euclean());
                 }
                 let mut segments = [WriteSegment::new(0, &[]); extent_wire::MAX_LEVEL as usize + 1];
                 for ((segment, &address), page) in segments.iter_mut()
@@ -1376,11 +1379,11 @@ extern "C" fn cfs_reject_conflicting_formats(
             if let Err(error) = scratch.read(sb, slot * SIZE as u64) {
                 return if readonly { Ok(()) } else { Err(error) };
             }
-            if !family.intact(scratch.bytes().try_into().map_err(|_| EUCLEAN)?, slot) {
+            if !family.intact(scratch.bytes().try_into().map_err(|_| euclean())?, slot) {
                 return Ok(());
             }
         }
-        Err(EUCLEAN)
+        Err(euclean())
     })();
     result.map_or_else(|error| error.to_errno(), |_| 0)
 }
@@ -1405,7 +1408,7 @@ unsafe extern "C" fn cfs_load_paged(
         right.read(sb, extent_wire::PAGE_SIZE as u64)?;
         let alternate_blank = right.bytes().iter().all(|&byte| byte == 0);
         let decode = |buffer: &Buffer, slot| {
-            paged_wire::Checkpoint::decode_wire(buffer.bytes().try_into().map_err(|_| EUCLEAN)?,
+            paged_wire::Checkpoint::decode_wire(buffer.bytes().try_into().map_err(|_| euclean())?,
                                                 slot, capacity).map_err(kernel::error::Error::from)
         };
         let retained = paged_wire::Retained::select(
@@ -1415,7 +1418,7 @@ unsafe extern "C" fn cfs_load_paged(
         )?;
         let newest = retained.current;
         let older = retained.previous;
-        let scratch: &mut extent_wire::Page = left.bytes_mut().try_into().map_err(|_| EUCLEAN)?;
+        let scratch: &mut extent_wire::Page = left.bytes_mut().try_into().map_err(|_| euclean())?;
         let mut validate_root = |checkpoint: &paged_wire::Checkpoint| -> Result {
             if checkpoint.extent_root == 0 {
                 return Ok(());
@@ -1447,14 +1450,14 @@ unsafe extern "C" fn cfs_load_paged(
                     .is_some_and(|bytes| bytes != allocated)
                     || checkpoint.extent_pages.is_some_and(|pages| pages != 1)
                 {
-                    return Err(EUCLEAN);
+                    return Err(euclean());
                 }
             }
             Ok(())
         };
         let retained = match validate_root(&newest) {
             Ok(()) => match older.as_ref().map(&mut validate_root).transpose() {
-                Err(error) if error == EUCLEAN => paged_wire::Retained {
+                Err(error) if error == euclean() => paged_wire::Retained {
                     current: newest,
                     previous: None,
                     degraded: true,
@@ -1462,7 +1465,7 @@ unsafe extern "C" fn cfs_load_paged(
                 Err(error) => return Err(error),
                 Ok(_) => retained,
             },
-            Err(error) if error == EUCLEAN => {
+            Err(error) if error == euclean() => {
                 let previous = older.ok_or(error)?;
                 validate_root(&previous)?;
                 paged_wire::Retained {
@@ -1482,7 +1485,7 @@ unsafe extern "C" fn cfs_load_paged(
             None
         } else {
             if degraded_mount {
-                return Err(EUCLEAN);
+                return Err(euclean());
             }
             let current = paged_claims(sb, &checkpoint)?;
             let previous = retained.previous.as_ref()
@@ -1593,7 +1596,7 @@ unsafe extern "C" fn cfs_entry(
         let bytes = unsafe { slice::from_raw_parts(bytes, length) };
         if version >= 2 {
             v2_entry(version, bytes, selector, parent, query, with_inode_stats)
-                .map_err(|_| EUCLEAN)
+                .map_err(|_| euclean())
         } else {
             Image::open(bytes, u64::MAX)
                 .and_then(|image| match query {
@@ -1603,7 +1606,7 @@ unsafe extern "C" fn cfs_entry(
                     },
                     None => entry(&image, selector),
                 })
-                .map_err(|_| EUCLEAN)
+                .map_err(|_| euclean())
         }
     };
     match result {
@@ -1785,17 +1788,17 @@ unsafe fn read_span(
     offset: u64,
     span_len: usize,
 ) -> Result<(*const u8, usize)> {
-    let image = Image::open(bytes, u64::MAX).map_err(|_| EUCLEAN)?;
-    let record = image.record(index).map_err(|_| EUCLEAN)?;
+    let image = Image::open(bytes, u64::MAX).map_err(|_| euclean())?;
+    let record = image.record(index).map_err(|_| euclean())?;
     if offset >= record.size {
         return Ok((state.decoded, 0));
     }
     let chunk = (offset / CHUNK as u64) as usize;
     if chunk >= record.count {
-        return Err(EUCLEAN);
+        return Err(euclean());
     }
     let key = record.first + chunk;
-    let ext = image.extent(key).map_err(|_| EUCLEAN)?;
+    let ext = image.extent(key).map_err(|_| euclean())?;
     let within = (offset % CHUNK as u64) as usize;
     let len = (span_len as u64).min(record.size - offset) as usize;
     if len > ext.logical.saturating_sub(within) {
@@ -1822,17 +1825,17 @@ unsafe fn v2_read_span(
     offset: u64,
     span_len: usize,
 ) -> Result<(*const u8, usize)> {
-    let view = View::tables(bytes, u64::MAX, u64::MAX, state.version).map_err(|_| EUCLEAN)?;
-    let (_, size, _) = view.file(index).map_err(|_| EUCLEAN)?;
+    let view = View::tables(bytes, u64::MAX, u64::MAX, state.version).map_err(|_| euclean())?;
+    let (_, size, _) = view.file(index).map_err(|_| euclean())?;
     if offset >= size {
         return Ok((state.decoded, 0));
     }
     let key = (index as u32, (offset / CHUNK as u64) as u32);
-    let slot = find_index(view.extents, key, |i| Ok(view.extent(i)?.key)).map_err(|_| EUCLEAN)?;
+    let slot = find_index(view.extents, key, |i| Ok(view.extent(i)?.key)).map_err(|_| euclean())?;
     if slot == view.extents {
         return Ok((state.decoded, 0));
     }
-    let range = view.extent(slot).map_err(|_| EUCLEAN)?;
+    let range = view.extent(slot).map_err(|_| euclean())?;
     let ext = range.extent;
     let within = (offset % CHUNK as u64) as usize;
     let len = span_len.min((ext.visible as usize).saturating_sub(within));
@@ -2029,7 +2032,7 @@ fn load_root(
     if checkpoint.capacity > device {
         // A temporarily shortened partition must not turn a newer durable
         // checkpoint into writable free space.
-        return if readonly { Ok(None) } else { Err(EUCLEAN) };
+        return if readonly { Ok(None) } else { Err(euclean()) };
     }
     let mut data = Buffer::new(checkpoint.length)?;
     data.read(sb, checkpoint.bank())?;
@@ -2049,7 +2052,7 @@ fn load_root(
 
 fn select_v2(sb: *mut c_void, device: u64, readonly: bool) -> Result<(Root, Option<Root>, bool)> {
     if device < disk_v2::DATA + disk_v2::BLOCK {
-        return Err(EUCLEAN);
+        return Err(euclean());
     }
     let mut header = Buffer::new(disk_v2::BLOCK as usize)?;
     let mut read_error = false;
@@ -2074,7 +2077,7 @@ fn select_v2(sb: *mut c_void, device: u64, readonly: bool) -> Result<(Root, Opti
                 || (b.checkpoint.sequence > a.checkpoint.sequence
                     && b.checkpoint.capacity < a.checkpoint.capacity)
             {
-                return Err(EUCLEAN);
+                return Err(euclean());
             }
             let left = View::tables(
                 a.data.bytes(),
@@ -2082,14 +2085,14 @@ fn select_v2(sb: *mut c_void, device: u64, readonly: bool) -> Result<(Root, Opti
                 a.checkpoint.sequence,
                 a.checkpoint.version,
             )
-            .map_err(|_| EUCLEAN)?;
+            .map_err(|_| euclean())?;
             let right = View::tables(
                 b.data.bytes(),
                 b.checkpoint.capacity,
                 b.checkpoint.sequence,
                 b.checkpoint.version,
             )
-            .map_err(|_| EUCLEAN)?;
+            .map_err(|_| euclean())?;
             disk_v2::validate_retained(
                 a.checkpoint.version,
                 &left,
@@ -2097,7 +2100,7 @@ fn select_v2(sb: *mut c_void, device: u64, readonly: bool) -> Result<(Root, Opti
                 &right,
                 b.sorted.ranges(),
             )
-            .map_err(|_| EUCLEAN)?;
+            .map_err(|_| euclean())?;
             Ok(if a.checkpoint.sequence > b.checkpoint.sequence {
                 (a, Some(b), false)
             } else {
@@ -2110,7 +2113,7 @@ fn select_v2(sb: *mut c_void, device: u64, readonly: bool) -> Result<(Root, Opti
         }
         (None, Some(root)) => Ok((root, None, true)),
         (None, None) if read_error => Err(EIO),
-        (None, None) => Err(EUCLEAN),
+        (None, None) => Err(euclean()),
     }
 }
 
@@ -2139,7 +2142,7 @@ unsafe extern "C" fn cfs_load_v2(
             root.checkpoint.sequence,
             root.checkpoint.version,
         )
-        .map_err(|_| EUCLEAN)?;
+        .map_err(|_| euclean())?;
         let mount = MountInfo {
             image_len: capacity,
             max_file_size: disk_v2::MAX_SIZE,
@@ -2301,23 +2304,23 @@ fn build_snapshot(
     for payload in payloads {
         let record = &payload.record;
         let slot = find_index(view.extents, record.key, |i| Ok(view.extent(i)?.key))
-            .map_err(|_| EUCLEAN)?;
+            .map_err(|_| euclean())?;
         let next = table + slot * disk_v2::EXTENT;
-        let unchanged = bytes.get(old_at..next).ok_or(EUCLEAN)?;
+        let unchanged = bytes.get(old_at..next).ok_or(euclean())?;
         let row_at = out_at + unchanged.len();
         out.get_mut(out_at..row_at)
-            .ok_or(EUCLEAN)?
+            .ok_or(euclean())?
             .copy_from_slice(unchanged);
         out_at = row_at + disk_v2::EXTENT;
-        record.encode(out.get_mut(row_at..out_at).ok_or(EUCLEAN)?);
+        record.encode(out.get_mut(row_at..out_at).ok_or(euclean())?);
         let replaces = slot < view.extents
-            && view.extent(slot).map_err(|_| EUCLEAN)?.key == record.key;
+            && view.extent(slot).map_err(|_| euclean())?.key == record.key;
         old_at = next + usize::from(replaces) * disk_v2::EXTENT;
     }
-    let remaining = bytes.get(old_at..).ok_or(EUCLEAN)?;
-    let tail = out.get_mut(out_at..len).ok_or(EUCLEAN)?;
+    let remaining = bytes.get(old_at..).ok_or(euclean())?;
+    let tail = out.get_mut(out_at..len).ok_or(euclean())?;
     if tail.len() != remaining.len() {
-        return Err(EUCLEAN);
+        return Err(euclean());
     }
     tail.copy_from_slice(remaining);
     Ok((snapshot, len))
@@ -2379,8 +2382,8 @@ unsafe extern "C" fn cfs_prepare_file(
         }
         let sequence = commit.sequence.checked_add(1).ok_or(EFBIG)?;
         let view =
-            View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| EUCLEAN)?;
-        let (_, old_size, _) = view.file(index).map_err(|_| EUCLEAN)?;
+            View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| euclean())?;
+        let (_, old_size, _) = view.file(index).map_err(|_| euclean())?;
         let change = if hole_end != 0 {
             build_punch(
                 state,
@@ -2513,7 +2516,7 @@ fn prepare_snapshot(
     // The checksum was just computed over this immutable buffer. Validate
     // the table and ranges without re-reading every byte for the same CRC.
     let candidate = View::tables(&snapshot.bytes()[..len], capacity, sequence, commit.version)
-        .map_err(|_| EUCLEAN)?;
+        .map_err(|_| euclean())?;
     let mut ranges = Buffer::new(candidate.extents * size_of::<Range>())?;
     let mut blocks = 0;
     let mut account = |entry: &Range| {
@@ -2523,21 +2526,21 @@ fn prepare_snapshot(
     };
     let unchanged_extents = payloads.is_empty()
         && View::tables(previous_bytes, capacity, commit.sequence, commit.version)
-            .map_err(|_| EUCLEAN)?
+            .map_err(|_| euclean())?
             .extent_table() == candidate.extent_table();
     if unchanged_extents {
         candidate
             .validate_rows(commit.version, |_, row| account(&row))
-            .map_err(|_| EUCLEAN)?;
+            .map_err(|_| euclean())?;
         let retained = commit.current_ranges.ranges();
         if retained.len() != candidate.extents {
-            return Err(EUCLEAN);
+            return Err(euclean());
         }
         ranges.ranges().copy_from_slice(retained);
     } else {
         candidate
             .validate(commit.version, ranges.ranges(), account)
-            .map_err(|_| EUCLEAN)?;
+            .map_err(|_| euclean())?;
     }
     // The new and current indexes describe the same allocations when the
     // extent table is unchanged. The older generation still rotates out.
@@ -2688,7 +2691,7 @@ fn append_file(bytes: &[u8], view: &View<'_>, name: &[u8], entry: &Entry) -> Res
         disk_v2::extent_count_word(width, view.extents).to_le_bytes(),
     );
     for i in 0..view.files {
-        if view.parent(i) == entry.parent && view.file(i).map_err(|_| EUCLEAN)?.0 == name {
+        if view.parent(i) == entry.parent && view.file(i).map_err(|_| euclean())?.0 == name {
             return Err(EEXIST);
         }
         let old = view.file_offset(i);
@@ -2696,7 +2699,7 @@ fn append_file(bytes: &[u8], view: &View<'_>, name: &[u8], entry: &Entry) -> Res
         out[at..at + view.file_width].copy_from_slice(&bytes[old..old + view.file_width]);
         if view.inode_state(i) != disk_v2::RETIRED {
             view.attrs(i)
-                .map_err(|_| EUCLEAN)?
+                .map_err(|_| euclean())?
                 .encode(&mut out[at..at + width]);
         }
     }
@@ -2745,7 +2748,7 @@ fn check_empty_directory(view: &View<'_>, index: usize) -> Result {
     if view.inode_state(index) == disk_v2::DIRECTORY
         && (0..view.files).any(|i| usize::from(view.parent(i)) == index + 1)
     {
-        return Err(ENOTEMPTY);
+        return Err(enotempty());
     }
     Ok(())
 }
@@ -2762,13 +2765,13 @@ fn rename_file(
     if !format::valid_name(name) || index >= view.files {
         return Err(EINVAL);
     }
-    let (old_name, size, _) = view.file(index).map_err(|_| EUCLEAN)?;
+    let (old_name, size, _) = view.file(index).map_err(|_| euclean())?;
     if let Some(other) = target {
         if other == index
-            || view.file(other).map_err(|_| EUCLEAN)?.0 != name
+            || view.file(other).map_err(|_| euclean())?.0 != name
             || view.parent(other) != parent
         {
-            return Err(EUCLEAN);
+            return Err(euclean());
         }
         if !exchange {
             check_empty_directory(view, other)?;
@@ -2777,7 +2780,7 @@ fn rename_file(
         for i in 0..view.files {
             if i != index
                 && view.parent(i) == parent
-                && view.file(i).map_err(|_| EUCLEAN)?.0 == name
+                && view.file(i).map_err(|_| euclean())?.0 == name
             {
                 return Err(EEXIST);
             }
@@ -2823,7 +2826,7 @@ unsafe extern "C" fn cfs_retired_slots(
     // lends the optional result slot exclusively.
     let bytes = unsafe { slice::from_raw_parts(metadata, length) };
     let Ok(view) = View::tables(bytes, u64::MAX, u64::MAX, version) else {
-        return EUCLEAN.to_errno();
+        return euclean().to_errno();
     };
     let mut count = 0;
     for index in 0..view.files {
@@ -2857,7 +2860,7 @@ unsafe extern "C" fn cfs_prepare_name(
             return Err(EIO);
         }
         let view =
-            View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| EUCLEAN)?;
+            View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| euclean())?;
         // SAFETY: The dentry name remains immutable under the VFS directory lock.
         let name = if entry.len == 0 {
             &[]
@@ -2865,9 +2868,9 @@ unsafe extern "C" fn cfs_prepare_name(
             unsafe { slice::from_raw_parts(entry.name, entry.len) }
         };
         let change = if name.is_empty() {
-            let (old_name, size, _) = view.file(entry.index).map_err(|_| EUCLEAN)?;
+            let (old_name, size, _) = view.file(entry.index).map_err(|_| euclean())?;
             if old_name.is_empty() {
-                return Err(EUCLEAN);
+                return Err(euclean());
             }
             check_empty_directory(&view, entry.index)?;
             let len = bytes.len();
@@ -2919,7 +2922,7 @@ unsafe extern "C" fn cfs_prepare_orphans(
     let (commit, bytes) = unsafe { (&*commit, slice::from_raw_parts(metadata, length)) };
     let result = (|| -> Result {
         let view =
-            View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| EUCLEAN)?;
+            View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| euclean())?;
         let selected = if ready.is_null() {
             None
         } else {
@@ -2950,8 +2953,8 @@ unsafe extern "C" fn cfs_prepare_orphans(
         let mut read = table;
         let mut write = table;
         for i in (0..view.files).filter(|&i| reap(i)) {
-            let first = find_index(view.extents, i as u32, owner).map_err(|_| EUCLEAN)?;
-            let end = find_index(view.extents, i as u32 + 1, owner).map_err(|_| EUCLEAN)?;
+            let first = find_index(view.extents, i as u32, owner).map_err(|_| euclean())?;
+            let end = find_index(view.extents, i as u32 + 1, owner).map_err(|_| euclean())?;
             let start = table + first * disk_v2::EXTENT;
             let kept = &bytes[read..start];
             out[write..write + kept.len()].copy_from_slice(kept);
@@ -3005,12 +3008,12 @@ unsafe extern "C" fn cfs_prepare_orphan_rotation(
             )
         };
         let current =
-            View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| EUCLEAN)?;
+            View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| euclean())?;
         let previous = View::tables(previous, capacity, commit.sequence - 1, commit.version)
-            .map_err(|_| EUCLEAN)?;
+            .map_err(|_| euclean())?;
         let mut pinned = false;
         for slot in 0..previous.extents {
-            let key = previous.extent(slot).map_err(|_| EUCLEAN)?.key.0 as usize;
+            let key = previous.extent(slot).map_err(|_| euclean())?.key.0 as usize;
             if previous.inode_state(key) == disk_v2::ORPHAN
                 && current.inode_state(key) == disk_v2::RETIRED
             {
@@ -3060,8 +3063,8 @@ unsafe extern "C" fn cfs_prepare_attrs(
             return Err(EIO);
         }
         let view =
-            View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| EUCLEAN)?;
-        let (_, size, _) = view.file(entry.index).map_err(|_| EUCLEAN)?;
+            View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| euclean())?;
+        let (_, size, _) = view.file(entry.index).map_err(|_| euclean())?;
         let old_table = view.file_offset(view.files);
         let width = disk_v2::ATIME_FILE;
         let new_table = 8 + view.files * width;
@@ -3092,7 +3095,7 @@ unsafe extern "C" fn cfs_prepare_attrs(
                     atime_ns: entry.atime_ns,
                 }
             } else {
-                view.attrs(i).map_err(|_| EUCLEAN)?
+                view.attrs(i).map_err(|_| euclean())?
             };
             attrs.encode(row);
         }
@@ -3247,11 +3250,11 @@ unsafe fn build_write(
         let key = (index as u32, (base / CHUNK as u64) as u32);
         let count = (input.len() - accepted).min(CHUNK - within);
         let slot =
-            find_index(view.extents, key, |i| Ok(view.extent(i)?.key)).map_err(|_| EUCLEAN)?;
+            find_index(view.extents, key, |i| Ok(view.extent(i)?.key)).map_err(|_| euclean())?;
         let old = if slot == view.extents {
             None
         } else {
-            let record = view.extent(slot).map_err(|_| EUCLEAN)?;
+            let record = view.extent(slot).map_err(|_| euclean())?;
             (record.key == key).then_some(record.extent)
         };
         if old.is_none() && view.extents + new_extents == disk_v2::max_extents(commit.version) {
@@ -3363,8 +3366,8 @@ fn build_pruned_snapshot(
 ) -> Result<(Buffer, usize)> {
     let table = view.file_offset(view.files);
     let owner = |i| Ok(view.extent(i)?.key.0);
-    let first = find_index(view.extents, index as u32, owner).map_err(|_| EUCLEAN)?;
-    let last = find_index(view.extents, index as u32 + 1, owner).map_err(|_| EUCLEAN)?;
+    let first = find_index(view.extents, index as u32, owner).map_err(|_| euclean())?;
+    let last = find_index(view.extents, index as u32 + 1, owner).map_err(|_| euclean())?;
     let prefix = table + first * disk_v2::EXTENT;
     let suffix = table + last * disk_v2::EXTENT;
 
@@ -3382,7 +3385,7 @@ fn build_pruned_snapshot(
     }
     let mut written = prefix;
     for i in first..last {
-        let record = view.extent(i).map_err(|_| EUCLEAN)?;
+        let record = view.extent(i).map_err(|_| euclean())?;
         let base = u64::from(record.key.1) * CHUNK as u64;
         if let Some(updated) = update(record, base)? {
             updated.encode(&mut out[written..written + disk_v2::EXTENT]);
@@ -3541,14 +3544,14 @@ unsafe extern "C" fn cfs_recompress_pick(
             return Ok(false);
         }
         let view =
-            View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| EUCLEAN)?;
+            View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| euclean())?;
         for _ in 0..view.extents.min(256) {
             let slot = *cursor % view.extents;
             *cursor = slot + 1;
             let Range {
                 key: (index, chunk),
                 extent,
-            } = view.extent(slot).map_err(|_| EUCLEAN)?;
+            } = view.extent(slot).map_err(|_| euclean())?;
             if disk_v2::blocks(extent.stored as u64) <= disk_v2::BLOCK {
                 continue;
             }
@@ -3579,7 +3582,7 @@ unsafe extern "C" fn cfs_recompress_pick(
             if cold == 0 {
                 continue;
             }
-            let (name, size, _) = view.file(index as usize).map_err(|_| EUCLEAN)?;
+            let (name, size, _) = view.file(index as usize).map_err(|_| euclean())?;
             if name.is_empty() {
                 continue;
             }
@@ -3639,7 +3642,7 @@ unsafe extern "C" fn cfs_recompress_pick_paged(
         let claims = &mount.index.current_claims.sorted;
         let Some(inode) = mount.index.retained.current.inode else { return Ok(false); };
         if attempts.is_empty() {
-            return Err(EUCLEAN);
+            return Err(euclean());
         }
         for _ in 0..claims.len().min(256) {
             let position = *cursor % claims.len();
@@ -3722,7 +3725,7 @@ unsafe extern "C" fn cfs_recompress_publish_paged(
         }
         let pages = paged_write_pages(&mut mount.write_scratch)?;
         let (path_pages, staged) = pages.split_at_mut(2 + extent_wire::MAX_LEVEL as usize);
-        let [page, sibling, ancestors @ ..] = path_pages else { return Err(EUCLEAN); };
+        let [page, sibling, ancestors @ ..] = path_pages else { return Err(euclean()); };
         let key = (1, candidate.chunk);
         let geometry = extent_wire::Geometry::new(paged_wire::DATA_START, current.capacity, current.sequence)?;
         let path = extent_wire::update_path(current.extent_root, geometry, key, false, page, ancestors,
@@ -3802,19 +3805,19 @@ unsafe extern "C" fn cfs_prepare_recompress(
             return Err(EAGAIN);
         }
         let view =
-            View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| EUCLEAN)?;
+            View::tables(bytes, capacity, commit.sequence, commit.version).map_err(|_| euclean())?;
         let index = candidate.index as usize;
-        let (name, size, stamp) = view.file(index).map_err(|_| EUCLEAN)?;
+        let (name, size, stamp) = view.file(index).map_err(|_| euclean())?;
         if name.is_empty() {
             return Ok(false);
         }
-        let key = (u32::try_from(candidate.index).map_err(|_| EUCLEAN)?, candidate.chunk);
+        let key = (u32::try_from(candidate.index).map_err(|_| euclean())?, candidate.chunk);
         let slot =
-            find_index(view.extents, key, |i| Ok(view.extent(i)?.key)).map_err(|_| EUCLEAN)?;
+            find_index(view.extents, key, |i| Ok(view.extent(i)?.key)).map_err(|_| euclean())?;
         if slot == view.extents || size != candidate.size {
             return Ok(false);
         }
-        let old = view.extent(slot).map_err(|_| EUCLEAN)?;
+        let old = view.extent(slot).map_err(|_| euclean())?;
         if old.key != key
             || old.extent.id != candidate.id
             || old.extent.stored != candidate.stored
@@ -3977,15 +3980,15 @@ impl SpaceStats {
         let mut stats = Self::default();
         let files = index.map_or(0..view.files, |i| i..i + 1);
         for i in files {
-            stats.logical += view.file(i).map_err(|_| EUCLEAN)?.1;
+            stats.logical += view.file(i).map_err(|_| euclean())?.1;
         }
         let start = match index {
             Some(i) => find_index(view.extents, i as u32, |slot| Ok(view.extent(slot)?.key.0))
-                .map_err(|_| EUCLEAN)?,
+                .map_err(|_| euclean())?,
             None => 0,
         };
         for slot in start..view.extents {
-            let row = view.extent(slot).map_err(|_| EUCLEAN)?;
+            let row = view.extent(slot).map_err(|_| euclean())?;
             if index.is_some_and(|i| row.key.0 as usize != i) {
                 break;
             }
@@ -4016,10 +4019,10 @@ unsafe extern "C" fn cfs_space_stats(
     let index = (index != usize::MAX).then_some(index);
     let result = if version >= 2 {
         View::tables(bytes, capacity, commit.sequence, version)
-            .map_err(|_| EUCLEAN)
+            .map_err(|_| euclean())
             .and_then(|view| SpaceStats::v2(&view, index))
     } else {
-        SpaceStats::v1(bytes, index).map_err(|_| EUCLEAN)
+        SpaceStats::v1(bytes, index).map_err(|_| euclean())
     };
     match result {
         Ok(mut stats) => {
@@ -4033,7 +4036,7 @@ unsafe extern "C" fn cfs_space_stats(
                     .and_then(|data| data.checked_sub(stats.committed_free))
                     .and_then(|used| used.checked_sub(stats.allocated))
                 else {
-                    return EUCLEAN.to_errno();
+                    return euclean().to_errno();
                 };
                 stats.retained = retained;
             }

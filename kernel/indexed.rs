@@ -9,7 +9,7 @@ use kernel::{
     alloc::{flags::{GFP_KERNEL, GFP_NOWAIT}, KBox, KVVec},
     error::{
         code::{
-            EEXIST, EFBIG, EINVAL, EIO, ENOENT, ENOSPC, ENOTEMPTY, ENXIO, EOPNOTSUPP, EOVERFLOW, EROFS, EUCLEAN,
+            EEXIST, EFBIG, EINVAL, EIO, ENOENT, ENOSPC, ENXIO, EOVERFLOW, EROFS,
         },
         Result,
     },
@@ -33,6 +33,7 @@ mod inode_page;
 )]
 mod namespace_tree;
 
+use super::compat_errno::{enotempty, eopnotsupp, euclean};
 use directory_page::{DirectoryLeaf, DirectoryRecord};
 use indexed_checkpoint::{IndexedCheckpoint, IndexedCheckpoints};
 use inode_page::{InodeLeaf, InodeRecord};
@@ -69,7 +70,7 @@ impl MountedInode {
         if directory(self.record) || end > self.record.size
             || (self.record.is_symlink() && !self.record.symlink_extent_valid(key.1, extent))
         {
-            return Err(EUCLEAN);
+            return Err(euclean());
         }
         self.payload_end = self.payload_end.max(end);
         let totals = extent_wire::PayloadTotals::from_extent(extent);
@@ -185,7 +186,7 @@ impl IndexedMount {
             self.write_scratch = Some(Buffer::new(bytes)?);
         }
         // Keep scratch outside the mount while a successful commit replaces it.
-        let mut scratch = self.write_scratch.take().ok_or(EUCLEAN)?;
+        let mut scratch = self.write_scratch.take().ok_or(euclean())?;
         let result = run(self, &mut scratch);
         self.write_scratch = Some(scratch);
         result
@@ -194,7 +195,7 @@ impl IndexedMount {
     fn inode_index(&self, number: u64) -> Result<usize> {
         self.inodes
             .binary_search_by_key(&number, |inode| inode.record.number)
-            .map_err(|_| EUCLEAN)
+            .map_err(|_| euclean())
     }
 
     fn inode(&self, number: u64) -> Result<InodeRecord> {
@@ -209,15 +210,15 @@ impl IndexedMount {
         let parent = self.inode_index(parent)?;
         let target = self.inode_index(target)?;
         if !directory(self.inodes[parent].record) {
-            return Err(EUCLEAN);
+            return Err(euclean());
         }
         if directory(self.inodes[target].record) {
             if self.inodes[target].parent.replace(parent).is_some() {
-                return Err(EUCLEAN);
+                return Err(euclean());
             }
-            self.inodes[parent].links = self.inodes[parent].links.checked_add(1).ok_or(EUCLEAN)?;
+            self.inodes[parent].links = self.inodes[parent].links.checked_add(1).ok_or(euclean())?;
         } else {
-            self.inodes[target].links = self.inodes[target].links.checked_add(1).ok_or(EUCLEAN)?;
+            self.inodes[target].links = self.inodes[target].links.checked_add(1).ok_or(euclean())?;
         }
         Ok(())
     }
@@ -243,7 +244,7 @@ impl IndexedMount {
         for index in 0..self.inodes.len() {
             let inode = &self.inodes[index];
             if inode.record.links != inode.links {
-                return Err(EUCLEAN);
+                return Err(euclean());
             }
             if inode.links == 0 {
                 if writable {
@@ -254,7 +255,7 @@ impl IndexedMount {
                     .orphans
                     .allocated_bytes
                     .checked_add(inode.record.allocated)
-                    .ok_or(EUCLEAN)?;
+                    .ok_or(euclean())?;
             }
             if !directory(inode.record) || inode.rooted {
                 continue;
@@ -264,15 +265,15 @@ impl IndexedMount {
                 if self.inodes[ancestor].rooted {
                     break;
                 }
-                ancestor = self.inodes[ancestor].parent.ok_or(EUCLEAN)?;
+                ancestor = self.inodes[ancestor].parent.ok_or(euclean())?;
             }
             if !self.inodes[ancestor].rooted {
-                return Err(EUCLEAN);
+                return Err(euclean());
             }
             let mut ancestor = index;
             while !self.inodes[ancestor].rooted {
                 self.inodes[ancestor].rooted = true;
-                ancestor = self.inodes[ancestor].parent.ok_or(EUCLEAN)?;
+                ancestor = self.inodes[ancestor].parent.ok_or(euclean())?;
             }
         }
         Ok(())
@@ -281,7 +282,7 @@ impl IndexedMount {
 
 impl From<indexed_checkpoint::InvalidIndexedCheckpoint> for kernel::error::Error {
     fn from(_: indexed_checkpoint::InvalidIndexedCheckpoint) -> Self {
-        EUCLEAN
+        euclean()
     }
 }
 
@@ -302,7 +303,7 @@ unsafe extern "C" fn cfs_seek_indexed(
         let mount = unsafe { &*bytes.cast::<IndexedMount>() };
         let inode = &mount.inodes[mount.inode_index(number)?];
         if directory(inode.record) {
-            return Err(EUCLEAN);
+            return Err(euclean());
         }
         if offset >= inode.record.size {
             return Err(ENXIO);
@@ -343,8 +344,8 @@ unsafe extern "C" fn cfs_fiemap_v1(
     let result = (|| -> Result<u32> {
         // SAFETY: C pins the immutable, validated metadata buffer.
         let bytes = unsafe { slice::from_raw_parts(metadata, metadata_len) };
-        let image = super::Image::open(bytes, capacity).map_err(|_| EUCLEAN)?;
-        let file = image.record(index).map_err(|_| EUCLEAN)?;
+        let image = super::Image::open(bytes, capacity).map_err(|_| euclean())?;
+        let file = image.record(index).map_err(|_| euclean())?;
         let end = end.min(file.size);
         if start >= end {
             return Ok(0);
@@ -359,7 +360,7 @@ unsafe extern "C" fn cfs_fiemap_v1(
         let emitted = total.min(limit);
         for i in 0..emitted as usize {
             let index = first + i;
-            let extent = image.extent(file.first + index).map_err(|_| EUCLEAN)?;
+            let extent = image.extent(file.first + index).map_err(|_| euclean())?;
             // SAFETY: C lends limit records, and emitted is at most limit.
             unsafe { records.add(i).write(FiemapExtent {
                 logical: index as u64 * chunk,
@@ -450,7 +451,7 @@ unsafe extern "C" fn cfs_fiemap_tree(
                 let logical = u64::from(chunk) * format::CHUNK as u64;
                 let length = u64::from(extent.visible);
                 if logical + length > size {
-                    return Err(EUCLEAN);
+                    return Err(euclean());
                 }
                 if let Some(previous) = pending.take() {
                     emit(&mut emitted, previous)?;
@@ -527,7 +528,7 @@ fn merge_verified_claims(
     const ADDED: usize = extent_wire::MAX_UPDATE_PAGES + 1;
     const REMOVED: usize = extent_wire::MAX_LEVEL as usize + 2;
     if edits.len() > super::MAX_BATCH_CHUNKS {
-        return Err(EUCLEAN);
+        return Err(euclean());
     }
     let mut single_added = [PagedClaim::node(0); ADDED];
     let mut single_removed = [0; REMOVED];
@@ -552,16 +553,16 @@ fn merge_verified_claims(
             // Match its complete claim before cancelling the private allocation.
             if let Some(index) = added[..added_count].iter().position(|claim| claim.offset == expected.offset) {
                 if added[index] != expected {
-                    return Err(EUCLEAN);
+                    return Err(euclean());
                 }
                 added_count -= 1;
                 added[index] = added[added_count];
             } else {
                 let index = prior
                     .binary_search_by_key(&expected.offset, |claim| claim.offset)
-                    .map_err(|_| EUCLEAN)?;
+                    .map_err(|_| euclean())?;
                 if prior[index] != expected || removed[..removed_count].contains(&index) {
-                    return Err(EUCLEAN);
+                    return Err(euclean());
                 }
                 removed[removed_count] = index;
                 removed_count += 1;
@@ -572,7 +573,7 @@ fn merge_verified_claims(
             .chain(core::iter::once(edit.payload));
         for claim in emitted {
             if added[..added_count].iter().any(|prior| prior.offset == claim.offset) {
-                return Err(EUCLEAN);
+                return Err(euclean());
             }
             added[added_count] = claim;
             added_count += 1;
@@ -593,20 +594,20 @@ fn merge_verified_claims(
         }
         if let Some(shared) = new_namespace.next_if(|next| next.offset == claim.offset) {
             if shared != claim {
-                return Err(EUCLEAN);
+                return Err(euclean());
             }
             // An unchanged namespace claim stays in the copied prior runs.
             continue;
         }
-        let remaining = prior.get(cursor..).ok_or(EUCLEAN)?;
+        let remaining = prior.get(cursor..).ok_or(euclean())?;
         let index = if remaining.first().is_some_and(|entry| entry.offset == claim.offset) {
             cursor
         } else {
             cursor + remaining.binary_search_by_key(&claim.offset, |entry| entry.offset)
-                .map_err(|_| EUCLEAN)?
+                .map_err(|_| euclean())?
         };
         if prior[index] != *claim {
-            return Err(EUCLEAN);
+            return Err(euclean());
         }
         skipped.push(index, GFP_KERNEL)?;
         cursor = index + 1;
@@ -619,7 +620,7 @@ fn merge_verified_claims(
     skipped.sort_unstable();
     let mut start = 0;
     for stop in skipped.iter().copied().chain(core::iter::once(prior.len())) {
-        let mut run = prior.get(start..stop).ok_or(EUCLEAN)?;
+        let mut run = prior.get(start..stop).ok_or(euclean())?;
         while let Some(claim) = pending.peek() {
             let split = run.partition_point(|old| old.offset < claim.offset);
             if split == run.len() {
@@ -806,13 +807,13 @@ fn load_namespace(
             }
             if let Some(page) = page {
                 let leaf = InodeLeaf::decode(page, address, START, checkpoint.capacity)
-                    .map_err(|_| EUCLEAN)?;
+                    .map_err(|_| euclean())?;
                 for record in leaf.records() {
                     if (record.is_symlink() && checkpoint.format != indexed_checkpoint::IndexedFormat::Extended)
                         || record.number >= checkpoint.next_inode
                         || usize::try_from(record.number).is_err()
                     {
-                        return Err(EUCLEAN);
+                        return Err(euclean());
                     }
                     mount.inodes.push(
                         MountedInode {
@@ -877,7 +878,7 @@ fn load_namespace(
                 }
                 if let Some(page) = page {
                     let leaf = DirectoryLeaf::decode(page, address, START, checkpoint.capacity)
-                        .map_err(|_| EUCLEAN)?;
+                        .map_err(|_| euclean())?;
                     for entry in leaf.records() {
                         mount.add_entry(address, entry)?;
                     }
@@ -924,7 +925,7 @@ fn load_namespace(
         }
         for edit in extent_edits {
             if edit.payload.allocated() > PAGE as u64 {
-                let (key, _) = edit.payload.as_payload().ok_or(EUCLEAN)?;
+                let (key, _) = edit.payload.as_payload().ok_or(euclean())?;
                 if mount.inodes[mount.inode_index(key.0)?].links != 0 {
                     candidates.push(edit.payload.offset, GFP_KERNEL)?;
                 }
@@ -934,7 +935,7 @@ fn load_namespace(
     }
     if verify {
         let verified_extents = verified_mount
-            .map(|previous| previous.allocator.as_ref().map(|(claims, _)| claims).ok_or(EUCLEAN))
+            .map(|previous| previous.allocator.as_ref().map(|(claims, _)| claims).ok_or(euclean()))
             .transpose()?;
         let mut namespace = core::mem::take(&mut claims.sorted);
         if writable {
@@ -957,11 +958,11 @@ fn load_namespace(
                 .map(|edit| edit.obsolete_count + usize::from(edit.replaced.is_some()))
                 .sum();
             let old_namespace = prior_mount.inode_pages.len() + prior_mount.directory_pages.len();
-            let capacity = previous.sorted.len().checked_sub(old_namespace).ok_or(EUCLEAN)?
+            let capacity = previous.sorted.len().checked_sub(old_namespace).ok_or(euclean())?
                 .checked_add(namespace.len())
                 .and_then(|count| count.checked_add(additions))
                 .ok_or(EOVERFLOW)?
-                .checked_sub(removals).ok_or(EUCLEAN)?;
+                .checked_sub(removals).ok_or(euclean())?;
             // SAFETY: The clock takes no arguments and sb remains pinned for validation.
             let started = unsafe { super::cfs_measure_start() };
             let reserved = if let Some(cache) = claim_cache.filter(|cache| cache.capacity() >= capacity) {
@@ -983,30 +984,30 @@ fn load_namespace(
                 while next.as_ref().is_some_and(|inode| inode.record.number < prior.record.number) {
                     next = staged.next();
                 }
-                let inode = next.take().ok_or(EUCLEAN)?;
+                let inode = next.take().ok_or(euclean())?;
                 if inode.record.number != prior.record.number
                     || inode.record.mode & 0o170000 != prior.record.mode & 0o170000
                     || inode.record.size < prior.payload_end
                     || (inode.record.is_symlink() && inode.record.size != prior.record.size)
                 {
-                    return Err(EUCLEAN);
+                    return Err(euclean());
                 }
                 inode.payload = prior.payload;
                 inode.payload_end = prior.payload_end;
                 next = staged.next();
             }
-            claims.payload = verified_extents.ok_or(EUCLEAN)?.payload;
+            claims.payload = verified_extents.ok_or(euclean())?.payload;
         }
         for edit in extent_edits {
-            let (key, extent) = edit.payload.as_payload().ok_or(EUCLEAN)?;
+            let (key, extent) = edit.payload.as_payload().ok_or(euclean())?;
             let index = mount.inode_index(key.0)?;
             let inode = &mut mount.inodes[index];
             if let Some(replaced) = edit.replaced {
-                let (old_key, old) = replaced.as_payload().ok_or(EUCLEAN)?;
+                let (old_key, old) = replaced.as_payload().ok_or(euclean())?;
                 // The last visible offset can be reused only for non-shrinking
                 // path edits. Truncate and punch use the full validation path.
                 if old_key != key || extent.visible < old.visible {
-                    return Err(EUCLEAN);
+                    return Err(euclean());
                 }
                 let totals = extent_wire::PayloadTotals::from_extent(old);
                 inode.payload.remove(totals)?;
@@ -1054,7 +1055,7 @@ fn load_namespace(
             Ok(())
         };
         if let Some(previous) = verified_mount {
-            let prior_claims = verified_extents.ok_or(EUCLEAN)?;
+            let prior_claims = verified_extents.ok_or(euclean())?;
             // SAFETY: The clock takes no arguments and sb remains pinned for validation.
             let started = unsafe { super::cfs_measure_start() };
             let staged = merge_verified_claims(
@@ -1069,7 +1070,7 @@ fn load_namespace(
             unsafe { super::cfs_account_indexed_claims(sb, started, false) };
             staged?;
             if expected_claims != Some(claims.sorted.len()) {
-                return Err(EUCLEAN);
+                return Err(euclean());
             }
         } else {
             extent_wire::walk_items(checkpoint.extent_root, geometry, pages, read, |item| {
@@ -1098,7 +1099,7 @@ fn load_namespace(
                 .iter()
                 .any(|inode| inode.payload.allocated != inode.record.allocated)
         {
-            return Err(EUCLEAN);
+            return Err(euclean());
         }
     }
     Ok((mount, claims))
@@ -1124,7 +1125,7 @@ unsafe extern "C" fn cfs_load_indexed(
         let mut read_error = false;
         let selected = IndexedCheckpoints::load(
             capacity,
-            pages.first_mut().ok_or(EUCLEAN)?,
+            pages.first_mut().ok_or(euclean())?,
             |offset, page| {
                 // SAFETY: The block device stays live and page is exclusive.
                 let result = kernel::error::to_result(unsafe {
@@ -1145,14 +1146,14 @@ unsafe extern "C" fn cfs_load_indexed(
             return Err(EROFS);
         }
         if writable && retained.degraded {
-            return Err(EUCLEAN);
+            return Err(euclean());
         }
         let mut fallback = if retained.degraded {
-            if read_error { EIO.to_errno() } else { EUCLEAN.to_errno() }
+            if read_error { EIO.to_errno() } else { euclean().to_errno() }
         } else {
             0
         };
-        let recoverable = |error| !writable && (error == EUCLEAN || error == EIO);
+        let recoverable = |error| !writable && (error == euclean() || error == EIO);
         let (mut mount, claims) = match load_namespace(
             sb, retained.current, verify, writable, None, &[], true, None, pages,
         ) {
@@ -1189,7 +1190,7 @@ unsafe extern "C" fn cfs_load_indexed(
         mount.roots += u32::from(retained.previous.is_some());
         mount.update_totals();
         let root = mount.inode(1)?;
-        let count = u32::try_from(mount.inodes.len()).map_err(|_| EUCLEAN)?;
+        let count = u32::try_from(mount.inodes.len()).map_err(|_| euclean())?;
         // A degraded checkpoint set can report verified payload usage, but not free ranges.
         if retained.degraded {
             mount.space.payload = claims.payload;
@@ -1199,7 +1200,7 @@ unsafe extern "C" fn cfs_load_indexed(
                     inode.record.number < prior.checkpoint.next_inode
                         && prior.inode_index(inode.record.number).is_err()
                 }) {
-                    return Err(EUCLEAN);
+                    return Err(euclean());
                 }
             }
             let older = previous
@@ -1392,23 +1393,23 @@ unsafe fn prepare_indexed_attrs(
                 )?;
                 if let Some(page) = page {
                     let leaf = InodeLeaf::decode(page, address, START, next.capacity)
-                        .map_err(|_| EUCLEAN)?;
+                        .map_err(|_| euclean())?;
                     for record in leaf.records() {
-                        let cached = mount.inodes.get(seen).ok_or(EUCLEAN)?;
+                        let cached = mount.inodes.get(seen).ok_or(euclean())?;
                         let wanted = if seen == edited {
                             expected
                         } else {
                             cached.record
                         };
                         if record != wanted || leaf.fits_timestamps() != cached.fits_timestamps {
-                            return Err(EUCLEAN);
+                            return Err(euclean());
                         }
                         if cached.leaf == old_leaf {
                             if *new_leaf.get_or_insert(address) != address {
-                                return Err(EUCLEAN);
+                                return Err(euclean());
                             }
                         } else if cached.leaf != address {
-                            return Err(EUCLEAN);
+                            return Err(euclean());
                         }
                         seen += 1;
                     }
@@ -1417,11 +1418,11 @@ unsafe fn prepare_indexed_attrs(
             },
         )?;
         if seen != mount.inodes.len() {
-            return Err(EUCLEAN);
+            return Err(euclean());
         }
         sort_paged_claims(&mut inode_pages);
         let expected_claims = current_claims.sorted.len()
-            .checked_sub(mount.inode_pages.len()).ok_or(EUCLEAN)?
+            .checked_sub(mount.inode_pages.len()).ok_or(euclean())?
             .checked_add(inode_pages.len()).ok_or(EOVERFLOW)?;
         let mut claims = PagedClaims {
             sorted: KVVec::with_capacity(expected_claims, GFP_KERNEL)?,
@@ -1439,7 +1440,7 @@ unsafe fn prepare_indexed_attrs(
             },
         )?;
         if claims.sorted.len() != expected_claims {
-            return Err(EUCLEAN);
+            return Err(euclean());
         }
         // SAFETY: The device is pinned for checkpoint validation.
         let (space, gaps) =
@@ -1449,7 +1450,7 @@ unsafe fn prepare_indexed_attrs(
     // SAFETY: The caller pins the device until accounting and publication complete.
     unsafe { super::cfs_account_indexed_checkpoint(sb, started, true) };
     let (claims, gaps, space, inode_pages) = checked?;
-    let new_leaf = new_leaf.ok_or(EUCLEAN)?;
+    let new_leaf = new_leaf.ok_or(euclean())?;
     let staged = KBox::new(IndexedUpdate {
         current,
         next,
@@ -1544,7 +1545,7 @@ unsafe fn publish_indexed_checkpoint(
         .as_chunks_mut::<PAGE>()
         .0
         .first_mut()
-        .ok_or(EUCLEAN)?;
+        .ok_or(euclean())?;
     let mut final_flush = false;
     let mut reached_final_flush = false;
     // SAFETY: The measurement helper takes no pointers.
@@ -1724,7 +1725,7 @@ unsafe fn stage_indexed_chunk(
     };
     let key = (number, (offset / CHUNK as u64) as u32);
     let [page, sibling, ancestors @ ..] = scratch.bytes_mut().as_chunks_mut::<PAGE>().0 else {
-        return Err(EUCLEAN);
+        return Err(euclean());
     };
     let path = extent_wire::update_path::<kernel::error::Error>(
         current.extent_root,
@@ -1741,7 +1742,7 @@ unsafe fn stage_indexed_chunk(
     if old.is_some_and(|extent| {
         u64::from(key.1) * CHUNK as u64 + u64::from(extent.visible) > inode.size
     }) {
-        return Err(EUCLEAN);
+        return Err(euclean());
     }
     // A normal update copies exactly one page per inode level.
     // Legacy repacking always changes at least the leaf containing this inode.
@@ -1749,7 +1750,7 @@ unsafe fn stage_indexed_chunk(
     let metadata_pages = path.required() as u64 + inode_pages;
     // The private prefix's reservations are disjoint and drawn from published gaps.
     let reserved: u64 = reservations.iter().map(|range| range.end - range.start).sum();
-    let free_blocks = mount.space.free_bytes.checked_sub(reserved).ok_or(EUCLEAN)? / PAGE as u64;
+    let free_blocks = mount.space.free_bytes.checked_sub(reserved).ok_or(euclean())? / PAGE as u64;
     if free_blocks <= metadata_pages {
         return Err(ENOSPC);
     }
@@ -1804,7 +1805,7 @@ unsafe fn stage_indexed_chunk(
 
     let mut padded_raw;
     let (payload, stored, codec) = if let Some((stored, _)) = packed {
-        let buffer = mount.encode_output.as_ref().ok_or(EUCLEAN)?;
+        let buffer = mount.encode_output.as_ref().ok_or(euclean())?;
         (&buffer.bytes()[..blocks as usize], stored, disk_v2::ZSTD)
     } else if raw_bytes == visible as u64 {
         (data, visible, disk_v2::RAW)
@@ -1827,7 +1828,7 @@ unsafe fn stage_indexed_chunk(
         .allocated
         .checked_sub(old.map_or(0, |extent| disk_v2::blocks(u64::from(extent.stored))))
         .and_then(|bytes| bytes.checked_add(blocks))
-        .ok_or(EUCLEAN)?;
+        .ok_or(euclean())?;
     // SAFETY: C pins the device and the exclusive snapshot lock protects the gaps.
     let (extent_root, edit, mut batch) = unsafe {
         stage_indexed_extent(
@@ -2000,7 +2001,7 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
                 }
                 last = Some(next);
             }
-            let chunk = last.ok_or(EUCLEAN)?;
+            let chunk = last.ok_or(euclean())?;
             // SAFETY: Every edit was built from the published root or the
             // preceding private root. The full allocation map is checked
             // against the published predecessor before any slot is written.
@@ -2105,7 +2106,7 @@ unsafe fn encode_indexed_payload(
     if output.is_none() {
         *output = Some(Buffer::new(disk_v2::blocks(format::MAX_STORED as u64) as usize)?);
     }
-    let buffer = output.as_mut().ok_or(EUCLEAN)?;
+    let buffer = output.as_mut().ok_or(euclean())?;
     // SAFETY: The timing helper takes no pointers.
     let started = unsafe { super::cfs_measure_start() };
     let workspace = encoder.workspace_bytes();
@@ -2168,7 +2169,7 @@ impl<'a> IndexedWriteBatch<'a> {
         payload: Option<(u64, &'a [u8])>,
     ) -> Result<Self> {
         if staged.pages().len() > INDEXED_BATCH_PAGES {
-            return Err(EUCLEAN);
+            return Err(euclean());
         }
         Ok(Self {
             payload,
@@ -2180,7 +2181,7 @@ impl<'a> IndexedWriteBatch<'a> {
 
     fn push(&mut self, offset: u64, page: &extent_wire::Page) -> Result {
         let buffer = self.staged.pages_mut()
-            .get_mut(self.count).ok_or(EUCLEAN)?;
+            .get_mut(self.count).ok_or(euclean())?;
         buffer.copy_from_slice(page);
         self.offsets[self.count] = offset;
         self.count += 1;
@@ -2250,7 +2251,7 @@ unsafe fn stage_indexed_extent<'a>(
     let range = plan.payload_range();
     let reserved = range.end - range.start;
     if reserved != payload.len() as u64 || reserved != super::disk_v2::blocks(u64::from(extent.stored)) {
-        return Err(EUCLEAN);
+        return Err(euclean());
     }
     extent.offset = range.start;
     let mut batch = IndexedWriteBatch::new(plan.metadata().len() + inode_pages, Some((range.start, payload)))?;
@@ -2274,7 +2275,7 @@ unsafe fn stage_indexed_extent<'a>(
         },
     )?;
     if batch.count != plan.metadata().len() {
-        return Err(EUCLEAN);
+        return Err(euclean());
     }
     let edit = IndexedExtentEdit {
         reservation: plan,
@@ -2408,7 +2409,7 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
                     |_, extent| {
                         total = total
                             .checked_add(crate::disk_v2::blocks(u64::from(extent.stored)))
-                            .ok_or(EUCLEAN)?;
+                            .ok_or(euclean())?;
                         Ok::<_, kernel::error::Error>(())
                     },
                 )?;
@@ -2488,7 +2489,7 @@ unsafe fn stage_punch_boundaries(
             geometry.capacity,
             geometry.sequence,
             key,
-            page.bytes_mut().try_into().map_err(|_| EUCLEAN)?,
+            page.bytes_mut().try_into().map_err(|_| euclean())?,
             |at, page| {
                 // SAFETY: C pins the device and the walker lends exclusive scratch.
                 kernel::error::to_result(unsafe {
@@ -2528,7 +2529,7 @@ unsafe fn stage_punch_boundaries(
             None
         };
         let (payload, stored, blocks, codec) = if let Some((stored, blocks)) = packed {
-            let buffer = encode_output.as_ref().ok_or(EUCLEAN)?;
+            let buffer = encode_output.as_ref().ok_or(euclean())?;
             (&buffer.bytes()[..blocks as usize], stored, blocks, disk_v2::ZSTD)
         } else {
             (raw.bytes(), visible, raw_blocks, disk_v2::RAW)
@@ -2607,7 +2608,7 @@ fn edit_inode_tree(
         mount,
         geometry,
         &inodes,
-        pages.first_mut().ok_or(EUCLEAN)?,
+        pages.first_mut().ok_or(euclean())?,
         reserve,
         put,
     )
@@ -2631,7 +2632,7 @@ fn pack_branches(
         while !remaining.is_empty() {
             let count = Branch::fit(remaining);
             if count == 0 {
-                return Err(EUCLEAN);
+                return Err(euclean());
             }
             let (group, rest) = remaining.split_at(count);
             let address = if let Some(address) = reuse(level, group, page)? {
@@ -2674,7 +2675,7 @@ fn pack_inodes(
         } else {
             let address = reserve()?;
             InodeLeaf::encode(page, address, START, geometry.capacity, records)
-                .map_err(|_| EUCLEAN)?;
+                .map_err(|_| euclean())?;
             put(address, page)?;
             address
         };
@@ -2716,7 +2717,7 @@ fn pack_namespace(
     while !remaining.is_empty() {
         let count = DirectoryLeaf::fit(remaining);
         if count == 0 {
-            return Err(EUCLEAN);
+            return Err(euclean());
         }
         let (group, rest) = remaining.split_at(count);
         let address = if let Some(address) = mount.unchanged_directory_leaf(group) {
@@ -2830,10 +2831,10 @@ unsafe fn stage_namespace(
     free: &mut impl Iterator<Item = u64>,
 ) -> Result<(u64, u64)> {
     let [page, staging @ ..] = scratch.bytes_mut().as_chunks_mut::<PAGE>().0 else {
-        return Err(EUCLEAN);
+        return Err(euclean());
     };
     let storage = IndexedBatchStorage::Borrowed(
-        staging.get_mut(..INDEXED_METADATA_BATCH_PAGES).ok_or(EUCLEAN)?,
+        staging.get_mut(..INDEXED_METADATA_BATCH_PAGES).ok_or(euclean())?,
     );
     let mut batch = IndexedWriteBatch::from_storage(storage, None)?;
     let current = mount.checkpoint;
@@ -2919,7 +2920,7 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
         };
         let target = if symlink {
             if current.format != indexed_checkpoint::IndexedFormat::Extended {
-                return Err(EOPNOTSUPP);
+                return Err(eopnotsupp());
             }
             if link || entry.directory || entry.mode != 0o120777
                 || !(1..=inode_page::MAX_LINK_TARGET).contains(&target_len)
@@ -2935,7 +2936,7 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
         } else {
             &[]
         };
-        let number = (entry.index as u64).checked_add(2).ok_or(EUCLEAN)?;
+        let number = (entry.index as u64).checked_add(2).ok_or(euclean())?;
         let next_inode = if link {
             let inode = mount.inode(number)?;
             if directory(inode) || (inode.links == 0 && !linkable) {
@@ -2944,7 +2945,7 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
             current.next_inode
         } else {
             if number != current.next_inode {
-                return Err(EUCLEAN);
+                return Err(euclean());
             }
             number.checked_add(1).ok_or(ENOSPC)?
         };
@@ -3011,7 +3012,7 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
             payload.bytes_mut()[..target.len()].copy_from_slice(target);
             let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
             let [page, sibling, ancestors @ ..] = scratch.bytes_mut().as_chunks_mut::<PAGE>().0 else {
-                return Err(EUCLEAN);
+                return Err(euclean());
             };
             let path = extent_wire::update_path::<kernel::error::Error>(
                 extent_root, geometry, (number, 0), true, page, ancestors,
@@ -3021,7 +3022,7 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
                 },
             )?;
             if path.old().is_some() {
-                return Err(EUCLEAN);
+                return Err(euclean());
             }
             let extent = extent_wire::Extent {
                 offset: 0,
@@ -3129,7 +3130,7 @@ unsafe extern "C" fn cfs_prepare_indexed_rename(
                     .iter()
                     .any(|entry| Some(entry.parent) == other)
             {
-                return Err(ENOTEMPTY);
+                return Err(enotempty());
             }
         }
         let moving_dir = i32::from(old_parent != new_parent && source_is_dir);
@@ -3142,7 +3143,7 @@ unsafe extern "C" fn cfs_prepare_indexed_rename(
                 if target_is_dir {
                     continue;
                 }
-                record.links = record.links.checked_sub(1).ok_or(EUCLEAN)?;
+                record.links = record.links.checked_sub(1).ok_or(euclean())?;
             }
             let delta = if record.number == old_parent {
                 exchanging_dir - moving_dir
@@ -3153,7 +3154,7 @@ unsafe extern "C" fn cfs_prepare_indexed_rename(
             } else {
                 0
             };
-            record.links = record.links.checked_add_signed(delta).ok_or(EUCLEAN)?;
+            record.links = record.links.checked_add_signed(delta).ok_or(euclean())?;
             if record.number == old_parent || record.number == new_parent {
                 record.mtime_ns = source.ctime_ns as i64;
                 record.ctime_ns = source.ctime_ns as i64;
@@ -3226,7 +3227,7 @@ unsafe extern "C" fn cfs_prepare_indexed_remove(
         let number = mount.entries[slot].inode;
         let is_dir = directory(mount.inode(number)?);
         if is_dir && mount.entries.iter().any(|row| row.parent == number) {
-            return Err(ENOTEMPTY);
+            return Err(enotempty());
         }
         let current = mount.checkpoint;
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
@@ -3237,9 +3238,9 @@ unsafe extern "C" fn cfs_prepare_indexed_remove(
                 if is_dir {
                     continue;
                 }
-                record.links = record.links.checked_sub(1).ok_or(EUCLEAN)?;
+                record.links = record.links.checked_sub(1).ok_or(euclean())?;
             } else if is_dir && record.number == parent {
-                record.links = record.links.checked_sub(1).ok_or(EUCLEAN)?;
+                record.links = record.links.checked_sub(1).ok_or(euclean())?;
             }
             if record.number == parent {
                 record.mtime_ns = entry.ctime_ns as i64;
@@ -3293,7 +3294,7 @@ unsafe extern "C" fn cfs_prepare_reap_indexed(
     let result = mount.with_write_scratch(WALK_PAGES + INDEXED_METADATA_BATCH_PAGES, |mount, scratch| -> Result {
         let orphan = &mount.inodes[mount.inode_index(number)?];
         if orphan.record.links != 0 {
-            return Err(EUCLEAN);
+            return Err(euclean());
         }
         let current = mount.checkpoint;
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
@@ -3342,7 +3343,7 @@ unsafe extern "C" fn cfs_prepare_reap_indexed(
             mount,
             geometry,
             &inodes,
-            pages.first_mut().ok_or(EUCLEAN)?,
+            pages.first_mut().ok_or(euclean())?,
             &mut reserve,
             put,
         )?;
@@ -3536,10 +3537,10 @@ pub(super) unsafe fn read_span(
 ) -> Result<(*const u8, usize)> {
     // SAFETY: The caller pins immutable indexed metadata and exclusive scratch.
     let mount = unsafe { &*bytes.cast::<IndexedMount>() };
-    let number = (index as u64).checked_add(2).ok_or(EUCLEAN)?;
+    let number = (index as u64).checked_add(2).ok_or(euclean())?;
     let inode = &mount.inodes[mount.inode_index(number)?];
     if directory(inode.record) {
-        return Err(EUCLEAN);
+        return Err(euclean());
     }
     if offset >= inode.record.size || (mount.verified && offset >= inode.payload_end) {
         return Ok((state.decoded, 0));
@@ -3564,16 +3565,16 @@ pub(super) unsafe fn read_span(
     )?
     else {
         return if inode.record.is_symlink() {
-            Err(EUCLEAN)
+            Err(euclean())
         } else {
             Ok((state.decoded, 0))
         };
     };
     if inode.record.is_symlink() && !inode.record.symlink_extent_valid(chunk as u32, extent) {
-        return Err(EUCLEAN);
+        return Err(euclean());
     }
     if chunk * format::CHUNK as u64 + u64::from(extent.visible) > inode.record.size {
-        return Err(EUCLEAN);
+        return Err(euclean());
     }
     let within = (offset % format::CHUNK as u64) as usize;
     let len = span_len.min((extent.visible as usize).saturating_sub(within));
@@ -3586,7 +3587,7 @@ pub(super) unsafe fn read_span(
         if inode.record.is_symlink()
             && slice::from_raw_parts(state.decoded, extent.logical as usize).contains(&0)
         {
-            return Err(EUCLEAN);
+            return Err(euclean());
         }
         Ok((state.decoded.add(within), len))
     }
@@ -3679,12 +3680,12 @@ unsafe extern "C" fn cfs_recompress_pick_indexed(
         let (claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
         let claims = &claims.sorted;
         if attempts.len() < 4 {
-            return Err(EUCLEAN);
+            return Err(euclean());
         }
         // Even a one-block result needs an extent page, its inode path,
         // and the final free data block reserved by the worker.
         let minimum = (u64::from(mount.inode_height) + 3) * PAGE as u64;
-        let candidates = mount.recompressible_offsets.as_ref().ok_or(EUCLEAN)?;
+        let candidates = mount.recompressible_offsets.as_ref().ok_or(euclean())?;
         if candidates.is_empty() || mount.space.free_bytes < minimum {
             return Ok(false);
         }
@@ -3693,9 +3694,9 @@ unsafe extern "C" fn cfs_recompress_pick_indexed(
             *cursor = position + 1;
             let index = claims
                 .binary_search_by_key(&candidates[position], |claim| claim.offset)
-                .map_err(|_| EUCLEAN)?;
-            let ((number, chunk), extent) = claims[index].as_payload().ok_or(EUCLEAN)?;
-            let index = number.checked_sub(2).ok_or(EUCLEAN)?;
+                .map_err(|_| euclean())?;
+            let ((number, chunk), extent) = claims[index].as_payload().ok_or(euclean())?;
+            let index = number.checked_sub(2).ok_or(euclean())?;
             let (slot, levels) = recompress_attempt_slot(attempts, extent.generation, index, chunk);
             let (level, bit) = if extent.codec == super::disk_v2::RAW && levels & 1 == 0 {
                 (10, 1)
@@ -3767,7 +3768,7 @@ unsafe extern "C" fn cfs_recompress_prepare_indexed(
         // and its output buffer, including initialized zero padding to a block boundary.
         let (candidate, payload) =
             unsafe { (&*candidate, slice::from_raw_parts(encoded, bytes as usize)) };
-        let number = candidate.index.checked_add(2).ok_or(EUCLEAN)?;
+        let number = candidate.index.checked_add(2).ok_or(euclean())?;
         let inode = mount.inode(number).map_err(|_| EAGAIN)?;
         // SAFETY: The caller pins the device throughout publication.
         if inode.links == 0
@@ -3783,7 +3784,7 @@ unsafe extern "C" fn cfs_recompress_prepare_indexed(
             kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
         };
         let [page, sibling, ancestors @ ..] = scratch.bytes_mut().as_chunks_mut::<PAGE>().0 else {
-            return Err(EUCLEAN);
+            return Err(euclean());
         };
         let path = extent_wire::update_path(
             current.extent_root,
@@ -3812,7 +3813,7 @@ unsafe extern "C" fn cfs_recompress_prepare_indexed(
         let total = inode
             .allocated
             .checked_sub(old_bytes - bytes)
-            .ok_or(EUCLEAN)?;
+            .ok_or(euclean())?;
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
         let replacement = extent_wire::Extent {
             offset: 0,

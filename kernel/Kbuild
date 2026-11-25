@@ -1,2 +1,7 @@
 obj-m := compressfs.o
 compressfs-y := reader.o vfs.o zstd_glue.o
+
+ifeq ($(VERSION).$(PATCHLEVEL),6.18)
+CFLAGS_vfs.o += -DCOMPRESSFS_LINUX_6_18
+RUSTFLAGS_reader.o += --cfg compressfs_linux_6_18
+endif
