@@ -9392,6 +9392,12 @@ static void verify_indexed_wide(void)
 	      "full-file FIEMAP reports the verified count without tree reads");
 	printf("VM: indexed full-file FIEMAP counted %u mappings without tree reads\n",
 	       extent_count_query.fm_mapped_extents);
+	if (compressed) {
+		check(lseek(fd, midpoint + 1, SEEK_DATA) == midpoint + 1 &&
+		      lseek(fd, 0, SEEK_HOLE) == end && io_metric(root, "read_windows") == count_reads,
+		      "seek across the dense compressed file without reading the extent tree");
+		puts("VM: indexed dense sparse-seek queries needed no extent tree reads");
+	}
 	check(pread(fd, &marker, 1, midpoint) == 1 && marker == 'M' &&
 	      pread(fd, &marker, 1, (count - 1) * CHUNK) == 1 && marker == 'T',
 	      "read markers from separate extent branches at the midpoint and end");

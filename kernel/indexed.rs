@@ -308,8 +308,15 @@ unsafe extern "C" fn cfs_seek_indexed(
         if offset >= inode.record.size {
             return Err(ENXIO);
         }
-        if mount.verified && offset >= inode.payload_end {
-            return if data { Err(ENXIO) } else { Ok(offset) };
+        if mount.verified {
+            if offset >= inode.payload_end {
+                return if data { Err(ENXIO) } else { Ok(offset) };
+            }
+            // Verified mappings cannot overlap, so these equal totals
+            // prove that every byte before the final mapping is present.
+            if inode.payload.mapped == inode.payload_end {
+                return Ok(if data { offset } else { inode.payload_end });
+            }
         }
         let checkpoint = mount.checkpoint;
         let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
