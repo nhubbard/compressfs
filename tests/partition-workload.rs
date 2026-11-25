@@ -151,6 +151,12 @@ fn exercise_file(
             timing.file_sync.measure(|| file.sync_all())?;
         }
     } else {
+        if !fs::symlink_metadata(path)?.is_file() {
+            return Err(io::Error::other(format!(
+                "expected a regular file at {}",
+                path.display()
+            )));
+        }
         let mut file = File::open(path)?;
         for slot in 0..slots {
             fill(&mut expected, id, slot, rounds);
@@ -185,6 +191,8 @@ fn worker(
 
     if write {
         fs::create_dir(&path)?;
+    } else if !fs::symlink_metadata(&path)?.is_dir() {
+        return Err(io::Error::other("expected a worker directory"));
     }
     for file in 0..files {
         let final_path = path.join(format!("artifact-{file}"));
@@ -256,6 +264,8 @@ fn main() -> io::Result<()> {
     let started = Instant::now();
     if write {
         fs::create_dir(root)?;
+    } else if !fs::symlink_metadata(root)?.is_dir() {
+        return Err(io::Error::other("expected a workload directory"));
     }
     let mut timing = thread::scope(|scope| -> io::Result<Timings> {
         let jobs: Vec<_> = (0..workers)
@@ -275,6 +285,10 @@ fn main() -> io::Result<()> {
         }
         Ok(combined)
     })?;
+    let entries = fs::read_dir(root)?.try_fold(0, |count, entry| entry.map(|_| count + 1))?;
+    if entries != workers {
+        return Err(io::Error::other("unexpected number of worker entries"));
+    }
     if write {
         let parent = root.parent().filter(|path| !path.as_os_str().is_empty());
         for path in [root, parent.unwrap_or(Path::new("."))] {
