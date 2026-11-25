@@ -3323,13 +3323,13 @@ unsafe extern "C" fn cfs_indexed_entry(
             (1, &[][..])
         } else {
             let start = mount.entries.partition_point(|entry| entry.parent < parent);
-            let end = mount
-                .entries
-                .partition_point(|entry| entry.parent <= parent);
-            let entries = &mount.entries[start..end];
+            let entries = &mount.entries[start..];
             let found = if name.is_null() {
-                entries.get(selector)
+                // Ordinal lookup needs only the start of the parent range.
+                entries.get(selector).filter(|entry| entry.parent == parent)
             } else {
+                let end = entries.partition_point(|entry| entry.parent == parent);
+                let entries = &entries[..end];
                 // SAFETY: The caller lends exactly selector bytes from a live qstr.
                 let name = unsafe { slice::from_raw_parts(name, selector) };
                 entries

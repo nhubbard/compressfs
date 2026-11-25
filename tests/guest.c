@@ -11,6 +11,7 @@
 #include <linux/fiemap.h>
 #include <poll.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <stdbool.h>
 #include <signal.h>
 #include <stdio.h>
@@ -8516,6 +8517,77 @@ static void expect_native_mkfs(const char *device, bool force, const char *uuid,
 	      WEXITSTATUS(status) == expected, "native mkfs helper exit status");
 }
 
+static void verify_namespace_directory_cookies(void)
+{
+	struct guest_dirent {
+		uint64_t ino;
+		int64_t next;
+		uint16_t length;
+		uint8_t type;
+		char name[];
+	};
+	enum { FILES = 256 };
+	bool seen[FILES] = {};
+	unsigned char buffer[64] __attribute__((aligned(8)));
+	unsigned char replay[sizeof(buffer)] __attribute__((aligned(8)));
+	int dir = open_file(ROOT "/namespace/worker-0");
+	off_t cookie = 0;
+	unsigned int dots = 0, files = 0, calls = 0;
+
+	for (;;) {
+		ssize_t count = syscall(SYS_getdents64, dir, buffer, sizeof(buffer));
+
+		check(count >= 0, "read the indexed directory with a small buffer");
+		if (!count)
+			break;
+		/* Replay a mid-directory cookie returned by an earlier syscall. */
+		if (++calls == 50) {
+			check(lseek(dir, cookie, SEEK_SET) == cookie &&
+			      syscall(SYS_getdents64, dir, replay, sizeof(replay)) == count,
+			      "resume indexed directory enumeration at an earlier cookie");
+		}
+		for (size_t offset = 0; offset < (size_t)count;) {
+			const struct guest_dirent *entry = (const void *)(buffer + offset);
+			const size_t header = offsetof(struct guest_dirent, name);
+
+			check((size_t)count - offset > header && entry->length > header &&
+			      entry->length <= (size_t)count - offset &&
+			      memchr(entry->name, 0, entry->length - header) && entry->next > cookie,
+			      "read a complete indexed directory record and advancing cookie");
+			if (calls == 50) {
+				const struct guest_dirent *again = (const void *)(replay + offset);
+
+				check(again->length == entry->length && again->next == entry->next &&
+				      again->ino == entry->ino && again->type == entry->type &&
+				      !memcmp(again->name, entry->name, strlen(entry->name) + 1),
+				      "replaying an indexed directory cookie returns the same records");
+			}
+			if (!strcmp(entry->name, ".") || !strcmp(entry->name, "..")) {
+				check(dots < 2 && !files && entry->type == DT_DIR &&
+				      !strcmp(entry->name, dots ? ".." : "."), "verify directory dot records");
+				dots++;
+			} else {
+				unsigned int file;
+				int consumed = 0;
+				struct stat info;
+
+				check(sscanf(entry->name, "artifact-%u%n", &file, &consumed) == 1 &&
+				      consumed && !entry->name[consumed] && file < FILES && !seen[file] &&
+				      entry->type == DT_REG && fstatat(dir, entry->name, &info, 0) == 0 &&
+				      info.st_ino == entry->ino && info.st_size == 0,
+				      "enumerate each indexed artifact exactly once with the correct inode");
+				seen[file] = true;
+				files++;
+			}
+			cookie = entry->next;
+			offset += entry->length;
+		}
+	}
+	check(dots == 2 && files == FILES && calls > 50 && close(dir) == 0,
+	      "verify full indexed directory enumeration and EOF");
+	puts("VM: indexed directory cookies resume without missing or duplicating files");
+}
+
 static void verify_indexed_mkfs(void)
 {
 	static const unsigned char expected_uuid[] = {
@@ -8633,6 +8705,7 @@ static void verify_indexed_mkfs(void)
 			namespace[1] = "verify";
 			run_partition_command(namespace);
 			puts("VM: 1024 separately published empty files verified after remount");
+			verify_namespace_directory_cookies();
 		}
 		if (lean) {
 			compare_partition_lean_outputs();
