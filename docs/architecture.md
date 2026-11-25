@@ -48,6 +48,13 @@ six `vm-nvme-indexed-sync-lifecycle` cases. The 4 KiB readahead trace
 confirmed three read windows with pairing and four without it. The
 lifecycle cases recovered committed data after abrupt shutdown
 following `syncfs`, freeze, and synchronized FIEMAP on both sector sizes.
+At `6630e0b`, the expanded LTS `check-nvme-qualification` completed
+with 17 guest pass markers. This includes the 4 KiB unlink, unnamed file,
+and symlink power-cut probes. Each sector size completed three 256 MiB
+write passes with a 1 MiB fsync cadence, and offline reads verified all
+256 MiB from each retained checkpoint. The 700 GB logical fixture
+passed remount and post-run fsck verified 5,340,587 unique payloads in
+9.582 seconds on the host fixture.
 The full LTS regression matrix also passed after correcting the wide
 readahead test to allow equal command counts across its paired and
 unpaired passes. The indexed partition test still requires coalescing
