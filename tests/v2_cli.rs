@@ -831,6 +831,81 @@ fn salvage_reports_nested_paths_with_escaped_bytes() {
 }
 
 #[test]
+fn in_place_repair_preserves_independently_valid_conflicting_checkpoints() {
+    use compressfs::{
+        extent_tree::{self, PAGE_SIZE},
+        indexed_checkpoint::IndexedCheckpoint,
+        paged_checkpoint::{Checkpoint, DATA_START},
+    };
+
+    let scratch = Scratch::create();
+    fs::create_dir(scratch.0.join("tree")).unwrap();
+    fs::write(scratch.0.join("tree/sample"), b"shared").unwrap();
+    let capacity = 65536;
+    let block = PAGE_SIZE as u64;
+    for (version, source, key) in [
+        ("--paged", "tree/sample", (1, 0)),
+        ("--indexed", "tree", (2, 0)),
+    ] {
+        let image = &version[2..];
+        let path = scratch.0.join(image);
+        assert!(scratch.run_version(version, &[
+            "format", image, "65536", "1bfb0449885b9ae2ce530fa87a304326", source,
+        ]).status.success());
+        let file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let mut older = [0; PAGE_SIZE];
+        file.read_exact_at(&mut older, 0).unwrap();
+        let root = if version == "--paged" {
+            Checkpoint::decode(&older, 0, capacity).unwrap().extent_root
+        } else {
+            IndexedCheckpoint::decode(&older, 0, capacity).unwrap().extent_root
+        };
+        let mut extent = extent_tree::lookup(root, DATA_START, capacity, 0, key,
+            |offset, page| file.read_exact_at(page, offset),
+        ).unwrap().unwrap();
+        // The newer root describes the same valid bytes as a different
+        // allocation. Only the combined ownership check can reject it.
+        extent.generation = 1;
+        let newer_root = extent_tree::build(
+            capacity - block, capacity, DATA_START, capacity, 1, [Ok((key, extent))],
+            |offset, page| file.write_all_at(page, offset),
+        ).unwrap();
+        let mut newer = [0; PAGE_SIZE];
+        if version == "--paged" {
+            newer = Checkpoint {
+                sequence: 1,
+                extent_root: newer_root,
+                extent_pages: None,
+                ..Checkpoint::decode(&older, 0, capacity).unwrap()
+            }.encode().unwrap();
+        } else {
+            IndexedCheckpoint {
+                sequence: 1,
+                extent_root: newer_root,
+                ..IndexedCheckpoint::decode(&older, 0, capacity).unwrap()
+            }.encode(&mut newer).unwrap();
+        }
+
+        assert_eq!(scratch.fsck(&["-n", image]).status.code(), Some(0));
+        file.write_all_at(&[0; PAGE_SIZE], 0).unwrap();
+        file.write_all_at(&newer, block).unwrap();
+        let alone = scratch.fsck(&["-n", image]);
+        assert_eq!(alone.status.code(), Some(4), "{version}: {alone:?}");
+        assert!(String::from_utf8_lossy(&alone.stderr).contains("alternate checkpoint invalid"));
+        file.write_all_at(&older, 0).unwrap();
+        let before = fs::read(&path).unwrap();
+        let refused = scratch.fsck(&["--repair-in-place", image]);
+        assert_eq!(refused.status.code(), Some(4), "{version}: {refused:?}");
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("verify separately but conflict"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let copy = format!("{image}-copy");
+        assert_eq!(scratch.fsck(&["--repair-copy", &copy, image]).status.code(), Some(1));
+        assert_eq!(scratch.fsck(&["-n", &copy]).status.code(), Some(0));
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+}
+
+#[test]
 fn fsck_checks_paged_checkpoints_and_payloads() {
     use compressfs::{
         extent_tree::{self, Extent, PAGE_SIZE},

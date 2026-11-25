@@ -526,18 +526,29 @@ pub(crate) fn repair(
             Ok(())
         })?
     };
-    if !retained.degraded {
+    let joint_error = if retained.degraded {
+        None
+    } else {
         match verify(file, &retained) {
             Ok(_) => {
                 return Err(crate::invalid(
                     "indexed checkpoints and payloads are healthy",
                 ))
             }
-            Err(error) if recoverable(&error) => {}
+            Err(error) if recoverable(&error) => Some(error),
             Err(error) => return Err(error),
         }
-    }
+    };
     let (checkpoint, usage) = repair_candidate(file, &retained)?;
+    if output.is_none() && checkpoint == retained.current {
+        if let (Some(older), Some(joint_error)) = (retained.previous, joint_error) {
+            match verify(file, &surviving(older)) {
+                Ok(_) => return Err(crate::check::ambiguous_checkpoint_repair("indexed", joint_error)),
+                Err(error) if recoverable(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
     let current = IndexedCheckpoint {
         sequence: checkpoint
             .sequence

@@ -311,14 +311,25 @@ fn repair_paged(file: &File, capacity: u64, output: Option<&Path>) -> io::Result
             Ok(())
         })?
     };
-    if !checkpoints.degraded() {
+    let joint_error = if checkpoints.degraded() {
+        None
+    } else {
         match verify_paged(file, &checkpoints) {
             Ok(_) => return Err(invalid("paged checkpoints and payloads are healthy")),
-            Err(error) if is_paged_damage(&error) => {}
+            Err(error) if is_paged_damage(&error) => Some(error),
             Err(error) => return Err(error),
         }
-    }
+    };
     let selected = newest_verified_paged(file, &checkpoints)?;
+    if output.is_none() && selected == *checkpoints.current() {
+        if let (Some(older), Some(joint_error)) = (checkpoints.previous(), joint_error) {
+            match verify_paged(file, &CheckpointSet::single(*older)) {
+                Ok(_) => return Err(ambiguous_checkpoint_repair("paged", joint_error)),
+                Err(error) if is_paged_damage(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
     let latest = Checkpoint {
         sequence: selected
             .sequence
@@ -358,6 +369,13 @@ fn repair_paged(file: &File, capacity: u64, output: Option<&Path>) -> io::Result
         println!("Repaired paged checkpoints from sequence {}", selected.sequence);
     }
     Ok(1)
+}
+
+pub(super) fn ambiguous_checkpoint_repair(family: &str, cause: io::Error) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("both {family} checkpoints verify separately but conflict; use copy repair: {cause}"),
+    )
 }
 
 pub(super) fn is_paged_damage(error: &io::Error) -> bool {
