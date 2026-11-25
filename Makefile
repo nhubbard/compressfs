@@ -253,6 +253,12 @@ vm-paged-checkpoint-read-fault: tools module
 	VM_PAGED_FAULT_SLOT=0 VM_LOG="$${VM_LOG_PREFIX:-build/vm-paged-checkpoint-read-fault}-0.log" ./tests/run-vm.sh --paged-checkpoint-read-fault
 	VM_PAGED_FAULT_SLOT=1 VM_LOG="$${VM_LOG_PREFIX:-build/vm-paged-checkpoint-read-fault}-1.log" ./tests/run-vm.sh --paged-checkpoint-read-fault
 
+.PHONY: vm-indexed-attributes
+vm-indexed-attributes: tools module
+	VM_ATTRIBUTE_FAULT=none VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-attributes}.log" ./tests/run-vm.sh --indexed-attributes
+	VM_ATTRIBUTE_FAULT=preflush VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-attributes}-preflush.log" ./tests/run-vm.sh --indexed-attributes
+	VM_ATTRIBUTE_FAULT=final VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-attributes}-final.log" ./tests/run-vm.sh --indexed-attributes
+
 .PHONY: vm-indexed-checkpoint-read-fault
 vm-indexed-checkpoint-read-fault: tools module
 	VM_INDEXED_FAULT_SLOT=0 VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-checkpoint-read-fault}-0.log" ./tests/run-vm.sh --indexed-checkpoint-read-fault

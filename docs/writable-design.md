@@ -87,6 +87,13 @@ File writes preserve the attribute tree, and inode retirement removes
 its attribute records in the same checkpoint. Access to other
 persistent namespaces is pending.
 
+`make vm-indexed-attributes` exercises normal mutations and injects an
+I/O error at each checkpoint flush. It checks the live value, ctime,
+and write-frozen state after the error. Offline fsck and a fresh guest
+verify the recovered volume. A preflush error preserves the original
+generation. After a final-flush error either whole generation can
+survive, with matching attribute bytes and ctime.
+
 The attribute-capable header keeps the extended indexed magic and
 stores `CFSATTR1` at byte 72 followed by a little-endian 64-bit root at
 byte 80. A zero root denotes an empty attribute index. Remaining

@@ -1392,10 +1392,40 @@ elif [[ "$mode" == --indexed-mkfs ]]; then
   fi
   probe_marker=COMPRESSFS_INDEXED_MKFS_PASS
 elif [[ "$mode" == --indexed-attributes ]]; then
-  qemu_args+=(-drive "if=virtio,format=raw,file=$work/powercut.cfs")
-  qemu_args+=(-drive "if=virtio,format=raw,file=$work/bad-attributes.cfs")
-  cmdline+=" compressfs_io_probe=indexed-attributes"
-  probe_marker=COMPRESSFS_INDEXED_ATTRIBUTES_PASS
+  attribute_fault=${VM_ATTRIBUTE_FAULT:-none}
+  drive=$work/powercut.cfs
+  case "$attribute_fault" in
+    none)
+      cmdline+=" compressfs_io_probe=indexed-attributes"
+      probe_marker=COMPRESSFS_INDEXED_ATTRIBUTES_PASS
+      ;;
+    preflush|final)
+      cat > "$work/attribute-flush.conf" <<'RULE'
+[inject-error]
+event = "flush_to_disk"
+errno = "5"
+once = "on"
+RULE
+      if [[ "$attribute_fault" == final ]]; then
+        cat >> "$work/attribute-flush.conf" <<'RULE'
+state = "2"
+
+[set-state]
+event = "flush_to_disk"
+state = "1"
+new_state = "2"
+RULE
+      fi
+      drive=blkdebug:$work/attribute-flush.conf:$drive
+      cmdline+=" compressfs_io_probe=indexed-attributes-$attribute_fault"
+      probe_marker=COMPRESSFS_INDEXED_ATTRIBUTE_FAULT_PASS
+      ;;
+    *) printf 'Invalid VM_ATTRIBUTE_FAULT: %s\n' "$attribute_fault" >&2; exit 2 ;;
+  esac
+  qemu_args+=(-drive "if=virtio,index=0,format=raw,cache=writeback,werror=report,file=$drive")
+  if [[ "$attribute_fault" == none ]]; then
+    qemu_args+=(-drive "if=virtio,index=1,format=raw,file=$work/bad-attributes.cfs")
+  fi
 elif [[ "$mode" == --indexed-salvage ]]; then
   cmdline+=" compressfs_io_probe=indexed-salvage"
   probe_marker=COMPRESSFS_INDEXED_SALVAGE_PASS
@@ -1591,7 +1621,8 @@ if ! rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"; then
 fi
 if [[ "$mode" == --indexed-attributes ]]; then
   "$fsck" -n "$work/powercut.cfs" | tee -a "$log"
-  python3 - "$work/powercut.cfs" <<'ATTRIBUTES_REAPED'
+  if [[ "$attribute_fault" == none ]]; then
+    python3 - "$work/powercut.cfs" <<'ATTRIBUTES_REAPED'
 import struct
 import sys
 
@@ -1600,6 +1631,14 @@ with open(sys.argv[1], "rb") as image:
 latest = max(slots, key=lambda page: struct.unpack_from("<Q", page, 32)[0])
 assert struct.unpack_from("<Q", latest, 80)[0] == 0
 ATTRIBUTES_REAPED
+  else
+    # Use a fresh guest and an ordinary drive to verify the durable result.
+    qemu_args[-1]="if=virtio,index=0,format=raw,readonly=on,file=$work/powercut.cfs"
+    timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
+      -append "${cmdline/indexed-attributes-$attribute_fault/indexed-attributes-recovered-$attribute_fault}" \
+      2>&1 | tee -a "$log"
+    rg -q '^COMPRESSFS_INDEXED_ATTRIBUTE_RECOVERY_PASS[[:space:]]*$' "$log"
+  fi
 fi
 if rg -n "$faults" "$log"; then
   exit 1

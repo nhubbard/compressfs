@@ -9313,6 +9313,49 @@ static void verify_indexed_salvage_volume(const char *device)
 	free(expected);
 }
 
+static void verify_indexed_attribute_fault(bool final, bool recovered)
+{
+	char value[4097];
+	struct stat before, after;
+	unsigned long long sequence;
+	int fd, root;
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "attribute fault devtmpfs");
+	load("/compressfs.ko", "");
+	check(mount("/dev/vda", ROOT, "compressfs", recovered ? MS_RDONLY : 0,
+		    "verify_allocations") == 0, "mount attribute fault volume");
+	root = open_file(ROOT);
+	fd = open_file(ROOT "/sample");
+	sequence = report_metric(root, STATS_XATTR, "sequence");
+	check(fstat(fd, &before) == 0, "read attribute fault inode ctime");
+	if (recovered) {
+		check(sequence == 1 || (final && sequence == 2), "recover allowed xattr generation");
+		check((before.st_ctim.tv_sec || before.st_ctim.tv_nsec) == (sequence == 2),
+		      "recover ctime from the same generation as the attribute");
+	} else {
+		memset(value, 'N', sizeof(value));
+		check(sequence == 1 &&
+		      fsetxattr(fd, "user.fixture", value, sizeof(value), XATTR_REPLACE) == -1 &&
+		      errno == EIO, "attribute replacement reports the injected flush error");
+		check(fstat(fd, &after) == 0 &&
+		      after.st_ctim.tv_sec == before.st_ctim.tv_sec &&
+		      after.st_ctim.tv_nsec == before.st_ctim.tv_nsec &&
+		      report_metric(root, STATS_XATTR, "sequence") == sequence &&
+		      report_metric(root, STATS_XATTR, "frozen") == final &&
+		      io_metric(root, "preflush_errors") == !final &&
+		      io_metric(root, "final_flush_errors") == final,
+		      "failed attribute publication preserves ctime and reports commit state");
+	}
+	check(fgetxattr(fd, "user.fixture", value, sizeof(value)) == sizeof(value),
+	      "read complete attribute after flush failure");
+	for (size_t i = 0; i < sizeof(value); i++)
+		check(value[i] == (sequence == 2 ? 'N' : 'X'), "attribute bytes match checkpoint");
+	check(close(fd) == 0 && close(root) == 0 && umount(ROOT) == 0,
+	      "unmount attribute fault volume");
+	puts(recovered ? "COMPRESSFS_INDEXED_ATTRIBUTE_RECOVERY_PASS" :
+	     "COMPRESSFS_INDEXED_ATTRIBUTE_FAULT_PASS");
+}
+
 static void verify_indexed_attributes(void)
 {
 	char contents[16];
@@ -10158,6 +10201,9 @@ int main(void)
 			verify_indexed_decode_cache_fault();
 		else if (probe && !strcmp(probe, "indexed-attributes"))
 			verify_indexed_attributes();
+		else if (probe && !strncmp(probe, "indexed-attributes-", sizeof("indexed-attributes-") - 1))
+			verify_indexed_attribute_fault(strstr(probe, "final") != NULL,
+						       strstr(probe, "recovered") != NULL);
 		else if (probe && !strcmp(probe, "indexed-salvage"))
 			verify_indexed_salvage();
 		else if (probe && !strcmp(probe, "indexed-write-enospc"))
