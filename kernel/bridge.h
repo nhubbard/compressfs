@@ -68,15 +68,16 @@ int cfs_set_indexed_attrs(struct super_block *sb, u8 *metadata, u64 number,
 		      u16 mode, u32 uid, u32 gid, bool set_atime, bool set_mtime,
 			  s64 atime_ns, s64 mtime_ns, s64 ctime_ns, u64 *free_blocks, u32 *failure_stage);
 int cfs_indexed_next_inode(const u8 *metadata, u64 *number);
-int cfs_add_indexed_name(struct super_block *sb, u8 *metadata, u64 parent,
-			 const struct cfs_entry *entry, bool link, bool linkable,
-			 const char *target, size_t target_len,
-			 u64 *free_blocks, u32 *failure_stage);
-int cfs_rename_indexed(struct super_block *sb, u8 *metadata, u64 old_parent, u64 new_parent,
-		       const struct cfs_entry *source, const struct cfs_entry *target,
-		       bool exchange, u64 *free_blocks, u32 *failure_stage);
-int cfs_remove_indexed(struct super_block *sb, u8 *metadata, u64 parent,
-		       const struct cfs_entry *entry, u64 *free_blocks, u32 *failure_stage);
+struct cfs_indexed_update;
+int cfs_prepare_indexed_name(struct super_block *sb, u8 *metadata, u64 parent,
+			     const struct cfs_entry *entry, bool link, bool linkable,
+			     const char *target, size_t target_len,
+			     struct cfs_indexed_update **prepared);
+int cfs_prepare_indexed_rename(struct super_block *sb, u8 *metadata, u64 old_parent, u64 new_parent,
+			       const struct cfs_entry *source, const struct cfs_entry *target,
+			       bool exchange, struct cfs_indexed_update **prepared);
+int cfs_prepare_indexed_remove(struct super_block *sb, u8 *metadata, u64 parent,
+			       const struct cfs_entry *entry, struct cfs_indexed_update **prepared);
 u64 cfs_indexed_next_orphan(const u8 *metadata, u64 after);
 int cfs_reap_indexed(struct super_block *sb, u8 *metadata, u64 number,
 		     u64 *free_blocks, u32 *failure_stage);
@@ -265,7 +266,6 @@ u64 cfs_find_paged_trim_range(const u8 *state, u64 start, u64 length, u64 minlen
 int cfs_overwrite_paged(struct cfs_read_state *read, u8 *state, u64 offset,
 			const u8 *input, size_t length, u64 raw_budget,
 			struct cfs_paged_space *verified_space, u32 *failure_stage);
-struct cfs_indexed_update;
 int cfs_prepare_write_indexed(struct cfs_read_state *read, u8 *state, u64 number,
 			      u64 offset, const u8 *input, size_t length, s64 now_ns, bool defer_raw,
 			      u64 *logical, u64 *allocated, size_t *written,

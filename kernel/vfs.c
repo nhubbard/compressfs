@@ -1991,6 +1991,23 @@ static void cfs_paged_commit_result(struct inode *inode, int ret, u32 failure_st
 	}
 }
 
+/* The caller owns the checkpoint slot and holds snapshot_lock exclusively. */
+static int cfs_publish_indexed_update(struct cfs_sb *s, struct cfs_indexed_update *prepared,
+				      u32 *failure_stage)
+{
+	int ret;
+
+	/* Readers can keep using the old roots during slot publication. */
+	WRITE_ONCE(s->private_checkpoint, true);
+	up_write(&s->snapshot_lock);
+	ret = cfs_publish_update_indexed(s->read.sb, prepared, failure_stage);
+	down_write(&s->snapshot_lock);
+	cfs_apply_update_indexed(s->read.sb, s->metadata, prepared, &s->info.free_blocks, !ret);
+	WRITE_ONCE(s->private_checkpoint, false);
+	cfs_checkpoint_slot_released(s);
+	return ret;
+}
+
 /* The caller holds i_rwsem exclusively. Paged writes publish synchronously. */
 static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input, size_t len, u64 punch_end)
 {
@@ -2047,17 +2064,8 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 							 offset, punch_end, now_ns, &allocated,
 							 &prepared);
 		}
-		if (!ret) {
-			/* Readers can keep using the old roots during slot publication. */
-			WRITE_ONCE(s->private_checkpoint, true);
-			up_write(&s->snapshot_lock);
-			ret = cfs_publish_update_indexed(inode->i_sb, prepared, &failure_stage);
-			down_write(&s->snapshot_lock);
-			cfs_apply_update_indexed(inode->i_sb, s->metadata, prepared,
-						 &s->info.free_blocks, !ret);
-			WRITE_ONCE(s->private_checkpoint, false);
-			cfs_checkpoint_slot_released(s);
-		}
+		if (!ret)
+			ret = cfs_publish_indexed_update(s, prepared, &failure_stage);
 	} else if (input) {
 		u64 reserve = s->info.chunk_size / CFS_BLOCK + 1;
 		u64 raw_budget = s->cold_seconds && s->info.free_blocks > reserve ?
@@ -2619,6 +2627,7 @@ static int cfs_indexed_create_node(struct mnt_idmap *idmap, struct inode *dir,
 	};
 	struct inode *inode = NULL;
 	struct timespec64 now;
+	struct cfs_indexed_update *prepared;
 	unsigned int nofs;
 	u32 failure_stage = 0;
 	u64 number;
@@ -2651,8 +2660,10 @@ static int cfs_indexed_create_node(struct mnt_idmap *idmap, struct inode *dir,
 	entry.mode = inode->i_mode;
 	entry.uid = i_uid_read(inode);
 	entry.gid = i_gid_read(inode);
-	ret = cfs_add_indexed_name(sb, s->metadata, dir->i_ino, &entry, false, false,
-				 target, target_len, &s->info.free_blocks, &failure_stage);
+	ret = cfs_prepare_indexed_name(sb, s->metadata, dir->i_ino, &entry, false, false,
+				 target, target_len, &prepared);
+	if (!ret)
+		ret = cfs_publish_indexed_update(s, prepared, &failure_stage);
 	if (!ret) {
 		s->commit.sequence++;
 		s->info.entries++;
@@ -2768,6 +2779,7 @@ static int cfs_indexed_rename(struct inode *old_dir, struct dentry *old,
 	struct cfs_entry target = { .name = new->d_name.name, .len = new->d_name.len };
 	bool exchange = flags & RENAME_EXCHANGE;
 	struct timespec64 now;
+	struct cfs_indexed_update *prepared;
 	unsigned int nofs;
 	u32 failure_stage = 0;
 	int ret;
@@ -2790,8 +2802,10 @@ static int cfs_indexed_rename(struct inode *old_dir, struct dentry *old,
 	else if (s->commit.frozen)
 		ret = -EIO;
 	else
-		ret = cfs_rename_indexed(sb, s->metadata, old_dir->i_ino, new_dir->i_ino,
-					 &source, &target, exchange, &s->info.free_blocks, &failure_stage);
+		ret = cfs_prepare_indexed_rename(sb, s->metadata, old_dir->i_ino, new_dir->i_ino,
+					 &source, &target, exchange, &prepared);
+	if (!ret)
+		ret = cfs_publish_indexed_update(s, prepared, &failure_stage);
 	if (!ret) {
 		s->commit.sequence++;
 		cfs_indexed_update_dir_times(old_dir, now);
@@ -2919,14 +2933,17 @@ static int cfs_remove_name(struct inode *dir, struct dentry *dentry)
 			cfs_unlink_paged(dir->i_sb, s->metadata, &s->paged_space, &failure_stage);
 		cfs_paged_commit_result(inode, ret, failure_stage);
 	} else if (indexed) {
+		struct cfs_indexed_update *prepared;
 		struct timespec64 now = current_time(dir);
 
 		entry.ctime_ns = timespec64_to_ns(&now);
 		entry.name = dentry->d_name.name;
 		entry.len = dentry->d_name.len;
 		ret = s->commit.frozen ? -EIO :
-			cfs_remove_indexed(dir->i_sb, s->metadata, dir->i_ino, &entry,
-					   &s->info.free_blocks, &failure_stage);
+			cfs_prepare_indexed_remove(dir->i_sb, s->metadata, dir->i_ino, &entry,
+					   &prepared);
+		if (!ret)
+			ret = cfs_publish_indexed_update(s, prepared, &failure_stage);
 		if (!ret) {
 			s->commit.sequence++;
 			cfs_indexed_update_dir_times(dir, now);
@@ -2975,6 +2992,7 @@ static int cfs_indexed_link(struct dentry *source, struct inode *dir, struct den
 		.index = inode->i_ino - CFS_FIRST_INO,
 	};
 	struct timespec64 now;
+	struct cfs_indexed_update *prepared;
 	unsigned int nofs;
 	u32 failure_stage = 0;
 	int ret;
@@ -2990,9 +3008,11 @@ static int cfs_indexed_link(struct dentry *source, struct inode *dir, struct den
 	else if (s->commit.frozen)
 		ret = -EIO;
 	else
-		ret = cfs_add_indexed_name(sb, s->metadata, dir->i_ino, &entry, true,
+		ret = cfs_prepare_indexed_name(sb, s->metadata, dir->i_ino, &entry, true,
 					   inode_state_read_once(inode) & I_LINKABLE,
-					   NULL, 0, &s->info.free_blocks, &failure_stage);
+					   NULL, 0, &prepared);
+	if (!ret)
+		ret = cfs_publish_indexed_update(s, prepared, &failure_stage);
 	if (!ret) {
 		s->commit.sequence++;
 		cfs_indexed_update_dir_times(dir, now);

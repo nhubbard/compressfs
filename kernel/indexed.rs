@@ -1489,6 +1489,28 @@ struct IndexedUpdate {
     deferred_bytes: usize,
 }
 
+// SAFETY: The caller pins the device and mount, serializes staging, and
+// lends an exclusive output slot that takes ownership of the update.
+unsafe fn prepare_indexed_update(
+    sb: *mut c_void,
+    mount: &IndexedMount,
+    next: IndexedCheckpoint,
+    extent_edits: &[IndexedExtentEdit],
+    scratch: &mut Buffer,
+    prepared: *mut *mut IndexedUpdate,
+) -> Result {
+    let updated = unsafe { validate_indexed_update(sb, mount, next, extent_edits, scratch)? };
+    let staged = KBox::new(IndexedUpdate {
+        current: mount.checkpoint,
+        updated,
+        slot: Buffer::new(PAGE)?,
+        deferred_chunks: 0,
+        deferred_bytes: 0,
+    }, GFP_KERNEL)?;
+    unsafe { prepared.write(KBox::into_raw(staged)) };
+    Ok(())
+}
+
 // Reservations are sorted and drawn from the published free ranges. Pin
 // the last complete private root until the next edit has been fully staged.
 fn indexed_write_gaps<'a>(
@@ -2261,19 +2283,10 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
             extent_root,
             ..current
         };
-        // SAFETY: C pins the device and holds the current snapshot exclusively.
-        let updated = unsafe { validate_indexed_update(sb, mount, next, &[], scratch)? };
-        let staged = KBox::new(IndexedUpdate {
-            current,
-            updated,
-            slot: Buffer::new(PAGE)?,
-            deferred_chunks: 0,
-            deferred_bytes: 0,
-        }, GFP_KERNEL)?;
-        // SAFETY: C lends distinct writable outputs and takes ownership of staged.
+        // SAFETY: C pins the device, serializes staging, and lends distinct writable outputs.
         unsafe {
+            prepare_indexed_update(sb, mount, next, &[], scratch, prepared)?;
             allocated.write(total);
-            prepared.write(KBox::into_raw(staged));
         }
         Ok(())
     });
@@ -2703,7 +2716,7 @@ unsafe extern "C" fn cfs_indexed_next_inode(metadata: *const u8, number: *mut u6
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_add_indexed_name(
+unsafe extern "C" fn cfs_prepare_indexed_name(
     sb: *mut c_void,
     metadata: *mut u8,
     parent: u64,
@@ -2712,8 +2725,7 @@ unsafe extern "C" fn cfs_add_indexed_name(
     linkable: bool,
     target: *const u8,
     target_len: usize,
-    free_blocks: *mut u64,
-    failure_stage: *mut u32,
+    prepared: *mut *mut IndexedUpdate,
 ) -> i32 {
     // SAFETY: The caller holds the exclusive snapshot lock and pins the mount.
     let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
@@ -2894,21 +2906,15 @@ unsafe extern "C" fn cfs_add_indexed_name(
             ..current
         };
         drop(entries);
-        // SAFETY: C pins the device and holds the exclusive publication lock.
-        unsafe {
-            finish_indexed(sb, mount, next, extent_edit.as_ref(), scratch, failure_stage)?;
-        }
-        // SAFETY: The caller lends a separate writable accounting slot.
-        unsafe {
-            free_blocks.write(mount.space.free_bytes / PAGE as u64);
-        }
+        // SAFETY: C pins the device, serializes staging, and lends the output.
+        unsafe { prepare_indexed_update(sb, mount, next, extent_edit.as_ref().map_or(&[], core::slice::from_ref), scratch, prepared)? };
         Ok(())
     });
     result.map_or_else(|error| error.to_errno(), |()| 0)
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_rename_indexed(
+unsafe extern "C" fn cfs_prepare_indexed_rename(
     sb: *mut c_void,
     metadata: *mut u8,
     old_parent: u64,
@@ -2916,8 +2922,7 @@ unsafe extern "C" fn cfs_rename_indexed(
     source: *const Entry,
     target: *const Entry,
     exchange: bool,
-    free_blocks: *mut u64,
-    failure_stage: *mut u32,
+    prepared: *mut *mut IndexedUpdate,
 ) -> i32 {
     // SAFETY: The caller holds the exclusive snapshot lock and pins the mount.
     let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
@@ -3033,27 +3038,20 @@ unsafe extern "C" fn cfs_rename_indexed(
             directory_root,
             ..current
         };
-        // SAFETY: C pins the device and holds the exclusive publication lock.
-        unsafe {
-            finish_indexed(sb, mount, next, None, scratch, failure_stage)?;
-        }
-        // SAFETY: C lends the accounting output exclusively.
-        unsafe {
-            free_blocks.write(mount.space.free_bytes / PAGE as u64);
-        }
+        // SAFETY: C pins the device, serializes staging, and lends the output.
+        unsafe { prepare_indexed_update(sb, mount, next, &[], scratch, prepared)? };
         Ok(())
     });
     result.map_or_else(|error| error.to_errno(), |()| 0)
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_remove_indexed(
+unsafe extern "C" fn cfs_prepare_indexed_remove(
     sb: *mut c_void,
     metadata: *mut u8,
     parent: u64,
     entry: *const Entry,
-    free_blocks: *mut u64,
-    failure_stage: *mut u32,
+    prepared: *mut *mut IndexedUpdate,
 ) -> i32 {
     // SAFETY: The caller holds the exclusive snapshot lock and pins the mount.
     let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
@@ -3107,14 +3105,8 @@ unsafe extern "C" fn cfs_remove_indexed(
             directory_root,
             ..current
         };
-        // SAFETY: C holds the exclusive publication lock.
-        unsafe {
-            finish_indexed(sb, mount, next, None, scratch, failure_stage)?;
-        }
-        // SAFETY: C lends this accounting output exclusively.
-        unsafe {
-            free_blocks.write(mount.space.free_bytes / PAGE as u64);
-        }
+        // SAFETY: C pins the device, serializes staging, and lends the output.
+        unsafe { prepare_indexed_update(sb, mount, next, &[], scratch, prepared)? };
         Ok(())
     });
     result.map_or_else(|error| error.to_errno(), |()| 0)

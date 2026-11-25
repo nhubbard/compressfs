@@ -406,11 +406,13 @@ file range through sparse holes and short extents. It zero-fills holes,
 stops at EOF, and accepts the same `--previous` option. If a later
 chunk fails verification, stdout can contain the verified prefix.
 
-Indexed overwrite, truncate, and hole punch prepare and verify replacement
-roots under the snapshot lock. Once the update owns the publication slot,
-readers of other inodes can continue to use the current roots while the
-checkpoint is flushed and written. The writer reacquires the lock before
-installing the replacement roots or recording a publication failure.
+Indexed data writes, resize, hole punch, and namespace changes prepare
+and verify replacement roots under the snapshot lock. Once the update
+owns the publication slot, readers of unrelated inodes can continue to
+use the current roots while the checkpoint is flushed and written. The
+writer reacquires the lock before installing the replacement roots or
+recording a publication failure. The VFS directory locks still serialize
+lookups and mutations of the affected directories.
 
 A writable indexed mount can opt into the cold-data worker with
 `recompress=SECONDS`. With free space for a contiguous raw payload and
