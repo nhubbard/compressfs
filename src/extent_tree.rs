@@ -196,11 +196,23 @@ impl AllocationUsage {
     }
 
     pub(crate) fn copy_ranges(&self) -> impl Iterator<Item = core::ops::Range<u64>> + '_ {
-        self.occupied.iter().map(|(&offset, allocation)| {
-            let end = allocation.payload.map_or(allocation.end, |(_, extent)| {
-                offset + u64::from(extent.stored)
-            });
-            offset..end
+        let mut claims = self
+            .occupied
+            .iter()
+            .map(|(&offset, allocation)| {
+                let end = allocation.payload.map_or(allocation.end, |(_, extent)| {
+                    offset + u64::from(extent.stored)
+                });
+                offset..end
+            })
+            .peekable();
+        // Extend a copy only through contiguous initialized bytes.
+        core::iter::from_fn(move || {
+            let mut range = claims.next()?;
+            while let Some(next) = claims.next_if(|next| next.start == range.end) {
+                range.end = next.end;
+            }
+            Some(range)
         })
     }
 
@@ -1324,6 +1336,27 @@ mod tests {
             assert!(error.contains("checkpoint sequence 2, inode 5, chunk"));
             assert!(error.contains("conflicts with checkpoint sequence 1,"));
         }
+    }
+
+    #[test]
+    fn copy_ranges_join_metadata_but_skip_padding_and_free_space() {
+        let root = page(4096, 0, &[((5, 0), 12288), ((5, 1), 20480)]);
+        let mut usage = verify_root_allocations(
+            &[(4096, 7, 24576)],
+            4096,
+            |_, dest| {
+                *dest = root;
+                Ok(())
+            },
+            |_, _, _| Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap();
+        usage.claim_namespace_page(8192).unwrap();
+        assert_eq!(
+            usage.copy_ranges().collect::<Vec<_>>(),
+            [4096..12289, 20480..20481]
+        );
     }
 
     #[test]
