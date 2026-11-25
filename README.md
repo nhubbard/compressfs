@@ -842,7 +842,8 @@ for the 4 KiB logical-sector case. Both targets require the matching
 The system checker can dispatch through `fsck -t compressfs -a -f SOURCE`
 after installation. Automatic and preen checks (`-a` and `-p`) verify
 the volume read-only. Force (`-f`) is accepted because every check
-already verifies the payloads. Repair is an explicit operation.
+already verifies the payloads. Force can be bundled with a check mode,
+for example `-af`. Repair is an explicit operation.
 
 `make vm-fsck-block` exercises formatting, mounting, writing, offline
 checking and repair inside a disposable guest. It also checks that the

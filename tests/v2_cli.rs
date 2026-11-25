@@ -303,6 +303,12 @@ fn fsck_repairs_a_copy_without_touching_the_source() {
     }
     let before = fs::read(&source).unwrap();
     assert_eq!(scratch.fsck(&["-a", "-f", "v2.img"]).status.code(), Some(4));
+    for flags in ["-af", "-fa", "-nf", "-fn", "-pf", "-fp"] {
+        assert_eq!(scratch.fsck(&[flags, "v2.img"]).status.code(), Some(4));
+    }
+    for flags in ["-ap", "-ff", "-yf"] {
+        assert_eq!(scratch.fsck(&[flags, "v2.img"]).status.code(), Some(16));
+    }
     assert_eq!(fs::read(&source).unwrap(), before);
     let repair = ["--repair-copy", "repaired", "v2.img"];
     assert_eq!(scratch.fsck(&repair).status.code(), Some(1));

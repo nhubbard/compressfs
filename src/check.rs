@@ -25,7 +25,10 @@ fn check_flag(flag: &OsStr) -> bool {
 fn check_options(options: &[OsString]) -> bool {
     match options {
         [] => true,
-        [flag] => check_flag(flag) || flag == "-f",
+        [flag] => {
+            check_flag(flag)
+                || matches!(flag.as_bytes(), b"-f" | b"-af" | b"-fa" | b"-nf" | b"-fn" | b"-pf" | b"-fp")
+        }
         [first, second] => {
             (first == "-f" && check_flag(second)) || (check_flag(first) && second == "-f")
         }
