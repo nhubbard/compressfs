@@ -2261,6 +2261,12 @@ fn indexed_conversion_preserves_both_checkpoints_and_source() {
     let before = fs::read(&classic).unwrap();
     let converted = run(&["convert-copy", "classic", "extended"]);
     assert!(converted.status.success(), "{:?}", converted.stderr);
+    for name in ["classic", "extended"] {
+        let report = run(&["inspect", name, "--require-healthy"]);
+        assert!(report.status.success(), "{:?}", report.stderr);
+        assert!(String::from_utf8_lossy(&report.stdout)
+            .lines().any(|line| line == format!("indexed_format={name}")));
+    }
     let extended = fs::read(scratch.0.join("extended")).unwrap();
     for offset in [0, 4096] {
         assert_eq!(&extended[offset..offset + 8], b"CFSPG003");

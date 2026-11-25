@@ -953,7 +953,11 @@ fn write_inspection(
         )?;
     } else {
         let uuid: String = current.uuid.iter().map(|byte| format!("{byte:02x}")).collect();
-        writeln!(output, "volume_uuid={uuid}")?;
+        let format = match current.format {
+            IndexedFormat::Classic => "classic",
+            IndexedFormat::Extended => "extended",
+        };
+        writeln!(output, "volume_uuid={uuid}\nindexed_format={format}")?;
     }
     let growable = if !retained.degraded && capacity.is_multiple_of(PAGE_SIZE as u64) {
         capacity - current.capacity
