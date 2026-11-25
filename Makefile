@@ -131,6 +131,7 @@ vm-nvme-indexed-write-enospc: tools module
 vm-nvme-indexed-write-enospc-4kn: tools module
 	VM_NVME_LOGICAL_SECTOR=4096 VM_INDEXED_ENOSPC_COLD=0 VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme-indexed-write-enospc-4kn}-short.log" ./tests/run-vm.sh --nvme-indexed-write-enospc
 	VM_NVME_LOGICAL_SECTOR=4096 VM_INDEXED_ENOSPC_COLD=1 VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme-indexed-write-enospc-4kn}-cold.log" ./tests/run-vm.sh --nvme-indexed-write-enospc
+	VM_NVME_LOGICAL_SECTOR=4096 VM_INDEXED_ENOSPC_COLD=0 VM_INDEXED_ENOSPC_PRIVATE=1 VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme-indexed-write-enospc-4kn}-private.log" ./tests/run-vm.sh --nvme-indexed-write-enospc
 
 .PHONY: vm-nvme-indexed-wide
 vm-nvme-indexed-wide: tools module

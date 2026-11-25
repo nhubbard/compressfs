@@ -510,6 +510,11 @@ elif [[ "$mode" == --indexed-write-enospc ]]; then
   printf 'seed' > "$work/tree/sample"
   blocks=9
   if [[ "${VM_INDEXED_ENOSPC_COLD:-0}" == 1 ]]; then blocks=105; fi
+  if [[ "${VM_INDEXED_ENOSPC_PRIVATE:-0}" == 1 ]]; then
+    [[ "${VM_INDEXED_ENOSPC_COLD:-0}" == 0 ]]
+    blocks=10
+    python3 -c 'import sys; sys.stdout.buffer.write(b"A" * 131072 + b"B" * 131072)' > "$work/tree/sample"
+  fi
   "$mkfs" --indexed format "$work/powercut.cfs" "$((blocks * 4096))" 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/tree"
 elif [[ "$mode" == --indexed-wide ]]; then
   indexed_wide_extents=${VM_INDEXED_WIDE_EXTENTS:-131073}
@@ -1287,6 +1292,7 @@ probe_marker=
 if [[ "$mode" == --indexed-write-enospc ]]; then
   cmdline+=" compressfs_io_probe=indexed-write-enospc"
   if [[ "${VM_INDEXED_ENOSPC_COLD:-0}" == 1 ]]; then cmdline+=" compressfs_enospc_cold=1"; fi
+  if [[ "${VM_INDEXED_ENOSPC_PRIVATE:-0}" == 1 ]]; then cmdline+=" compressfs_enospc_private=1"; fi
   probe_marker=COMPRESSFS_INDEXED_WRITE_ENOSPC_PASS
 elif [[ "$mode" == --indexed-mkfs ]]; then
   cmdline+=" compressfs_io_probe=indexed-mkfs"

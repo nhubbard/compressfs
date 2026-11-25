@@ -8888,6 +8888,39 @@ static void verify_indexed_cold_batch_space(const char *device)
 	puts("VM: indexed cold batch falls back to inline compression near the reserve");
 }
 
+static void verify_indexed_private_enospc(const char *device)
+{
+	const off_t offset = CHUNK - 4;
+	struct statfs space;
+	char data[8];
+
+	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount indexed two-chunk volume with one replacement budget");
+	int root = open_file(ROOT);
+	int fd = open(ROOT "/sample", O_RDWR);
+
+	check(fd >= 0 && fstatfs(fd, &space) == 0 && space.f_bavail == 3 &&
+	      report_metric(fd, STATS_XATTR, "zstd_extents") == 2,
+	      "both extents are compressed and only three blocks are free");
+	unsigned long long checks = io_metric(root, "payload_crc_calls");
+
+	check(pwrite(fd, "headtail", 8, offset) == 4 && fsync(fd) == 0 &&
+	      io_metric(root, "payload_crc_calls") - checks == 1 &&
+	      io_metric(root, "indexed_write_committed_bytes") == 4,
+	      "the private prefix exhausts the budget before decoding the next extent");
+	check(close(fd) == 0 && close(root) == 0 && umount(ROOT) == 0,
+	      "unmount the committed private prefix");
+	expect_offline_check(device, "-n", NULL, 0);
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "remount the private ENOSPC fixture");
+	fd = open_file(ROOT "/sample");
+	check(pread(fd, data, sizeof(data), offset) == sizeof(data) &&
+	      !memcmp(data, "headBBBB", sizeof(data)) &&
+	      close(fd) == 0 && umount(ROOT) == 0,
+	      "keep the original second extent after the short write");
+	puts("VM: indexed private batch exhaustion preserves the unread second extent");
+}
+
 static void verify_indexed_write_enospc(void)
 {
 	struct statfs space;
@@ -8899,6 +8932,11 @@ static void verify_indexed_write_enospc(void)
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed ENOSPC devtmpfs");
 	load("/compressfs.ko", "");
 	device = probe_device();
+	if (getenv("compressfs_enospc_private")) {
+		verify_indexed_private_enospc(device);
+		puts("COMPRESSFS_INDEXED_WRITE_ENOSPC_PASS");
+		return;
+	}
 	if (getenv("compressfs_enospc_cold")) {
 		verify_indexed_cold_batch_space(device);
 		puts("COMPRESSFS_INDEXED_WRITE_ENOSPC_PASS");
