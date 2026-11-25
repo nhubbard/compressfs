@@ -7161,11 +7161,12 @@ struct io_interval {
 struct nvme_samples {
 	uint64_t latencies[NVME_FILES * NVME_SAMPLES_PER_FILE];
 	struct io_interval reads[NVME_FILES * NVME_SAMPLES_PER_FILE];
+	struct io_interval syncs[NVME_FILES * NVME_SAMPLES_PER_FILE];
 	struct io_interval writes[NVME_WRITERS][NVME_WRITES];
 };
 
 static void sample_nvme_file(int file, int first_chunk, uint64_t *latencies,
-			     struct io_interval *intervals, bool nowait)
+			     struct io_interval *intervals, struct io_interval *syncs, bool nowait)
 {
 	char path[64];
 	unsigned char bytes[4096];
@@ -7191,6 +7192,11 @@ static void sample_nvme_file(int file, int first_chunk, uint64_t *latencies,
 		check(copied == sizeof(bytes), "read one sampled page per NVMe chunk");
 		for (size_t j = 0; j < sizeof(bytes); j++)
 			check(bytes[j] == file * 32 + chunk, "verify NVMe page");
+		if (syncs) {
+			start = monotonic_ns();
+			check(fsync(fd) == 0, "sync an unrelated clean indexed file");
+			syncs[i] = (struct io_interval){start, monotonic_ns()};
+		}
 	}
 	close(fd);
 }
@@ -7301,7 +7307,7 @@ static void sample_resident_nvme_pages(int root, uint64_t *latencies)
 
 	for (int nowait = 0; nowait <= 1; nowait++) {
 		for (int i = 0; i < NVME_FILES; i++)
-			sample_nvme_file(i, 0, latencies + i * NVME_SAMPLES_PER_FILE, NULL, nowait);
+			sample_nvme_file(i, 0, latencies + i * NVME_SAMPLES_PER_FILE, NULL, NULL, nowait);
 		qsort(latencies, samples, sizeof(*latencies), compare_latency);
 		printf("VM: %zu resident NVMe pages %s, p50 %llu ns, p99 %llu ns\n",
 		       samples, nowait ? "with RWF_NOWAIT" : "with ordinary buffered reads",
@@ -7572,6 +7578,25 @@ static void sustained_nvme_writes(const char *device, unsigned long mib)
 	free(expected);
 }
 
+static size_t nvme_writer_overlap(const struct io_interval *calls, size_t count,
+				  const struct nvme_samples *timing)
+{
+	size_t overlap = 0;
+
+	for (size_t i = 0; i < count; i++) {
+		bool shared = false;
+
+		for (int w = 0; w < NVME_WRITERS && !shared; w++)
+			for (int j = 0; j < NVME_WRITES && !shared; j++) {
+				struct io_interval write = timing->writes[w][j];
+
+				shared = calls[i].start < write.end && write.start < calls[i].end;
+			}
+		overlap += shared;
+	}
+	return overlap;
+}
+
 static void concurrent_nvme_probe(int writable)
 {
 	const char *device;
@@ -7580,6 +7605,7 @@ static void concurrent_nvme_probe(int writable)
 	unsigned long sustained_mib = sustained_option ? strtoul(sustained_option, NULL, 10) : 0;
 	bool wide_payload = getenv("compressfs_nvme_wide") != NULL;
 	bool indexed = getenv("compressfs_concurrent_indexed") != NULL;
+	bool clean_fsync = indexed && getenv("compressfs_clean_fsync") != NULL;
 	bool truncate = getenv("compressfs_mixed_truncate") != NULL;
 	struct stat device_stat;
 	const size_t samples = NVME_FILES * NVME_SAMPLES_PER_FILE;
@@ -7669,7 +7695,9 @@ static void concurrent_nvme_probe(int writable)
 					size_t first = i * NVME_SAMPLES_PER_FILE;
 
 					sample_nvme_file(i, NVME_SAMPLES_PER_FILE, latencies + first,
-							 mixed ? timing->reads + first : NULL, false);
+							 mixed ? timing->reads + first : NULL,
+							 mixed && clean_fsync ? timing->syncs + first : NULL,
+							 false);
 					_exit(0);
 				}
 			}
@@ -7718,7 +7746,7 @@ static void concurrent_nvme_probe(int writable)
 			}
 		} else {
 			for (int i = 0; i < NVME_FILES; i++)
-				sample_nvme_file(i, 0, latencies + i * NVME_SAMPLES_PER_FILE, NULL, false);
+				sample_nvme_file(i, 0, latencies + i * NVME_SAMPLES_PER_FILE, NULL, NULL, false);
 		}
 		elapsed = monotonic_ns() - start;
 		if (wide_payload)
@@ -7783,23 +7811,17 @@ static void concurrent_nvme_probe(int writable)
 			for (int w = 0; w < NVME_WRITERS; w++)
 				check(waitpid(writers[w], &status, 0) == writers[w] &&
 				      WIFEXITED(status) && !WEXITSTATUS(status), "join checkpoint writer");
-			size_t overlapped = 0;
-
-			for (size_t i = 0; i < samples; i++) {
-				const struct io_interval read = timing->reads[i];
-				bool shared = false;
-
-				for (int w = 0; w < NVME_WRITERS && !shared; w++) {
-					for (int j = 0; j < NVME_WRITES && !shared; j++) {
-						const struct io_interval write = timing->writes[w][j];
-
-						shared = read.start < write.end && write.start < read.end;
-					}
-				}
-				overlapped += shared;
-			}
 			printf("VM: %zu of %zu read calls overlapped a checkpoint writer call sequence\n",
-			       overlapped, samples);
+			       nvme_writer_overlap(timing->reads, samples, timing), samples);
+			if (clean_fsync) {
+				for (size_t i = 0; i < samples; i++)
+					latencies[i] = timing->syncs[i].end - timing->syncs[i].start;
+				qsort(latencies, samples, sizeof(*latencies), compare_latency);
+				printf("VM: clean indexed fsync p50 %llu ns, p99 %llu ns, %zu of %zu overlapped writers\n",
+				       (unsigned long long)latencies[(samples + 1) / 2 - 1],
+				       (unsigned long long)latencies[(99 * samples + 99) / 100 - 1],
+				       nvme_writer_overlap(timing->syncs, samples, timing), samples);
+			}
 			check(report_metric(root, STATS_XATTR, "sequence") == sequence + NVME_WRITERS * NVME_WRITES,
 			      "mixed workload published 64 checkpoints");
 			unsigned long long starts = io_metric(root, "writeback_starts");

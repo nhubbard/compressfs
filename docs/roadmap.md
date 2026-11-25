@@ -69,6 +69,15 @@ targets and references whose extent does not fit its inode.
 
 ## NVMe and multiqueue I/O
 
+Set `VM_CMDLINE=compressfs_clean_fsync=1` with
+`make vm-nvme-indexed-concurrent-rw` to time a clean-file fsync after
+each sampled read in the mixed pass. The reader and writer inodes are
+separate. Two QEMU runs per build in old/new/new/old order compared
+`98d59ad` with `588eca7`. Clean fsync p99 fell from 7.7–9.2 ms to
+11–30 µs. At least 254 of 256 fsync calls overlapped writer syscalls in
+each run. Median latency was 3–5 µs across both builds. These timings
+cover an emulated workload.
+
 Run `make vm-nvme-indexed-mixed-truncate` to run the mixed reader probe
 with two writers alternating sparse extension and shrink on separate
 files. It verifies 64 checkpoint advances, the final sizes and
