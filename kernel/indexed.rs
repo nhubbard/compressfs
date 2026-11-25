@@ -580,13 +580,22 @@ fn merge_verified_claims(
     let mut skipped = KVVec::with_capacity(
         previous_inode_pages.len() + previous_directory_pages.len() + removed.len(), GFP_KERNEL,
     )?;
+    let mut cursor = 0;
     for claim in namespace {
-        let index = prior.binary_search_by_key(&claim.offset, |entry| entry.offset)
-            .map_err(|_| EUCLEAN)?;
+        // Both namespace streams are physically ordered. Consecutive pages
+        // often occupy consecutive claims, so check the next claim first.
+        let remaining = prior.get(cursor..).ok_or(EUCLEAN)?;
+        let index = if remaining.first().is_some_and(|entry| entry.offset == claim.offset) {
+            cursor
+        } else {
+            cursor + remaining.binary_search_by_key(&claim.offset, |entry| entry.offset)
+                .map_err(|_| EUCLEAN)?
+        };
         if prior[index] != *claim {
             return Err(EUCLEAN);
         }
         skipped.push(index, GFP_KERNEL)?;
+        cursor = index + 1;
     }
     skipped.extend_from_slice(removed, GFP_KERNEL)?;
     skipped.sort_unstable();
