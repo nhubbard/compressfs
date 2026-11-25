@@ -516,15 +516,18 @@ fn file_identity(value: &str) -> Option<HistoryFilter> {
     (inode >= 2).then_some(HistoryFilter::File(uuid, inode))
 }
 
-fn write_delta(database: &Path, from: i64, to: i64, output: &mut dyn Write) -> io::Result<()> {
-    let db = Database::open(&std::path::absolute(database)?, SQLITE_READONLY)?;
-    db.exec("PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF;")?;
+fn read_delta_metrics(
+    db: &Database,
+    column: &str,
+    from: i64,
+    to: i64,
+) -> io::Result<[BTreeMap<String, u64>; 2]> {
     let mut rows = Vec::new();
     write_query_rows(
-        &db,
+        db,
         &format!(
             "SELECT sample.id || ':' || metric.key || '=' || metric.value
-             FROM compressfs_samples_v1 AS sample, json_each(sample.io_json) AS metric
+             FROM compressfs_samples_v1 AS sample, json_each(sample.{column}) AS metric
              WHERE sample.id IN ({from}, {to}) AND metric.type = 'text'
                AND metric.key NOT GLOB '*[^a-z0-9_]*'
                AND metric.value NOT GLOB '*[^0-9]*'
@@ -532,7 +535,7 @@ fn write_delta(database: &Path, from: i64, to: i64, output: &mut dyn Write) -> i
         ),
         &mut rows,
     )?;
-    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid stored I/O counter");
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid stored accounting metric");
     let rows = std::str::from_utf8(&rows).map_err(|_| invalid())?;
     let mut counters = [BTreeMap::new(), BTreeMap::new()];
     for row in rows.lines() {
@@ -540,11 +543,17 @@ fn write_delta(database: &Path, from: i64, to: i64, output: &mut dyn Write) -> i
         let (key, value) = metric.split_once('=').ok_or_else(invalid)?;
         let slot = usize::from(id.parse::<i64>().map_err(|_| invalid())? != from);
         let value = value.parse::<u64>().map_err(|_| invalid())?;
-        if key.is_empty() || counters[slot].insert(key, value).is_some() {
+        if key.is_empty() || counters[slot].insert(key.to_owned(), value).is_some() {
             return Err(invalid());
         }
     }
-    let [earlier, later] = counters;
+    Ok(counters)
+}
+
+fn write_delta(database: &Path, from: i64, to: i64, output: &mut dyn Write) -> io::Result<()> {
+    let db = Database::open(&std::path::absolute(database)?, SQLITE_READONLY)?;
+    db.exec("PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF; BEGIN;")?;
+    let [earlier, later] = read_delta_metrics(&db, "io_json", from, to)?;
     if earlier.get("version") != Some(&1)
         || later.get("version") != Some(&1)
         || ["mount_id_hi", "mount_id_lo"]
@@ -559,7 +568,7 @@ fn write_delta(database: &Path, from: i64, to: i64, output: &mut dyn Write) -> i
     let mut increments = BTreeMap::new();
     for (key, before) in earlier {
         if matches!(
-            key,
+            key.as_str(),
             "version"
                 | "mount_id_hi"
                 | "mount_id_lo"
@@ -570,7 +579,7 @@ fn write_delta(database: &Path, from: i64, to: i64, output: &mut dyn Write) -> i
         ) {
             continue;
         }
-        if let Some(after) = later.get(key) {
+        if let Some(after) = later.get(&key) {
             let increment = after.checked_sub(before).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -603,9 +612,32 @@ fn write_delta(database: &Path, from: i64, to: i64, output: &mut dyn Write) -> i
     if !ratios.is_empty() {
         ratios = format!(",\"backing_per_user_bps\":{{{ratios}}}");
     }
+    let [before, after] = read_delta_metrics(&db, "space_json", from, to)?;
+    let mut space = String::new();
+    for key in [
+        "logical_bytes",
+        "mapped_bytes",
+        "stored_bytes",
+        "allocated_bytes",
+        "metadata_allocated_bytes",
+        "retained_only_bytes",
+        "free_data_bytes",
+        "allocatable_data_bytes",
+    ] {
+        if let Some((&before, &after)) = before.get(key).zip(after.get(key)) {
+            if !space.is_empty() {
+                space.push(',');
+            }
+            let change = i128::from(after) - i128::from(before);
+            write!(space, "\"{key}\":\"{change}\"").unwrap();
+        }
+    }
+    if !space.is_empty() {
+        space = format!(",\"space_delta\":{{{space}}}");
+    }
     writeln!(
         output,
-        "{{\"from_id\":\"{from}\",\"to_id\":\"{to}\",\"io_delta\":{}{ratios}}}",
+        "{{\"from_id\":\"{from}\",\"to_id\":\"{to}\",\"io_delta\":{}{ratios}{space}}}",
         report_json(delta.as_bytes(), false)?
     )
 }
@@ -1103,7 +1135,11 @@ mod tests {
                 &db,
                 Path::new("/volume"),
                 timestamp,
-                b"version=1\n",
+                match timestamp {
+                    1 => b"version=1\nlogical_bytes=0\nallocated_bytes=18446744073709551615\n",
+                    2 => b"version=1\nlogical_bytes=18446744073709551615\nallocated_bytes=0\n",
+                    _ => b"version=1\n",
+                },
                 Some(counters),
             )
             .unwrap();
@@ -1123,7 +1159,7 @@ mod tests {
         write_delta(&db, 1, 2, &mut result).unwrap();
         assert_eq!(
             result,
-            b"{\"from_id\":\"1\",\"to_id\":\"2\",\"io_delta\":{\"read_bytes\":\"18446744073709551614\"}}\n"
+            b"{\"from_id\":\"1\",\"to_id\":\"2\",\"io_delta\":{\"read_bytes\":\"18446744073709551614\"},\"space_delta\":{\"logical_bytes\":\"18446744073709551615\",\"allocated_bytes\":\"-18446744073709551615\"}}\n"
         );
         for to in [3, 4, 5, 6] {
             let mut result = Vec::new();

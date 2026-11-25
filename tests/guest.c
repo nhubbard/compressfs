@@ -5328,6 +5328,7 @@ static void verify_indexed_cold_write(const char *device)
 	history = fopen("/cold-delta.jsonl", "r");
 	check(history && getline(&line, &line_capacity, history) > 0 &&
 	      strstr(line, "\"io_delta\":{") && strstr(line, "\"level10_commits\":\"1\"") &&
+	      strstr(line, "\"space_delta\":{\"logical_bytes\":\"131072\",\"mapped_bytes\":\"131072\"") &&
 	      strstr(line, "\"indexed_raw_deferrals\":\"1\"") &&
 	      strstr(line, "\"indexed_write_commits\":\"1\"") &&
 	      strstr(line, "\"indexed_write_committed_bytes\":\"131072\"") &&

@@ -616,7 +616,9 @@ between samples that share both `mount_id_hi` and `mount_id_lo` in
 
 `cfsstat --delta DATABASE FROM-ID TO-ID` compares two volume samples
 from the same mount and emits their I/O and compression counter
-increments as decimal strings in JSON. It skips workspace sizes and
+increments as decimal strings in JSON. It also reports signed changes
+in logical, mapped, stored, and allocated bytes and available space in
+`space_delta` when both samples carry those fields. It skips workspace sizes and
 other non-counters, and rejects samples from different mounts or an
 interval in which a counter decreased. When both samples provide the
 necessary counters, `backing_per_user_bps` reports the ratio of backing
