@@ -667,7 +667,10 @@ output checkpoints before publishing the copy. The source is read-only.
 Unrecoverable namespace corruption still requires separate recovery.
 `make vm-nvme-indexed-salvage` damages a regular-file chunk and a
 symbolic link, verifies the copy, and mounts it on an emulated NVMe
-device. It checks the removed aliases, preserved symlink, and zero-filled
+device. The guest also runs fsck against the damaged NVMe source,
+checks that a mounted source is refused, and mounts the copy made from
+the detached source on a loop device. The runner checks the source
+checksum after salvage. The probe checks the removed aliases, preserved symlink, and zero-filled
 hole, then writes through the preserved link and verifies the bytes
 after remount and offline fsck.
 [Recovery behavior and exit statuses](docs/format-v2.md#offline-checking-and-checkpoint-recovery)

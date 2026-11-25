@@ -8252,6 +8252,8 @@ static void verify_indexed_mkfs(void)
 	puts("COMPRESSFS_INDEXED_MKFS_PASS");
 }
 
+static void verify_indexed_salvage_volume(const char *device);
+
 static void verify_indexed_decode_cache_fault(void)
 {
 	char byte;
@@ -8283,26 +8285,33 @@ static void verify_indexed_decode_cache_fault(void)
 	      "failed raw read invalidates generation-zero cached bytes and reuses the decoder");
 	close(root);
 	close(fd);
+	expect_offline_check(device, "--salvage-copy", "/fixtures/salvage.cfs", 8);
 	check(umount(ROOT) == 0, "unmount the checksum-fault fixture");
+	check(access("/fixtures/salvage.cfs", F_OK) < 0 && errno == ENOENT,
+	      "mounted-source salvage leaves no output");
+	expect_offline_check(device, "--salvage-copy", "/fixtures/salvage.cfs", 1);
+	expect_offline_check("/fixtures/salvage.cfs", "-n", NULL, 0);
+	load("/loop.ko", "max_loop=1");
+	int loop = attach("salvage.cfs", 1);
+
+	verify_indexed_salvage_volume(LOOP);
+	detach(loop);
+	expect_offline_check("/fixtures/salvage.cfs", "-n", NULL, 0);
 	puts("COMPRESSFS_INDEXED_DECODE_CACHE_PASS");
 }
 
-static void verify_indexed_salvage(void)
+static void verify_indexed_salvage_volume(const char *device)
 {
 	struct stat info;
 	unsigned char *expected = malloc(3 * CHUNK);
-	const char *device;
 	int fd;
 
 	check(expected != NULL, "allocate indexed salvage read oracle");
 	memset(expected, 'A', CHUNK);
 	memset(expected + CHUNK, 0, CHUNK);
 	memset(expected + 2 * CHUNK, 'C', CHUNK);
-	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed salvage devtmpfs");
-	load("/compressfs.ko", "");
-	device = probe_device();
 	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
-	      "mount the salvaged indexed NVMe volume writable");
+	      "mount the salvaged indexed volume writable");
 	check(lstat(ROOT "/bad-link", &info) < 0 && errno == ENOENT &&
 	      lstat(ROOT "/bad-link-alias", &info) < 0 && errno == ENOENT,
 	      "salvage omits every name of the damaged symbolic link");
@@ -8328,6 +8337,13 @@ static void verify_indexed_salvage(void)
 	close(fd);
 	check(umount(ROOT) == 0, "unmount the verified salvage copy");
 	free(expected);
+}
+
+static void verify_indexed_salvage(void)
+{
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed salvage devtmpfs");
+	load("/compressfs.ko", "");
+	verify_indexed_salvage_volume(probe_device());
 	puts("COMPRESSFS_INDEXED_SALVAGE_PASS");
 }
 

@@ -47,7 +47,7 @@ if [[ ( "$mode" == --concurrent* || "$mode" == --trim || "$mode" == --fitrim || 
   printf 'This probe requires the --nvme variant\n' >&2
   exit 2
 fi
-if [[ -z "$mode" || "$mode" == --indexed-checkpoint-read-fault || "$mode" == --paged-checkpoint-read-fault || "$mode" == --paged-older-root-read-fault || ( "$mode" == --read-fault && "${GUEST_FSCK:-0}" == 1 ) ]]; then
+if [[ -z "$mode" || "$mode" == --indexed-salvage || "$mode" == --indexed-checkpoint-read-fault || "$mode" == --paged-checkpoint-read-fault || "$mode" == --paged-older-root-read-fault || ( "$mode" == --read-fault && "${GUEST_FSCK:-0}" == 1 ) ]]; then
   : "${LOOP_MODULE:?set LOOP_MODULE to the matching loop.ko (or loop.ko.zst/xz/gz)}"
 fi
 if [[ -n "${VM_READ_WORKSPACES:-}" ]]; then
@@ -98,7 +98,7 @@ case "$sustained_pressure" in
 esac
 nvme_sector=${VM_NVME_LOGICAL_SECTOR:-512}
 case "$nvme_sector:$mode:$concurrent_format" in
-  512:*|4096:--indexed-format:*|4096:--indexed-mkfs:*|4096:--indexed-power-cut:*|4096:--indexed-punch-power-cut:*|4096:--paged-power-cut:*|4096:--concurrent-rw:indexed) ;;
+  512:*|4096:--indexed-format:*|4096:--indexed-mkfs:*|4096:--indexed-salvage:*|4096:--indexed-power-cut:*|4096:--indexed-punch-power-cut:*|4096:--paged-power-cut:*|4096:--concurrent-rw:indexed) ;;
   *) printf 'VM_NVME_LOGICAL_SECTOR=4096 requires a compatible indexed or paged NVMe probe\n' >&2; exit 2 ;;
 esac
 nvme_cache=${VM_NVME_CACHE:-writeback}
@@ -337,6 +337,8 @@ elif [[ "$mode" == --indexed-mkfs ]]; then
   stage_tool "${MKFS_HELPER:-target/release/mkfs-compressfs}" /mkfs.compressfs
   truncate -s 1048576 "$work/powercut.cfs"
 elif [[ "$mode" == --indexed-salvage ]]; then
+  stage_tool "$fsck" /fsck.compressfs
+  stage_module "$LOOP_MODULE" "$work/root/loop.ko"
   mkdir "$work/tree"
   python3 - "$work/tree/sample" <<'PYTHON_PAYLOAD'
 import pathlib
@@ -659,6 +661,7 @@ if [[ "$mode" == --indexed-salvage ]]; then
   rg -q '^COMPRESSFS_INDEXED_DECODE_CACHE_PASS[[:space:]]*$' "$log.decode-cache"
   rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log.decode-cache"
   if rg -n "$faults" "$log.decode-cache"; then exit 1; fi
+  [[ "$before" == "$(sha256sum "$work/damaged.cfs")" ]]
 fi
 if [[ "$mode" == --indexed-symlink-power-cut ]]; then
   (
