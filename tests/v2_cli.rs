@@ -1037,6 +1037,19 @@ fn fsck_checks_paged_checkpoints_and_payloads() {
     let before = fs::read(scratch.0.join("paged")).unwrap();
     assert_eq!(scratch.fsck(&["--repair-in-place", "paged"]).status.code(), Some(4));
     assert_eq!(fs::read(scratch.0.join("paged")).unwrap(), before);
+    let salvaged = scratch.fsck(&["--salvage-copy", "all-holes", "paged"]);
+    assert_eq!(salvaged.status.code(), Some(1), "{salvaged:?}");
+    assert!(String::from_utf8_lossy(&salvaged.stderr).contains("omitted paged chunk 0"));
+    assert_eq!(scratch.fsck(&["-n", "all-holes"]).status.code(), Some(0));
+    let data = scratch.run_version("--paged", &["read", "all-holes", "sample", "0", "1"]);
+    assert!(data.status.success(), "{data:?}");
+    assert_eq!(data.stdout, [0]);
+    assert_eq!(fs::read(scratch.0.join("paged")).unwrap(), before);
+    assert_eq!(
+        scratch.fsck(&["--salvage-copy", "unneeded-salvage", "all-holes"]).status.code(),
+        Some(16)
+    );
+    assert!(!scratch.0.join("unneeded-salvage").exists());
 }
 
 #[test]

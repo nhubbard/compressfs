@@ -630,9 +630,9 @@ generations conflict over block ownership, in-place repair preserves the
 source. Copy repair can recover the newest fully verified generation to
 a separate image when the checkpoint headers agree on the volume.
 `--salvage-copy OUTPUT SOURCE` can preserve readable data and replace
-damaged regular-file extents with holes in a new image. On indexed
-volumes, it selects a structurally readable checkpoint and preserves
-regular-file sizes and names. A damaged symbolic link is removed along
+damaged regular-file extents with holes in a new image. On paged and
+indexed volumes, it selects a structurally readable checkpoint and
+preserves regular-file sizes and names. A damaged symbolic link is removed along
 with every name that refers to its inode. The checker verifies both
 output checkpoints before publishing the copy. The source is read-only.
 Unrecoverable namespace corruption still requires separate recovery.

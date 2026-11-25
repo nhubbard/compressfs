@@ -105,6 +105,9 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
                     Repair::Copy(output) if IndexedFormat::from_header(&magic).is_some() => {
                         return crate::indexed_check::repair(&file, capacity, Some(output));
                     }
+                    Repair::Salvage(output) if &magic == paged_checkpoint::MAGIC => {
+                        return salvage_paged(&file, capacity, output);
+                    }
                     Repair::Salvage(output) if IndexedFormat::from_header(&magic).is_some() => {
                         return crate::indexed_check::salvage(&file, capacity, output);
                     }
@@ -171,7 +174,7 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             Repair::Check => check_paged(&file, capacity),
             Repair::Copy(output) => repair_paged(&file, capacity, Some(output)),
             Repair::InPlace => repair_paged(&file, capacity, None),
-            Repair::Salvage(_) => Err(invalid("paged images do not support salvage repair")),
+            Repair::Salvage(output) => salvage_paged(&file, capacity, output),
         };
     }
     writable::check_image(&file, capacity, repair)
@@ -185,7 +188,7 @@ fn check_paged(file: &File, capacity: u64) -> io::Result<u8> {
         Ok(counts) => counts,
         Err(error) => {
             if checkpoints.previous().is_some() && is_paged_damage(&error) {
-                if let Ok(usable) = newest_verified_paged(file, &checkpoints) {
+                if let Ok(usable) = select_paged_checkpoint(&checkpoints, |root| verify_paged(file, root).map(drop)) {
                     eprintln!(
                         "fsck.compressfs: paged sequence {} verified independently",
                         usable.sequence
@@ -264,26 +267,111 @@ pub(super) fn publish_paged_copy(
     crate::publish(output, |destination| {
         destination.set_len(current.capacity)?;
         verify_or_copy_paged(file, source, Some(destination))?;
-        destination.sync_all()?;
-        for checkpoint in previous.iter().chain([&current]) {
-            destination
-                .write_all_at(&checkpoint.encode()?, checkpoint.slot() * PAGE_SIZE as u64)?;
-            destination.sync_all()?;
-        }
-        let reopened = paged_checkpoint::CheckpointSet::open(current.capacity, |offset, page| {
-            destination.read_exact_at(page, offset)
-        })?;
-        if reopened.degraded()
-            || reopened.current() != &current
-            || reopened.previous() != previous.as_ref()
-        {
-            return Err(invalid(
-                "paged copy did not retain the supplied checkpoints",
-            ));
-        }
-        verify_paged(destination, &reopened)?;
-        Ok(())
+        write_verified_paged_checkpoints(destination, previous, current)
     })
+}
+
+fn write_verified_paged_checkpoints(
+    destination: &File,
+    previous: Option<paged_checkpoint::Checkpoint>,
+    current: paged_checkpoint::Checkpoint,
+) -> io::Result<()> {
+    destination.sync_all()?;
+    for checkpoint in previous.iter().chain([&current]) {
+        destination
+            .write_all_at(&checkpoint.encode()?, checkpoint.slot() * PAGE_SIZE as u64)?;
+        destination.sync_all()?;
+    }
+    let reopened = paged_checkpoint::CheckpointSet::open(current.capacity, |offset, page| {
+        destination.read_exact_at(page, offset)
+    })?;
+    if reopened.degraded()
+        || reopened.current() != &current
+        || reopened.previous() != previous.as_ref()
+    {
+        return Err(invalid(
+            "paged copy did not retain the supplied checkpoints",
+        ));
+    }
+    verify_paged(destination, &reopened)?;
+    Ok(())
+}
+
+fn salvage_paged(file: &File, capacity: u64, output: &Path) -> io::Result<u8> {
+    use paged_checkpoint::{Checkpoint, CheckpointSet, DATA_START};
+
+    let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
+    let (checkpoints, unreadable) = CheckpointSet::open_for_recovery(capacity, read)?;
+    if let Some(slot) = unreadable {
+        eprintln!("fsck.compressfs: paged checkpoint slot {slot} could not be read");
+    }
+    let selected = select_paged_checkpoint(&checkpoints, |root| {
+        root.verify_extents(read, |_| Ok(())).map(drop)
+    })?;
+    let mut damage = Vec::new();
+    crate::publish(output, |destination| {
+        destination.set_len(selected.capacity)?;
+        let mut cursor = DATA_START;
+        let mut records = Vec::new();
+        let mut packed = vec![0; format::MAX_STORED];
+        let mut decoded = vec![0; format::CHUNK];
+        let mut decoder = codec::Decoder::default();
+        crate::extent_tree::walk(
+            selected.extent_root, DATA_START, selected.capacity, selected.sequence, read,
+            |key, extent| {
+                match read_paged_payload_with_decoder(
+                    file, extent, &mut packed, &mut decoded, &mut decoder,
+                ) {
+                    Ok(()) => {}
+                    Err(error) if is_paged_damage(&error) => {
+                        damage.push((key.1, extent.offset, error));
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                }
+                let end = cursor
+                    .checked_add(crate::disk_v2::blocks(u64::from(extent.stored)))
+                    .filter(|&end| end <= selected.capacity)
+                    .ok_or(io::ErrorKind::StorageFull)?;
+                destination.write_all_at(&packed[..extent.stored as usize], cursor)?;
+                records.push(Ok((key, crate::extent_tree::Extent {
+                    offset: cursor,
+                    generation: 0,
+                    ..extent
+                })));
+                cursor = end;
+                Ok(())
+            },
+        )?;
+        if damage.is_empty() {
+            return Err(invalid("no damaged paged payloads to salvage"));
+        }
+        let extent_end = cursor
+            .checked_add(crate::extent_tree::pages_for_records(records.len() as u64) * PAGE_SIZE as u64)
+            .filter(|&end| end <= selected.capacity)
+            .ok_or(io::ErrorKind::StorageFull)?;
+        let extent_root = crate::extent_tree::build(
+            cursor, extent_end, DATA_START, selected.capacity, 0, records,
+            |offset, page| destination.write_all_at(page, offset),
+        )?;
+        let first = Checkpoint {
+            sequence: 0,
+            extent_root,
+            inode: selected.inode.map(|mut inode| {
+                inode.allocated_bytes = Some(cursor - DATA_START);
+                inode
+            }),
+            extent_pages: None,
+            ..selected
+        };
+        let current = Checkpoint { sequence: 1, ..first };
+        write_verified_paged_checkpoints(destination, Some(first), current)
+    })?;
+    for (chunk, offset, error) in damage {
+        eprintln!("fsck.compressfs: omitted paged chunk {chunk} at byte offset {offset}: {error}");
+    }
+    println!("Published a salvaged paged copy from sequence {}", selected.sequence);
+    Ok(1)
 }
 
 fn repair_paged(file: &File, capacity: u64, output: Option<&Path>) -> io::Result<u8> {
@@ -320,7 +408,7 @@ fn repair_paged(file: &File, capacity: u64, output: Option<&Path>) -> io::Result
             Err(error) => return Err(error),
         }
     };
-    let selected = newest_verified_paged(file, &checkpoints)?;
+    let selected = select_paged_checkpoint(&checkpoints, |root| verify_paged(file, root).map(drop))?;
     if output.is_none() && selected == *checkpoints.current() {
         if let (Some(older), Some(joint_error)) = (checkpoints.previous(), joint_error) {
             match verify_paged(file, &CheckpointSet::single(*older)) {
@@ -385,18 +473,18 @@ pub(super) fn is_paged_damage(error: &io::Error) -> bool {
     ) || error.raw_os_error() == Some(libc::EIO)
 }
 
-fn newest_verified_paged(
-    file: &File,
+fn select_paged_checkpoint(
     checkpoints: &paged_checkpoint::CheckpointSet,
+    verify: impl Fn(&paged_checkpoint::CheckpointSet) -> io::Result<()>,
 ) -> io::Result<paged_checkpoint::Checkpoint> {
     use paged_checkpoint::CheckpointSet;
 
     let current = *checkpoints.current();
-    match verify_paged(file, &CheckpointSet::single(current)) {
+    match verify(&CheckpointSet::single(current)) {
         Ok(_) => Ok(current),
         Err(error) if is_paged_damage(&error) => {
             let previous = *checkpoints.previous().ok_or(error)?;
-            verify_paged(file, &CheckpointSet::single(previous))?;
+            verify(&CheckpointSet::single(previous))?;
             Ok(previous)
         }
         Err(error) => Err(error),

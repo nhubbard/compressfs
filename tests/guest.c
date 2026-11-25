@@ -3736,7 +3736,27 @@ static void verify_paged(void)
 	check(pread(fd, cross, 1, 0) < 0 && errno == EIO, "paged payload CRC failure");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount damaged paged image");
+	if (check_paged_repair) {
+		expect_offline_check(LOOP, "--salvage-copy", "/fixtures/paged-salvaged", 1);
+		expect_fsck_status("-n", 4);
+	}
 	detach(loop);
+	if (check_paged_repair) {
+		loop = attach("paged-salvaged", 1);
+		expect_fsck_status("-n", 0);
+		check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
+		      "mount salvaged paged device writable");
+		fd = open_file(ROOT "/sample");
+		check(fstat(fd, &st) == 0 && st.st_size == 84 * CHUNK + 7 &&
+		      lseek(fd, 0, SEEK_HOLE) == 0 &&
+		      pread(fd, cross, 1, 0) == 1 && !cross[0] &&
+		      pread(fd, cross, sizeof(cross), 84 * CHUNK) == 7 &&
+		      !memcmp(cross, "raw-end", 7), "paged salvage preserves intact data and exposes a hole");
+		close(fd);
+		check(umount(ROOT) == 0, "unmount salvaged paged device");
+		detach(loop);
+		puts("VM: paged salvage restored readable data to a writable copy");
+	}
 	puts("VM: native paged mounts, directory entries, transparent reads, and CRC errors verified");
 }
 
