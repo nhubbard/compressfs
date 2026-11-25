@@ -1589,6 +1589,18 @@ if ! rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"; then
   printf 'CompressFS guest did not report a pass. See %s\n' "$log" >&2
   exit 1
 fi
+if [[ "$mode" == --indexed-attributes ]]; then
+  "$fsck" -n "$work/powercut.cfs" | tee -a "$log"
+  python3 - "$work/powercut.cfs" <<'ATTRIBUTES_REAPED'
+import struct
+import sys
+
+with open(sys.argv[1], "rb") as image:
+    slots = [image.read(4096) for _ in range(2)]
+latest = max(slots, key=lambda page: struct.unpack_from("<Q", page, 32)[0])
+assert struct.unpack_from("<Q", latest, 80)[0] == 0
+ATTRIBUTES_REAPED
+fi
 if rg -n "$faults" "$log"; then
   exit 1
 fi

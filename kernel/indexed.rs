@@ -1270,7 +1270,7 @@ unsafe extern "C" fn cfs_load_indexed(
         let mut current_attributes = None;
         let mut previous_attributes = None;
         let mut retained = match IndexedCheckpoints::load(capacity, slot, &mut read) {
-            Err(error) if error == eopnotsupp() && !writable && verify => {
+            Err(error) if error == eopnotsupp() && verify => {
                 let (current, previous, degraded) =
                     load_attribute_pair(capacity, slot, &mut read)?;
                 current_attributes = Some(current.root);
@@ -1614,10 +1614,14 @@ unsafe fn validate_indexed_update(
     sb: *mut c_void,
     mount: &mut IndexedMount,
     next: IndexedCheckpoint,
+    attribute_root: Option<u64>,
     extent_edits: &[IndexedExtentEdit],
     scratch: &mut Buffer,
 ) -> Result<IndexedMount> {
     let current = mount.checkpoint;
+    if mount.attribute_root.is_some() != attribute_root.is_some() {
+        return Err(euclean());
+    }
     let mut claim_cache = core::mem::take(&mut mount.claim_cache);
     // SAFETY: The measurement helper takes no pointers.
     let started = unsafe { super::cfs_measure_start() };
@@ -1625,10 +1629,10 @@ unsafe fn validate_indexed_update(
         let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
         // The prior totals cover unchanged extent claims. A path edit supplies
         // the precise removal and insertion; other tree edits require a walk.
-        let attribute_root = mount.attribute_root;
         // The incremental merge currently tracks edits to extent and namespace
         // claims. Attribute volumes with live attributes use a full walk.
-        let full_attribute_walk = attribute_root.is_some_and(|root| root != 0);
+        let full_attribute_walk = mount.attribute_root.is_some_and(|root| root != 0)
+            || attribute_root.is_some_and(|root| root != 0);
         let verified_mount = (!full_attribute_walk
             && next.capacity == current.capacity
             && (next.extent_root == current.extent_root || !extent_edits.is_empty()))
@@ -1772,11 +1776,24 @@ unsafe fn prepare_indexed_update(
     scratch: &mut Buffer,
     prepared: *mut *mut IndexedUpdate,
 ) -> Result {
-    let updated = unsafe { validate_indexed_update(sb, mount, next, extent_edits, scratch)? };
+    // SAFETY: The caller pins the device and serializes publication.
+    unsafe { prepare_indexed_root_update(sb, mount, next, mount.attribute_root, extent_edits, scratch, prepared) }
+}
+
+unsafe fn prepare_indexed_root_update(
+    sb: *mut c_void,
+    mount: &mut IndexedMount,
+    next: IndexedCheckpoint,
+    attribute_root: Option<u64>,
+    extent_edits: &[IndexedExtentEdit],
+    scratch: &mut Buffer,
+    prepared: *mut *mut IndexedUpdate,
+) -> Result {
+    let updated = unsafe { validate_indexed_update(sb, mount, next, attribute_root, extent_edits, scratch)? };
     let staged = KBox::new(IndexedUpdate {
         current: mount.checkpoint,
         next,
-        attribute_roots: mount.attribute_root.map(|root| (root, root)),
+        attribute_roots: mount.attribute_root.zip(attribute_root),
         changes: IndexedChanges::Replace(updated),
         slot: Buffer::new(PAGE)?,
         deferred_chunks: 0,
@@ -2161,7 +2178,7 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
             // preceding private root. The full allocation map is checked
             // against the published predecessor before any slot is written.
             let updated = unsafe {
-                validate_indexed_update(state.sb, mount, chunk.checkpoint, &edits, scratch)?
+                validate_indexed_update(state.sb, mount, chunk.checkpoint, mount.attribute_root, &edits, scratch)?
             };
             let staged = KBox::new(IndexedUpdate {
                 current,
@@ -2823,8 +2840,103 @@ fn pack_branches(
     Ok(children[0].address)
 }
 
+/// Own the bytes needed to rebuild an attribute tree without borrowing
+/// the walk's reused scratch pages.
+#[derive(Default)]
+struct AttributeRows {
+    rows: KVVec<(u64, core::ops::Range<usize>, StoredAttributeValue)>,
+    bytes: KVVec<u8>,
+}
+
+enum StoredAttributeValue {
+    Inline(core::ops::Range<usize>),
+    External { offset: u64, len: u32, checksum: u32 },
+}
+
+impl AttributeRows {
+    fn store(&mut self, bytes: &[u8]) -> Result<core::ops::Range<usize>> {
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(bytes, GFP_KERNEL)?;
+        Ok(start..self.bytes.len())
+    }
+
+    fn push(&mut self, entry: super::attribute_page::Attribute<'_>) -> Result {
+        use super::attribute_page::Value;
+        let name = self.store(entry.name)?;
+        let value = match entry.value {
+            Value::Inline(bytes) => StoredAttributeValue::Inline(self.store(bytes)?),
+            Value::External { offset, len, checksum } =>
+                StoredAttributeValue::External { offset, len, checksum },
+        };
+        self.rows.push((entry.inode, name, value), GFP_KERNEL)?;
+        Ok(())
+    }
+
+    fn records(&self) -> Result<KVVec<super::attribute_page::Attribute<'_>>> {
+        use super::attribute_page::{Attribute, Value};
+        let mut records = KVVec::with_capacity(self.rows.len(), GFP_KERNEL)?;
+        for (inode, name, value) in &self.rows {
+            let value = match value {
+                StoredAttributeValue::Inline(bytes) => Value::Inline(&self.bytes[bytes.clone()]),
+                &StoredAttributeValue::External { offset, len, checksum } =>
+                    Value::External { offset, len, checksum },
+            };
+            records.push(Attribute { inode: *inode, name: &self.bytes[name.clone()], value }, GFP_KERNEL)?;
+        }
+        Ok(records)
+    }
+}
+
+fn retire_inode_attributes(
+    sb: *mut c_void,
+    mount: &IndexedMount,
+    inode: u64,
+    scratch: &mut Buffer,
+    free: &mut dyn Iterator<Item = u64>,
+) -> Result<Option<u64>> {
+    use super::attribute_page::AttributeLeaf;
+    let Some(root) = mount.attribute_root.filter(|&root| root != 0) else {
+        return Ok(mount.attribute_root);
+    };
+    let checkpoint = mount.checkpoint;
+    let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
+    let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
+    let mut rows = AttributeRows::default();
+    let mut removed = false;
+    namespace_tree::walk(root, Index::Attribute, geometry, pages,
+        |offset, page| {
+            // SAFETY: The caller pins the live mount and page through I/O.
+            kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
+        },
+        |address, page| {
+            if let Some(page) = page {
+                let leaf = AttributeLeaf::decode(page, address, geometry).ok_or(euclean())?;
+                for entry in leaf.records() {
+                    if entry.inode == inode {
+                        removed = true;
+                    } else {
+                        rows.push(entry)?;
+                    }
+                }
+            }
+            Ok::<_, kernel::error::Error>(())
+        },
+    )?;
+    if !removed {
+        return Ok(Some(root));
+    }
+    let records = rows.records()?;
+    pack_attributes(
+        geometry, &records, pages.first_mut().ok_or(euclean())?,
+        || free.next().ok_or(ENOSPC),
+        |offset, page| {
+            // SAFETY: The caller pins sb and supplies exclusive transaction reservations.
+            unsafe { super::write_blocks(sb, offset, page) }
+        },
+    ).map(Some)
+}
+
 /// Build a replacement attribute tree using only transaction reservations.
-#[allow(dead_code, reason = "used once the xattr mutation transaction is enabled")]
 fn pack_attributes(
     geometry: extent_wire::Geometry,
     mut records: &[super::attribute_page::Attribute<'_>],
@@ -3400,9 +3512,16 @@ unsafe extern "C" fn cfs_prepare_indexed_rename(
             entries.push(moved, GFP_KERNEL)?;
         }
         // SAFETY: The snapshot lock serializes reservations and sb is pinned.
+        let mut free = mount.free_offsets()?;
         let (inode_root, directory_root) = unsafe {
-            stage_namespace(sb, mount, &inodes, &entries, scratch, &mut mount.free_offsets()?)?
+            stage_namespace(sb, mount, &inodes, &entries, scratch, &mut free)?
         };
+        let attribute_root = if let Some(retired) = other.filter(|_| !exchange && target_is_dir) {
+            retire_inode_attributes(sb, mount, retired, scratch, &mut free)?
+        } else {
+            mount.attribute_root
+        };
+        drop(free);
         drop(entries);
         let next = IndexedCheckpoint {
             sequence,
@@ -3411,7 +3530,7 @@ unsafe extern "C" fn cfs_prepare_indexed_rename(
             ..current
         };
         // SAFETY: C pins the device, serializes staging, and lends the output.
-        unsafe { prepare_indexed_update(sb, mount, next, &[], scratch, prepared)? };
+        unsafe { prepare_indexed_root_update(sb, mount, next, attribute_root, &[], scratch, prepared)? };
         Ok(())
     });
     result.map_or_else(|error| error.to_errno(), |()| 0)
@@ -3467,9 +3586,16 @@ unsafe extern "C" fn cfs_prepare_indexed_remove(
             }
         }
         // SAFETY: The device is pinned and reservations are serialized.
+        let mut free = mount.free_offsets()?;
         let (inode_root, directory_root) = unsafe {
-            stage_namespace(sb, mount, &inodes, &entries, scratch, &mut mount.free_offsets()?)?
+            stage_namespace(sb, mount, &inodes, &entries, scratch, &mut free)?
         };
+        let attribute_root = if let Some(retired) = is_dir.then_some(number) {
+            retire_inode_attributes(sb, mount, retired, scratch, &mut free)?
+        } else {
+            mount.attribute_root
+        };
+        drop(free);
         drop(entries);
         let next = IndexedCheckpoint {
             sequence,
@@ -3478,7 +3604,7 @@ unsafe extern "C" fn cfs_prepare_indexed_remove(
             ..current
         };
         // SAFETY: C pins the device, serializes staging, and lends the output.
-        unsafe { prepare_indexed_update(sb, mount, next, &[], scratch, prepared)? };
+        unsafe { prepare_indexed_root_update(sb, mount, next, attribute_root, &[], scratch, prepared)? };
         Ok(())
     });
     result.map_or_else(|error| error.to_errno(), |()| 0)
@@ -3557,9 +3683,10 @@ unsafe extern "C" fn cfs_prepare_reap_indexed(
             &mut reserve,
             put,
         )?;
-        drop(offsets);
         // SAFETY: All staged pages remain reserved and the device is pinned.
         unsafe { batch.submit(sb)? };
+        let attribute_root = retire_inode_attributes(sb, mount, number, scratch, &mut offsets)?;
+        drop(offsets);
         let next = IndexedCheckpoint {
             sequence,
             inode_root,
@@ -3567,7 +3694,7 @@ unsafe extern "C" fn cfs_prepare_reap_indexed(
             ..current
         };
         // SAFETY: C pins the device, serializes staging, and lends the output.
-        unsafe { prepare_indexed_update(sb, mount, next, &[], scratch, prepared)? };
+        unsafe { prepare_indexed_root_update(sb, mount, next, attribute_root, &[], scratch, prepared)? };
         Ok(())
     });
     result.map_or_else(|error| error.to_errno(), |()| 0)

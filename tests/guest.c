@@ -9319,12 +9319,10 @@ static void verify_indexed_attributes(void)
 	char value[4097], names[128];
 	const char expected_names[] = "system.compressfs.stats\0user.fixture\0user.inline";
 	const char *device = "/dev/vda";
-	int fd;
+	int fd, root;
 
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "attribute devtmpfs");
 	load("/compressfs.ko", "");
-	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == -1 &&
-	      errno == EOPNOTSUPP, "attribute volume rejects writable mount");
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "mount verified attribute volume");
 	fd = open_file(ROOT "/sample");
@@ -9349,6 +9347,26 @@ static void verify_indexed_attributes(void)
 	check(close(fd) == 0 && umount(ROOT) == 0, "unmount attribute volume");
 	check(mount("/dev/vdb", ROOT, "compressfs", MS_RDONLY, "verify_allocations") == -1 &&
 	      errno == EUCLEAN, "reject damaged attribute values in both checkpoints");
+	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount writable attribute volume");
+	fd = open(ROOT "/sample", O_RDWR);
+	root = open_file(ROOT);
+	check(fd >= 0 && pwrite(fd, "!", 1, 16) == 1 && fsync(fd) == 0 &&
+	      fgetxattr(fd, "user.fixture", value, sizeof(value)) == sizeof(value),
+	      "ordinary writes preserve seeded attributes");
+	check(link(ROOT "/sample", ROOT "/alias") == 0 &&
+	      rename(ROOT "/sample", ROOT "/moved") == 0 &&
+	      unlink(ROOT "/alias") == 0 && unlink(ROOT "/moved") == 0 &&
+	      fgetxattr(fd, "user.inline", value, sizeof(value)) == 3 &&
+	      report_metric(root, STATS_XATTR, "orphan_inodes") == 1,
+	      "attributes follow the inode across links, rename and open unlink");
+	check(close(fd) == 0, "close unlinked attribute inode");
+	for (int attempt = 0; attempt < 100 &&
+	     report_metric(root, STATS_XATTR, "orphan_inodes"); attempt++)
+		usleep(20000);
+	check(!report_metric(root, STATS_XATTR, "orphan_inodes") &&
+	      close(root) == 0 && umount(ROOT) == 0,
+	      "reap attribute inode and unmount");
 	puts("COMPRESSFS_INDEXED_ATTRIBUTES_PASS");
 }
 
