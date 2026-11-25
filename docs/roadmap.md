@@ -148,7 +148,14 @@ sparse mode it also overwrites an interior extent and checks that the
 mapped byte and extent counts stay constant. The probe verifies the
 updated data after remount and checks both checkpoints offline.
 Set `VM_INDEXED_WIDE_BATCH=1` to append eight chunks with one checkpoint,
-then compare every byte after remount. On a permuted fixture with
+then compare every byte after remount. The probe also checks
+`SEEK_DATA` and `SEEK_HOLE` across the sparse gap before the batch.
+Set `VM_NVME_LOGICAL_SECTOR=4096` for the 4 KiB logical-sector case.
+Both the million-extent and 700 GB permuted fixtures passed sparse seek,
+remount, and offline fsck on emulated 4 KiB-sector NVMe. In the 700 GB
+run the writable mount took 22 seconds, and the 1 MiB batch took
+445 ms, including 409 ms for validation and 8 ms for checkpoint I/O.
+On a permuted fixture with
 1,048,577 extents and 1 GiB of QEMU guest RAM, the batch and fsync took
 2,915 ms. Eight validations consumed 2,870 ms, and checkpoint I/O
 consumed 5 ms. The writer now stages edits using a small reservation

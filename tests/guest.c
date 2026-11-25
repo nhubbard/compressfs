@@ -8729,6 +8729,10 @@ static void verify_indexed_wide(void)
 	if (batch) {
 		unsigned char actual[4096];
 
+		check(lseek(fd, end, SEEK_HOLE) == end + 1 &&
+		      lseek(fd, end + 1, SEEK_DATA) == batch_start &&
+		      lseek(fd, batch_start, SEEK_HOLE) == batch_start + (off_t)batch_size,
+		      "seek the sparse gap and extent batch beyond the wide offset");
 		check(stat(ROOT "/renamed-dir", &info) == 0 && S_ISDIR(info.st_mode) &&
 		      stat(ROOT "/new-dir", &info) < 0 && errno == ENOENT,
 		      "verify the wide directory rename after remount");
