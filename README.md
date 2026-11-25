@@ -555,8 +555,9 @@ Run `cfsstat --record history.sqlite /path/to/mount` to persist both
 reports in SQLite. Use `cfsstat --record-series history.sqlite MOUNT-ROOT
 COUNT INTERVAL-MS` for a finite series. The first sample is immediate,
 and the interval starts after each saved sample. The collector opens the
-mount for each capture and commits each sample independently, so an error
-ends the series with earlier samples intact. Use
+mount for each capture and releases its descriptor before saving the
+sample. If the path is unmounted at the next capture, that capture fails
+and the earlier rows remain available. Use
 `cfsstat --record-file history.sqlite PATH` to save a regular file’s
 compression accounting. File samples carry
 `file_path_hex` and an empty `io` object in the history export.

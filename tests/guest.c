@@ -5733,6 +5733,39 @@ static void set_nvme_fixture_partition_size(long long length)
 	      "resize the guest's disposable partition mapping");
 }
 
+static void verify_accounting_series_unmount(void)
+{
+	const char *database = "/series-unmount.sqlite";
+	const char *output = "/series-unmount.jsonl";
+	pid_t child = fork();
+	int status;
+
+	check(child >= 0, "fork series recorder before unmount");
+	if (child == 0) {
+		execl("/cfsstat", "cfsstat", "--record-series", database, ROOT, "2", "2000", NULL);
+		_exit(127);
+	}
+	/* Database creation follows release of the sample's mount descriptor. */
+	for (unsigned int attempt = 0; attempt < 200 && access(database, F_OK) < 0; attempt++)
+		usleep(10000);
+	check(access(database, F_OK) == 0, "wait for the first series sample to open its database");
+	check(umount(ROOT) == 0, "unmount between accounting captures");
+	check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+	      WEXITSTATUS(status) == 1, "the next accounting capture fails without a mount");
+
+	export_stats(database, output, false);
+	FILE *history = fopen(output, "r");
+	char *row = NULL;
+	size_t capacity = 0;
+
+	check(history && getline(&row, &capacity, history) > 0 &&
+	      strstr(row, "volume_uuid_hi") && strstr(row, "mount_id_hi"),
+	      "first series sample survives unmount");
+	check(getline(&row, &capacity, history) < 0 && feof(history) && fclose(history) == 0,
+	      "failed capture leaves exactly one persisted series sample");
+	free(row);
+}
+
 static void indexed_format_device(bool recovered, bool repair_in_place)
 {
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed format devtmpfs");
@@ -6134,7 +6167,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	}
 	check(fclose(inventory_history) == 0 && inventory_rows > 1 && sample_rows == 1,
 	      "mounted inventory counts a hard-linked file once");
-	check(umount(ROOT) == 0, "unmount the checked NVMe partition");
+	verify_accounting_series_unmount();
 	inspect_device("--indexed", device, inode, offline, sizeof(offline));
 	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
 		check(metric_value(offline, fields[i]) == live[i], fields[i]);
