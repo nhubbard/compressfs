@@ -3320,8 +3320,16 @@ unsafe extern "C" fn cfs_recompress_pick_indexed(
             } else {
                 (19, 2)
             };
+            if levels & bit != 0 {
+                continue;
+            }
             // SAFETY: The worker pins the superblock and uses a verified inode number.
-            if levels & bit != 0 || !unsafe { super::cfs_recompress_cold(state.sb, index, level) } {
+            let cold = unsafe { super::cfs_recompress_probe(state.sb, index, level) };
+            if let Err(error) = kernel::error::to_result(cold) {
+                *cursor = position;
+                return Err(error);
+            }
+            if cold == 0 {
                 continue;
             }
             let size = mount.inode(number)?.size;

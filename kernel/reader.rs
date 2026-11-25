@@ -82,6 +82,7 @@ unsafe extern "C" {
     fn cfs_write_segments(sb: *mut c_void, segments: *const WriteSegment, count: usize) -> i32;
     fn cfs_flush(sb: *mut c_void, final_flush: bool) -> i32;
     fn cfs_recompress_cold(sb: *mut c_void, index: u64, level: u32) -> bool;
+    fn cfs_recompress_probe(sb: *mut c_void, index: u64, level: u32) -> i32;
     fn cfs_read_bytes(sb: *mut c_void, offset: u64, dst: *mut u8, len: usize) -> i32;
     fn cfs_account_chunk_cache(sb: *mut c_void, hit: bool);
     fn cfs_measure_start() -> u64;

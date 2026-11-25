@@ -236,14 +236,14 @@ static void cfs_note_access(struct inode *inode)
 	}
 }
 
-bool cfs_recompress_cold(struct super_block *sb, u64 index, u32 level)
+int cfs_recompress_probe(struct super_block *sb, u64 index, u32 level)
 {
 	struct cfs_sb *s = sb->s_fs_info;
 	u32 seconds = READ_ONCE(s->cold_seconds);
 	u64 touched;
 
 	if (!seconds || !s->last_touch || s->pending || atomic_read(&s->foreground))
-		return false;
+		return -EAGAIN;
 	if (s->commit.version == CFS_INDEXED_VERSION)
 		index %= CFS_INDEXED_TOUCH_SLOTS;
 	else if (index >= s->info.entries)
@@ -252,6 +252,11 @@ bool cfs_recompress_cold(struct super_block *sb, u64 index, u32 level)
 		seconds = min(seconds, 5U);
 	touched = atomic64_read(&s->last_touch[index]);
 	return time_after_eq64(get_jiffies_64(), touched + (u64)seconds * HZ);
+}
+
+bool cfs_recompress_cold(struct super_block *sb, u64 index, u32 level)
+{
+	return cfs_recompress_probe(sb, index, level) > 0;
 }
 
 /* Called under the exclusive snapshot lock after publication has failed. */
@@ -427,7 +432,9 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		cfs_recompress_reclaim(s);
 	memalloc_nofs_restore(nofs);
 	sb_end_write(sb);
-	if (picked < 0)
+	if (picked == -EAGAIN)
+		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
+	else if (picked < 0)
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_ERRORS]);
 	if (picked <= 0)
 		return false;
