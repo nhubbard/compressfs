@@ -761,7 +761,14 @@ fn replace_paged_claims(
     let added = &mut added[..=new_pages.len()];
     sort_paged_claims(added);
 
-    let mut updated = PagedClaims { payload: previous.payload, ..PagedClaims::default() };
+    let expected_removed = obsolete.len() + usize::from(replaced.is_some());
+    let capacity = previous.sorted.len().checked_sub(expected_removed)
+        .and_then(|kept| kept.checked_add(added.len()))
+        .ok_or(EUCLEAN)?;
+    let mut updated = PagedClaims {
+        sorted: KVVec::with_capacity(capacity, GFP_KERNEL)?,
+        payload: previous.payload,
+    };
     if let Some((_, extent)) = replaced.and_then(|claim| claim.as_payload()) {
         updated.payload.remove(extent_wire::PayloadTotals::from_extent(extent))?;
     }
@@ -783,7 +790,7 @@ fn replace_paged_claims(
         updated.sorted.push(claim, GFP_KERNEL).map_err(|_| ENOMEM)?;
     }
 
-    if removed != obsolete.len() + usize::from(replaced.is_some())
+    if removed != expected_removed
         || updated.sorted.windows(2).any(|pair| pair[0].end() > pair[1].offset)
     {
         return Err(EUCLEAN);
