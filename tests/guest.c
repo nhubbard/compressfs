@@ -8919,6 +8919,26 @@ static void verify_indexed_write_enospc(void)
 	      "preserve original data and only the committed prefix after remount");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount the checked ENOSPC fixture");
+	expect_offline_check(device, "-n", NULL, 0);
+	expect_device_maintenance_format(device, "reclaim", "--indexed", NULL, 0);
+	expect_offline_check(device, "-n", NULL, 0);
+	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "resume a full indexed volume after offline reclaim");
+	fd = open(ROOT "/sample", O_RDWR);
+	check(fd >= 0 && fstatfs(fd, &space) == 0 && space.f_bavail == 3 &&
+	      pwrite(fd, "tail", 4, CHUNK) == 4 && fsync(fd) == 0 &&
+	      close(fd) == 0 && umount(ROOT) == 0,
+	      "commit the previously rejected suffix in the released space");
+	expect_offline_check(device, "-n", NULL, 0);
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "remount the indexed ENOSPC recovery");
+	fd = open_file(ROOT "/sample");
+	check(fstat(fd, &info) == 0 && info.st_size == CHUNK + 4 &&
+	      pread(fd, data, sizeof(data), CHUNK - 4) == sizeof(data) &&
+	      !memcmp(data, "headtail", sizeof(data)) &&
+	      close(fd) == 0 && umount(ROOT) == 0,
+	      "verify both the original prefix and retried suffix after remount");
+	puts("VM: indexed offline reclaim restored writes after ENOSPC");
 	puts("COMPRESSFS_INDEXED_WRITE_ENOSPC_PASS");
 }
 

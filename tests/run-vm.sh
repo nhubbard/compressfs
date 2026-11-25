@@ -504,6 +504,8 @@ with open(sys.argv[1], "r+b") as image:
 PYTHON
   fi
 elif [[ "$mode" == --indexed-write-enospc ]]; then
+  stage_tool "$mkfs" /mkcompressfs
+  stage_tool "$fsck" /fsck.compressfs
   mkdir "$work/tree"
   printf 'seed' > "$work/tree/sample"
   blocks=9
