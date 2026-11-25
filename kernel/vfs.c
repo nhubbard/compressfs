@@ -2796,7 +2796,7 @@ static int cfs_indexed_create_node(struct mnt_idmap *idmap, struct inode *dir,
 	entry.uid = i_uid_read(inode);
 	entry.gid = i_gid_read(inode);
 	ret = cfs_prepare_indexed_name(sb, s->metadata, dir->i_ino, &entry, false, false,
-				 target, target_len, &prepared);
+				 target, target_len, NULL, &prepared);
 	if (!ret)
 		ret = cfs_publish_indexed_update(s, prepared, &failure_stage);
 	if (!ret) {
@@ -3149,7 +3149,7 @@ static int cfs_indexed_link(struct dentry *source, struct inode *dir, struct den
 	else
 		ret = cfs_prepare_indexed_name(sb, s->metadata, dir->i_ino, &entry, true,
 					   inode_state_read_once(inode) & I_LINKABLE,
-					   NULL, 0, &prepared);
+					   NULL, 0, NULL, &prepared);
 	if (!ret)
 		ret = cfs_publish_indexed_update(s, prepared, &failure_stage);
 	if (!ret) {

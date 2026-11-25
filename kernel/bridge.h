@@ -70,9 +70,16 @@ int cfs_prepare_set_indexed_attrs(struct super_block *sb, u8 *metadata, u64 numb
 				  s64 atime_ns, s64 mtime_ns, s64 ctime_ns,
 				  struct cfs_indexed_update **prepared);
 int cfs_indexed_next_inode(const u8 *metadata, u64 *number);
+struct cfs_inherited_acls {
+	const u8 *access;
+	size_t access_len;
+	const u8 *default_acl;
+	size_t default_len;
+};
 int cfs_prepare_indexed_name(struct super_block *sb, u8 *metadata, u64 parent,
 			     const struct cfs_entry *entry, bool link, bool linkable,
 			     const char *target, size_t target_len,
+			     const struct cfs_inherited_acls *inherited_acls,
 			     struct cfs_indexed_update **prepared);
 int cfs_prepare_indexed_rename(struct super_block *sb, u8 *metadata, u64 old_parent, u64 new_parent,
 			       const struct cfs_entry *source, const struct cfs_entry *target,

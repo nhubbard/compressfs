@@ -2922,6 +2922,48 @@ impl AttributeRows {
     }
 }
 
+// SAFETY: The caller pins sb and holds exclusive ownership of the mount's
+// free ranges. Each returned range stays reserved through publication.
+unsafe fn stage_attribute_values<'a>(
+    sb: *mut c_void,
+    mount: &IndexedMount,
+    inode: u64,
+    values: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+    rows: &mut AttributeRows,
+) -> Result<KVVec<core::ops::Range<u64>>> {
+    use super::attribute_page::{Attribute, Value, INLINE_MAX};
+
+    let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
+    let mut reserved = KVVec::new();
+    for (name, bytes) in values {
+        let value = if bytes.len() <= INLINE_MAX {
+            Value::Inline(bytes)
+        } else {
+            let blocks = super::disk_v2::blocks(bytes.len() as u64);
+            let gap = indexed_write_gaps(gaps, &reserved)
+                .find(|range| range.end - range.start >= blocks)
+                .ok_or(ENOSPC)?;
+            let offset = gap.start;
+            let range = offset..offset + blocks;
+            let slot = reserved.partition_point(|prior| prior.start < offset);
+            // One extra slot keeps the insertion fallible under memory pressure.
+            reserved.push(range.clone(), GFP_KERNEL)?;
+            reserved[slot..].rotate_right(1);
+            let mut padded = Buffer::new(blocks as usize)?;
+            padded.bytes_mut()[..bytes.len()].copy_from_slice(bytes);
+            // SAFETY: The gap excludes both retained roots and this transaction's other values.
+            unsafe { super::write_blocks(sb, offset, padded.bytes())? };
+            Value::External {
+                offset,
+                len: bytes.len() as u32,
+                checksum: super::kernel_crc32(bytes),
+            }
+        };
+        rows.push(Attribute { inode, name, value })?;
+    }
+    Ok(reserved)
+}
+
 fn retire_inode_attributes(
     sb: *mut c_void,
     mount: &IndexedMount,
@@ -3216,6 +3258,14 @@ unsafe extern "C" fn cfs_indexed_next_inode(metadata: *const u8, number: *mut u6
     0
 }
 
+#[repr(C)]
+struct InheritedAcls {
+    access: *const u8,
+    access_len: usize,
+    default: *const u8,
+    default_len: usize,
+}
+
 #[no_mangle]
 unsafe extern "C" fn cfs_prepare_indexed_name(
     sb: *mut c_void,
@@ -3226,6 +3276,7 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
     linkable: bool,
     target: *const u8,
     target_len: usize,
+    inherited_acls: *const InheritedAcls,
     prepared: *mut *mut IndexedUpdate,
 ) -> i32 {
     // SAFETY: The caller holds the exclusive snapshot lock and pins the mount.
@@ -3389,8 +3440,40 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
             extent_root = root;
             extent_edit = Some(edit);
         }
+        let mut attribute_root = mount.attribute_root;
+        let mut attribute_rows = AttributeRows::default();
+        let mut attribute_reservations = KVVec::new();
+        // SAFETY: A nonnull descriptor and its value buffers are pinned by C.
+        if let Some(acls) = unsafe { inherited_acls.as_ref() } {
+            if link || symlink {
+                return Err(EINVAL);
+            }
+            let root = attribute_root.ok_or(eopnotsupp())?;
+            let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+            let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
+            attribute_rows.load(sb, root, geometry, pages, |_| true)?;
+            let values = [
+                (b"system.posix_acl_access".as_slice(), acls.access, acls.access_len),
+                (b"system.posix_acl_default".as_slice(), acls.default, acls.default_len),
+            ].into_iter().filter(|(_, bytes, _)| !bytes.is_null()).map(|(name, bytes, len)| {
+                // SAFETY: C lends exactly len readable bytes for each nonnull value.
+                (name, unsafe { slice::from_raw_parts(bytes, len) })
+            });
+            for (name, value) in values.clone() {
+                if value.len() > super::attribute_page::VALUE_MAX
+                    || !super::attribute_page::valid_acl(name, entry.mode, value)
+                {
+                    return Err(EINVAL);
+                }
+            }
+            // SAFETY: C pins the device and the checkpoint lock protects the gaps.
+            attribute_reservations = unsafe {
+                stage_attribute_values(sb, mount, number, values, &mut attribute_rows)?
+            };
+        }
         let mut free = mount.free_offsets()?.filter(|offset| {
-            extent_edit.as_ref().is_none_or(|edit| {
+            !attribute_reservations.iter().any(|range| range.contains(offset))
+                && extent_edit.as_ref().is_none_or(|edit| {
                 let plan = &edit.reservation;
                 !plan.payload_range().contains(offset) && !plan.metadata().contains(offset)
             })
@@ -3400,6 +3483,17 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
         let (inode_root, directory_root) = unsafe {
             stage_namespace(sb, mount, &inodes, &entries, scratch, &mut free)?
         };
+        if !inherited_acls.is_null() {
+            let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+            let records = attribute_rows.records()?;
+            let page = scratch.bytes_mut().as_chunks_mut::<PAGE>().0.first_mut().ok_or(euclean())?;
+            attribute_root = Some(pack_attributes(
+                geometry, &records, page, || free.next().ok_or(ENOSPC), |offset, page| {
+                    // SAFETY: The transaction exclusively reserves each output page.
+                    unsafe { super::write_blocks(sb, offset, page) }
+                },
+            )?);
+        }
         drop(free);
         let next = IndexedCheckpoint {
             sequence,
@@ -3411,7 +3505,7 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
         };
         drop(entries);
         // SAFETY: C pins the device, serializes staging, and lends the output.
-        unsafe { prepare_indexed_update(sb, mount, next, extent_edit.as_ref().map_or(&[], core::slice::from_ref), scratch, prepared)? };
+        unsafe { prepare_indexed_root_update(sb, mount, next, attribute_root, extent_edit.as_ref().map_or(&[], core::slice::from_ref), scratch, prepared)? };
         Ok(())
     });
     result.map_or_else(|error| error.to_errno(), |()| 0)
@@ -3794,7 +3888,7 @@ unsafe fn stage_attribute_edit(
     scratch: &mut Buffer,
     prepared: *mut *mut IndexedUpdate,
 ) -> Result {
-    use super::attribute_page::{self, Attribute, Value};
+    use super::attribute_page;
 
     let root = mount.attribute_root.ok_or(eopnotsupp())?;
     let old_mode = mount.inode(inode)?.mode;
@@ -3825,28 +3919,14 @@ unsafe fn stage_attribute_edit(
         return Err(ENODATA);
     }
 
-    let mut external = 0..0;
-    if let Some(bytes) = edit.value {
-        let len = bytes.len();
-        let value = if len <= attribute_page::INLINE_MAX {
-            Value::Inline(bytes)
-        } else {
-            let blocks = super::disk_v2::blocks(len as u64);
-            let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
-            let offset = gaps.iter().find(|range| range.end - range.start >= blocks)
-                .ok_or(ENOSPC)?.start;
-            external = offset..offset + blocks;
-            let mut padded = Buffer::new(blocks as usize)?;
-            padded.bytes_mut()[..len].copy_from_slice(bytes);
-            // SAFETY: The gap is unclaimed by both retained roots and the snapshot is locked.
-            unsafe { super::write_blocks(sb, offset, padded.bytes())? };
-            Value::External { offset, len: len as u32, checksum: super::kernel_crc32(bytes) }
-        };
-        rows.push(Attribute { inode, name: edit.name, value })?;
-    }
+    // SAFETY: The caller owns the published free ranges until the transaction completes.
+    let external = unsafe {
+        stage_attribute_values(sb, mount, inode, edit.value.map(|value| (edit.name, value)), &mut rows)?
+    };
     let mut records = rows.records()?;
     records.sort_unstable_by(|a, b| a.key().cmp(&b.key()));
-    let mut offsets = mount.free_offsets()?.filter(|offset| !external.contains(offset));
+    let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
+    let mut offsets = indexed_write_gaps(gaps, &external).flat_map(|range| range.step_by(PAGE));
     let mut reserve = || offsets.next().ok_or(ENOSPC);
     let mut put = |offset, page: &extent_wire::Page| {
         // SAFETY: The device is pinned and the allocator returned a private block.
