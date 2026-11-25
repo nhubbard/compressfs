@@ -1936,6 +1936,17 @@ fn fsck_checks_indexed_namespace_and_extents_together() {
     assert!(previous.status.success(), "{:?}", previous.stderr);
     assert!(String::from_utf8_lossy(&previous.stdout).starts_with("Verified indexed sequence 0,"));
     image.write_all_at(b"y", payload + 8192).unwrap();
+    for (options, expected) in [
+        (&[][..], ["sequence=1", "raw_extents=0", "zstd_extents=1"]),
+        (&["--previous"][..], ["sequence=0", "raw_extents=1", "zstd_extents=0"]),
+    ] {
+        let inspection = run(&[&["inspect-file", "indexed", "3"][..], options].concat());
+        assert!(inspection.status.success(), "{:?}", inspection.stderr);
+        let report = String::from_utf8_lossy(&inspection.stdout);
+        for metric in expected {
+            assert!(report.lines().any(|line| line == metric), "{report}");
+        }
+    }
     let damaged = run(&["read-chunk", "indexed", "3", "0"]);
     assert!(damaged.status.success(), "{:?}", damaged.stderr);
     assert_eq!(damaged.stdout, raw.stdout);

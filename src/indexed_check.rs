@@ -501,8 +501,19 @@ pub(crate) fn readable_file_totals(
     file: &File,
     capacity: u64,
     number: u64,
+    previous: bool,
 ) -> io::Result<(IndexedCheckpoints, InodeRecord, PayloadTotals)> {
-    let (retained, totals, _) = select_readable_layout(file, capacity, true, FileSelection::Inode(number))?;
+    let selection = FileSelection::Inode(number);
+    let (retained, totals, _) = if previous {
+        let checkpoint = load(file, capacity)?.previous.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "no previous indexed checkpoint")
+        })?;
+        let selected = IndexedCheckpoints { current: checkpoint, previous: None, degraded: false };
+        let (totals, usage) = verify_layout_with_link_targets(file, &selected, true, selection)?;
+        (selected, totals, usage)
+    } else {
+        select_readable_layout(file, capacity, true, selection)?
+    };
     let (record, payload) = totals
         .files
         .into_iter()

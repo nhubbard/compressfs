@@ -31,7 +31,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed verify-checkpoint SOURCE [--previous]\n       mkcompressfs --indexed inspect-file SOURCE INODE\n       mkcompressfs --indexed convert-copy SOURCE OUTPUT\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE] [--previous]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous] [--output FILE]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed readlink SOURCE INODE [--previous]\n       mkcompressfs --indexed stat SOURCE INODE [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed chown SOURCE INODE UID GID\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed verify-checkpoint SOURCE [--previous]\n       mkcompressfs --indexed inspect-file SOURCE INODE [--previous]\n       mkcompressfs --indexed convert-copy SOURCE OUTPUT\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE] [--previous]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous] [--output FILE]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed readlink SOURCE INODE [--previous]\n       mkcompressfs --indexed stat SOURCE INODE [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed chown SOURCE INODE UID GID\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
 
 struct Input {
     inode: InodeRecord,
@@ -665,8 +665,12 @@ fn find_inode(file: &File, checkpoint: IndexedCheckpoint, inode: u64) -> io::Res
 }
 
 pub fn inspect_indexed_file(source: &Path, inode: u64) -> io::Result<String> {
+    inspect_indexed_file_at(source, inode, false)
+}
+
+fn inspect_indexed_file_at(source: &Path, inode: u64, previous: bool) -> io::Result<String> {
     let (file, capacity) = crate::check::open_source(source, false)?;
-    let (retained, record, totals) = indexed_check::readable_file_totals(&file, capacity, inode)?;
+    let (retained, record, totals) = indexed_check::readable_file_totals(&file, capacity, inode, previous)?;
     let checkpoint = retained.current;
     if retained.degraded {
         eprintln!(
@@ -1046,17 +1050,19 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         }
     }
     if let [command, target, inode, options @ ..] = args.as_slice() {
-        if command == "readlink" || command == "stat" {
+        if command == "readlink" || command == "stat" || command == "inspect-file" {
             let previous = match options {
                 [] => false,
                 [flag] if flag == "--previous" => true,
                 _ => return Err(invalid(USAGE)),
             };
             let (source, inode) = (Path::new(target), number(inode)?);
-            return if command == "stat" {
-                stat_inode(source, inode, previous)
-            } else {
-                read_link(source, inode, previous)
+            return match command.to_str() {
+                Some("stat") => stat_inode(source, inode, previous),
+                Some("inspect-file") => io::stdout().lock().write_all(
+                    inspect_indexed_file_at(source, inode, previous)?.as_bytes(),
+                ),
+                _ => read_link(source, inode, previous),
             };
         }
     }
@@ -1067,11 +1073,6 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         }
         if command == "inspect" && force == "--require-healthy" {
             return inspect(Path::new(target), true);
-        }
-        if command == "inspect-file" {
-            return io::stdout()
-                .lock()
-                .write_all(inspect_indexed_file(Path::new(target), number(force)?)?.as_bytes());
         }
         if command == "trim-device" && force == "--force" {
             return trim(Path::new(target), true);
