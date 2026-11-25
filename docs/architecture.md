@@ -21,6 +21,18 @@ against the matching CachyOS tag. [CachyOS kernel source](https://github.com/Cac
 | Guest | Matching CachyOS image, QEMU 11.1.3 under TCG, two virtual CPUs, 768 MiB, portable static musl init |
 | Host privileges | No host module loading, loop setup, mounting, system installs, or boot changes |
 
+The module at `ee2e79a` also builds against the installed
+`7.3.6-1-cachyos` headers with the same Rust and Clang toolchain. The
+matching kernel and NVMe drivers passed the two partition qualification
+workloads under QEMU with 512-byte and 4 KiB logical sectors.
+
+The local `6.18.65-1-cachyos-lts` headers enable Rust but need a port.
+Their Rust `error::code` omits `ENOTEMPTY`, `EUCLEAN`, and `EOPNOTSUPP`.
+A workspace-only probe with matching GCC and local errno conversions
+also found missing `blk_plug.h` and `fs_dirent.h` headers, a different
+`ilookup5_nowait` signature, older mmap descriptor flag helpers, and
+a VFS `create` callback that takes an additional `bool` argument.
+
 The matching signed Arch compiler and signed QEMU packages were unpacked
 locally. `/dev/kvm` was absent, so the VM used TCG. The host's static C
 runtime emitted AVX-512 instructions in guest userspace and faulted at boot
