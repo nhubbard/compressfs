@@ -9313,7 +9313,7 @@ static void verify_indexed_salvage_volume(const char *device)
 	free(expected);
 }
 
-static void verify_indexed_attribute_fault(bool final, bool recovered)
+static void verify_indexed_attribute_fault(bool final, bool recovered, bool cut)
 {
 	char value[4097];
 	struct stat before, after;
@@ -9328,8 +9328,21 @@ static void verify_indexed_attribute_fault(bool final, bool recovered)
 	fd = open_file(ROOT "/sample");
 	sequence = report_metric(root, STATS_XATTR, "sequence");
 	check(fstat(fd, &before) == 0, "read attribute fault inode ctime");
+	if (cut && !recovered) {
+		memset(value, 'N', sizeof(value));
+		check(sequence == 1 &&
+		      fsetxattr(fd, "user.fixture", value, sizeof(value), XATTR_REPLACE) == 0 &&
+		      fsync(fd) == 0 &&
+		      report_metric(root, STATS_XATTR, "sequence") == 2,
+		      "sync attribute replacement before abrupt shutdown");
+		puts("COMPRESSFS_INDEXED_ATTRIBUTE_CUT");
+		fflush(stdout);
+		for (;;)
+			pause();
+	}
 	if (recovered) {
-		check(sequence == 1 || (final && sequence == 2), "recover allowed xattr generation");
+		check(cut ? sequence == 2 : (sequence == 1 || (final && sequence == 2)),
+		      "recover allowed xattr generation");
 		check((before.st_ctim.tv_sec || before.st_ctim.tv_nsec) == (sequence == 2),
 		      "recover ctime from the same generation as the attribute");
 	} else {
@@ -10203,7 +10216,8 @@ int main(void)
 			verify_indexed_attributes();
 		else if (probe && !strncmp(probe, "indexed-attributes-", sizeof("indexed-attributes-") - 1))
 			verify_indexed_attribute_fault(strstr(probe, "final") != NULL,
-						       strstr(probe, "recovered") != NULL);
+						       strstr(probe, "recovered") != NULL,
+						       strstr(probe, "cut") != NULL);
 		else if (probe && !strcmp(probe, "indexed-salvage"))
 			verify_indexed_salvage();
 		else if (probe && !strcmp(probe, "indexed-write-enospc"))

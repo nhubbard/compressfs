@@ -93,6 +93,10 @@ and write-frozen state after the error. Offline fsck and a fresh guest
 verify the recovered volume. A preflush error preserves the original
 generation. After a final-flush error either whole generation can
 survive, with matching attribute bytes and ctime.
+The same target also kills QEMU immediately after a successful xattr
+replacement and fsync, with the filesystem still mounted. Offline
+fsck and a fresh guest require the new external value and its ctime
+to be present.
 
 The attribute-capable header keeps the extended indexed magic and
 stores `CFSATTR1` at byte 72 followed by a little-endian 64-bit root at

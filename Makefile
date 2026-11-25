@@ -258,6 +258,7 @@ vm-indexed-attributes: tools module
 	VM_ATTRIBUTE_FAULT=none VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-attributes}.log" ./tests/run-vm.sh --indexed-attributes
 	VM_ATTRIBUTE_FAULT=preflush VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-attributes}-preflush.log" ./tests/run-vm.sh --indexed-attributes
 	VM_ATTRIBUTE_FAULT=final VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-attributes}-final.log" ./tests/run-vm.sh --indexed-attributes
+	VM_ATTRIBUTE_FAULT=cut VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-attributes}-cut.log" ./tests/run-vm.sh --indexed-attributes
 
 .PHONY: vm-indexed-checkpoint-read-fault
 vm-indexed-checkpoint-read-fault: tools module

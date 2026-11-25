@@ -1399,6 +1399,9 @@ elif [[ "$mode" == --indexed-attributes ]]; then
       cmdline+=" compressfs_io_probe=indexed-attributes"
       probe_marker=COMPRESSFS_INDEXED_ATTRIBUTES_PASS
       ;;
+    cut)
+      cmdline+=" compressfs_io_probe=indexed-attributes-cut"
+      ;;
     preflush|final)
       cat > "$work/attribute-flush.conf" <<'RULE'
 [inject-error]
@@ -1610,14 +1613,19 @@ fi
 if (( nvme )); then
   attach_nvme "$work/powercut.cfs"
 fi
-if ! timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
-  -append "$cmdline" 2>&1 | tee -a "$log"; then
-  printf 'CompressFS VM did not complete successfully. See %s\n' "$log" >&2
-  exit 1
-fi
-if ! rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"; then
-  printf 'CompressFS guest did not report a pass. See %s\n' "$log" >&2
-  exit 1
+if [[ "$mode" == --indexed-attributes && "$attribute_fault" == cut ]]; then
+  python3 tests/powercut.py "${VM_TIMEOUT:-180}" COMPRESSFS_INDEXED_ATTRIBUTE_CUT \
+    "${qemu_args[@]}" -append "$cmdline" 2>&1 | tee -a "$log"
+else
+  if ! timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
+    -append "$cmdline" 2>&1 | tee -a "$log"; then
+    printf 'CompressFS VM did not complete successfully. See %s\n' "$log" >&2
+    exit 1
+  fi
+  if ! rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"; then
+    printf 'CompressFS guest did not report a pass. See %s\n' "$log" >&2
+    exit 1
+  fi
 fi
 if [[ "$mode" == --indexed-attributes ]]; then
   "$fsck" -n "$work/powercut.cfs" | tee -a "$log"
