@@ -234,6 +234,10 @@ fixture covers two modules and runs independently of the full proof.
 On CachyOS 6.18 LTS, the same three-build fixture passed on both emulated
 sector sizes, including RAM-reference comparison, remount, and both
 repair modes. Both runs reported the same output and allocation sizes.
+A rerun with the paired extent reuse in `f0a5603` on CachyOS 7.3.5
+confirmed those output and allocation sizes on a 4 KiB-sector guest and
+recorded 835,584 backing write bytes across three builds. The outputs
+passed the RAM comparison, remount and both repair modes.
 
 For the larger compiler probe, set the same toolchain and runtime paths
 and run:
@@ -248,6 +252,10 @@ It compiles with the earlier mixed and artifact workloads still on disk,
 captures the SQLite backing-write delta, and checks all outputs against
 the guest RAM reference before and after remount. It also checks the
 consumer import on both mounts.
+In the CachyOS 7.3.5 rerun, the three expanded builds produced
+5,315,789 logical output bytes in 561,152 allocated bytes and recorded
+4,370,432 backing write bytes. The RAM comparison and post-remount
+import both passed on emulated 4 KiB-sector NVMe.
 
 To format and mount a disposable partition, set
 `DEVICE` to an unmounted, dedicated test partition with zeroed checkpoint
