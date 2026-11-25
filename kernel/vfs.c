@@ -15,6 +15,7 @@
 #include <linux/ktime.h>
 #include <linux/log2.h>
 #include <linux/math64.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mount.h>
 #include <linux/mutex.h>
@@ -2262,6 +2263,17 @@ static int cfs_file_open(struct inode *inode, struct file *file)
 	return generic_file_open(inode, file);
 }
 
+static int cfs_mmap_prepare(struct vm_area_desc *desc)
+{
+	if (vma_desc_test(desc, VMA_SHARED_BIT)) {
+		if (vma_desc_test(desc, VMA_WRITE_BIT))
+			return -EINVAL;
+		/* Shared dirty folios cannot be committed by the write path. */
+		vma_desc_clear_flags(desc, VMA_MAYWRITE_BIT);
+	}
+	return generic_file_readonly_mmap_prepare(desc);
+}
+
 static struct file_operations cfs_ro_fops;
 static struct file_operations cfs_indexed_fops;
 
@@ -2270,7 +2282,7 @@ static const struct file_operations cfs_rw_fops = {
 	.open = cfs_file_open,
 	.read_iter = cfs_file_read_iter,
 	.splice_read = copy_splice_read,
-	.mmap_prepare = generic_file_readonly_mmap_prepare,
+	.mmap_prepare = cfs_mmap_prepare,
 	.write_iter = cfs_rw_write,
 	.splice_write = iter_file_splice_write,
 	.fallocate = cfs_fallocate,
@@ -4040,6 +4052,7 @@ int cfs_register(void)
 	cfs_ro_fops.llseek = cfs_file_llseek;
 	cfs_ro_fops.open = cfs_file_open;
 	cfs_ro_fops.read_iter = cfs_file_read_iter;
+	cfs_ro_fops.mmap_prepare = cfs_mmap_prepare;
 	cfs_indexed_fops = cfs_ro_fops;
 	cfs_indexed_fops.fsync = cfs_rw_fsync;
 	cfs_indexed_fops.fallocate = cfs_fallocate;

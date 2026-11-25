@@ -791,10 +791,15 @@ static void verify_v2_writes(const char *image, const char *options)
 	volatile unsigned char *private =
 		mmap(NULL, 3 * CHUNK, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
 
-	check(mapped != MAP_FAILED && private != MAP_FAILED, "private mappings on writable mount");
+	const volatile unsigned char *shared =
+		mmap(NULL, 3 * CHUNK, PROT_READ, MAP_SHARED, fd, 0);
+
+	check(mapped != MAP_FAILED && private != MAP_FAILED && shared != MAP_FAILED,
+	      "private and read-only shared mappings on writable mount");
 	check(mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) == MAP_FAILED,
 	      "shared writable mapping refused");
-	check(mapped[patch_at] == expected[patch_at], "read original mapped data");
+	check(mapped[patch_at] == expected[patch_at] && shared[patch_at] == expected[patch_at],
+	      "read original mapped data");
 	private[2 * CHUNK] = 'C';
 	int queued[2];
 	off_t splice_offset = patch_at;
@@ -851,6 +856,8 @@ static void verify_v2_writes(const char *image, const char *options)
 
 	check(mapped[patch_at] == expected[patch_at] &&
 	      mapped[CHUNK] == expected[CHUNK], "mapped reads see committed or staged overwrite");
+	check(shared[patch_at] == expected[patch_at] && shared[CHUNK] == expected[CHUNK],
+	      "existing read-only shared mapping sees the overwrite");
 	check(private[2 * CHUNK] == 'C' && mapped[2 * CHUNK] == expected[2 * CHUNK],
 	      "private COW stays isolated");
 	check_window(fd, expected, size, patch_at, sizeof(patch));
@@ -867,7 +874,8 @@ static void verify_v2_writes(const char *image, const char *options)
 	check(waitpid(probe, &probe_status, 0) == probe && WIFSIGNALED(probe_status) &&
 	      WTERMSIG(probe_status) == SIGBUS, "private COW faults past truncated EOF");
 	check(munmap((void *)private, 3 * CHUNK) == 0 &&
-	      munmap((void *)mapped, 3 * CHUNK) == 0, "unmap writable-mount views");
+	      munmap((void *)mapped, 3 * CHUNK) == 0 &&
+	      munmap((void *)shared, 3 * CHUNK) == 0, "unmap writable-mount views");
 	check(pwrite(fd, expected + 2 * CHUNK, 20, 2 * CHUNK) == 20, "restore original file prefix");
 	memset(expected + 2 * CHUNK + 20, 0, capacity - (2 * CHUNK + 20));
 	check(ftruncate(fd, capacity - 2) == 0, "native sparse extension");
@@ -4751,11 +4759,10 @@ static uint32_t indexed_model_next(uint32_t *state)
 	return *state >> 8;
 }
 
-static void check_indexed_model(const char *path, const unsigned char *expected,
+static void check_indexed_model(int fd, const unsigned char *expected,
 				 size_t size, unsigned int step)
 {
 	struct stat st;
-	int fd = open_file(path);
 
 	check(fstat(fd, &st) == 0 && st.st_size == (off_t)size,
 	      "indexed model file size");
@@ -4763,7 +4770,9 @@ static void check_indexed_model(const char *path, const unsigned char *expected,
 	if (size) {
 		void *mapping = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
 
-		check(mapping != MAP_FAILED, "map indexed model file");
+		check(mapping != MAP_FAILED, "map indexed model file through O_RDWR");
+		check(mprotect(mapping, size, PROT_READ | PROT_WRITE) == -1 && errno == EACCES,
+		      "indexed shared mapping cannot acquire write access");
 		if (memcmp(mapping, expected, size)) {
 			const unsigned char *actual = mapping;
 			size_t mismatch = 0;
@@ -4776,7 +4785,6 @@ static void check_indexed_model(const char *path, const unsigned char *expected,
 		}
 		check(munmap(mapping, size) == 0, "release indexed model mapping");
 	}
-	check(close(fd) == 0, "close indexed model reader");
 }
 
 static void partition_indexed_model(const char *device)
@@ -4820,7 +4828,7 @@ static void partition_indexed_model(const char *device)
 				       length : size - offset);
 			break;
 		}
-		check_indexed_model(path, expected, size, step);
+		check_indexed_model(fd, expected, size, step);
 		if (step % 24 == 23) {
 			check(fsync(fd) == 0 && close(fd) == 0 && umount(ROOT) == 0,
 			      "sync and unmount the indexed model file");
@@ -4828,7 +4836,7 @@ static void partition_indexed_model(const char *device)
 			      "remount for indexed model verification");
 			fd = open(path, O_RDWR);
 			check(fd >= 0, "reopen indexed model file");
-			check_indexed_model(path, expected, size, step);
+			check_indexed_model(fd, expected, size, step);
 		}
 	}
 	check(close(fd) == 0 && unlink(path) == 0, "remove indexed model file");
