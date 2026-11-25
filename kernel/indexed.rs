@@ -105,6 +105,7 @@ unsafe extern "C" fn cfs_find_indexed_trim_range(
     0
 }
 
+#[derive(Clone, Copy)]
 struct Name {
     leaf: u64,
     parent: u64,
@@ -833,12 +834,29 @@ fn load_namespace(
         for (branches, old) in mount.directory_branches.iter_mut().zip(&previous.directory_branches) {
             branches.extend_from_slice(old, GFP_KERNEL)?;
         }
-        for entry in &previous.entries {
-            mount.add_entry(entry.leaf, DirectoryRecord {
-                parent: entry.parent,
-                name: previous.label(entry),
-                inode: entry.inode,
-            })?;
+        if mount.inodes.len() == previous.inodes.len()
+            && mount.inodes.iter().zip(&previous.inodes).all(|(new, old)| {
+                new.record.number == old.record.number
+                    && new.record.mode & 0o170000 == old.record.mode & 0o170000
+            })
+        {
+            // Parent indices and link counts depend only on the directory
+            // tree and the ordered inode identities and types.
+            for (new, old) in mount.inodes.iter_mut().zip(&previous.inodes) {
+                new.parent = old.parent;
+                new.links = old.links;
+                new.rooted = old.rooted;
+            }
+            mount.entries.extend_from_slice(&previous.entries, GFP_KERNEL)?;
+            mount.names.extend_from_slice(&previous.names, GFP_KERNEL)?;
+        } else {
+            for entry in &previous.entries {
+                mount.add_entry(entry.leaf, DirectoryRecord {
+                    parent: entry.parent,
+                    name: previous.label(entry),
+                    inode: entry.inode,
+                })?;
+            }
         }
     } else {
         let mut reads = 0;
