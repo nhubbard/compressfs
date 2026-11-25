@@ -424,6 +424,11 @@ from the Lean artifact workload. Indexed fsck validates the namespace and
 allocation map before checking the unique payloads in physical offset order.
 This makes the payload pass sequential on this fixture even though its
 extent-tree keys resolve to permuted offsets.
+For adjacent initialized payloads, indexed fsck groups reads into
+windows of at most 1 MiB. It skips padding, free space, and metadata
+during the payload pass. If a batched read fails with a device read
+error or short read, fsck retries each extent to identify the affected
+checkpoint, inode, and byte offset.
 
 A CachyOS 7.3.5 rerun at `f0a5603` verified 5,340,577 payloads before
 boot and 5,340,587 after the guest edits. The remount validated both

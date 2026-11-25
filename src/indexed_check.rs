@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 use crate::{
-    check::verify_paged_payload,
+    check::{verify_paged_payload, verify_paged_payload_bytes},
     directory_page::{DirectoryLeaf, DirectoryRecord},
     extent_tree::{self, PAGE_SIZE},
     extent_wire::{Geometry, PayloadTotals},
@@ -253,7 +253,6 @@ pub(crate) fn verify(
     file: &File,
     retained: &IndexedCheckpoints,
 ) -> io::Result<(NamespaceTotals, extent_tree::AllocationUsage)> {
-    let mut packed = vec![0; MAX_STORED];
     let mut decoded = vec![0; CHUNK];
     let mut decoder = crate::codec::Decoder::default();
     let (totals, usage) = verify_layout(file, retained)?;
@@ -261,9 +260,11 @@ pub(crate) fn verify(
     if let Some(previous) = retained.previous {
         sequences[0] = previous.sequence;
     }
-    usage.verify_payloads(sequences, |extent| {
-        verify_paged_payload(file, extent, &mut packed, &mut decoded, &mut decoder)
-    })?;
+    usage.verify_payloads(
+        sequences,
+        |offset, bytes| file.read_exact_at(bytes, offset),
+        |extent, bytes| verify_paged_payload_bytes(extent, bytes, &mut decoded, &mut decoder),
+    )?;
     Ok((totals, usage))
 }
 

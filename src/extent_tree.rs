@@ -182,16 +182,59 @@ pub(crate) struct AllocationUsage {
 }
 
 impl AllocationUsage {
-    /// Visit unique payloads in physical order after validating ownership.
+    /// Verify unique payloads in physical order, batching contiguous stored bytes.
     pub(crate) fn verify_payloads(
         &self,
         sequences: [u64; 2],
-        mut verify: impl FnMut(Extent) -> io::Result<()>,
+        mut read: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
+        mut verify: impl FnMut(Extent, &[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
-        for allocation in self.occupied.values() {
-            if let Some((key, extent)) = allocation.payload {
-                let sequence = sequences[allocation.first_root as usize];
-                verify(extent).map_err(|error| indexed_payload_error(error, sequence, key, extent.offset))?;
+        const MAX_BATCH: u64 = 1024 * 1024;
+        let mut payloads = self
+            .occupied
+            .values()
+            .filter_map(|allocation| {
+                let (key, extent) = allocation.payload?;
+                Some((sequences[allocation.first_root as usize], key, extent))
+            })
+            .peekable();
+        let mut group = Vec::new();
+        let mut packed = Vec::new();
+        while let Some(first) = payloads.next() {
+            group.clear();
+            group.push(first);
+            let start = first.2.offset;
+            let mut end = start + u64::from(first.2.stored);
+            while let Some(next) = payloads.next_if(|(_, _, extent)| {
+                extent.offset == end && end - start + u64::from(extent.stored) <= MAX_BATCH
+            }) {
+                end += u64::from(next.2.stored);
+                group.push(next);
+            }
+            let len = (end - start) as usize;
+            if packed.len() < len {
+                packed.resize(len, 0);
+            }
+            let retry = match read(start, &mut packed[..len]) {
+                Ok(()) => false,
+                Err(error) if group.len() > 1
+                    && (error.raw_os_error() == Some(libc::EIO)
+                        || error.kind() == io::ErrorKind::UnexpectedEof) => true,
+                Err(error) => return Err(indexed_payload_error(error, first.0, first.1, start)),
+            };
+            for &(sequence, key, extent) in &group {
+                let at = (extent.offset - start) as usize;
+                let bytes = &mut packed[at..at + extent.stored as usize];
+                // Retry a failed batch by extent so a read error identifies
+                // the affected inode and offset, rather than the batch start.
+                let result = if retry {
+                    read(extent.offset, bytes)
+                } else {
+                    Ok(())
+                };
+                result
+                    .and_then(|()| verify(extent, bytes))
+                    .map_err(|error| indexed_payload_error(error, sequence, key, extent.offset))?;
             }
         }
         Ok(())
@@ -1538,7 +1581,7 @@ mod tests {
 
         let mut verified = Vec::new();
         let error = usage
-            .verify_payloads([7, 8], |extent| {
+            .verify_payloads([7, 8], |_, _| Ok(()), |extent, _| {
                 verified.push(extent.offset);
                 if extent.offset == 20480 {
                     return Err(invalid("bad payload"));
@@ -1553,7 +1596,7 @@ mod tests {
         );
 
         let error = usage
-            .verify_payloads([7, 8], |extent| {
+            .verify_payloads([7, 8], |_, _| Ok(()), |extent, _| {
                 if extent.offset == 16384 {
                     return Err(io::Error::from_raw_os_error(libc::EIO));
                 }
@@ -1566,6 +1609,53 @@ mod tests {
         assert!(crate::indexed_check::recoverable(&error));
         let cause = error.get_ref().unwrap().downcast_ref::<IndexedReadIo>().unwrap();
         assert_eq!(cause.source.raw_os_error(), Some(libc::EIO));
+    }
+
+    #[test]
+    fn indexed_payload_verification_batches_complete_ranges_and_localizes_read_errors() {
+        let block = PAGE_SIZE as u64;
+        let mut usage = AllocationUsage::default();
+        for (chunk, offset) in [2 * block, 3 * block, 5 * block].into_iter().enumerate() {
+            usage.occupied.insert(offset, Allocation {
+                end: offset + block,
+                first_root: 0,
+                last_root: 0,
+                payload: Some(((3, chunk as u32), Extent {
+                    offset,
+                    generation: 1,
+                    stored: block as u32,
+                    logical: block as u32,
+                    visible: block as u32,
+                    codec: 0,
+                    crc: 0,
+                })),
+            });
+        }
+        let mut reads = Vec::new();
+        usage.verify_payloads([7, 7], |offset, bytes| {
+            reads.push((offset, bytes.len()));
+            for (index, page) in bytes.chunks_mut(PAGE_SIZE).enumerate() {
+                page.fill((offset / block) as u8 + index as u8);
+            }
+            Ok(())
+        }, |extent, bytes| {
+            assert_eq!(bytes.len(), PAGE_SIZE);
+            assert!(bytes.iter().all(|&value| u64::from(value) == extent.offset / block));
+            Ok(())
+        }).unwrap();
+        assert_eq!(reads, [(2 * block, 2 * PAGE_SIZE), (5 * block, PAGE_SIZE)]);
+
+        reads.clear();
+        let error = usage.verify_payloads([7, 7], |offset, bytes| {
+            reads.push((offset, bytes.len()));
+            if offset == 3 * block || bytes.len() > PAGE_SIZE {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            Ok(())
+        }, |_, _| Ok(())).unwrap_err();
+        assert_eq!(reads, [(2 * block, 2 * PAGE_SIZE), (2 * block, PAGE_SIZE), (3 * block, PAGE_SIZE)]);
+        assert!(error.to_string().contains("checkpoint sequence 7, inode 3, chunk 1, byte offset 12288"));
+        assert!(crate::indexed_check::recoverable(&error));
     }
 
     #[test]
