@@ -104,8 +104,14 @@ The `vm-nvme-indexed-wide` probe mounts an indexed volume with 131,073
 extents by default, appends one more, and grows an existing extent. In
 sparse mode it also overwrites an interior extent and checks that the
 mapped byte and extent counts stay constant. The probe verifies the
-updated data after remount and checks both checkpoints offline. Use
-`VM_INDEXED_WIDE_EXTENTS` to increase the number of mapped
+updated data after remount and checks both checkpoints offline.
+Set `VM_INDEXED_WIDE_BATCH=1` to append eight chunks with one checkpoint,
+then compare every byte after remount. On a permuted fixture with
+1,048,577 extents and 1 GiB of QEMU guest RAM, the batch and fsync took
+2,915 ms. Eight validations consumed 2,870 ms, and checkpoint I/O
+consumed 5 ms. This measures the cost of rebuilding the allocation
+claims for each private edit on a wide volume.
+Use `VM_INDEXED_WIDE_EXTENTS` to increase the number of mapped
 chunks. For example, 1048577 extents exercise writes beyond 128 GiB.
 With 1,048,577 permuted sparse extents and a 1 GiB QEMU guest, the
 mount took 2.23 s and an extent insertion with fsync took 292 ms.

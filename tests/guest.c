@@ -7937,6 +7937,12 @@ static void verify_indexed_wide(void)
 	const off_t end = count * CHUNK;
 	bool compressed = getenv("compressfs_indexed_wide_compressed") != NULL;
 	bool permuted = getenv("compressfs_indexed_wide_permuted") != NULL;
+	bool batch = getenv("compressfs_indexed_wide_batch") != NULL;
+	const off_t batch_start = end + CHUNK;
+	const size_t batch_size = 8 * CHUNK;
+	unsigned char *batch_data = NULL;
+
+	check(!batch || count <= (1LL << 32) - 9, "reserve logical range for the wide batch");
 	const off_t midpoint = (count / 2) * CHUNK;
 	const off_t tail = compressed ? end - 2 : (count - 1) * CHUNK;
 	const uint64_t mapped = compressed ? (uint64_t)end : (uint64_t)count;
@@ -8042,6 +8048,28 @@ static void verify_indexed_wide(void)
 	if (compressed)
 		check(symlink("sample", ROOT "/converted-link") == 0 && fsync(root) == 0,
 		      "create a symbolic link on the converted volume");
+	if (batch) {
+		unsigned long long sequence = report_metric(root, STATS_XATTR, "sequence");
+		unsigned long long calls = io_metric(root, "indexed_validation_calls");
+
+		batch_data = malloc(batch_size);
+		check(batch_data != NULL, "allocate the wide indexed batch");
+		for (size_t chunk = 0; chunk < 8; chunk++)
+			memset(batch_data + chunk * CHUNK, 'a' + chunk, CHUNK);
+		validation = io_metric(root, "indexed_validation_ns");
+		checkpoint_io = io_metric(root, "checkpoint_io_ns");
+		start = monotonic_ns();
+		check(pwrite(fd, batch_data, batch_size, batch_start) == (ssize_t)batch_size &&
+		      fsync(fd) == 0, "append and sync a full batch on the wide indexed volume");
+		uint64_t elapsed = monotonic_ns() - start;
+		check(report_metric(root, STATS_XATTR, "sequence") == sequence + 1,
+		      "publish the wide batch in one checkpoint");
+		printf("VM: indexed wide batch took %llu ms, %llu validations in %llu ms, checkpoint I/O %llu ms\n",
+		       (unsigned long long)elapsed / 1000000,
+		       io_metric(root, "indexed_validation_calls") - calls,
+		       (io_metric(root, "indexed_validation_ns") - validation) / 1000000,
+		       (io_metric(root, "checkpoint_io_ns") - checkpoint_io) / 1000000);
+	}
 	close(root);
 	close(fd);
 	puts("VM: indexed wide synced mutations complete, verifying both roots on remount");
@@ -8056,14 +8084,23 @@ static void verify_indexed_wide(void)
 	printf("VM: indexed remount sorts %llu compact, %llu fallback\n", compact, fallback);
 	close(root);
 	fd = open_file(compressed ? ROOT "/converted-link" : ROOT "/sample");
-	check(fstat(fd, &info) == 0 && info.st_size == end + 1 &&
+	check(fstat(fd, &info) == 0 && info.st_size == (batch ? batch_start + (off_t)batch_size : end + 1) &&
 	      (compressed || (info.st_mode & 0777) == 0600) &&
-	      info.st_blocks == (count + 1) * 8 &&
+	      info.st_blocks == (count + 1 + (batch ? 8 : 0)) * 8 &&
 	      pread(fd, &marker, 1, midpoint) == 1 && marker == (compressed ? 'M' : 'W') &&
 	      pread(fd, &marker, 1, end) == 1 && marker == 'N' &&
 	      pread(fd, pair, sizeof(pair), tail) == sizeof(pair) &&
 	      !memcmp(pair, "TU", sizeof(pair)),
 	      "verify the midpoint, grown extent, and appended extent after remount");
+	if (batch) {
+		unsigned char actual[4096];
+
+		for (size_t offset = 0; offset < batch_size; offset += sizeof(actual))
+			check(pread(fd, actual, sizeof(actual), batch_start + offset) == sizeof(actual) &&
+			      !memcmp(actual, batch_data + offset, sizeof(actual)),
+			      "verify every byte of the wide batch after remount");
+		free(batch_data);
+	}
 	close(fd);
 	check(umount(ROOT) == 0, "unmount the wide indexed fixture");
 	puts("COMPRESSFS_INDEXED_WIDE_PASS");
