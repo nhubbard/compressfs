@@ -19,6 +19,10 @@ install-tools: tools
 	install -Dm755 "$${CARGO_TARGET_DIR:-target}/release/fsck-compressfs" "$(DESTDIR)$(SBINDIR)/fsck.compressfs"
 
 module:
+	@test -f "$(KDIR)/Makefile" || { \
+		printf 'Kernel build tree missing at %s. Set KDIR to a prepared matching kernel build tree.\n' "$(KDIR)" >&2; \
+		exit 2; \
+	}
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" LLVM="$(LLVM)" RUSTC="$(KERNEL_RUSTC)" modules
 
 .PHONY: install install-module
@@ -28,6 +32,31 @@ install-module: module
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" LLVM="$(LLVM)" RUSTC="$(KERNEL_RUSTC)" \
 		INSTALL_MOD_PATH="$(if $(DESTDIR),$(abspath $(DESTDIR)))" INSTALL_MOD_DIR=updates/compressfs \
 		$(if $(DESTDIR),DEPMOD=true) modules_install
+
+.PHONY: check-install
+check-install:
+	@mkdir -p "$(CURDIR)/build"
+	@set -eu; \
+		work=$$(mktemp -d "$(CURDIR)/build/install-check.XXXXXXXX"); \
+		trap 'rm -rf -- "$$work"' EXIT; \
+		$(MAKE) install "DESTDIR=$$work/stage" PREFIX=/usr BINDIR=/usr/bin SBINDIR=/usr/sbin; \
+		release=$$($(MAKE) -s --no-print-directory -C "$(KDIR)" kernelrelease); \
+		set -- "$$work"/stage/lib/modules/"$$release"/updates/compressfs/compressfs.ko*; \
+		test "$$#" -eq 1; \
+		test -f "$$1"; \
+		test "$$(modinfo -F alias "$$1")" = fs-compressfs; \
+		vermagic=$$(modinfo -F vermagic "$$1"); \
+		test "$${vermagic%% *}" = "$$release"; \
+		test -x "$$work/stage/usr/sbin/mkfs.compressfs"; \
+		mkdir "$$work/input"; \
+		printf 'staged installation smoke test\n' > "$$work/input/sample"; \
+		"$$work/stage/usr/bin/mkcompressfs" --indexed format "$$work/volume.cfs" 65536 \
+			829e2b2fcbcd49d7a1dfbd492dfb4320 "$$work/input"; \
+		"$$work/stage/usr/sbin/fsck.compressfs" -n "$$work/volume.cfs"; \
+		"$$work/stage/usr/bin/cfsstat" --record-offline-volume "$$work/history.sqlite" "$$work/volume.cfs"; \
+		"$$work/stage/usr/bin/cfsstat" --history "$$work/history.sqlite" > "$$work/history.jsonl"; \
+		test -s "$$work/history.jsonl"; \
+		printf 'Staged CompressFS installation verified for %s\n' "$$release"
 
 test:
 	$(CARGO) test

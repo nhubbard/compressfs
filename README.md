@@ -52,6 +52,10 @@ with a key it trusts. Kbuild can finish installing an external module
 after a signing failure, for example when distribution headers omit the
 private key. Check the staged module with `modinfo -F signer MODULE`
 before deploying to a kernel that enforces signatures.
+Run `make check-install KDIR=...` to check a disposable staged install
+under `build/`. It verifies the module's alias and release and exercises
+the staged formatter, checker, and accounting collector on an image.
+Module signing and loading are separate deployment checks.
 
 The indexed format is ready for writable experiments on disposable
 partitions. The same filesystem driver mounts loop devices and direct
