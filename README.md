@@ -36,9 +36,10 @@ with `recompress=60`.
 
 ## Mount a partition
 
-Use `make install-tools install-module` to install the management tools
-and the module built for `KDIR`. For package staging, set `DESTDIR` to
-a staging directory. The module uses Kbuild's installation rules and
+Use `make install` to install the management tools and the module built
+for `KDIR`. Use `install-tools` or `install-module` to install one
+component. For package staging, run `make install DESTDIR=/path/to/stage`.
+The module uses Kbuild's installation rules and
 lands under `lib/modules/<kernel-release>/updates/compressfs`. Staging
 skips dependency indexing so the package can be installed alongside the
 target kernel's other modules. The installation leaves loading to the
@@ -47,7 +48,10 @@ administrator. On the target system, refresh module dependencies with
 `compressfs` can then request the module through the `fs-compressfs`
 alias. You can also load it ahead of time with `modprobe compressfs`.
 If the target kernel enforces module signatures, use a module signed
-with a key it trusts.
+with a key it trusts. Kbuild can finish installing an external module
+after a signing failure, for example when distribution headers omit the
+private key. Check the staged module with `modinfo -F signer MODULE`
+before deploying to a kernel that enforces signatures.
 
 The indexed format is ready for writable experiments on disposable
 partitions. The same filesystem driver mounts loop devices and direct
