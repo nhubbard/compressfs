@@ -1007,13 +1007,17 @@ unsafe fn publish_paged_extent(
 ) -> Result<PagedSpace> {
     let old = path.old();
     let current = index.retained.current;
+    let bytes = disk_v2::blocks(u64::from(replacement.stored));
+    if bytes != payload.len() as u64 {
+        return Err(EUCLEAN);
+    }
     let plan = extent_wire::Reservation::plan(
-        index.gaps.iter().cloned(), payload.len() as u64, path.required(),
+        index.gaps.iter().cloned(), bytes, path.required(),
     ).ok_or(ENOSPC)?;
-    replacement.offset = plan.payload;
+    replacement.offset = plan.payload_range().start;
     let mut obsolete = [0; extent_wire::MAX_LEVEL as usize + 1];
     let mut obsolete_count = 0;
-    let mut segments = [WriteSegment::new(plan.payload, payload); extent_wire::MAX_UPDATE_PAGES + 1];
+    let mut segments = [WriteSegment::new(replacement.offset, payload); extent_wire::MAX_UPDATE_PAGES + 1];
     let mut count = 1;
     let extent_root = path.replace(
         replacement, extent_wire::EditGeneration::Successor, plan.metadata(), sibling,

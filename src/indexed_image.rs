@@ -779,14 +779,14 @@ fn recompress(source: &Path, number: u64, chunk: u32, level: i32) -> io::Result<
     let gaps = || usage.free_ranges(DATA_START, current.capacity);
     let plan = crate::extent_wire::Reservation::plan(gaps(), new_blocks, path.required())
         .ok_or(io::ErrorKind::StorageFull)?;
-    let payload = plan.payload..plan.payload + new_blocks;
+    let payload = plan.payload_range();
     let mut free = gaps()
         .flat_map(|range| range.step_by(PAGE_SIZE))
         .filter(|address| !plan.metadata().contains(address) && !payload.contains(address));
     packed[stored..new_blocks as usize].fill(0);
-    file.write_all_at(&packed[..new_blocks as usize], plan.payload)?;
+    file.write_all_at(&packed[..new_blocks as usize], payload.start)?;
     let replacement = Extent {
-        offset: plan.payload,
+        offset: payload.start,
         generation: sequence,
         stored: stored as u32,
         logical: old.visible,

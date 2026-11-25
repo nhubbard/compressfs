@@ -906,7 +906,7 @@ fn put_key(row: &mut [u8], key: Key) {
 #[allow(dead_code, reason = "used by offline overwrite")]
 #[derive(Clone, Copy)]
 pub(crate) struct Reservation {
-    pub(crate) payload: u64,
+    payload: u64,
     payload_bytes: u64,
     pages: [u64; MAX_UPDATE_PAGES],
     count: usize,

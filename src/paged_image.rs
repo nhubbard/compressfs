@@ -546,7 +546,7 @@ fn update_chunk(image: &Path, name: &[u8], chunk: u32, change: ChunkChange<'_>) 
         path_pages,
     )
     .ok_or(io::ErrorKind::StorageFull)?;
-    let offset = reservation.payload;
+    let offset = reservation.payload_range().start;
     let replacement = Extent {
         offset,
         generation: sequence,

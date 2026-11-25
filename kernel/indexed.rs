@@ -2148,7 +2148,7 @@ unsafe fn stage_indexed_extent<'a>(
         return Err(EUCLEAN);
     }
     extent.offset = range.start;
-    let mut batch = IndexedWriteBatch::new(plan.metadata().len() + inode_pages, Some((plan.payload, payload)))?;
+    let mut batch = IndexedWriteBatch::new(plan.metadata().len() + inode_pages, Some((range.start, payload)))?;
     let old = path.old();
     let key = path.target();
     let mut obsolete = [0; extent_wire::MAX_LEVEL as usize + 1];
