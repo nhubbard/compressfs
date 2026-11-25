@@ -5,7 +5,7 @@
 use crate::format::crc32;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io,
+    fmt, io,
 };
 
 use crate::extent_wire::{
@@ -189,7 +189,17 @@ impl AllocationUsage {
         for allocation in self.occupied.values() {
             if let Some((key, extent)) = allocation.payload {
                 let sequence = sequences[allocation.first_root as usize];
-                verify(extent).map_err(|error| payload_error(error, sequence, key, extent.offset))?;
+                verify(extent).map_err(|error| {
+                    if error.raw_os_error() == Some(libc::EIO) {
+                        return io::Error::other(IndexedPayloadIo {
+                            sequence,
+                            key,
+                            offset: extent.offset,
+                            source: error,
+                        });
+                    }
+                    payload_error(error, sequence, key, extent.offset)
+                })?;
             }
         }
         Ok(())
@@ -272,6 +282,31 @@ pub(crate) fn replacement_path_pages(
     let mut page = [0; PAGE_SIZE];
     let root = read_node(&mut page, reference, geometry, &mut read)?;
     Ok(usize::from(root.level) + 1)
+}
+
+#[derive(Debug)]
+pub(crate) struct IndexedPayloadIo {
+    sequence: u64,
+    key: Key,
+    offset: u64,
+    source: io::Error,
+}
+
+impl fmt::Display for IndexedPayloadIo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (inode, chunk) = self.key;
+        write!(
+            f,
+            "checkpoint sequence {}, inode {inode}, chunk {chunk}, byte offset {}: {}",
+            self.sequence, self.offset, self.source,
+        )
+    }
+}
+
+impl std::error::Error for IndexedPayloadIo {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
 }
 
 fn payload_error(error: io::Error, sequence: u64, (inode, chunk): Key, offset: u64) -> io::Error {
@@ -1394,6 +1429,21 @@ mod tests {
             error.to_string(),
             "checkpoint sequence 7, inode 5, chunk 0, byte offset 20480: bad payload"
         );
+
+        let error = usage
+            .verify_payloads([7, 8], |extent| {
+                if extent.offset == 16384 {
+                    return Err(io::Error::from_raw_os_error(libc::EIO));
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.to_string().starts_with(
+            "checkpoint sequence 8, inode 5, chunk 2, byte offset 16384: "
+        ));
+        assert!(crate::indexed_check::recoverable(&error));
+        let cause = error.get_ref().unwrap().downcast_ref::<IndexedPayloadIo>().unwrap();
+        assert_eq!(cause.source.raw_os_error(), Some(libc::EIO));
     }
 
     #[test]

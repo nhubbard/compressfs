@@ -451,6 +451,7 @@ pub(crate) fn recoverable(error: &io::Error) -> bool {
         error.kind(),
         io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
     ) || error.raw_os_error() == Some(libc::EIO)
+        || error.get_ref().is_some_and(|cause| cause.is::<extent_tree::IndexedPayloadIo>())
 }
 
 fn surviving(checkpoint: IndexedCheckpoint) -> IndexedCheckpoints {
