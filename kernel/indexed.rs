@@ -1172,7 +1172,7 @@ fn load_attribute_claims(
         attribute_page::verify_tree(
             attribute_root,
             geometry,
-            (pages, scratch.bytes_mut()),
+            (pages, Some(scratch.bytes_mut())),
             |offset, bytes| {
                 // SAFETY: The mount pins sb and bytes is exclusive through the read.
                 kernel::error::to_result(unsafe {

@@ -378,6 +378,40 @@ pub(crate) fn write_namespace(
     Ok((inode_root, directory_root))
 }
 
+pub(crate) fn write_attribute_index(
+    file: &File,
+    records: &[crate::attribute_page::Attribute<'_>],
+    offset: &Cell<u64>,
+    geometry: crate::extent_wire::Geometry,
+    page: &mut [u8; PAGE_SIZE],
+) -> io::Result<u64> {
+    use crate::attribute_page::AttributeLeaf;
+    let mut children = Vec::new();
+    let mut remaining = records;
+    while !remaining.is_empty() {
+        let count = AttributeLeaf::fit(remaining);
+        if count == 0 {
+            return Err(invalid("indexed attribute does not fit in a leaf"));
+        }
+        let (group, rest) = remaining.split_at(count);
+        let address = reserve_page(offset, geometry.capacity)?;
+        AttributeLeaf::encode(page, address, geometry, group)
+            .ok_or_else(|| invalid("invalid formatted attribute leaf"))?;
+        file.write_all_at(page, address)?;
+        children.push(Child {
+            lower: Key { number: group[0].inode, name: group[0].name },
+            address,
+        });
+        remaining = rest;
+    }
+    build_branches(children, |level, group| {
+        let address = reserve_page(offset, geometry.capacity)?;
+        Branch::encode(page, Index::Attribute, geometry, address, level, group)?;
+        file.write_all_at(page, address)?;
+        Ok(address)
+    })
+}
+
 fn grow(path: &Path) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(path, true)?;
     if !capacity.is_multiple_of(PAGE_SIZE as u64) {

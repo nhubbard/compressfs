@@ -432,7 +432,7 @@ fn verify_layout_with_attributes(
             attribute_page::verify_tree(
                 attribute_roots[index],
                 geometry,
-                (&mut pages, &mut values),
+                (&mut pages, verify_link_targets.then_some(&mut values)),
                 |offset, bytes| {
                     address.set(offset);
                     file.read_exact_at(bytes, offset)
@@ -520,6 +520,7 @@ fn attribute_layout(
     previous: Option<AttributeCheckpoint>,
     degraded: bool,
     selection: FileSelection,
+    verify_metadata_payloads: bool,
 ) -> io::Result<(IndexedCheckpoints, NamespaceTotals, extent_tree::AllocationUsage)> {
     let roots = previous.map_or([current.root, 0], |previous| [previous.root, current.root]);
     let retained = IndexedCheckpoints {
@@ -528,7 +529,7 @@ fn attribute_layout(
         degraded,
     };
     let (totals, usage) =
-        verify_layout_with_attributes(file, &retained, true, selection, roots)?;
+        verify_layout_with_attributes(file, &retained, verify_metadata_payloads, selection, roots)?;
     Ok((retained, totals, usage))
 }
 
@@ -537,7 +538,7 @@ pub(crate) fn verify_attributes(
     current: AttributeCheckpoint,
     previous: Option<AttributeCheckpoint>,
 ) -> io::Result<(NamespaceTotals, extent_tree::AllocationUsage)> {
-    let (retained, totals, usage) = attribute_layout(file, current, previous, false, FileSelection::None)?;
+    let (retained, totals, usage) = attribute_layout(file, current, previous, false, FileSelection::None, true)?;
     verify_payloads(file, &retained, &usage)?;
     Ok((totals, usage))
 }
@@ -576,13 +577,26 @@ fn read_selected_layout(
             file.read_exact_at(page, offset)
         })?;
         let (retained, totals, usage) =
-            attribute_layout(file, older.ok_or_else(no_previous)?, None, false, selection)?;
+            attribute_layout(file, older.ok_or_else(no_previous)?, None, false, selection, true)?;
         return Ok((retained, totals, usage, true));
     }
-    let (current, previous, degraded) = load_attributes(file, capacity, false)?;
-    let (retained, totals, usage) = match (attribute_layout(file, current, previous, degraded, selection), previous) {
+    let pair = load_attributes(file, capacity, false)?;
+    let (retained, totals, usage) = select_attribute_layout(file, pair, selection, true)?;
+    Ok((retained, totals, usage, true))
+}
+
+fn select_attribute_layout(
+    file: &File,
+    (current, previous, degraded): (AttributeCheckpoint, Option<AttributeCheckpoint>, bool),
+    selection: FileSelection,
+    verify_metadata_payloads: bool,
+) -> io::Result<(IndexedCheckpoints, NamespaceTotals, extent_tree::AllocationUsage)> {
+    let layout = |current, previous, degraded| {
+        attribute_layout(file, current, previous, degraded, selection, verify_metadata_payloads)
+    };
+    match (layout(current, previous, degraded), previous) {
         (Err(error), Some(previous)) if recoverable(&error) => {
-            let candidate = |checkpoint| match attribute_layout(file, checkpoint, None, true, selection) {
+            let candidate = |checkpoint| match layout(checkpoint, None, true) {
                 Ok(layout) => Ok(Some(layout)),
                 Err(error) if recoverable(&error) => Ok(None),
                 Err(error) => Err(error),
@@ -593,8 +607,7 @@ fn read_selected_layout(
             }
         }
         (result, _) => result,
-    }?;
-    Ok((retained, totals, usage, true))
+    }
 }
 
 pub(crate) fn trim_layout(
@@ -1142,11 +1155,107 @@ pub(crate) fn convert_copy(
     })
 }
 
+enum SalvagedAttributeValue {
+    Inline(Vec<u8>),
+    External { offset: u64, len: u32, checksum: u32 },
+}
+
+fn salvage_attribute_tree(
+    source: &File,
+    destination: &File,
+    checkpoint: AttributeCheckpoint,
+    inodes: &BTreeMap<u64, InodeUsage>,
+    offset: &Cell<u64>,
+    omitted: &mut usize,
+) -> io::Result<u64> {
+    use attribute_page::{Attribute, AttributeLeaf};
+
+    let base = checkpoint.base;
+    let geometry = Geometry::new(DATA_START, base.capacity, base.sequence)?;
+    let mut records = Vec::new();
+    let mut values = vec![0; attribute_page::VALUE_MAX];
+    namespace_tree::walk(
+        checkpoint.root, Index::Attribute, geometry,
+        &mut vec![[0; PAGE_SIZE]; usize::from(namespace_tree::MAX_LEVEL) + 1],
+        |at, page| source.read_exact_at(page, at),
+        |at, page| {
+            let Some(page) = page else { return Ok(()); };
+            let leaf = AttributeLeaf::decode(page, at, geometry)
+                .ok_or_else(|| malformed("invalid salvage attribute leaf"))?;
+            for entry in leaf.records() {
+                if !inodes.contains_key(&entry.inode) {
+                    continue;
+                }
+                let value = match entry.value {
+                    Value::Inline(bytes) => SalvagedAttributeValue::Inline(bytes.to_vec()),
+                    value @ Value::External { len, checksum, .. } => {
+                        let range = value.external_range(geometry)
+                            .ok_or_else(|| malformed("invalid salvage attribute allocation"))?;
+                        let allocated = range.end - range.start;
+                        let bytes = &mut values[..allocated as usize];
+                        let checked = source.read_exact_at(bytes, range.start).and_then(|()| {
+                            value.verify_external(geometry, bytes)
+                                .ok_or_else(|| malformed("invalid attribute value checksum"))
+                        });
+                        let verified = match checked {
+                            Ok(bytes) => bytes,
+                            Err(error) if recoverable(&error) => {
+                                eprintln!(
+                                    "fsck.compressfs: sequence {}, inode {}, attribute {:?} omitted (value at byte {}): {error}",
+                                    base.sequence, entry.inode,
+                                    String::from_utf8_lossy(entry.name), range.start
+                                );
+                                *omitted += 1;
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        };
+                        let start = offset.get();
+                        let end = start.checked_add(allocated)
+                            .filter(|&end| end <= base.capacity)
+                            .ok_or(io::ErrorKind::StorageFull)?;
+                        destination.write_all_at(verified, start)?;
+                        offset.set(end);
+                        SalvagedAttributeValue::External { offset: start, len, checksum }
+                    }
+                };
+                records.push((entry.inode, entry.name.to_vec(), value));
+            }
+            Ok::<_, io::Error>(())
+        },
+    )?;
+    let entries: Vec<_> = records.iter().map(|(inode, name, value)| Attribute {
+        inode: *inode,
+        name,
+        value: match value {
+            SalvagedAttributeValue::Inline(bytes) => Value::Inline(bytes),
+            &SalvagedAttributeValue::External { offset, len, checksum } =>
+                Value::External { offset, len, checksum },
+        },
+    }).collect();
+    let geometry = Geometry::new(DATA_START, base.capacity, 0)?;
+    crate::indexed_image::write_attribute_index(
+        destination, &entries, offset, geometry, &mut [0; PAGE_SIZE],
+    )
+}
+
 /// Recover readable payloads from the newest structurally readable generation.
 /// Damaged regular-file extents become holes. Bad link targets lose all names.
 pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> io::Result<u8> {
-    let (retained, _, _) = select_readable_layout(file, capacity, false, FileSelection::None)?;
-    let selected = retained.current;
+    let (selected, attributes) = match select_readable_layout(file, capacity, false, FileSelection::None) {
+        Err(error) if unsupported_fields(&error) => {
+            let pair = load_attributes(file, capacity, false)?;
+            let (retained, _, _) = select_attribute_layout(file, pair, FileSelection::None, false)?;
+            let selected = if retained.current == pair.0.base {
+                pair.0
+            } else {
+                pair.1.filter(|slot| slot.base == retained.current)
+                    .ok_or_else(|| malformed("missing selected attribute checkpoint"))?
+            };
+            (selected.base, Some(selected))
+        }
+        result => (result?.0.current, None),
+    };
     let capacity = selected.capacity;
     let mut metadata = BTreeMap::new();
     let mut inodes = namespace(file, selected, &mut metadata)?;
@@ -1183,6 +1292,7 @@ pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> i
         .collect();
 
     let mut damage = Vec::new();
+    let mut omitted_attributes = 0;
     crate::publish(output, |destination| {
         destination.set_len(capacity)?;
         let mut offset = DATA_START;
@@ -1240,7 +1350,7 @@ pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> i
                 Ok(())
             },
         )?;
-        if damage.is_empty() {
+        if damage.is_empty() && attributes.is_none() {
             return Err(crate::invalid("no damaged indexed payloads to salvage"));
         }
         for (number, _, _, symlink, _) in &damage {
@@ -1267,13 +1377,14 @@ pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> i
             records,
             |offset, page| destination.write_all_at(page, offset),
         )?;
-        let inodes: Vec<_> = inodes.values().map(|inode| inode.record).collect();
+        let records: Vec<_> = inodes.values().map(|inode| inode.record).collect();
+        let metadata_offset = Cell::new(extent_end);
         let mut page = [0; PAGE_SIZE];
         let (inode_root, directory_root) = crate::indexed_image::write_namespace(
             destination,
-            &inodes,
+            &records,
             &entries,
-            &Cell::new(extent_end),
+            &metadata_offset,
             capacity,
             &mut page,
         )?;
@@ -1288,6 +1399,29 @@ pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> i
             sequence: 1,
             ..first
         };
+        let attribute_root = attributes.map(|checkpoint| {
+            salvage_attribute_tree(file, destination, checkpoint, &inodes, &metadata_offset,
+                &mut omitted_attributes)
+        }).transpose()?;
+        if damage.is_empty() && omitted_attributes == 0 {
+            return Err(crate::invalid("no damaged indexed payloads to salvage"));
+        }
+        if let Some(root) = attribute_root {
+            let first = AttributeCheckpoint { base: first, root };
+            let current = AttributeCheckpoint { base: current, root };
+            let write = |offset, page: &[u8; PAGE_SIZE]| destination.write_all_at(page, offset);
+            let flush = || destination.sync_all();
+            first.encode(&mut page)?;
+            crate::paged_wire::publish_slot(0, &page, write, flush)
+                .map_err(crate::paged_wire::PublishFailure::into_error)?;
+            current.publish_successor(first, &mut page, write, flush)
+                .map_err(crate::paged_wire::PublishFailure::into_error)?;
+            if load_attributes(destination, capacity, true)? != (current, Some(first), false) {
+                return Err(malformed("indexed attribute salvage readback mismatch"));
+            }
+            verify_attributes(destination, current, Some(first))?;
+            return Ok(());
+        }
         let expected = IndexedCheckpoints {
             current,
             previous: Some(first),
@@ -1321,6 +1455,9 @@ pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> i
             "fsck.compressfs: sequence {}, inode {number}, logical bytes {start}..{} replaced with a hole (payload at byte {}): {error}",
             selected.sequence, start + u64::from(extent.visible), extent.offset
         );
+    }
+    if omitted_attributes != 0 {
+        println!("Omitted {omitted_attributes} damaged attribute value(s)");
     }
     println!(
         "Published an indexed salvage copy with {} damaged extent(s) omitted",
@@ -1419,6 +1556,18 @@ mod tests {
             usage.free_ranges(DATA_START, capacity).collect::<Vec<_>>(),
             [alternate_value + BLOCK..capacity]
         );
+        let second_value = alternate_value + BLOCK;
+        file.write_all_at(&data, second_value).unwrap();
+        let geometry = Geometry::new(DATA_START, capacity, 1).unwrap();
+        let external = |offset| Value::External {
+            offset, len: 2048, checksum: crate::crc32(&data[..2048]),
+        };
+        AttributeLeaf::encode(&mut page, alternate_root, geometry, &[
+            Attribute { inode: 1, name: b"user.inline", value: Value::Inline(b"survives") },
+            Attribute { inode: 1, name: b"user.second", value: external(second_value) },
+            Attribute { inode: 1, name: b"user.test", value: external(alternate_value) },
+        ]).unwrap();
+        file.write_all_at(&page, alternate_root).unwrap();
         file.write_all_at(&[0], alternate_value).unwrap();
         assert_eq!(check(&file, capacity).unwrap(), 4);
         let (retained, ..) = inspect_layout(&file, capacity).unwrap();
@@ -1430,6 +1579,24 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("invalid attribute value checksum"));
+        assert_eq!(salvage(&file, capacity, &path).unwrap(), 1);
+        let salvaged = File::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(check(&salvaged, capacity).unwrap(), 0);
+        let checkpoint = load_attributes(&salvaged, capacity, true).unwrap().0;
+        salvaged.read_exact_at(&mut page, checkpoint.root).unwrap();
+        let leaf = AttributeLeaf::decode(&page, checkpoint.root, geometry).unwrap();
+        let entries: Vec<_> = leaf.records().collect();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, b"user.inline");
+        assert_eq!(entries[0].value, Value::Inline(b"survives"));
+        assert_eq!(entries[1].name, b"user.second");
+        let range = entries[1].value.external_range(geometry).unwrap();
+        assert_ne!(range.start, second_value);
+        let mut bytes = [0; PAGE_SIZE];
+        salvaged.read_exact_at(&mut bytes, range.start).unwrap();
+        assert_eq!(entries[1].value.verify_external(geometry, &bytes), Some(&data[..2048]));
+        assert_eq!(check(&file, capacity).unwrap(), 4);
         assert_eq!(repair(&file, capacity, Some(&path)).unwrap(), 1);
         let copy = File::open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();

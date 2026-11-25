@@ -135,16 +135,18 @@ pub(crate) struct AttributeLeaf<'a>(SlottedLeaf<'a>);
 /// Validate an attribute index reachable from one checkpoint. The caller
 /// must reject incompatible claims against all reachable allocations.
 /// The optional record identifies the owner of an external value allocation.
+/// Salvage can omit the value buffer to check ownership without reading
+/// external payloads, then recover each verified value independently.
 #[allow(dead_code, reason = "used once callers validate attribute checkpoints")]
 pub(crate) fn verify_tree<E: From<Invalid>>(
     root: u64,
     geometry: Geometry,
-    scratch: (&mut [Page], &mut [u8]),
+    scratch: (&mut [Page], Option<&mut [u8]>),
     read: impl Fn(u64, &mut [u8]) -> Result<(), E>,
     inode_exists: impl Fn(u64) -> bool,
     mut claim: impl FnMut(Range<u64>, Option<Attribute<'_>>) -> Result<(), E>,
 ) -> Result<(), E> {
-    let (pages, values) = scratch;
+    let (pages, mut values) = scratch;
     namespace_tree::walk(
         root,
         Index::Attribute,
@@ -168,15 +170,15 @@ pub(crate) fn verify_tree<E: From<Invalid>>(
                         .external_range(geometry)
                         .ok_or(Invalid("invalid attribute value allocation"))?;
                     let offset = range.start;
-                    let bytes = values
-                        .get_mut(..(range.end - offset) as usize)
-                        .ok_or(Invalid("attribute value scratch buffer too small"))?;
+                    let len = (range.end - offset) as usize;
                     claim(range, Some(record))?;
-                    read(offset, bytes)?;
-                    record
-                        .value
-                        .verify_external(geometry, bytes)
-                        .ok_or(Invalid("invalid attribute value checksum"))?;
+                    if let Some(values) = values.as_deref_mut() {
+                        let bytes = values.get_mut(..len)
+                            .ok_or(Invalid("attribute value scratch buffer too small"))?;
+                        read(offset, bytes)?;
+                        record.value.verify_external(geometry, bytes)
+                            .ok_or(Invalid("invalid attribute value checksum"))?;
+                    }
                 }
             }
             Ok(())
@@ -316,7 +318,7 @@ mod tests {
             verify_tree(
                 LEAF,
                 geometry,
-                (&mut [[0; PAGE_SIZE]], &mut [0; 2 * PAGE_SIZE]),
+                (&mut [[0; PAGE_SIZE]], Some(&mut [0; 2 * PAGE_SIZE])),
                 |at, bytes| -> io::Result<()> {
                     if at == LEAF {
                         bytes.copy_from_slice(&leaf);
