@@ -957,6 +957,20 @@ static void verify_v2_writes(const char *image, const char *options)
 		check(pwrite(fd, "syncfs", 6, 2 * CHUNK + 50) == 6 && syncfs(fd) == 0,
 		      "syncfs drains pending write");
 		memcpy(expected + 2 * CHUNK + 50, "syncfs", 6);
+		int sync_root = open_file(ROOT);
+		uint64_t sync_sequence = space_stats(fd).sequence;
+		unsigned long long queued = io_metric(sync_root, "writeback_starts");
+		struct iovec flag_data = { .iov_base = "data", .iov_len = 4 };
+
+		check(pwritev2(fd, &flag_data, 1, 2 * CHUNK + 70, RWF_DSYNC) == 4 &&
+		      pwritev2(fd, &flag_data, 1, 2 * CHUNK + 74, RWF_SYNC) == 4,
+		      "per-write sync flags complete on the writeback mount");
+		struct space_stats synced = space_stats(fd);
+
+		check(synced.sequence == sync_sequence + 2 && !synced.pending &&
+		      io_metric(sync_root, "writeback_starts") == queued && close(sync_root) == 0,
+		      "RWF_DSYNC and RWF_SYNC publish without deferred writeback");
+		memcpy(expected + 2 * CHUNK + 70, "datadata", 8);
 		check(pwrite(fd, "unmount", 7, 2 * CHUNK + 60) == 7, "buffer before unmount");
 		memcpy(expected + 2 * CHUNK + 60, "unmount", 7);
 		close(fd);
