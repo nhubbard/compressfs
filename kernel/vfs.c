@@ -45,7 +45,7 @@
 #include "bridge.h"
 
 #ifdef COMPRESSFS_LINUX_6_18
-static_assert(ENOTEMPTY == 39 && EUCLEAN == 117 && EOPNOTSUPP == 95);
+static_assert(ENODATA == 61 && ENOTEMPTY == 39 && EUCLEAN == 117 && EOPNOTSUPP == 95);
 #endif
 
 #define CFS_BLOCK 4096
@@ -1852,6 +1852,30 @@ static int cfs_fiemap(struct inode *inode, struct fiemap_extent_info *info,
 			   u64 start, u64 length);
 
 #ifdef CONFIG_FS_POSIX_ACL
+static void *cfs_serialize_acl(struct inode *inode, const struct posix_acl *acl, size_t *size)
+{
+#ifdef COMPRESSFS_LINUX_6_18
+	size_t capacity = posix_acl_xattr_size(acl->a_count);
+	void *value;
+	int written;
+
+	if (capacity > XATTR_SIZE_MAX)
+		return ERR_PTR(-E2BIG);
+	value = kmalloc(capacity, GFP_NOFS);
+	if (!value)
+		return ERR_PTR(-ENOMEM);
+	written = posix_acl_to_xattr(i_user_ns(inode), acl, value, capacity);
+	if (written < 0 || written != capacity) {
+		kfree(value);
+		return ERR_PTR(written < 0 ? written : -EUCLEAN);
+	}
+	*size = written;
+	return value;
+#else
+	return posix_acl_to_xattr(i_user_ns(inode), acl, size, GFP_NOFS);
+#endif
+}
+
 static struct posix_acl *cfs_indexed_get_inode_acl(struct inode *inode, int type, bool rcu);
 static int cfs_indexed_set_acl(struct mnt_idmap *idmap, struct dentry *dentry,
 			       struct posix_acl *acl, int type);
@@ -1963,7 +1987,7 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 			ret = __posix_acl_chmod(&acl, GFP_NOFS, mode);
 			if (ret)
 				goto out_acl;
-			acl_value = posix_acl_to_xattr(i_user_ns(inode), acl, &acl_len, GFP_NOFS);
+			acl_value = cfs_serialize_acl(inode, acl, &acl_len);
 			if (IS_ERR(acl_value)) {
 				ret = PTR_ERR(acl_value);
 				acl_value = NULL;
@@ -2795,7 +2819,7 @@ static int cfs_inherit_acls(struct inode *dir, umode_t *mode,
 	if (ret)
 		return ret;
 	if (access) {
-		value = posix_acl_to_xattr(i_user_ns(dir), access, &values->access_len, GFP_NOFS);
+		value = cfs_serialize_acl(dir, access, &values->access_len);
 		if (IS_ERR(value)) {
 			ret = PTR_ERR(value);
 			goto out;
@@ -2803,7 +2827,7 @@ static int cfs_inherit_acls(struct inode *dir, umode_t *mode,
 		values->access = value;
 	}
 	if (default_acl) {
-		value = posix_acl_to_xattr(i_user_ns(dir), default_acl, &values->default_len, GFP_NOFS);
+		value = cfs_serialize_acl(dir, default_acl, &values->default_len);
 		if (IS_ERR(value)) {
 			ret = PTR_ERR(value);
 			goto out;
@@ -3903,7 +3927,7 @@ static int cfs_indexed_set_acl(struct mnt_idmap *idmap, struct dentry *dentry,
 
 	nofs = memalloc_nofs_save();
 	if (acl) {
-		value = posix_acl_to_xattr(i_user_ns(inode), acl, &size, GFP_NOFS);
+		value = cfs_serialize_acl(inode, acl, &size);
 		if (IS_ERR(value)) {
 			ret = PTR_ERR(value);
 			goto restore_nofs;

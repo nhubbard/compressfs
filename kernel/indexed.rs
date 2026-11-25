@@ -9,7 +9,7 @@ use kernel::{
     alloc::{flags::{GFP_KERNEL, GFP_NOWAIT}, KBox, KVVec},
     error::{
         code::{
-            E2BIG, EEXIST, EFBIG, EINVAL, EIO, ENODATA, ENOENT, ENOSPC, ENXIO, EOVERFLOW, ERANGE, EROFS,
+            E2BIG, EEXIST, EFBIG, EINVAL, EIO, ENOENT, ENOSPC, ENXIO, EOVERFLOW, ERANGE, EROFS,
         },
         Result,
     },
@@ -33,7 +33,7 @@ mod inode_page;
 )]
 pub(super) mod namespace_tree;
 
-use super::compat_errno::{enotempty, eopnotsupp, euclean};
+use super::compat_errno::{enodata, enotempty, eopnotsupp, euclean};
 use directory_page::{DirectoryLeaf, DirectoryRecord};
 use indexed_checkpoint::{load_attribute_pair, AttributeCheckpoint, IndexedCheckpoint, IndexedCheckpoints};
 use inode_page::{InodeLeaf, InodeRecord};
@@ -3993,7 +3993,7 @@ unsafe fn stage_attribute_edit(
         return Err(EEXIST);
     }
     if (edit.replace || (edit.value.is_none() && !attribute_page::is_acl(edit.name))) && !found {
-        return Err(ENODATA);
+        return Err(enodata());
     }
 
     // SAFETY: The caller owns the published free ranges until the transaction completes.
@@ -4052,7 +4052,7 @@ unsafe extern "C" fn cfs_indexed_xattr(
             slice::from_raw_parts_mut(output, capacity)
         });
         if root == 0 {
-            return if requested.is_some() { Err(ENODATA) } else { Ok(0) };
+            return if requested.is_some() { Err(enodata()) } else { Ok(0) };
         }
         let checkpoint = mount.checkpoint;
         let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
@@ -4128,7 +4128,7 @@ unsafe extern "C" fn cfs_indexed_xattr(
             },
         )?;
         if requested.is_some() && !found {
-            return Err(ENODATA);
+            return Err(enodata());
         }
         i32::try_from(count).map_err(|_| EOVERFLOW)
     })();

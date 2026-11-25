@@ -37,7 +37,8 @@ host utilities cannot identify.
 The build selects a compatibility path for 6.18 headers. It adapts the
 block plug and directory headers, `ilookup5_nowait`, mmap descriptor
 flags, and the VFS `create` callback. Rust uses checked errno conversion
-for three constants absent from the 6.18 API. The C build checks those
+for errno constants absent from the 6.18 API, including `ENODATA`
+for missing xattrs. The C build checks those
 numeric values against the target headers.
 
 For `6.18.65-1-cachyos-lts`, pass `LLVM=` to `make module` and use the
@@ -67,6 +68,12 @@ The full LTS regression matrix also passed after correcting the wide
 readahead test to allow equal command counts across its paired and
 unpaired passes. The indexed partition test still requires coalescing
 of adjacent payload reads.
+The attribute suite also passed on LTS with 4 KiB-sector emulated NVMe,
+including formatting, GNU copy and archive metadata preservation,
+SQLite accounting, and offline fsck. The ACL recovery target passed both
+injected flush failures and an abrupt stop after chmod and fsync.
+The 6.18 ACL serializer uses a caller-allocated buffer. The newer kernel
+API allocates the buffer itself.
 
 The matching signed Arch compiler and signed QEMU packages were unpacked
 locally. `/dev/kvm` was absent, so the VM used TCG. The host's static C
@@ -114,10 +121,9 @@ changes, paired readahead, and SQLite discard timing. The later
 checkpoint compatibility changes were separately checked with the
 block-device suite and the 4 KiB namespace power-cut target.
 
-The complete matrix needs the partition runtime because it stages
-`mount`, `modprobe`, and other system tools along with the SQLite
-collector. The smaller `fsck-runtime` directory suffices for the NVMe
-qualification target below.
+The complete matrix and the NVMe attribute qualification use the
+partition runtime and guest-compatible tools. The attribute suite
+stages GNU `cp` and tar alongside the SQLite collector.
 
 ```sh
 deps="$PWD/build/deps"
@@ -127,7 +133,8 @@ hkdf=$(find "$release/kernel" -name 'hkdf.ko.zst' -print -quit)
 test -f "$hkdf" && mkdir -p "$PWD/build/scratch" && \
 TMPDIR="$PWD/build/scratch" KERNEL_IMAGE="$release/vmlinuz" \
 QEMU="$deps/qemu/qemu" GUEST_CC="$deps/guest/cc" \
-GUEST_FSCK_RUNTIME="$deps/fsck-runtime" \
+GUEST_FSCK_RUNTIME="$deps/partition-runtime" \
+GUEST_PARTITION_TOOLS="$deps/partition-tools/usr/bin" \
 NVME_MODULES="$hkdf:$nvme/common/nvme-keyring.ko.zst:$nvme/common/nvme-auth.ko.zst:$nvme/host/nvme-core.ko.zst:$nvme/host/nvme.ko.zst" \
 VM_LOG_PREFIX=build/lts-nvme-qualification \
 make LLVM= check-nvme-qualification KDIR="$release/build" KERNEL_RUSTC="$deps/tools/rustc"

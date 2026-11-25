@@ -15,6 +15,7 @@ macro_rules! compat_errno {
 }
 
 // The C bridge checks the Linux errno numbers when building against 6.18.
+compat_errno!(enodata, ENODATA, -61);
 compat_errno!(enotempty, ENOTEMPTY, -39);
 compat_errno!(euclean, EUCLEAN, -117);
 compat_errno!(eopnotsupp, EOPNOTSUPP, -95);
