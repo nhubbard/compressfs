@@ -318,7 +318,31 @@ fn fsck_refuses_to_repair_conflicting_checkpoint_families() {
     let output = scratch.run(&["write", "fixed", "sample", "0", "input"]);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("different format family"));
-    assert_eq!(fs::read(path).unwrap(), short);
+    assert_eq!(fs::read(&path).unwrap(), short);
+
+    page[72] = 1;
+    let checksum = !page[..4092].iter().fold(!0u32, |mut crc, &byte| {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(crc & 1));
+        }
+        crc
+    });
+    page[4092..].copy_from_slice(&checksum.to_le_bytes());
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all_at(&page, 0)
+        .unwrap();
+    let before = fs::read(&path).unwrap();
+    let output = scratch.fsck(&["--repair-in-place", "fixed"]);
+    assert_eq!(output.status.code(), Some(4), "{:?}", output.stderr);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("conflicting format families"));
+    let output = scratch.run(&["write", "fixed", "sample", "0", "input"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("different format family"));
+    assert_eq!(fs::read(path).unwrap(), before);
 }
 
 #[test]

@@ -57,7 +57,7 @@ fn checksum_valid(page: &[u8; PAGE_SIZE]) -> bool {
     u32::from_le_bytes(page[CRC..].try_into().unwrap()) == crc32(&page[..CRC])
 }
 
-fn has_unknown_fields(page: &[u8; PAGE_SIZE]) -> bool {
+pub(crate) fn has_unknown_fields(page: &[u8; PAGE_SIZE]) -> bool {
     IndexedFormat::from_header(page).is_some()
         && page[FIELDS_END..CRC].iter().any(|&byte| byte != 0)
         && checksum_valid(page)

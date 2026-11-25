@@ -653,6 +653,10 @@ static void verify_v2_faults(void)
 	reject_mount("v2-conflicting-format", 0, EUCLEAN);
 	reject_mount("v2-conflicting-format-short", MS_RDONLY, EUCLEAN);
 	reject_mount("v2-conflicting-format-short", 0, EUCLEAN);
+	reject_mount("v2-conflicting-unknown-indexed-0", MS_RDONLY, EUCLEAN);
+	reject_mount("v2-conflicting-unknown-indexed-0", 0, EUCLEAN);
+	reject_mount("v2-conflicting-unknown-indexed-1", MS_RDONLY, EUCLEAN);
+	reject_mount("v2-conflicting-unknown-indexed-1", 0, EUCLEAN);
 	reject_mount("v2-overlapping-roots", MS_RDONLY, EUCLEAN);
 }
 

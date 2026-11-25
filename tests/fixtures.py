@@ -379,6 +379,14 @@ save("v2-conflicting-format", buf)
 struct.pack_into("<Q", buf, 24, len(buf) + 4096)
 set32(buf, 4092, zlib.crc32(buf[:4092]))
 save("v2-conflicting-format-short", buf)
+for slot in range(2):
+    buf = bytearray(seq5)
+    at = slot * 4096
+    buf[at:at + 4096] = conflict_image.read_bytes()[:4096]
+    struct.pack_into("<Q", buf, at + 32, slot)
+    buf[at + 72] = 1
+    set32(buf, at + 4092, zlib.crc32(buf[at:at + 4092]))
+    save(f"v2-conflicting-unknown-indexed-{slot}", buf)
 conflict_image.unlink()
 conflict_source.rmdir()
 
