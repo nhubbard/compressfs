@@ -78,6 +78,12 @@ separate. Two QEMU runs per build in old/new/new/old order compared
 each run. Median latency was 3–5 µs across both builds. These timings
 cover an emulated workload.
 
+Use `VM_CMDLINE=compressfs_clean_dir_fsync=1` to time fsync on the root
+directory instead. The same sequence comparing `e2f7e41` and `17d566d`
+recorded directory fsync p99 of 8.7–15 ms before and 60–104 µs after.
+At least 255 of 256 calls overlapped a writer in each run. All runs
+passed remount and offline fsck.
+
 Run `make vm-nvme-indexed-mixed-truncate` to run the mixed reader probe
 with two writers alternating sparse extension and shrink on separate
 files. It verifies 64 checkpoint advances, the final sizes and

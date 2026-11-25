@@ -7171,10 +7171,12 @@ static void sample_nvme_file(int file, int first_chunk, uint64_t *latencies,
 	char path[64];
 	unsigned char bytes[4096];
 	struct iovec iov = { .iov_base = bytes, .iov_len = sizeof(bytes) };
-	int fd;
+	int fd, sync_fd = -1;
 
 	snprintf(path, sizeof(path), ROOT "/file%d", file);
 	fd = open_file(path);
+	if (syncs)
+		sync_fd = getenv("compressfs_clean_dir_fsync") ? open_file(ROOT) : fd;
 	check(posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM) == 0, "disable speculative NVMe reads");
 	for (int i = 0; i < NVME_SAMPLES_PER_FILE; i++) {
 		int chunk = first_chunk + (i * 17) % NVME_SAMPLES_PER_FILE;
@@ -7194,10 +7196,12 @@ static void sample_nvme_file(int file, int first_chunk, uint64_t *latencies,
 			check(bytes[j] == file * 32 + chunk, "verify NVMe page");
 		if (syncs) {
 			start = monotonic_ns();
-			check(fsync(fd) == 0, "sync an unrelated clean indexed file");
+			check(fsync(sync_fd) == 0, "sync an unrelated clean indexed inode");
 			syncs[i] = (struct io_interval){start, monotonic_ns()};
 		}
 	}
+	if (sync_fd >= 0 && sync_fd != fd)
+		close(sync_fd);
 	close(fd);
 }
 
@@ -7605,7 +7609,8 @@ static void concurrent_nvme_probe(int writable)
 	unsigned long sustained_mib = sustained_option ? strtoul(sustained_option, NULL, 10) : 0;
 	bool wide_payload = getenv("compressfs_nvme_wide") != NULL;
 	bool indexed = getenv("compressfs_concurrent_indexed") != NULL;
-	bool clean_fsync = indexed && getenv("compressfs_clean_fsync") != NULL;
+	bool dir_fsync = indexed && getenv("compressfs_clean_dir_fsync") != NULL;
+	bool clean_fsync = dir_fsync || (indexed && getenv("compressfs_clean_fsync") != NULL);
 	bool truncate = getenv("compressfs_mixed_truncate") != NULL;
 	struct stat device_stat;
 	const size_t samples = NVME_FILES * NVME_SAMPLES_PER_FILE;
@@ -7817,7 +7822,8 @@ static void concurrent_nvme_probe(int writable)
 				for (size_t i = 0; i < samples; i++)
 					latencies[i] = timing->syncs[i].end - timing->syncs[i].start;
 				qsort(latencies, samples, sizeof(*latencies), compare_latency);
-				printf("VM: clean indexed fsync p50 %llu ns, p99 %llu ns, %zu of %zu overlapped writers\n",
+				printf("VM: clean indexed %s fsync p50 %llu ns, p99 %llu ns, %zu of %zu overlapped writers\n",
+				       dir_fsync ? "directory" : "file",
 				       (unsigned long long)latencies[(samples + 1) / 2 - 1],
 				       (unsigned long long)latencies[(99 * samples + 99) / 100 - 1],
 				       nvme_writer_overlap(timing->syncs, samples, timing), samples);
