@@ -124,7 +124,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             })
         }
         Some("format-device") if capacity_or_force == "--force" => {
-            let (file, capacity) = crate::check::open_blank_paged_device(target)?;
+            let (file, capacity) = crate::check::open_blank_format_device(target)?;
             format(&file, capacity, id, source)
         }
         _ => Err(invalid(USAGE)),

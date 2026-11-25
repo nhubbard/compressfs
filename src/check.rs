@@ -556,7 +556,7 @@ pub(super) fn open_block_device(path: &Path, writable: bool) -> io::Result<(File
     Ok((file, capacity))
 }
 
-pub(super) fn open_blank_paged_device(path: &Path) -> io::Result<(File, u64)> {
+pub(super) fn open_blank_format_device(path: &Path) -> io::Result<(File, u64)> {
     let (file, capacity) = open_block_device(path, true)?;
     let mut slots = [0; paged_checkpoint::DATA_START as usize];
     file.read_exact_at(&mut slots, 0)?;

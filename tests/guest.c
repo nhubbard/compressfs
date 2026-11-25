@@ -1599,6 +1599,14 @@ static void verify_block_format(void)
 	close(root);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount newly formatted device");
+	unsigned char slots_before[8192], slots_after[8192];
+
+	check(pread(loop, slots_before, sizeof(slots_before), 0) == sizeof(slots_before),
+	      "capture fixed-table checkpoint slots before formatting refusal");
+	expect_format_device(1);
+	check(pread(loop, slots_after, sizeof(slots_after), 0) == sizeof(slots_after) &&
+	      !memcmp(slots_before, slots_after, sizeof(slots_before)),
+	      "formatter leaves both unmounted checkpoint slots unchanged");
 	inspect_device("--v3", LOOP, NULL, offline, sizeof(offline));
 	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
 		check(metric_value(offline, fields[i]) == mounted[i], fields[i]);

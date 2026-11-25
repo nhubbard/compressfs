@@ -8,7 +8,7 @@ mod tests;
 
 use self::volume::{Device, Volume, MAX_WRITE};
 use crate::{
-    check::{open_block_device, open_source, Repair},
+    check::{open_blank_format_device, open_block_device, open_source, Repair},
     invalid, publish, same_source,
 };
 use std::{
@@ -143,7 +143,7 @@ pub(crate) fn run(version: u32, args: impl Iterator<Item = OsString>) -> io::Res
         }
         let uuid = uuid(id)?;
         let names = names.iter().cloned().map(OsStringExt::into_vec).collect();
-        let (file, capacity) = open_block_device(Path::new(path), true)?;
+        let (file, capacity) = open_blank_format_device(Path::new(path))?;
         Volume::format(ImageFile(&file), capacity, version, uuid, names)?;
         return Ok(());
     }

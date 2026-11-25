@@ -1065,7 +1065,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             })
         }
         Some("format-device") if capacity_or_force == "--force" => {
-            let (device, capacity) = crate::check::open_blank_paged_device(target)?;
+            let (device, capacity) = crate::check::open_blank_format_device(target)?;
             format(&device, capacity, id, source, preserve_mtime, disk_format)
         }
         _ => Err(invalid(USAGE)),
@@ -1074,7 +1074,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
 
 /// Claim and initialize a blank device with an empty extended indexed volume.
 pub fn format_empty_device(device: &Path, id: [u8; 16]) -> io::Result<()> {
-    let (image, capacity) = crate::check::open_blank_paged_device(device)?;
+    let (image, capacity) = crate::check::open_blank_format_device(device)?;
     let mut tree = SourceTree::default();
     tree.inputs.push(Input {
         inode: InodeRecord {

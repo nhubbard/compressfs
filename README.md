@@ -232,9 +232,8 @@ abrupt process kill can leave the private staging directory.
 
 For direct block-device provisioning, run
 `mkcompressfs --v4 format-device DEVICE --force UUID [NAME ...]`.
-It uses the device's full capacity and takes an exclusive claim so mounted
-devices are refused. This operation overwrites existing metadata and is
-intended for a dedicated, unmounted device. `UUID` is a nonzero 32-digit
+It uses the device's full capacity, takes an exclusive claim, and requires
+both checkpoint slots to be zeroed. Use a dedicated, unmounted device. `UUID` is a nonzero 32-digit
 hexadecimal value. The v2 and v3 selectors also support `format-device`.
 For v2 through v4, both image and device formatting read back the
 initial checkpoint and confirm the alternate slot is empty before
