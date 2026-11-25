@@ -663,8 +663,12 @@ It re-enters the filesystem write section before publication and uses a
 try-lock plus the foreground-writer count to give foreground work priority.
 Rust rechecks the candidate's extent ID and visible length, file size, and
 cold status before using the same checkpoint protocol as a foreground
-write. It discards candidates that save no allocated block. Between
-candidates, the worker ends its batch early if the scheduler requests
+write. It discards candidates that save no allocated block. The indexed
+picker skips inode lookups for warm extents and
+those whose selected level is already recorded. The indexed worker's
+4,096-entry attempt cache uses four slots per bucket. Collisions can
+evict records and cause later encode retries on unchanged extents.
+Between candidates, the worker ends its batch early if the scheduler requests
 rescheduling. The `recompress_cpu_yields` counter records these early
 exits. A read-only remount drains and suspends the queue. A successful
 writable remount resumes it if recompression was enabled. Unmount

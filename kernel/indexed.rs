@@ -3313,7 +3313,6 @@ unsafe extern "C" fn cfs_recompress_pick_indexed(
                 .binary_search_by_key(&candidates[position], |claim| claim.offset)
                 .map_err(|_| EUCLEAN)?;
             let ((number, chunk), extent) = claims[index].as_payload().ok_or(EUCLEAN)?;
-            let inode = mount.inode(number)?;
             let index = number.checked_sub(2).ok_or(EUCLEAN)?;
             let (slot, levels) = recompress_attempt_slot(attempts, extent.generation, index, chunk);
             let (level, bit) = if extent.codec == super::disk_v2::RAW && levels & 1 == 0 {
@@ -3325,6 +3324,7 @@ unsafe extern "C" fn cfs_recompress_pick_indexed(
             if levels & bit != 0 || !unsafe { super::cfs_recompress_cold(state.sb, index, level) } {
                 continue;
             }
+            let size = mount.inode(number)?.size;
             // SAFETY: The worker exclusively owns the scratch and the extent is verified.
             unsafe { fill_paged_chunk(state, extent)? };
             attempts[slot] = super::RecompressAttempt {
@@ -3337,7 +3337,7 @@ unsafe extern "C" fn cfs_recompress_pick_indexed(
             unsafe {
                 candidate.write(super::RecompressCandidate {
                     id: extent.generation,
-                    size: inode.size,
+                    size,
                     index,
                     chunk,
                     visible: extent.visible,
