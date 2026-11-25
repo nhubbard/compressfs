@@ -9017,8 +9017,14 @@ static void verify_indexed_mkfs(void)
 		puts("VM: read-only accounting matches the offline sample of the same checkpoint");
 		args[1] = "verify";
 		artifacts[1] = "verify";
+		root = open_file(ROOT);
+		unsigned long long delivered = io_metric(root, "read_iter_bytes");
+		unsigned long long expected_read = (4ULL * 32 + 4ULL * 24 * 2) * (CHUNK + 13);
+
 		run_partition_command(args);
 		run_partition_command(artifacts);
+		check(io_metric(root, "read_iter_bytes") - delivered == expected_read &&
+		      close(root) == 0, "partition verification accounted for every delivered byte");
 		if (wide_namespace) {
 			namespace[1] = "verify";
 			run_partition_command(namespace);
