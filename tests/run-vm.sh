@@ -439,6 +439,9 @@ elif [[ "$mode" == --paged-unlink-power-cut ]]; then
   printf 'seed' > "$work/sample"
   "$mkfs" --paged format "$work/powercut.cfs" 524288 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/sample"
 elif [[ "$mode" == --indexed-punch-power-cut ]]; then
+  if [[ "${VM_INDEXED_DATA_OP:-}" == write && "${VM_INDEXED_PUNCH_FAULT:-}" == final ]]; then
+    stage_tool "${CFSSTAT:-target/release/cfsstat}" /cfsstat
+  fi
   mkdir "$work/tree"
   python3 - "$work/tree/sample" <<'PYTHON'
 import pathlib

@@ -6684,6 +6684,24 @@ static void indexed_punch_powercut(bool fault, bool final)
 		      !memcmp(edges, "BBBBCCCC", sizeof(edges)),
 		      "failed indexed data change leaves original data visible");
 		if (write_fault && final) {
+			record_volume_sample("/frozen.sqlite");
+			export_stats("/frozen.sqlite", "/frozen.jsonl", false);
+			char *saved = NULL;
+			size_t capacity = 0;
+			FILE *history = fopen("/frozen.jsonl", "r");
+			char expected_error[48];
+
+			snprintf(expected_error, sizeof(expected_error), "\"checkpoint_error\":\"%d\"", error);
+			check(history && getline(&saved, &capacity, history) > 0 &&
+			      strstr(saved, expected_error) &&
+			      strstr(saved, "\"checkpoint_error_stage\":\"6\"") &&
+			      strstr(saved, "\"checkpoint_fallback_error\":\"0\"") &&
+			      strstr(saved, "\"frozen\":\"1\"") &&
+			      strstr(saved, "\"indexed_write_committed_bytes\":\"0\"") &&
+			      fclose(history) == 0,
+			      "persist the frozen checkpoint and failed publication in SQLite");
+			free(saved);
+			puts("VM: indexed final-flush failure accounting persisted in SQLite");
 			check(fsync(fd) < 0 && errno == error && fsync(fd) < 0 && errno == EIO,
 			      "indexed file sync reports the transport error and the frozen state");
 			int clean = open_file(ROOT "/tail");
