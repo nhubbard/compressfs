@@ -148,6 +148,10 @@ Extent path edits and namespace operations can reuse verified attribute
 claims when the root stays unchanged. A compact owner list checks that
 each attribute still belongs to an inode of the same type and that any
 access ACL still agrees with the inode mode.
+The I/O report exposes `indexed_attribute_validation_pages` and
+`indexed_attribute_claim_reuses` to measure this path. The VM probe
+checks that a payload edit, hard link, rename, and unlink advance the
+reuse count without adding attribute validation reads.
 File writes preserve the attribute tree, and inode retirement removes
 its attribute records in the same checkpoint. The kernel refuses
 volumes with unsupported persistent attribute namespaces, including

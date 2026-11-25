@@ -1182,7 +1182,8 @@ fn load_attribute_claims(
         let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
         let mut scratch = Buffer::new(64 * 1024)?;
         let mut metadata = KVVec::new();
-        attribute_page::verify_tree(
+        let mut verified_pages = 0;
+        let result = attribute_page::verify_tree(
             attribute_root,
             geometry,
             (pages, Some(scratch.bytes_mut())),
@@ -1230,6 +1231,7 @@ fn load_attribute_claims(
                     }, GFP_KERNEL)?;
                     ATTRIBUTE_VALUE_CLAIM
                 } else {
+                    verified_pages += 1;
                     Index::Attribute as u32
                 };
                 for offset in range.step_by(PAGE) {
@@ -1237,7 +1239,10 @@ fn load_attribute_claims(
                 }
                 Ok(())
             },
-        )?;
+        );
+        // SAFETY: Verification keeps the superblock pinned.
+        unsafe { super::cfs_account_indexed_attribute_validation(sb, verified_pages, false) };
+        result?;
         claims.sorted.extend_from_slice(&metadata, GFP_KERNEL)?;
         sort_paged_claims(&mut claims.sorted);
         if claims.sorted.windows(2).any(|pair| pair[0].end() > pair[1].offset) {
@@ -1734,6 +1739,10 @@ unsafe fn validate_indexed_update(
         updated.allocator = Some((claims, gaps));
         updated.update_totals();
         updated.roots = 2;
+        if reuse_attributes {
+            // SAFETY: The transaction pins the superblock through validation.
+            unsafe { super::cfs_account_indexed_attribute_validation(sb, 0, true) };
+        }
         Ok(updated)
     })();
     // SAFETY: C keeps the device pinned across validation and accounting.

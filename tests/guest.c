@@ -9651,6 +9651,8 @@ static void verify_indexed_attributes(void)
 	fd = open(ROOT "/sample", O_RDWR);
 	root = open_file(ROOT);
 	unsigned long long directory_reads = io_metric(root, "indexed_directory_page_reads");
+	unsigned long long attribute_pages = io_metric(root, "indexed_attribute_validation_pages");
+	unsigned long long attribute_reuses = io_metric(root, "indexed_attribute_claim_reuses");
 	check(fd >= 0, "open indexed attribute file for mapped-read coherence test");
 	char *mapping = mmap(NULL, sizeof(contents), PROT_READ, MAP_SHARED, fd, 0);
 	check(mapping != MAP_FAILED && mapping[0] == 'a' &&
@@ -9659,6 +9661,8 @@ static void verify_indexed_attributes(void)
 	check(pwrite(fd, "A", 1, 0) == 1 && fsync(fd) == 0 && *(volatile char *)mapping == 'A' &&
 	      munmap(mapping, sizeof(contents)) == 0 &&
 	      io_metric(root, "indexed_directory_page_reads") == directory_reads &&
+	      io_metric(root, "indexed_attribute_validation_pages") == attribute_pages &&
+	      io_metric(root, "indexed_attribute_claim_reuses") == attribute_reuses + 1 &&
 	      fgetxattr(fd, "user.fixture", value, sizeof(value)) == sizeof(value),
 	      "indexed write refreshes mapped reads and reuses verified attribute claims");
 	check(fstat(fd, &before) == 0, "read ctime before xattr update");
@@ -9666,6 +9670,7 @@ static void verify_indexed_attributes(void)
 	unsigned long long xattr_windows = io_metric(root, "write_windows");
 	check(fsetxattr(fd, "user.empty", "", 0, XATTR_CREATE) == 0 &&
 	      io_metric(root, "write_windows") - xattr_windows == 2 &&
+	      io_metric(root, "indexed_attribute_validation_pages") > attribute_pages &&
 	      fstat(fd, &after) == 0 &&
 	      (after.st_ctim.tv_sec != before.st_ctim.tv_sec ||
 	       after.st_ctim.tv_nsec != before.st_ctim.tv_nsec) &&
@@ -9733,11 +9738,15 @@ static void verify_indexed_attributes(void)
 	int status;
 	check(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status),
 	      "unprivileged process cannot list, read, or change trusted attributes");
+	attribute_pages = io_metric(root, "indexed_attribute_validation_pages");
+	attribute_reuses = io_metric(root, "indexed_attribute_claim_reuses");
 	check(link(ROOT "/sample", ROOT "/alias") == 0 &&
 	      rename(ROOT "/sample", ROOT "/moved") == 0 &&
 	      unlink(ROOT "/alias") == 0 && unlink(ROOT "/moved") == 0 &&
 	      fgetxattr(fd, "user.inline", value, sizeof(value)) == 3 &&
-	      report_metric(root, STATS_XATTR, "orphan_inodes") == 1,
+	      report_metric(root, STATS_XATTR, "orphan_inodes") == 1 &&
+	      io_metric(root, "indexed_attribute_validation_pages") == attribute_pages &&
+	      io_metric(root, "indexed_attribute_claim_reuses") == attribute_reuses + 4,
 	      "attributes follow the inode across links, rename and open unlink");
 	check(close(fd) == 0, "close unlinked attribute inode");
 	for (int attempt = 0; attempt < 100 &&
