@@ -1914,7 +1914,11 @@ fn fsck_checks_indexed_namespace_and_extents_together() {
     let damaged = run(&["read-chunk", "indexed", "3", "0"]);
     assert!(damaged.status.success(), "{:?}", damaged.stderr);
     assert_eq!(damaged.stdout, raw.stdout);
-    assert!(String::from_utf8_lossy(&damaged.stderr).contains("surviving checkpoint 0"));
+    let diagnostic = String::from_utf8_lossy(&damaged.stderr);
+    assert!(diagnostic.contains("surviving checkpoint 0"));
+    assert!(diagnostic.contains(&format!(
+        "checkpoint sequence 1, inode 3, chunk 0, byte offset {}", replacement.offset,
+    )));
     let older = run(&["read-chunk", "indexed", "3", "0", "--previous"]);
     assert!(older.status.success(), "{:?}", older.stderr);
     assert_eq!(older.stdout, raw.stdout);

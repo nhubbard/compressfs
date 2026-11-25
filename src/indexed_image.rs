@@ -574,7 +574,9 @@ fn read_chunk(source: &Path, inode: u64, chunk: u32, previous: bool) -> io::Resu
         ))?;
         crate::check::read_paged_payload_with_decoder(
             &file, extent, &mut packed, &mut bytes, &mut decoder,
-        )?;
+        ).map_err(|error| {
+            extent_tree::indexed_payload_error(error, checkpoint.sequence, (inode, chunk), extent.offset)
+        })?;
         Ok(extent.visible as usize)
     };
     let length = match read(retained.current) {
@@ -584,7 +586,7 @@ fn read_chunk(source: &Path, inode: u64, chunk: u32, previous: bool) -> io::Resu
                 return Err(error);
             };
             let length = read(older)?;
-            eprintln!("indexed checkpoint {} failed chunk verification: {error}", retained.current.sequence);
+            eprintln!("indexed chunk verification failed: {error}");
             eprintln!("reading indexed data from surviving checkpoint {}", older.sequence);
             length
         }

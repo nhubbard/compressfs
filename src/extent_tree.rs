@@ -306,7 +306,7 @@ impl std::error::Error for IndexedReadIo {
     }
 }
 
-fn indexed_payload_error(error: io::Error, sequence: u64, key: Key, offset: u64) -> io::Error {
+pub(crate) fn indexed_payload_error(error: io::Error, sequence: u64, key: Key, offset: u64) -> io::Error {
     if error.raw_os_error() == Some(libc::EIO) {
         let (inode, chunk) = key;
         IndexedReadIo::context(error, sequence, format!("inode {inode}, chunk {chunk}"), offset)
