@@ -8213,9 +8213,11 @@ static void indexed_checkpoint_read_fault(bool newest_unreadable)
 	puts("COMPRESSFS_INDEXED_CHECKPOINT_READ_FAULT_PASS");
 }
 
-static void indexed_payload_overwrite_fault(void)
+static void indexed_payload_replacement_fault(bool punch)
 {
+	enum { PUNCH = FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE };
 	static const unsigned char replacement[] = "indexed replacement data";
+	static const unsigned char zeros[sizeof(replacement) - 1];
 
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed overwrite fault devtmpfs");
 	load("/compressfs.ko", "");
@@ -8227,13 +8229,18 @@ static void indexed_payload_overwrite_fault(void)
 	int fd = open(ROOT "/sample", O_RDWR);
 	int root = open_file(ROOT);
 
-	check(fd >= 0 && pwrite(fd, "X", 1, 0) < 0 && errno == EIO &&
+	check(fd >= 0, "open the unreadable file for update");
+	ssize_t partial = punch ? fallocate(fd, PUNCH, 0, 1) : pwrite(fd, "X", 1, 0);
+
+	check(partial < 0 && errno == EIO &&
 	      report_metric(root, STATS_XATTR, "sequence") == 1,
-	      "partial overwrite cannot preserve unreadable bytes");
+	      "partial update cannot preserve unreadable bytes");
 	unsigned long long failures = io_metric(root, "read_errors");
 
-	check(pwrite(fd, replacement, sizeof(replacement) - 1, 0) == sizeof(replacement) - 1 &&
-	      fsync(fd) == 0 && io_metric(root, "read_errors") == failures &&
+	ssize_t complete = punch ? fallocate(fd, PUNCH, 0, sizeof(zeros)) :
+		pwrite(fd, replacement, sizeof(zeros), 0);
+
+	check(complete == (punch ? 0 : (ssize_t)sizeof(zeros)) && fsync(fd) == 0 && io_metric(root, "read_errors") == failures &&
 	      report_metric(root, STATS_XATTR, "sequence") == 2,
 	      "replace the entire unreadable extent without another device error");
 	check(close(fd) == 0 && close(root) == 0 && umount(ROOT) == 0,
@@ -8244,7 +8251,10 @@ static void indexed_payload_overwrite_fault(void)
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "mount the recovered indexed overwrite");
 	fd = open_file(ROOT "/sample");
-	check_window(fd, replacement, sizeof(replacement) - 1, 0, sizeof(replacement) - 1);
+	check_window(fd, punch ? zeros : replacement, sizeof(zeros), 0, sizeof(zeros));
+	if (punch)
+		check(lseek(fd, 0, SEEK_DATA) < 0 && errno == ENXIO,
+		      "the punched extent remains a hole after remount");
 	check(close(fd) == 0 && umount(ROOT) == 0, "verify the replacement survived remount");
 	puts("COMPRESSFS_INDEXED_CHECKPOINT_READ_FAULT_PASS");
 }
@@ -9656,7 +9666,9 @@ int main(void)
 		else if (probe && (!strcmp(probe, "trim") || !strcmp(probe, "fitrim")))
 			nvme_trim_probe(!strcmp(probe, "fitrim"));
 		else if (probe && !strcmp(probe, "indexed-checkpoint-error-payload-overwrite"))
-			indexed_payload_overwrite_fault();
+			indexed_payload_replacement_fault(false);
+		else if (probe && !strcmp(probe, "indexed-checkpoint-error-payload-punch"))
+			indexed_payload_replacement_fault(true);
 		else if (probe && (!strcmp(probe, "indexed-checkpoint-error-payload") ||
 				   !strcmp(probe, "indexed-checkpoint-error-inode") ||
 				   !strcmp(probe, "indexed-checkpoint-error-extent") ||
