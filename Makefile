@@ -46,6 +46,10 @@ check-install:
 		test "$$#" -eq 1; \
 		test -f "$$1"; \
 		test "$$(modinfo -F alias "$$1")" = fs-compressfs; \
+		module_dir="$$work/stage/lib/modules/$$release"; \
+		touch "$$module_dir/modules.order" "$$module_dir/modules.builtin" "$$module_dir/modules.builtin.modinfo"; \
+		depmod -b "$$work/stage" "$$release"; \
+		test "$$(modprobe -C /dev/null -d "$$work/stage" -S "$$release" --resolve-alias fs-compressfs)" = compressfs; \
 		vermagic=$$(modinfo -F vermagic "$$1"); \
 		test "$${vermagic%% *}" = "$$release"; \
 	signer=$$(modinfo -F signer "$$1"); \

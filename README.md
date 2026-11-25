@@ -53,7 +53,8 @@ after a signing failure, for example when distribution headers omit the
 private key. Check the staged module with `modinfo -F signer MODULE`
 before deploying to a kernel that enforces signatures.
 Run `make check-install KDIR=...` to check a disposable staged install
-under `build/`. It verifies the module's alias and release and exercises
+under `build/`. It verifies the module's alias and release, checks that
+`depmod` and `modprobe` resolve the alias in the staged tree, and exercises
 the staged formatter, checker, and accounting collector on an image.
 It reports the signer or unsigned status. Set `REQUIRE_MODULE_SIGNATURE=1`
 for staged packages that require a signature. The check verifies the
