@@ -121,6 +121,14 @@ vm-nvme-indexed-format: tools module
 vm-nvme-indexed-format-4kn: tools module
 	VM_NVME_LOGICAL_SECTOR=4096 VM_LOG="$${VM_LOG:-build/vm-nvme-indexed-format-4kn.log}" ./tests/run-vm.sh --nvme-indexed-format
 
+.PHONY: vm-nvme-indexed-qualification
+vm-nvme-indexed-qualification: tools module
+	for sector in 512 4096; do \
+		VM_NVME_LOGICAL_SECTOR=$$sector VM_PARTITION_WORKLOAD=1 VM_PARTITION_NAMESPACE=1 \
+			VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme-indexed-qualification}-$$sector.log" \
+			./tests/run-vm.sh --nvme-indexed-mkfs || exit $$?; \
+	done
+
 .PHONY: vm-nvme-indexed-trim-fault
 vm-nvme-indexed-trim-fault: tools module
 	VM_NVME_LOGICAL_SECTOR=512 VM_INDEXED_TRIM_FAULT=1 VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme-indexed-trim-fault}-512.log" ./tests/run-vm.sh --nvme-indexed-format
@@ -229,6 +237,11 @@ check-full: test vm-fsck-block vm-powercut vm-writeback-fault vm-flush-fault vm-
 	vm-nvme vm-nvme-indexed-mkfs vm-nvme-indexed-mkfs-4kn vm-nvme-indexed-salvage vm-nvme-indexed-salvage-4kn vm-nvme-indexed-wide vm-nvme-indexed-write-enospc vm-nvme-indexed-write-enospc-4kn vm-nvme-indexed-format vm-nvme-indexed-format-4kn vm-nvme-indexed-trim-fault \
 	vm-nvme-indexed-powercut vm-nvme-indexed-punch-powercut vm-nvme-indexed-punch-flush-fault vm-nvme-indexed-write-flush-fault vm-nvme-indexed-unlink-powercut vm-nvme-indexed-tmpfile-powercut vm-nvme-indexed-symlink-powercut \
 	vm-nvme-paged-powercut vm-nvme-paged-unlink-powercut vm-nvme-paged-flush-fault vm-nvme-concurrent vm-nvme-wide vm-nvme-concurrent-rw vm-nvme-indexed-concurrent-rw vm-nvme-indexed-mixed-truncate vm-nvme-trim vm-nvme-fitrim vm-nvme-paged-fitrim vm-nvme-fitrim-4kn
+
+# Keep the longer qualification probes separate from the routine regression matrix.
+.PHONY: check-nvme-qualification
+.NOTPARALLEL: check-nvme-qualification
+check-nvme-qualification: vm-nvme-indexed-qualification vm-nvme-indexed-sync-lifecycle vm-nvme-indexed-scale
 
 clean:
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" clean

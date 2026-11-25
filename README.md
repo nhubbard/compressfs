@@ -533,6 +533,12 @@ Run `make vm-nvme-indexed-scale` for the separate 700 GB logical
 compression test. It needs about 21 GiB of workspace storage and a
 2 GiB guest by default. [Scale test details](docs/roadmap.md)
 
+Run `make check-nvme-qualification` for the guarded partition workload
+with 1,024 additional files on both logical sector sizes, the indexed
+`syncfs` and freeze abrupt-stop cases, and the 700 GB compressed fixture.
+Use QEMU 11.1 or later for the injected flush-delay cases. The partition
+portion also accepts the optional Lean toolchain settings above.
+
 Run `make check-full` with the same kernel settings to run the complete
 guest regression matrix. It includes the block-device tools, injected
 read and write failures, abrupt shutdown recovery, and virtio and NVMe
