@@ -75,8 +75,11 @@ guest grows a file to the requested size, overwrites it in a second pass,
 and calls fsync after every MiB in each pass. After each pass it mounts
 read-only and compares every byte with a pattern that identifies the
 pass and logical sector. It also checks the file size and mapped bytes.
-The host then checks both retained checkpoints offline. The volume
-grows with the requested size, which can be set from 1 to 4096 MiB.
+The host runs fsck and streams the whole file from each retained
+checkpoint through the offline reader. The previous generation must
+still contain the first-pass data in the final MiB, while the current
+generation contains second-pass data throughout. The volume grows
+with the requested size, which can be set from 1 to 4096 MiB.
 This measures indexed commit costs on QEMU with a fixed sync cadence
 and deterministic data.
 The original 256 MiB QEMU run published 2,048 checkpoints per pass.

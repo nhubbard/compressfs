@@ -1358,6 +1358,37 @@ if [[ "$mode" == --v4-limit || "$mode" == --indexed-wide || "$mode" == --indexed
   "$fsck" -n "$work/powercut.cfs" | tee -a "$log"
 fi
 
+if (( sustained_mib )); then
+  inode=$("$mkfs" --indexed ls "$work/powercut.cfs" | awk -F '\t' '$2 == "writer" {print $1}')
+  [[ "$inode" =~ ^[1-9][0-9]*$ ]]
+  python3 - "$mkfs" "$work/powercut.cfs" "$inode" "$sustained_mib" <<'PYTHON' | tee -a "$log"
+import struct
+import subprocess
+import sys
+
+mkfs, source, inode, mib = sys.argv[1:]
+mib = int(mib)
+batch_size = 1024 * 1024
+command = [mkfs, "--indexed", "read", source, inode, "0", str(mib * batch_size)]
+templates = {value: bytes([value]) * batch_size for value in (1, 2)}
+for previous in (False, True):
+    label = "previous" if previous else "current"
+    with subprocess.Popen(command + (["--previous"] if previous else []),
+                          stdout=subprocess.PIPE) as reader:
+        for batch in range(mib):
+            value = 1 if previous and batch == mib - 1 else 2
+            expected = bytearray(templates[value])
+            for offset in range(0, batch_size, 4096):
+                sector = (batch * batch_size + offset) // 4096
+                struct.pack_into("<Q", expected, offset, sector)
+            if reader.stdout.read(batch_size) != expected:
+                raise SystemExit(f"{label} checkpoint data mismatch at MiB {batch}")
+        if reader.stdout.read(1) or reader.wait() != 0:
+            raise SystemExit(f"{label} checkpoint export failed")
+    print(f"Verified all {mib} MiB of the {label} indexed checkpoint offline")
+PYTHON
+fi
+
 if [[ "$mode" == --checkpoint-read-fault && "${GUEST_FSCK:-0}" == 1 ]]; then
   if ! rg -q '^Verified readable sequence 1, 1 unique payload' "$log"; then
     printf 'The checker did not verify the surviving checkpoint. See %s\n' "$log" >&2

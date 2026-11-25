@@ -7083,7 +7083,7 @@ static void fill_sustained_batch(unsigned char *buffer, size_t bytes,
 				 uint64_t offset, unsigned int pass)
 {
 	for (size_t i = 0; i < bytes; i += 4096) {
-		uint64_t sector = (offset + i) / 4096;
+		uint64_t sector = htole64((offset + i) / 4096);
 
 		memset(buffer + i, pass, 4096);
 		memcpy(buffer + i, &sector, sizeof(sector));
