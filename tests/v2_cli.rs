@@ -1964,6 +1964,18 @@ fn fsck_checks_indexed_namespace_and_extents_together() {
     assert!(!hole.status.success());
     assert!(hole.stdout.is_empty());
 
+    let converted = run(&["convert-copy", "indexed", "with-attributes", "--attribute-format"]);
+    assert!(converted.status.success(), "{:?}", converted.stderr);
+    let recompressed = run(&["recompress", "with-attributes", "3", "0", "19"]);
+    assert!(recompressed.status.success(), "{:?}", recompressed.stderr);
+    assert!(String::from_utf8_lossy(&recompressed.stdout).contains("4096 bytes"));
+    for options in [&[][..], &["--previous"][..]] {
+        let read = run(&[&["read", "with-attributes", "3", "0", "8192"][..], options].concat());
+        assert!(read.status.success());
+        assert_eq!(read.stdout, raw.stdout);
+    }
+    assert_eq!(scratch.fsck(&["-n", "with-attributes"]).status.code(), Some(0));
+
     image.write_all_at(b"y", payload + 8192).unwrap();
     let inspection = run(&["inspect", "indexed"]);
     assert!(inspection.status.success(), "{:?}", inspection.stderr);

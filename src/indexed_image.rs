@@ -1020,12 +1020,26 @@ fn chunk_number(chunk: &OsString) -> io::Result<u32> {
 
 fn recompress(source: &Path, number: u64, chunk: u32, level: i32) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(source, true)?;
-    let retained = indexed_check::load(&file, capacity)?;
-    if retained.degraded {
-        return Err(invalid("repair indexed checkpoints before recompressing"));
-    }
-    let (_, usage) = indexed_check::verify_layout(&file, &retained)?;
-    let current = retained.current;
+    let repair = || invalid("repair indexed checkpoints before recompressing");
+    let (current, attributes, usage) = match indexed_check::load(&file, capacity) {
+        Err(error) if indexed_check::unsupported_fields(&error) => {
+            let (current, previous, degraded) =
+                indexed_check::load_attributes(&file, capacity, true)?;
+            if degraded {
+                return Err(repair());
+            }
+            let usage = indexed_check::verify_attribute_allocations(&file, current, previous)?;
+            (current.base, Some(current), usage)
+        }
+        result => {
+            let retained = result?;
+            if retained.degraded {
+                return Err(repair());
+            }
+            let (_, usage) = indexed_check::verify_layout(&file, &retained)?;
+            (retained.current, None, usage)
+        }
+    };
     if find_inode(&file, current, number)?.is_symlink() {
         return Err(invalid("indexed symbolic link targets are stored raw"));
     }
@@ -1117,7 +1131,12 @@ fn recompress(source: &Path, number: u64, chunk: u32, level: i32) -> io::Result<
         previous: Some(current),
         degraded: false,
     };
-    indexed_check::verify_layout(&file, &expected)?;
+    let attribute_update = attributes.map(|current| (current, AttributeCheckpoint { base: next, ..current }));
+    if let Some((current, next)) = attribute_update {
+        indexed_check::verify_attribute_allocations(&file, next, Some(current))?;
+    } else {
+        indexed_check::verify_layout(&file, &expected)?;
+    }
     let installed = extent_tree::lookup(
         next.extent_root,
         DATA_START,
@@ -1135,7 +1154,11 @@ fn recompress(source: &Path, number: u64, chunk: u32, level: i32) -> io::Result<
             "indexed recompression readback mismatch",
         ));
     }
-    publish_verified(&file, capacity, expected)?;
+    if let Some((current, next)) = attribute_update {
+        publish_verified_attribute(&file, capacity, current, next)?;
+    } else {
+        publish_verified(&file, capacity, expected)?;
+    }
     println!(
         "Reduced indexed payload allocation by {} bytes",
         old_blocks - new_blocks

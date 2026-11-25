@@ -544,6 +544,16 @@ pub(crate) fn verify_attributes(
     Ok((totals, usage))
 }
 
+pub(crate) fn verify_attribute_allocations(
+    file: &File,
+    current: AttributeCheckpoint,
+    previous: Option<AttributeCheckpoint>,
+) -> io::Result<extent_tree::AllocationUsage> {
+    let (_, _, usage) =
+        attribute_layout(file, current, previous, false, FileSelection::None, true)?;
+    Ok(usage)
+}
+
 pub(crate) fn inspect_layout(
     file: &File,
     capacity: u64,
