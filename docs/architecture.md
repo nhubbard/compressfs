@@ -395,6 +395,10 @@ a volume sample.
   the free-space ranges. It covers indexed write and attribute publication.
 - `indexed_claim_buffer_reuses` is retained for existing accounting
   consumers. It stays at zero with one validation per write batch.
+- `indexed_directory_page_reads` counts directory tree page read attempts
+  during indexed checkpoint validation, including the mount walk. Cached
+  directory reuse adds zero. Use the backing read counters to measure
+  actual I/O.
 - `indexed_claim_reserve_ns` measures reservation of the staged claim map
   when namespace validation reuses a verified snapshot. The separate
   attribute-only fast path is outside this counter.

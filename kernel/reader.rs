@@ -93,6 +93,7 @@ unsafe extern "C" {
     fn cfs_account_paged_raw_deferral(sb: *mut c_void, bytes: usize);
     fn cfs_account_indexed_raw_deferral(sb: *mut c_void, chunks: usize, bytes: usize);
     fn cfs_account_indexed_checkpoint(sb: *mut c_void, start: u64, validation: bool);
+    fn cfs_account_indexed_directory_reads(sb: *mut c_void, pages: u64);
     fn cfs_account_indexed_claims(sb: *mut c_void, start: u64, reserve: bool);
     fn cfs_account_indexed_sort(sb: *mut c_void, compact: bool, packed: bool);
     fn cfs_account_indexed_retained_merge(sb: *mut c_void, start: u64);

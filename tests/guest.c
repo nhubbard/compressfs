@@ -8885,6 +8885,15 @@ static void verify_indexed_mkfs(void)
 		}
 		int root = open_file(ROOT);
 
+		if (wide_namespace) {
+			unsigned long long reads = io_metric(root, "indexed_directory_page_reads");
+			int seed = open(ROOT "/file", O_RDWR);
+
+			check(reads > 0 && seed >= 0 && pwrite(seed, "CFS!", 4, 0) == 4 &&
+			      fsync(seed) == 0 && close(seed) == 0 &&
+			      io_metric(root, "indexed_directory_page_reads") == reads,
+			      "overwrite with a populated namespace without rereading directory pages");
+		}
 		check(report_metric(root, STATS_XATTR, "indexed_extended") == 1 &&
 		      report_metric(root, STATS_XATTR, "raw_extents") > 0 &&
 		      report_metric(root, STATS_XATTR, "zstd_extents") > 0 && close(root) == 0,
@@ -8924,6 +8933,13 @@ static void verify_indexed_mkfs(void)
 			run_partition_command(namespace);
 			puts("VM: 1024 separately published empty files verified after remount");
 			verify_namespace_directory_cookies();
+			int seed = open_file(ROOT "/file");
+			char data[4];
+
+			check(read(seed, data, sizeof(data)) == sizeof(data) &&
+			      !memcmp(data, "CFS!", sizeof(data)) && close(seed) == 0,
+			      "verify the directory-reusing overwrite after remount");
+			puts("VM: committed an overwrite without rereading the directory tree");
 		}
 		if (lean) {
 			compare_partition_lean_outputs();

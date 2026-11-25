@@ -91,6 +91,7 @@ enum cfs_metric {
 	CFS_INDEXED_VALIDATION_CALLS,
 	CFS_INDEXED_VALIDATION_NS,
 	CFS_INDEXED_RETAINED_MERGE_NS,
+	CFS_INDEXED_DIRECTORY_PAGE_READS,
 	CFS_INDEXED_CLAIM_RESERVE_NS,
 	CFS_INDEXED_CLAIM_BUFFER_REUSES,
 	CFS_INDEXED_CLAIM_STAGE_NS,
@@ -867,6 +868,13 @@ void cfs_account_indexed_retained_merge(struct super_block *sb, u64 start)
 	struct cfs_sb *s = sb->s_fs_info;
 
 	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_INDEXED_RETAINED_MERGE_NS]);
+}
+
+void cfs_account_indexed_directory_reads(struct super_block *sb, u64 pages)
+{
+	struct cfs_sb *s = sb->s_fs_info;
+
+	atomic64_add(pages, &s->metrics[CFS_INDEXED_DIRECTORY_PAGE_READS]);
 }
 
 void cfs_account_indexed_claims(struct super_block *sb, u64 start, bool reserve)
@@ -3548,6 +3556,7 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_INDEXED_VALIDATION_CALLS] = "indexed_validation_calls",
 		[CFS_INDEXED_VALIDATION_NS] = "indexed_validation_ns",
 		[CFS_INDEXED_RETAINED_MERGE_NS] = "indexed_retained_merge_ns",
+		[CFS_INDEXED_DIRECTORY_PAGE_READS] = "indexed_directory_page_reads",
 		[CFS_INDEXED_CLAIM_RESERVE_NS] = "indexed_claim_reserve_ns",
 		[CFS_INDEXED_CLAIM_BUFFER_REUSES] = "indexed_claim_buffer_reuses",
 		[CFS_INDEXED_CLAIM_STAGE_NS] = "indexed_claim_stage_ns",

@@ -841,12 +841,16 @@ fn load_namespace(
             })?;
         }
     } else {
-        namespace_tree::walk_nodes(
+        let mut reads = 0;
+        let walked = namespace_tree::walk_nodes(
             checkpoint.directory_root,
             Index::Directory,
             geometry,
             pages,
-            read,
+            |offset, page| {
+                reads += 1;
+                read(offset, page)
+            },
             |address, level, page| {
                 if verify {
                     claims.sorted.push(
@@ -873,7 +877,10 @@ fn load_namespace(
                 }
                 Ok::<_, kernel::error::Error>(())
             },
-        )?;
+        );
+        // SAFETY: The caller pins the superblock across namespace validation.
+        unsafe { super::cfs_account_indexed_directory_reads(sb, reads) };
+        walked?;
     }
     mount.verify_namespace(writable)?;
     // One-block extents never enter the recompression scan. When orphan
