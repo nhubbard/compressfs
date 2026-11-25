@@ -54,6 +54,21 @@ fn image_builder_rejects_a_replaced_source_of_the_same_size() {
 }
 
 #[test]
+fn publish_preserves_a_destination_created_while_staging() {
+    let scratch = Scratch::new();
+    let output = scratch.0.join("image.cfs");
+    let error = publish(&output, |file| {
+        file.write_all(b"staged image")?;
+        fs::write(&output, b"concurrently created destination")
+    })
+    .unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&output).unwrap(), b"concurrently created destination");
+    assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
+}
+
+#[test]
 fn publish_follows_the_open_directory_across_a_rename() {
     let scratch = Scratch::new();
     let parent = scratch.0.join("output");
