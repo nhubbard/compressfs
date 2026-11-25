@@ -180,7 +180,10 @@ and ctime come from the same recovered generation.
 `make vm-indexed-attribute-tools` uses GNU `cp -a` and tar with ACL
 and xattr preservation enabled. It verifies both copies after remount,
 including hard-link identity, file bytes, a binary user xattr, access
-ACLs, and directory default ACLs. It accepts the same
+ACLs, and directory default ACLs. It also recompresses a raw extent
+under a live attribute tree, verifies that the attribute root is
+preserved, and compares file bytes from both retained generations.
+It accepts the same
 `GUEST_PARTITION_TOOLS` and `GUEST_FSCK_RUNTIME` settings as the
 partition workflow.
 `make vm-nvme-indexed-attribute-tools-4kn` runs the same workflow

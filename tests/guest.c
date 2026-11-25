@@ -9397,6 +9397,16 @@ static void exercise_attribute_tools(void)
 	run_partition_command(archive);
 	check(mkdir(ROOT "/extracted", 0700) == 0, "create archive extraction directory");
 	run_partition_command(extract);
+
+	char data[8192], attribute[4097];
+	memset(data, 'R', sizeof(data));
+	memset(attribute, 'A', sizeof(attribute));
+	fd = open(ROOT "/offline-recompress", O_CREAT | O_EXCL | O_WRONLY, 0640);
+	struct stat before;
+	check(fd >= 0 && write(fd, data, sizeof(data)) == sizeof(data) && fsync(fd) == 0 &&
+	      fstat(fd, &before) == 0 && before.st_blocks == sizeof(data) / 512 &&
+	      fsetxattr(fd, "user.external", attribute, sizeof(attribute), XATTR_CREATE) == 0 &&
+	      close(fd) == 0, "prepare raw file and external xattr for offline recompression");
 }
 
 static void verify_attribute_tools(void)
@@ -9572,7 +9582,9 @@ static void verify_indexed_attributes(void)
 		      !WEXITSTATUS(result), "enforce named-group ACL during path permission check");
 	}
 	check(umount(ROOT) == 0, "unmount POSIX ACL volume");
-	check(mount(acl_device, ROOT, "compressfs", 0, NULL) == 0,
+	bool attribute_tools = getenv("compressfs_attribute_tools") != NULL;
+	check(mount(acl_device, ROOT, "compressfs", 0,
+		    attribute_tools ? "recompress=600" : NULL) == 0,
 	      "mount writable volume with imported ACLs");
 	mode_t old_umask = umask(077);
 	fd = open(ROOT "/inherited", O_CREAT | O_EXCL | O_RDWR, 0666);
@@ -9603,7 +9615,6 @@ static void verify_indexed_attributes(void)
 	check(fsetxattr(fd, "system.posix_acl_access", value, 44, 0) == 0 &&
 	      fstat(fd, &inherited) == 0 && (inherited.st_mode & 0777) == 0600 &&
 	      close(fd) == 0, "publish access ACL mask and inode permissions together");
-	bool attribute_tools = getenv("compressfs_attribute_tools") != NULL;
 	if (attribute_tools)
 		exercise_attribute_tools();
 	check(umount(ROOT) == 0 &&

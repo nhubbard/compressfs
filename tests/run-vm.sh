@@ -1706,6 +1706,33 @@ if [[ "$mode" == --indexed-attributes ]]; then
   "$fsck" -n "$attribute_image" | tee -a "$log"
   if [[ "$attribute_fault" == none ]]; then
     "$fsck" -n "$work/acl.cfs" | tee -a "$log"
+    if [[ "${VM_ATTRIBUTE_TOOLS:-0}" == 1 ]]; then
+      inode=$("$mkfs" --indexed ls "$work/acl.cfs" |
+        awk -F '\t' '$2 == "offline-recompress" { print $1 }')
+      [[ "$inode" =~ ^[0-9]+$ ]]
+      attribute_root() {
+        python3 - "$work/acl.cfs" <<'ATTR_ROOT'
+import struct
+import sys
+
+with open(sys.argv[1], "rb") as image:
+    slots = [image.read(4096) for _ in range(2)]
+current = max(slots, key=lambda slot: struct.unpack_from("<Q", slot, 32)[0])
+root, = struct.unpack_from("<Q", current, 80)
+assert root != 0
+print(root)
+ATTR_ROOT
+      }
+      previous_attribute_root=$(attribute_root)
+      "$mkfs" --indexed recompress "$work/acl.cfs" "$inode" 0 19 | tee -a "$log"
+      rg -q '^Reduced indexed payload allocation by 4096 bytes$' "$log"
+      [[ $(attribute_root) == "$previous_attribute_root" ]]
+      "$fsck" -n "$work/acl.cfs" | tee -a "$log"
+      for previous in '' --previous; do
+        "$mkfs" --indexed read "$work/acl.cfs" "$inode" 0 8192 ${previous:+"$previous"} > "$work/recompressed"
+        cmp "$work/recompressed" <(python3 -c 'import sys; sys.stdout.buffer.write(b"R" * 8192)')
+      done
+    fi
     if (( nvme )); then
       "$fsck" -n "$work/blank-attributes.cfs" | tee -a "$log"
     fi
