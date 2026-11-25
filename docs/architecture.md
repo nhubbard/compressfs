@@ -336,6 +336,11 @@ a volume sample.
   cached window skips the block plug. A miss can share an in-flight read
   with another caller, so use device statistics or block traces for
   physical I/O counts.
+- `read_iter_bytes` counts bytes returned by successful file read
+  iterators, including resident and NOWAIT reads. The counter uses
+  per-CPU updates and sums them when reporting. Memory-mapped page
+  faults contribute to backing traffic. Compare read iterator bytes
+  with backing or device bytes over a controlled workload interval.
 - `indexed_write_commits` and `indexed_write_committed_bytes` count
   successful indexed user-data checkpoint publications and the bytes
   accepted by them. Short writes count only their committed prefix.

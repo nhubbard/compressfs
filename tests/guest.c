@@ -3781,6 +3781,9 @@ static void verify_paged(void)
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0, "mount paged image with damaged payload");
 	fd = open_file(ROOT "/sample");
 	check(pread(fd, cross, 1, 0) < 0 && errno == EIO, "paged payload CRC failure");
+	root = open_file(ROOT);
+	check(!io_metric(root, "read_iter_bytes"), "failed CRC read returns no accounted user bytes");
+	close(root);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount damaged paged image");
 	if (check_paged_repair) {
@@ -7028,6 +7031,7 @@ static void sample_resident_nvme_pages(int root, uint64_t *latencies)
 	const size_t samples = NVME_FILES * NVME_SAMPLES_PER_FILE;
 	unsigned long long read_sectors = nvme_sectors_read();
 	unsigned long long windows = io_metric(root, "read_windows");
+	unsigned long long user_bytes = io_metric(root, "read_iter_bytes");
 	unsigned long long crc = io_metric(root, "payload_crc_calls");
 
 	for (int nowait = 0; nowait <= 1; nowait++) {
@@ -7041,6 +7045,8 @@ static void sample_resident_nvme_pages(int root, uint64_t *latencies)
 	}
 	check(nvme_sectors_read() == read_sectors && io_metric(root, "read_windows") == windows &&
 	      io_metric(root, "payload_crc_calls") == crc, "resident samples issue no backing reads");
+	check(io_metric(root, "read_iter_bytes") - user_bytes == 2 * samples * 4096,
+	      "account both ordinary and NOWAIT resident reads");
 }
 
 static void verify_contended_nvme_readahead(int root, int stride)
@@ -7349,7 +7355,7 @@ static void concurrent_nvme_probe(int writable)
 		pid_t readers[NVME_FILES];
 		int gate[2], root;
 		uint64_t start, elapsed;
-		unsigned long long contentions, wait, decode, crc, sectors;
+		unsigned long long contentions, wait, decode, crc, sectors, user_bytes;
 		unsigned long long snapshot_contentions, snapshot_wait;
 		unsigned long long buffer_hits, buffer_misses;
 		unsigned long long workspaces;
@@ -7377,6 +7383,7 @@ static void concurrent_nvme_probe(int writable)
 		buffer_hits = io_metric(root, "read_buffer_hits");
 		buffer_misses = io_metric(root, "read_buffer_misses");
 		sectors = nvme_sectors_read();
+		user_bytes = io_metric(root, "read_iter_bytes");
 		if (wide_payload) {
 			trace_setting("/trace/trace", "\n");
 			trace_setting("/trace/tracing_on", "1");
@@ -7447,6 +7454,8 @@ static void concurrent_nvme_probe(int writable)
 		if (wide_payload)
 			trace_setting("/trace/tracing_on", "0");
 		sectors = nvme_sectors_read() - sectors;
+		user_bytes = io_metric(root, "read_iter_bytes") - user_bytes;
+		check(user_bytes == samples * 4096, "account all read bytes across guest CPUs");
 		buffer_hits = io_metric(root, "read_buffer_hits") - buffer_hits;
 		buffer_misses = io_metric(root, "read_buffer_misses") - buffer_misses;
 		printf("VM: %llu backing buffer hits, %llu misses\n", buffer_hits, buffer_misses);

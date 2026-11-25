@@ -20,6 +20,7 @@
 #include <linux/mutex.h>
 #include <linux/overflow.h>
 #include <linux/pagemap.h>
+#include <linux/percpu_counter.h>
 #include <linux/random.h>
 #include <linux/rwsem.h>
 #include <linux/slab.h>
@@ -165,6 +166,7 @@ struct cfs_sb {
 	bool verify_allocations;
 	struct cfs_paged_space paged_space;
 	atomic64_t metrics[CFS_METRICS];
+	struct percpu_counter read_iter_bytes;
 	u64 mount_id[2];
 	struct cfs_read_state read;
 	struct cfs_read_workspace *parallel_reads;
@@ -1461,8 +1463,10 @@ static ssize_t cfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 		return -EOPNOTSUPP;
 	if (nowait)
 		iocb->ki_flags |= IOCB_NOIO;
-	if (!s->mounted_writable)
-		return generic_file_read_iter(iocb, to);
+	if (!s->mounted_writable) {
+		ret = generic_file_read_iter(iocb, to);
+		goto account;
+	}
 	if (nowait && !inode_trylock_shared(inode))
 		return -EAGAIN;
 	if (track) {
@@ -1475,6 +1479,9 @@ static ssize_t cfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	inode_unlock_shared(inode);
 	if (track)
 		atomic_dec(&s->foreground);
+account:
+	if (ret > 0)
+		percpu_counter_add_local(&s->read_iter_bytes, ret);
 	return ret;
 }
 
@@ -3478,7 +3485,7 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_SNAPSHOT_READ_WAIT_NS] = "snapshot_read_wait_ns",
 	};
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
-	char header[160];
+	char header[192];
 	size_t len;
 	int ret = -ERANGE;
 
@@ -3488,9 +3495,10 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 	len = scnprintf(header, sizeof(header),
 			"version=1\nmount_id_hi=%llu\nmount_id_lo=%llu\n"
 			"sequence=%llu\n"
-			"read_workspaces=%u\nmax_folio_order=%u\n",
+			"read_workspaces=%u\nmax_folio_order=%u\nread_iter_bytes=%llu\n",
 			s->mount_id[0], s->mount_id[1], s->commit.sequence,
-			s->read_workspaces, s->max_folio_order);
+			s->read_workspaces, s->max_folio_order,
+			(u64)percpu_counter_sum(&s->read_iter_bytes));
 	if (buffer) {
 		if (size < len)
 			goto out;
@@ -3588,6 +3596,11 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	s = kzalloc(sizeof(*s), GFP_KERNEL);
 	if (!s)
 		return -ENOMEM;
+	ret = percpu_counter_init(&s->read_iter_bytes, 0, GFP_KERNEL);
+	if (ret) {
+		kfree(s);
+		return ret;
+	}
 	sb->s_fs_info = s;
 	mutex_init(&s->space_stats_lock);
 	get_random_bytes(s->mount_id, sizeof(s->mount_id));
@@ -3772,6 +3785,7 @@ static void cfs_kill_super(struct super_block *sb)
 	}
 	kill_block_super(sb);
 	if (s) {
+		percpu_counter_destroy(&s->read_iter_bytes);
 		cfs_encoder_destroy(s->encoder);
 		vfree(s->compress_output);
 		cfs_free_read_state(&s->recompress_read);
