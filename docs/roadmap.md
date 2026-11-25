@@ -134,7 +134,15 @@ The remount and offline verification passed after further mutations.
 To exercise the 700 GB logical address range, run
 `VM_INDEXED_WIDE_EXTENTS=5340577 VM_MEMORY_MIB=2048 VM_TIMEOUT=300 make vm-nvme-indexed-wide`.
 This uses one visible byte per mapped chunk and measures the cost of
-validating millions of extents. In a QEMU run, mount took 31.2 s and an
+validating millions of extents. With `VM_INDEXED_WIDE_BATCH=1` and
+`VM_INDEXED_WIDE_LAYOUT=permuted`, the 2 GiB QEMU guest mounted
+5,340,577 extents in 17.1 s. The full 1 MiB append took 454 ms,
+including 410 ms for its single validation, and mkdir plus rename
+took 820 ms. The remount verified the appended bytes and renamed
+directory, and offline fsck verified both retained checkpoints.
+The same probe passed with 1,536 MiB guest RAM. Mount took 17.6 s,
+the full batch took 475 ms, and mkdir plus rename took 887 ms.
+The workload exercises the 700 GB address range with sparse chunks. In a QEMU run, mount took 31.2 s and an
 append with fsync took 2.37 s, of which 2.28 s was staged validation.
 At `16e3083`, the same scale probe passed with 2 GiB guest RAM. Mount
 took 12.86 s and insertion with fsync took 3.02 s. Validation took
