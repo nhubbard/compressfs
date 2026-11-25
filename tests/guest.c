@@ -9607,10 +9607,18 @@ static void verify_indexed_attributes(void)
 	      fgetxattr(fd, "system.posix_acl_access", value, sizeof(value)) == 44 &&
 	      value[30] == 0 && close(fd) == 0,
 	      "chmod publishes the access ACL mask and mode together");
+	root = open_file(ROOT);
+	unsigned long long acl_windows = io_metric(root, "write_windows");
 	check(mkdir(ROOT "/child", 0777) == 0 &&
+	      io_metric(root, "write_windows") - acl_windows == 2 &&
 	      getxattr(ROOT "/child", "system.posix_acl_access", value, sizeof(value)) == 44 &&
 	      getxattr(ROOT "/child", "system.posix_acl_default", value, sizeof(value)) == 44,
-	      "new directory inherits access and default ACLs");
+	      "batch inherited ACL, inode, and directory metadata before checkpoint");
+	check(mkdir(ROOT "/retired-acl", 0777) == 0, "create directory with inherited ACLs");
+	acl_windows = io_metric(root, "write_windows");
+	check(rmdir(ROOT "/retired-acl") == 0 &&
+	      io_metric(root, "write_windows") - acl_windows == 2 && close(root) == 0,
+	      "batch directory removal and ACL retirement before checkpoint");
 	umask(old_umask);
 	check(removexattr(ROOT "/child", "system.posix_acl_default") == 0 &&
 	      getxattr(ROOT "/child", "system.posix_acl_default", NULL, 0) == -1 && errno == ENODATA &&

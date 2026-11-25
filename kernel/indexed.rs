@@ -3014,15 +3014,14 @@ unsafe fn stage_attribute_values<'a>(
     Ok(reserved)
 }
 
-fn retire_inode_attributes(
+fn attributes_after_retirement(
     sb: *mut c_void,
     mount: &IndexedMount,
     inode: u64,
     scratch: &mut Buffer,
-    free: &mut dyn Iterator<Item = u64>,
-) -> Result<Option<u64>> {
+) -> Result<Option<AttributeRows>> {
     let Some(root) = mount.attribute_root.filter(|&root| root != 0) else {
-        return Ok(mount.attribute_root);
+        return Ok(None);
     };
     let checkpoint = mount.checkpoint;
     let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
@@ -3034,18 +3033,7 @@ fn retire_inode_attributes(
         removed |= matches;
         !matches
     })?;
-    if !removed {
-        return Ok(Some(root));
-    }
-    let records = rows.records()?;
-    pack_attributes(
-        geometry, &records, pages.first_mut().ok_or(euclean())?,
-        || free.next().ok_or(ENOSPC),
-        |offset, page| {
-            // SAFETY: The caller pins sb and supplies exclusive transaction reservations.
-            unsafe { super::write_blocks(sb, offset, page) }
-        },
-    ).map(Some)
+    Ok(removed.then_some(rows))
 }
 
 /// Build a replacement attribute tree using only transaction reservations.
@@ -3261,9 +3249,10 @@ unsafe fn stage_namespace(
     mount: &IndexedMount,
     inodes: &[InodeRecord],
     entries: &[DirectoryRecord<'_>],
+    attributes: Option<&[super::attribute_page::Attribute<'_>]>,
     scratch: &mut Buffer,
     free: &mut impl Iterator<Item = u64>,
-) -> Result<(u64, u64)> {
+) -> Result<(u64, u64, Option<u64>)> {
     let [page, staging @ ..] = scratch.bytes_mut().as_chunks_mut::<PAGE>().0 else {
         return Err(euclean());
     };
@@ -3273,6 +3262,11 @@ unsafe fn stage_namespace(
     let mut batch = IndexedWriteBatch::from_storage(storage, None)?;
     let current = mount.checkpoint;
     let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+    let mut reserve = || free.next().ok_or(ENOSPC);
+    let mut put = |offset, page: &extent_wire::Page| {
+        // SAFETY: Every page is reserved outside the retained roots.
+        unsafe { batch.queue_metadata(sb, offset, page) }
+    };
     let (inode_root, directory_root) = pack_namespace(
         mount,
         geometry,
@@ -3283,15 +3277,15 @@ unsafe fn stage_namespace(
             // SAFETY: The current root pins this verified directory branch.
             kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
         },
-        || free.next().ok_or(ENOSPC),
-        |offset, page| {
-            // SAFETY: Every page is reserved outside the retained roots.
-            unsafe { batch.queue_metadata(sb, offset, page) }
-        },
+        &mut reserve,
+        &mut put,
     )?;
+    let attribute_root = attributes.map(|records| {
+        pack_attributes(geometry, records, page, &mut reserve, &mut put)
+    }).transpose()?;
     // SAFETY: The device and all reserved buffers remain live through I/O.
     unsafe { batch.submit(sb)? };
-    Ok((inode_root, directory_root))
+    Ok((inode_root, directory_root, attribute_root))
 }
 
 #[no_mangle]
@@ -3490,7 +3484,7 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
             extent_root = root;
             extent_edit = Some(edit);
         }
-        let mut attribute_root = mount.attribute_root;
+        let attribute_root = mount.attribute_root;
         let mut attribute_rows = AttributeRows::default();
         let mut attribute_reservations = KVVec::new();
         // SAFETY: A nonnull descriptor and its value buffers are pinned by C.
@@ -3530,20 +3524,11 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
         });
         // SAFETY: The snapshot lock serializes reservations and the iterator
         // excludes the target and extent pages staged above.
-        let (inode_root, directory_root) = unsafe {
-            stage_namespace(sb, mount, &inodes, &entries, scratch, &mut free)?
+        let attribute_records = (!inherited_acls.is_null()).then(|| attribute_rows.records()).transpose()?;
+        let (inode_root, directory_root, staged_attributes) = unsafe {
+            stage_namespace(sb, mount, &inodes, &entries, attribute_records.as_deref(), scratch, &mut free)?
         };
-        if !inherited_acls.is_null() {
-            let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
-            let records = attribute_rows.records()?;
-            let page = scratch.bytes_mut().as_chunks_mut::<PAGE>().0.first_mut().ok_or(euclean())?;
-            attribute_root = Some(pack_attributes(
-                geometry, &records, page, || free.next().ok_or(ENOSPC), |offset, page| {
-                    // SAFETY: The transaction exclusively reserves each output page.
-                    unsafe { super::write_blocks(sb, offset, page) }
-                },
-            )?);
-        }
+        let attribute_root = staged_attributes.or(attribute_root);
         drop(free);
         let next = IndexedCheckpoint {
             sequence,
@@ -3676,15 +3661,15 @@ unsafe extern "C" fn cfs_prepare_indexed_rename(
             entries.push(moved, GFP_KERNEL)?;
         }
         // SAFETY: The snapshot lock serializes reservations and sb is pinned.
+        let retired_attributes = other.filter(|_| !exchange && target_is_dir)
+            .map(|inode| attributes_after_retirement(sb, mount, inode, scratch))
+            .transpose()?.flatten();
+        let attribute_records = retired_attributes.as_ref().map(AttributeRows::records).transpose()?;
         let mut free = mount.free_offsets()?;
-        let (inode_root, directory_root) = unsafe {
-            stage_namespace(sb, mount, &inodes, &entries, scratch, &mut free)?
+        let (inode_root, directory_root, staged_attributes) = unsafe {
+            stage_namespace(sb, mount, &inodes, &entries, attribute_records.as_deref(), scratch, &mut free)?
         };
-        let attribute_root = if let Some(retired) = other.filter(|_| !exchange && target_is_dir) {
-            retire_inode_attributes(sb, mount, retired, scratch, &mut free)?
-        } else {
-            mount.attribute_root
-        };
+        let attribute_root = staged_attributes.or(mount.attribute_root);
         drop(free);
         drop(entries);
         let next = IndexedCheckpoint {
@@ -3750,15 +3735,15 @@ unsafe extern "C" fn cfs_prepare_indexed_remove(
             }
         }
         // SAFETY: The device is pinned and reservations are serialized.
+        let retired_attributes = is_dir.then_some(number)
+            .map(|inode| attributes_after_retirement(sb, mount, inode, scratch))
+            .transpose()?.flatten();
+        let attribute_records = retired_attributes.as_ref().map(AttributeRows::records).transpose()?;
         let mut free = mount.free_offsets()?;
-        let (inode_root, directory_root) = unsafe {
-            stage_namespace(sb, mount, &inodes, &entries, scratch, &mut free)?
+        let (inode_root, directory_root, staged_attributes) = unsafe {
+            stage_namespace(sb, mount, &inodes, &entries, attribute_records.as_deref(), scratch, &mut free)?
         };
-        let attribute_root = if let Some(retired) = is_dir.then_some(number) {
-            retire_inode_attributes(sb, mount, retired, scratch, &mut free)?
-        } else {
-            mount.attribute_root
-        };
+        let attribute_root = staged_attributes.or(mount.attribute_root);
         drop(free);
         drop(entries);
         let next = IndexedCheckpoint {
@@ -3799,6 +3784,8 @@ unsafe extern "C" fn cfs_prepare_reap_indexed(
         let current = mount.checkpoint;
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
         let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+        let retired_attributes = attributes_after_retirement(sb, mount, number, scratch)?;
+        let attribute_records = retired_attributes.as_ref().map(AttributeRows::records).transpose()?;
         let mut offsets = mount.free_offsets()?;
         let mut reserve = || offsets.next().ok_or(ENOSPC);
         let (pages, staging) = scratch.bytes_mut().as_chunks_mut::<PAGE>().0.split_at_mut(WALK_PAGES);
@@ -3845,11 +3832,15 @@ unsafe extern "C" fn cfs_prepare_reap_indexed(
             &inodes,
             pages.first_mut().ok_or(euclean())?,
             &mut reserve,
-            put,
+            &mut put,
         )?;
+        let attribute_root = attribute_records.as_deref().map(|records| {
+            pack_attributes(
+                geometry, records, pages.first_mut().ok_or(euclean())?, &mut reserve, &mut put,
+            )
+        }).transpose()?.or(mount.attribute_root);
         // SAFETY: All staged pages remain reserved and the device is pinned.
         unsafe { batch.submit(sb)? };
-        let attribute_root = retire_inode_attributes(sb, mount, number, scratch, &mut offsets)?;
         drop(offsets);
         let next = IndexedCheckpoint {
             sequence,
