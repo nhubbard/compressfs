@@ -412,7 +412,11 @@ both metadata paths, hot writes can defer encoding. Otherwise they use
 inline compression. The I/O report counts durably deferred chunks and
 their logical bytes as `indexed_raw_deferrals` and
 `indexed_raw_deferred_bytes`. The `cfsstat` SQLite recorder captures these
-counters with the other mount metrics. The worker copies the decoded candidate under the
+counters with the other mount metrics. Verified indexed path edits
+update candidate offsets from their replaced and newly written extents
+when orphan membership stays the same. Changes to orphan membership
+rebuild the candidate list from the verified claims.
+The worker copies the decoded candidate under the
 snapshot lock and encodes it outside the lock. Before replacing it, the
 worker checks the inode, extent generation, and access age again.
 It publishes only when compression saves at least one allocation block,

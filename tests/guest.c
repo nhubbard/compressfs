@@ -7880,6 +7880,20 @@ static void verify_indexed_cold_batch_space(const char *device)
 	for (size_t offset = 0; offset < 2 * CHUNK; offset += 4096)
 		check_window(fd, expected, 2 * CHUNK, offset, 4096);
 	close(fd);
+	check(umount(ROOT) == 0 &&
+	      mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "remount the cold batch with inline compression");
+	fd = open(ROOT "/sample", O_RDWR);
+	root = open_file(ROOT);
+	check(fd >= 0 && report_metric(root, STATS_XATTR, "recompress_candidates") == 1,
+	      "reopen the raw candidate from the persisted batch");
+	check(pwrite(fd, expected, 2 * CHUNK, 0) == 2 * CHUNK && fsync(fd) == 0 &&
+	      report_metric(root, STATS_XATTR, "sequence") == 2 &&
+	      report_metric(root, STATS_XATTR, "recompress_candidates") == 0 &&
+	      report_metric(fd, STATS_XATTR, "zstd_extents") == 2,
+	      "remove the replaced raw candidate while preserving both compressed chunks");
+	close(root);
+	close(fd);
 	check(umount(ROOT) == 0, "unmount the checked indexed cold batch");
 	free(expected);
 	puts("VM: indexed cold batch falls back to inline compression near the reserve");

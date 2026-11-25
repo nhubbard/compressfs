@@ -837,17 +837,38 @@ fn load_namespace(
         },
     )?;
     mount.verify_namespace()?;
-    // One-block extents never enter the recompression scan.
+    // One-block extents never enter the recompression scan. When orphan
+    // membership is unchanged, a path edit affects only its own payload.
     let candidate_unchanged = extent_edits.iter().all(|edit| {
         let one_block = |claim: PagedClaim| claim.allocated() <= PAGE as u64;
         one_block(edit.payload) && edit.replaced.is_none_or(one_block)
     });
-    let reuse_candidates = candidate_unchanged && verified_mount.is_some_and(|previous| {
-        previous.orphans.inodes == mount.orphans.inodes
-            && (mount.orphans.inodes == 0 || previous.orphan_numbers().eq(mount.orphan_numbers()))
-    });
-    if track_recompression && !reuse_candidates {
+    let prior_candidates = verified_mount
+        .filter(|previous| {
+            previous.orphans.inodes == mount.orphans.inodes
+                && (mount.orphans.inodes == 0 || previous.orphan_numbers().eq(mount.orphan_numbers()))
+        })
+        .and_then(|previous| previous.recompressible_offsets.as_ref());
+    let rebuild_candidates = track_recompression && prior_candidates.is_none();
+    if rebuild_candidates {
         mount.recompressible_offsets = Some(KVVec::new());
+    } else if let Some(prior) = prior_candidates.filter(|_| track_recompression && !candidate_unchanged) {
+        let capacity = prior.len().checked_add(extent_edits.len()).ok_or(EOVERFLOW)?;
+        let mut candidates = KVVec::with_capacity(capacity, GFP_KERNEL)?;
+        for &offset in prior {
+            if !extent_edits.iter().any(|edit| edit.replaced.is_some_and(|old| old.offset == offset)) {
+                candidates.push(offset, GFP_KERNEL)?;
+            }
+        }
+        for edit in extent_edits {
+            if edit.payload.allocated() > PAGE as u64 {
+                let (key, _) = edit.payload.as_payload().ok_or(EUCLEAN)?;
+                if mount.inodes[mount.inode_index(key.0)?].links != 0 {
+                    candidates.push(edit.payload.offset, GFP_KERNEL)?;
+                }
+            }
+        }
+        mount.recompressible_offsets = Some(candidates);
     }
     if verify {
         let verified_extents = verified_mount
@@ -924,14 +945,13 @@ fn load_namespace(
             }
         }
         let mut record_claims = |batch: &[PagedClaim]| -> Result {
-            if verified_mount.is_some() && mount.recompressible_offsets.is_none() {
+            if verified_mount.is_some() && !rebuild_candidates {
                 claims.sorted.extend_from_slice(batch, GFP_KERNEL)?;
                 return Ok(());
             }
             for claim in batch {
                 let Some((key, extent)) = claim.as_payload() else { continue };
-                let candidate = mount.recompressible_offsets.is_some()
-                    && extent.stored as usize > PAGE;
+                let candidate = rebuild_candidates && extent.stored as usize > PAGE;
                 if verified_mount.is_none() || candidate {
                     let index = mount.inode_index(key.0)?;
                     let inode = &mut mount.inodes[index];
