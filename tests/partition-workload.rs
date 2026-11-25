@@ -9,6 +9,80 @@ use std::time::Instant;
 
 const STRIDE: usize = 128 * 1024 + 13;
 
+// Bucket zero is exactly zero. Bucket n covers [2^(n-1), 2^n-1] ns.
+struct Latency {
+    buckets: [u64; 65],
+    max_ns: u64,
+}
+
+impl Default for Latency {
+    fn default() -> Self {
+        Self {
+            buckets: [0; 65],
+            max_ns: 0,
+        }
+    }
+}
+
+impl Latency {
+    fn measure<T>(&mut self, operation: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let started = Instant::now();
+        let value = operation()?;
+        let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.buckets[(u64::BITS - ns.leading_zeros()) as usize] += 1;
+        self.max_ns = self.max_ns.max(ns);
+        Ok(value)
+    }
+
+    fn merge(&mut self, other: Self) {
+        for (count, new_count) in self.buckets.iter_mut().zip(other.buckets) {
+            *count += new_count;
+        }
+        self.max_ns = self.max_ns.max(other.max_ns);
+    }
+
+    fn json(&self) -> String {
+        let count: u64 = self.buckets.iter().sum();
+        if count == 0 {
+            return "null".into();
+        }
+        let percentile = |pct: u128| {
+            let rank = (u128::from(count) * pct).div_ceil(100) as u64;
+            let mut running = 0;
+            for (bucket, count) in self.buckets.iter().enumerate() {
+                running += count;
+                if running >= rank {
+                    return ((1u128 << bucket) - 1).min(u128::from(self.max_ns));
+                }
+            }
+            unreachable!("histogram count includes every bucket")
+        };
+        format!(
+            r#"{{"count":{count},"p50_upper_ns":{},"p99_upper_ns":{},"max_ns":{}}}"#,
+            percentile(50),
+            percentile(99),
+            self.max_ns,
+        )
+    }
+}
+
+#[derive(Default)]
+struct Timings {
+    write: Latency,
+    read: Latency,
+    file_sync: Latency,
+    directory_sync: Latency,
+}
+
+impl Timings {
+    fn merge(&mut self, other: Self) {
+        self.write.merge(other.write);
+        self.read.merge(other.read);
+        self.file_sync.merge(other.file_sync);
+        self.directory_sync.merge(other.directory_sync);
+    }
+}
+
 fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
@@ -38,6 +112,7 @@ fn exercise_file(
     slots: usize,
     rounds: usize,
     write: bool,
+    timing: &mut Timings,
 ) -> io::Result<()> {
     let mut expected = vec![0; STRIDE];
     let mut actual = vec![0; STRIDE];
@@ -49,9 +124,9 @@ fn exercise_file(
             .open(path)?;
         for slot in 0..slots {
             fill(&mut expected, id, slot, 0);
-            file.write_all(&expected)?;
+            timing.write.measure(|| file.write_all(&expected))?;
         }
-        file.sync_all()?;
+        timing.file_sync.measure(|| file.sync_all())?;
         let mut order: Vec<_> = (0..slots).collect();
         let mut state = (id as u64) + 1;
         for generation in 1..=rounds {
@@ -61,21 +136,25 @@ fn exercise_file(
             for &slot in &order {
                 let offset = (slot * STRIDE) as u64;
                 fill(&mut expected, id, slot, generation);
-                file.write_all_at(&expected, offset)?;
-                file.read_exact_at(&mut actual, offset)?;
+                timing
+                    .write
+                    .measure(|| file.write_all_at(&expected, offset))?;
+                timing
+                    .read
+                    .measure(|| file.read_exact_at(&mut actual, offset))?;
                 if expected != actual {
                     return Err(io::Error::other(format!(
                         "read-back mismatch at slot {slot}"
                     )));
                 }
             }
-            file.sync_all()?;
+            timing.file_sync.measure(|| file.sync_all())?;
         }
     } else {
-        let mut file = File::open(&path)?;
+        let mut file = File::open(path)?;
         for slot in 0..slots {
             fill(&mut expected, id, slot, rounds);
-            file.read_exact(&mut actual)?;
+            timing.read.measure(|| file.read_exact(&mut actual))?;
             if expected != actual {
                 return Err(io::Error::other(format!(
                     "verification mismatch at slot {slot}"
@@ -96,10 +175,12 @@ fn worker(
     rounds: usize,
     files: usize,
     write: bool,
-) -> io::Result<()> {
+) -> io::Result<Timings> {
+    let mut timing = Timings::default();
     let path = root.join(format!("worker-{id}"));
     if files == 1 {
-        return exercise_file(&path, id, slots, rounds, write);
+        exercise_file(&path, id, slots, rounds, write, &mut timing)?;
+        return Ok(timing);
     }
 
     if write {
@@ -109,18 +190,33 @@ fn worker(
         let final_path = path.join(format!("artifact-{file}"));
         if write {
             let staging = path.join(".staging");
-            exercise_file(&staging, id * files + file, slots, rounds, true)?;
+            exercise_file(
+                &staging,
+                id * files + file,
+                slots,
+                rounds,
+                true,
+                &mut timing,
+            )?;
             fs::rename(staging, final_path)?;
-            File::open(&path)?.sync_all()?;
+            let directory = File::open(&path)?;
+            timing.directory_sync.measure(|| directory.sync_all())?;
         } else {
-            exercise_file(&final_path, id * files + file, slots, rounds, false)?;
+            exercise_file(
+                &final_path,
+                id * files + file,
+                slots,
+                rounds,
+                false,
+                &mut timing,
+            )?;
         }
     }
     let entries = fs::read_dir(&path)?.try_fold(0, |count, entry| entry.map(|_| count + 1))?;
     if entries != files {
         return Err(io::Error::other("unexpected number of artifact entries"));
     }
-    Ok(())
+    Ok(timing)
 }
 
 fn main() -> io::Result<()> {
@@ -161,7 +257,7 @@ fn main() -> io::Result<()> {
     if write {
         fs::create_dir(root)?;
     }
-    thread::scope(|scope| -> io::Result<()> {
+    let mut timing = thread::scope(|scope| -> io::Result<Timings> {
         let jobs: Vec<_> = (0..workers)
             .map(|id| {
                 scope.spawn(move || {
@@ -170,21 +266,30 @@ fn main() -> io::Result<()> {
                 })
             })
             .collect();
+        let mut combined = Timings::default();
         for job in jobs {
-            job.join()
-                .map_err(|_| io::Error::other("worker panicked"))??;
+            combined.merge(
+                job.join()
+                    .map_err(|_| io::Error::other("worker panicked"))??,
+            );
         }
-        Ok(())
+        Ok(combined)
     })?;
     if write {
-        File::open(root)?.sync_all()?;
         let parent = root.parent().filter(|path| !path.as_os_str().is_empty());
-        File::open(parent.unwrap_or(Path::new(".")))?.sync_all()?;
+        for path in [root, parent.unwrap_or(Path::new("."))] {
+            let directory = File::open(path)?;
+            timing.directory_sync.measure(|| directory.sync_all())?;
+        }
     }
     println!(
-        "{{\"mode\":\"{}\",\"workers\":{workers},\"slots_per_file\":{slots},\"files_per_worker\":{files},\"overwrite_rounds\":{rounds},\"logical_final_bytes\":{total},\"elapsed_seconds\":{}}}",
+        "{{\"mode\":\"{}\",\"workers\":{workers},\"slots_per_file\":{slots},\"files_per_worker\":{files},\"overwrite_rounds\":{rounds},\"logical_final_bytes\":{total},\"elapsed_seconds\":{},\"write_latency\":{},\"read_latency\":{},\"file_sync_latency\":{},\"directory_sync_latency\":{}}}",
         if write { "write" } else { "verify" },
         started.elapsed().as_secs_f64(),
+        timing.write.json(),
+        timing.read.json(),
+        timing.file_sync.json(),
+        timing.directory_sync.json(),
     );
     Ok(())
 }

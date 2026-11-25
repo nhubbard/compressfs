@@ -80,9 +80,12 @@ build/partition-workload verify /mnt/compressfs/qualification
 
 The workload mixes deterministic compressible and high-entropy data,
 randomly overwrites ranges across chunk boundaries, and syncs each round.
-It leaves the files available for verification and reports elapsed time
-and logical bytes as JSON. Run it on an equivalently configured baseline
-filesystem for comparison. Defaults retain about 16 MiB. Increase
+It leaves the files available for verification and reports elapsed time,
+logical bytes, and separate latency summaries for data reads, data
+writes, file syncs, and directory syncs as JSON. The p50 and p99 fields
+are upper bounds from fixed-size histograms. Each summary also includes
+an exact maximum and the sample count. Run it on an equivalently
+configured baseline filesystem for comparison. Defaults retain about 16 MiB. Increase
 the optional positional arguments `WORKERS SLOTS ROUNDS FILES_PER_WORKER`
 to exercise larger volumes or longer runs. With multiple files per
 worker, each worker uses its own directory, syncs a staging file, then
