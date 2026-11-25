@@ -2339,6 +2339,7 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
                     punch_end,
                     inode.size,
                     sequence,
+                    pages.first_mut().ok_or_else(euclean)?,
                 )?
             };
         }
@@ -2465,13 +2466,13 @@ unsafe fn stage_punch_boundaries(
     end: u64,
     size: u64,
     sequence: u64,
+    page: &mut extent_wire::Page,
 ) -> Result<[Option<extent_wire::BoundaryEdit>; 2]> {
     use super::disk_v2;
     let chunk_size = format::CHUNK as u64;
     let first = start / chunk_size;
     let last = (end - 1) / chunk_size;
     let mut replacements: [Option<extent_wire::BoundaryEdit>; 2] = [None; 2];
-    let mut page = Buffer::new(PAGE)?;
     for (slot, chunk) in [first, last].into_iter().enumerate() {
         if slot == 1 && last == first {
             break;
@@ -2489,7 +2490,7 @@ unsafe fn stage_punch_boundaries(
             geometry.capacity,
             geometry.sequence,
             key,
-            page.bytes_mut().try_into().map_err(|_| euclean())?,
+            page,
             |at, page| {
                 // SAFETY: C pins the device and the walker lends exclusive scratch.
                 kernel::error::to_result(unsafe {
