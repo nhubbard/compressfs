@@ -163,9 +163,10 @@ permission bits, including the group-class mask. With kernel POSIX ACL
 support enabled, read-only mounts enforce access ACLs through Linux VFS
 and expose stored ACLs through its ACL interface. Writable mounts enforce
 the same rules and use Linux's inheritance helper before allocating the
-new inode. Existing ACLs can be read, inherited, or removed with their
-inode. Direct ACL mutations and permission-changing chmod on inodes
-with access ACLs are pending.
+new inode. Access and default ACL edits use the VFS ACL handlers.
+An access ACL edit publishes the ACL, the effective inode mode, and
+ctime together. Permission-changing chmod on inodes with access ACLs
+is pending.
 
 ## Buffered writes and writeback
 

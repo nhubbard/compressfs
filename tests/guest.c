@@ -9450,8 +9450,22 @@ static void verify_indexed_attributes(void)
 	      getxattr(ROOT "/child", "system.posix_acl_default", value, sizeof(value)) == 44,
 	      "new directory inherits access and default ACLs");
 	umask(old_umask);
+	check(removexattr(ROOT "/child", "system.posix_acl_default") == 0 &&
+	      getxattr(ROOT "/child", "system.posix_acl_default", NULL, 0) == -1 && errno == ENODATA &&
+	      setxattr(ROOT "/child", "system.posix_acl_default", value, 44, 0) == 0,
+	      "remove and restore directory default ACL");
+	fd = open_file(ROOT "/sample");
+	check(fgetxattr(fd, "system.posix_acl_access", value, sizeof(value)) == 44,
+	      "read ACL before direct replacement");
+	value[30] = 0; /* Mask permissions in the fourth POSIX ACL entry. */
+	check(fsetxattr(fd, "system.posix_acl_access", value, 44, 0) == 0 &&
+	      fstat(fd, &inherited) == 0 && (inherited.st_mode & 0777) == 0600 &&
+	      close(fd) == 0, "publish access ACL mask and inode permissions together");
 	check(umount(ROOT) == 0 &&
 	      mount("/dev/vdc", ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0 &&
+	      stat(ROOT "/sample", &inherited) == 0 && (inherited.st_mode & 0777) == 0600 &&
+	      getxattr(ROOT "/sample", "system.posix_acl_access", value, sizeof(value)) == 44 &&
+	      value[30] == 0 &&
 	      getxattr(ROOT "/inherited", "system.posix_acl_access", value, sizeof(value)) == 44 &&
 	      getxattr(ROOT "/child", "system.posix_acl_default", value, sizeof(value)) == 44 &&
 	      umount(ROOT) == 0, "inherited ACLs survive remount");

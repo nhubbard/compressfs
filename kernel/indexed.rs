@@ -3872,6 +3872,40 @@ unsafe extern "C" fn cfs_prepare_indexed_xattr(
     result.map_or_else(|error| error.to_errno(), |()| 0)
 }
 
+#[no_mangle]
+unsafe extern "C" fn cfs_prepare_indexed_acl(
+    sb: *mut c_void,
+    metadata: *mut u8,
+    inode: u64,
+    default_acl: bool,
+    input: *const u8,
+    len: usize,
+    mode: u16,
+    ctime_ns: i64,
+    prepared: *mut *mut IndexedUpdate,
+) -> i32 {
+    // SAFETY: C holds the exclusive snapshot lock and pins the mount and ACL buffer.
+    let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
+    if !mount.enforce_acl {
+        return eopnotsupp().to_errno();
+    }
+    // SAFETY: A nonnull input is readable for len bytes through preparation.
+    let value = (!input.is_null()).then(|| unsafe { slice::from_raw_parts(input, len) });
+    let name = if default_acl {
+        b"system.posix_acl_default".as_slice()
+    } else {
+        b"system.posix_acl_access".as_slice()
+    };
+    let edit = AttributeEdit {
+        name, value, create: false, replace: false, ctime_ns, mode: Some(mode),
+    };
+    let result = mount.with_write_scratch(WALK_PAGES, |mount, scratch| {
+        // SAFETY: C pins the device and owns the exclusive output slot.
+        unsafe { stage_attribute_edit(sb, mount, inode, edit, scratch, prepared) }
+    });
+    result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
 struct AttributeEdit<'a> {
     name: &'a [u8],
     value: Option<&'a [u8]>,
@@ -3918,7 +3952,7 @@ unsafe fn stage_attribute_edit(
     if edit.create && found {
         return Err(EEXIST);
     }
-    if (edit.replace || edit.value.is_none()) && !found {
+    if (edit.replace || (edit.value.is_none() && !attribute_page::is_acl(edit.name))) && !found {
         return Err(ENODATA);
     }
 

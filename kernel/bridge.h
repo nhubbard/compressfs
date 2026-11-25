@@ -329,6 +329,9 @@ struct cfs_indexed_report {
 };
 
 bool cfs_indexed_has_attribute_index(const u8 *state);
+int cfs_prepare_indexed_acl(struct super_block *sb, u8 *state, u64 inode, bool default_acl,
+				const u8 *value, size_t size, u16 mode, s64 ctime_ns,
+				struct cfs_indexed_update **prepared);
 int cfs_prepare_indexed_xattr(struct super_block *sb, u8 *state, u64 inode,
 				  const u8 *name, size_t name_len, bool trusted, const u8 *value, size_t size,
 				  bool create, bool replace, s64 ctime_ns,
