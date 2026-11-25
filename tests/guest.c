@@ -8174,6 +8174,30 @@ static void indexed_checkpoint_read_fault(bool newest_unreadable)
 	puts("COMPRESSFS_INDEXED_CHECKPOINT_READ_FAULT_PASS");
 }
 
+static void indexed_payload_read_fault(void)
+{
+	static const unsigned char payload[] = "indexed recovery payload";
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed payload fault devtmpfs");
+	load("/compressfs.ko", "");
+	const char *device = probe_device();
+
+	expect_offline_check(device, "-n", NULL, 4);
+	expect_offline_check(device, "--repair-copy", "/fixtures/indexed-recovered.cfs", 1);
+	expect_offline_check("/fixtures/indexed-recovered.cfs", "-n", NULL, 0);
+	load("/loop.ko", "max_loop=1");
+	int loop = attach("indexed-recovered.cfs", 0);
+
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "mount the indexed repair copy after a payload I/O error");
+	int fd = open_file(ROOT "/sample");
+
+	check_window(fd, payload, sizeof(payload) - 1, 0, sizeof(payload) - 1);
+	check(close(fd) == 0 && umount(ROOT) == 0, "unmount the repaired payload copy");
+	detach(loop);
+	puts("COMPRESSFS_INDEXED_CHECKPOINT_READ_FAULT_PASS");
+}
+
 static void paged_checkpoint_read_fault(void)
 {
 	static const unsigned char payload[] = "paged recovery payload";
@@ -9305,6 +9329,8 @@ int main(void)
 			paged_fitrim_probe();
 		else if (probe && (!strcmp(probe, "trim") || !strcmp(probe, "fitrim")))
 			nvme_trim_probe(!strcmp(probe, "fitrim"));
+		else if (probe && !strcmp(probe, "indexed-checkpoint-error-payload"))
+			indexed_payload_read_fault();
 		else if (probe && !strcmp(probe, "indexed-checkpoint-error-0"))
 			indexed_checkpoint_read_fault(false);
 		else if (probe && !strcmp(probe, "indexed-checkpoint-error-1"))

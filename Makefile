@@ -192,6 +192,7 @@ vm-paged-checkpoint-read-fault: tools module
 vm-indexed-checkpoint-read-fault: tools module
 	VM_INDEXED_FAULT_SLOT=0 VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-checkpoint-read-fault}-0.log" ./tests/run-vm.sh --indexed-checkpoint-read-fault
 	VM_INDEXED_FAULT_SLOT=1 VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-checkpoint-read-fault}-1.log" ./tests/run-vm.sh --indexed-checkpoint-read-fault
+	VM_INDEXED_FAULT_SLOT=payload VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-checkpoint-read-fault}-payload.log" ./tests/run-vm.sh --indexed-checkpoint-read-fault
 
 .PHONY: vm-paged-older-root-read-fault
 vm-paged-older-root-read-fault: override export GUEST_FSCK := 1

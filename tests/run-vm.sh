@@ -474,7 +474,9 @@ elif [[ "$mode" == --indexed-checkpoint-read-fault ]]; then
   stage_tool "$fsck" /fsck.compressfs
   mkdir "$work/tree"
   printf 'indexed recovery payload' > "$work/tree/sample"
-  "$mkfs" --indexed format "$work/powercut.cfs" 65536 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/tree"
+  capacity=65536
+  if [[ "${VM_INDEXED_FAULT_SLOT:-0}" == payload ]]; then capacity=4194304; fi
+  "$mkfs" --indexed format "$work/powercut.cfs" "$capacity" 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/tree"
   "$mkfs" --indexed chmod "$work/powercut.cfs" 2 600
 elif [[ "$mode" == --paged-checkpoint-read-fault || "$mode" == --paged-older-root-read-fault ]]; then
   stage_module "$LOOP_MODULE" "$work/root/loop.ko"
@@ -1311,17 +1313,60 @@ elif [[ "$mode" == --v4-limit ]]; then
   probe_marker=COMPRESSFS_V4_LIMIT_PASS
 elif [[ "$mode" == --indexed-checkpoint-read-fault ]]; then
   slot=${VM_INDEXED_FAULT_SLOT:-0}
-  [[ "$slot" == 0 || "$slot" == 1 ]]
+  if [[ "$slot" == payload ]]; then
+    fault_offset=$(python3 - "$work/powercut.cfs" <<'PAYLOAD_FAULT'
+import struct
+import sys
+import zlib
+
+block = 4096
+with open(sys.argv[1], "r+b") as image:
+    image.seek(block)
+    checkpoint = bytearray(image.read(block))
+    old_root = struct.unpack_from("<Q", checkpoint, 56)[0]
+    image.seek(old_root)
+    leaf = bytearray(image.read(block))
+    assert leaf[:8] == b"CFSEXT01" and leaf[16] == 0
+    assert struct.unpack_from("<I", leaf, 20)[0] == 1
+    assert struct.unpack_from("<I", leaf, 64 + 40)[0] == 0
+    length = struct.unpack_from("<I", leaf, 64 + 28)[0]
+    # Keep the fault out of the metadata block device's readahead window.
+    new_root, payload = 14 * block, 2 * 1024 * 1024
+
+    def write_page(offset, page):
+        struct.pack_into("<I", page, block - 4, zlib.crc32(page[:-4]))
+        image.seek(offset)
+        image.write(page)
+
+    data = b"N" * length
+    image.seek(payload)
+    image.write(data)
+    struct.pack_into("<Q", leaf, 8, new_root)
+    struct.pack_into("<QQ", leaf, 64 + 12, payload, 1)
+    struct.pack_into("<I", leaf, 64 + 44, zlib.crc32(data))
+    write_page(new_root, leaf)
+    struct.pack_into("<Q", checkpoint, 56, new_root)
+    write_page(block, checkpoint)
+    print(payload)
+PAYLOAD_FAULT
+)
+    "$fsck" -n "$work/powercut.cfs"
+    fault_sector=$((fault_offset / 512))
+    probe_diagnostic="checkpoint sequence 1, inode 2, chunk 0, byte offset $fault_offset: Input/output error"
+  else
+    [[ "$slot" == 0 || "$slot" == 1 ]]
+    fault_sector=$((slot * 8))
+    probe_diagnostic="verified indexed sequence $((1 - slot)), alternate checkpoint invalid or unreadable"
+  fi
   cat > "$work/blkdebug.conf" <<RULE
 [inject-error]
 event = "read_aio"
-sector = "$((slot * 8))"
+sector = "$fault_sector"
 errno = "5"
 RULE
   qemu_args+=(-drive "if=virtio,format=raw,rerror=report,file=blkdebug:$work/blkdebug.conf:$work/powercut.cfs")
   cmdline+=" compressfs_io_probe=indexed-checkpoint-error-$slot"
   probe_marker=COMPRESSFS_INDEXED_CHECKPOINT_READ_FAULT_PASS
-  probe_diagnostic="verified indexed sequence $((1 - slot)), alternate checkpoint invalid or unreadable"
 elif [[ "$mode" == --paged-checkpoint-read-fault || "$mode" == --paged-older-root-read-fault ]]; then
   sector=0
   slot=0
