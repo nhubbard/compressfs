@@ -1477,6 +1477,9 @@ if [[ -n "$probe_marker" ]] && ! rg -q "^$probe_marker[[:space:]]*$" "$log"; the
 fi
 if [[ "$mode" == --indexed-checkpoint-read-fault ]]; then
   rg -Fq "$probe_diagnostic" "$log"
+  if [[ "$slot" == payload ]]; then
+    "$fsck" -n "$work/powercut.cfs" | tee -a "$log"
+  fi
 fi
 if [[ "$mode" == --paged-checkpoint-read-fault ]]; then
   rg -Fq "verified paged sequence $((1 - slot)), checkpoint slot $slot unreadable" "$log"

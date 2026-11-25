@@ -8195,6 +8195,29 @@ static void indexed_payload_read_fault(void)
 	check_window(fd, payload, sizeof(payload) - 1, 0, sizeof(payload) - 1);
 	check(close(fd) == 0 && umount(ROOT) == 0, "unmount the repaired payload copy");
 	detach(loop);
+
+	expect_offline_check(device, "--repair-in-place", NULL, 1);
+	expect_offline_check(device, "-n", NULL, 0);
+	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount the original indexed device writable after in-place payload repair");
+	fd = open(ROOT "/sample", O_RDWR);
+	struct stat info;
+
+	check(fd >= 0 && fstat(fd, &info) == 0 && (info.st_mode & 0777) == 0644 &&
+	      report_metric(fd, STATS_XATTR, "checkpoint_roots") == 2 &&
+	      report_metric(fd, STATS_XATTR, "checkpoint_degraded") == 0,
+	      "in-place payload repair restores redundancy and surviving file permissions");
+	check_window(fd, payload, sizeof(payload) - 1, 0, sizeof(payload) - 1);
+	check(pwrite(fd, "R", 1, 0) == 1 && fsync(fd) == 0 && close(fd) == 0 &&
+	      umount(ROOT) == 0, "publish a new write after in-place payload repair");
+	expect_offline_check(device, "-n", NULL, 0);
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "remount the original indexed device after the resumed write");
+	fd = open_file(ROOT "/sample");
+	check_window(fd, (const unsigned char *)"Rndexed recovery payload",
+		     sizeof(payload) - 1, 0, sizeof(payload) - 1);
+	check(close(fd) == 0 && umount(ROOT) == 0, "unmount the verified repaired device");
+	puts("VM: indexed in-place payload repair restored writable operation");
 	puts("COMPRESSFS_INDEXED_CHECKPOINT_READ_FAULT_PASS");
 }
 
