@@ -20,7 +20,7 @@ const USAGE: &str = "Usage: cfsstat PATH | cfsstat --summary PATH | cfsstat --io
                      cfsstat --record-series DATABASE MOUNT-ROOT COUNT INTERVAL-MS | \
                      cfsstat --record-file DATABASE FILE | \
                      cfsstat --record-inventory DATABASE MOUNT-ROOT | \
-                     cfsstat --record-offline-file DATABASE SOURCE INODE | \
+                     cfsstat --record-offline-file DATABASE SOURCE INODE [--previous] | \
                      cfsstat --record-offline-volume DATABASE SOURCE | \
                      cfsstat --record-offline-inventory DATABASE SOURCE | \
                      cfsstat --history DATABASE [--after-id ID] [--limit COUNT] [--file UUID:INODE | --volume UUID] | \
@@ -850,7 +850,12 @@ fn run() -> io::Result<()> {
                 files.iter().map(|file| (source, file.as_bytes(), None)),
             )
         }
-        [flag, db, source, inode] if flag == "--record-offline-file" => {
+        [flag, db, source, inode, options @ ..] if flag == "--record-offline-file" => {
+            let inspect = match options {
+                [] => compressfs::inspect_indexed_file,
+                [flag] if flag == "--previous" => compressfs::inspect_previous_indexed_file,
+                _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
+            };
             let inode = inode
                 .to_str()
                 .and_then(|number| number.parse().ok())
@@ -858,7 +863,7 @@ fn run() -> io::Result<()> {
                     io::Error::new(io::ErrorKind::InvalidInput, "invalid inode number")
                 })?;
             let source = Path::new(source);
-            let mut space = compressfs::inspect_indexed_file(source, inode)?;
+            let mut space = inspect(source, inode)?;
             space.push_str("offline=1\n");
             let captured = SystemTime::now()
                 .duration_since(UNIX_EPOCH)

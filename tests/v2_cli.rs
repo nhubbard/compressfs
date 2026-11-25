@@ -1947,6 +1947,23 @@ fn fsck_checks_indexed_namespace_and_extents_together() {
             assert!(report.lines().any(|line| line == metric), "{report}");
         }
     }
+    let stats = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cfsstat"))
+            .current_dir(&scratch.0)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let record = ["--record-offline-file", "history.sqlite", "indexed", "3"];
+    assert!(stats(&record).status.success());
+    assert!(stats(&[record.as_slice(), &["--previous"]].concat()).status.success());
+    let history = stats(&["--history", "history.sqlite"]);
+    assert!(history.status.success());
+    let history = String::from_utf8(history.stdout).unwrap();
+    let rows: Vec<_> = history.lines().collect();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].contains("\"sequence\":\"1\"") && rows[0].contains("\"zstd_extents\":\"1\""));
+    assert!(rows[1].contains("\"sequence\":\"0\"") && rows[1].contains("\"raw_extents\":\"1\""));
     let damaged = run(&["read-chunk", "indexed", "3", "0"]);
     assert!(damaged.status.success(), "{:?}", damaged.stderr);
     assert_eq!(damaged.stdout, raw.stdout);

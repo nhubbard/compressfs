@@ -686,7 +686,8 @@ changes during collection, it returns a retryable error before writing
 any rows.
 Use `cfsstat --record-offline-file history.sqlite SOURCE INODE` to
 append a file sample from an unmounted indexed volume to the same
-database. Offline samples carry `source_path_hex`, an `offline` marker,
+database. Add `--previous` to record the retained generation. Offline
+samples carry `source_path_hex`, an `offline` marker,
 and the checkpoint sequence and inode number. Use
 `cfsstat --record-offline-volume history.sqlite SOURCE` to capture
 volume totals from an unmounted indexed filesystem. Offline samples

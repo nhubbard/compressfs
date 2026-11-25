@@ -668,6 +668,10 @@ pub fn inspect_indexed_file(source: &Path, inode: u64) -> io::Result<String> {
     inspect_indexed_file_at(source, inode, false)
 }
 
+pub fn inspect_previous_indexed_file(source: &Path, inode: u64) -> io::Result<String> {
+    inspect_indexed_file_at(source, inode, true)
+}
+
 fn inspect_indexed_file_at(source: &Path, inode: u64, previous: bool) -> io::Result<String> {
     let (file, capacity) = crate::check::open_source(source, false)?;
     let (retained, record, totals) = indexed_check::readable_file_totals(&file, capacity, inode, previous)?;
