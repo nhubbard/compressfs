@@ -6468,6 +6468,7 @@ static void indexed_symlink_powercut(enum symlink_probe probe)
 static void indexed_tmpfile_powercut(bool recovered)
 {
 	struct stat info;
+	struct statfs space;
 	char bytes[4];
 	int fd, root;
 
@@ -6490,8 +6491,11 @@ static void indexed_tmpfile_powercut(bool recovered)
 	      "inspect the crashed tmpfile read-only");
 	root = open_file(ROOT);
 	check(report_metric(root, STATS_XATTR, "sequence") == 2 &&
-	      report_metric(root, STATS_XATTR, "orphan_inodes") == 1,
+	      report_metric(root, STATS_XATTR, "orphan_inodes") == 1 &&
+	      report_metric(root, STATS_XATTR, "orphan_allocated_bytes") == 4096 &&
+	      fstatfs(root, &space) == 0 && space.f_bfree > 0 && !space.f_bavail,
 	      "read-only mount retains the orphan checkpoint");
+	record_volume_sample("/tmpfile.sqlite");
 	DIR *directory = opendir(ROOT);
 	struct dirent *entry;
 	unsigned int names = 0;
@@ -6505,12 +6509,19 @@ static void indexed_tmpfile_powercut(bool recovered)
 	}
 	check(names == 1 && closedir(directory) == 0, "preserve the only named entry");
 	close(root);
-	check(umount(ROOT) == 0 && mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	check(umount(ROOT) == 0, "detach the crashed tmpfile checkpoint for offline accounting");
+	char *offline[] = {"/cfsstat", "--record-offline-volume", "/tmpfile.sqlite", (char *)device, NULL};
+	char *compare[] = {"/cfsstat", "--check-space", "/tmpfile.sqlite", "1", "2", NULL};
+
+	run_partition_command(offline);
+	run_partition_command(compare);
+	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
 	      "recover the crashed tmpfile on writable mount");
 	root = open_file(ROOT);
 	check(report_metric(root, STATS_XATTR, "sequence") == 3 &&
 	      !report_metric(root, STATS_XATTR, "orphan_inodes") &&
-	      report_metric(root, STATS_XATTR, "retained_payload_bytes") == 4096,
+	      report_metric(root, STATS_XATTR, "retained_payload_bytes") == 4096 &&
+	      fstatfs(root, &space) == 0 && space.f_bavail > 0 && space.f_bavail == space.f_bfree,
 	      "retire the orphan while retaining the preceding checkpoint allocations");
 	fd = open(ROOT "/replacement", O_CREAT | O_EXCL | O_RDWR, 0644);
 	check(fd >= 0 && fstat(fd, &info) == 0 && info.st_ino == 4 &&

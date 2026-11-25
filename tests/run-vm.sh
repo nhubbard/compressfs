@@ -427,6 +427,7 @@ elif [[ "$mode" == --indexed-symlink-power-cut ]]; then
     "$mkfs" --indexed format "$work/$fixture.cfs" "$capacity" 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/tree" --extended-format
   done
 elif [[ "$mode" == --indexed-tmpfile-power-cut ]]; then
+  stage_tool "${CFSSTAT:-target/release/cfsstat}" /cfsstat
   mkdir "$work/tree"
   printf 'keep' > "$work/tree/keep"
   "$mkfs" --indexed format "$work/powercut.cfs" 524288 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/tree" --extended-format
