@@ -8456,18 +8456,29 @@ static void verify_indexed_mkfs(void)
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "native mkfs devtmpfs");
 	load("/compressfs.ko", "");
 	const char *device = probe_device();
+	bool qualification = access("/partition-workload", X_OK) == 0;
+
+	if (qualification) {
+		device = "/dev/nvme0n1p1";
+		int partition = open_file(device);
+		uint64_t capacity = 0;
+
+		check(ioctl(partition, BLKGETSIZE64, &capacity) == 0 &&
+		      capacity == 64 * 1024 * 1024 && close(partition) == 0,
+		      "confirm the disposable qualification partition capacity");
+	}
 	char *preflight[] = {"/mkfs.compressfs", "--check", (char *)device, NULL};
 
 	expect_partition_command(preflight, 0);
 	int read_only = 1;
 
 	fd = open_file(device);
-	check(ioctl(fd, BLKROSET, &read_only) == 0, "mark the blank NVMe namespace read-only");
+	check(ioctl(fd, BLKROSET, &read_only) == 0, "mark the blank NVMe device read-only");
 	expect_partition_command(preflight, 1);
 	expect_native_mkfs(device, true, NULL, 1);
 	read_only = 0;
 	check(ioctl(fd, BLKROSET, &read_only) == 0 && close(fd) == 0,
-	      "restore writes to the disposable NVMe namespace");
+	      "restore writes to the disposable NVMe device");
 	expect_partition_command(preflight, 0);
 	expect_native_mkfs(device, false, NULL, 1);
 	expect_native_mkfs(device, true, "00000000000000000000000000000000", 1);
@@ -8476,7 +8487,7 @@ static void verify_indexed_mkfs(void)
 	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0 &&
 	      stat(ROOT, &info) == 0 && (info.st_mode & 0777) == 0755 &&
 	      info.st_uid == 0 && info.st_gid == 0 &&
-	      statfs(ROOT, &space) == 0 && space.f_blocks == 256 && space.f_files == 1,
+	      statfs(ROOT, &space) == 0 && space.f_blocks == (qualification ? 16384 : 256) && space.f_files == 1,
 	      "mount the empty extended volume with a single root inode");
 	fd = open_file(ROOT);
 	check(ioctl(fd, FS_IOC_GETFSUUID, &uuid) == 0 && uuid.len == sizeof(expected_uuid) &&
@@ -8510,13 +8521,17 @@ static void verify_indexed_mkfs(void)
 	read_only = 0;
 	check(ioctl(block, BLKROSET, &read_only) == 0 && close(block) == 0,
 	      "restore writes after the read-only lifecycle checks");
-	if (access("/partition-workload", X_OK) == 0) {
-		char *args[] = {"/partition-workload", "write", ROOT "/qualification",
-				"2", "2", "3", NULL};
+	if (qualification) {
+		char *args[] = {"/partition-workload", "write", ROOT "/qualification", NULL};
 
 		check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
-		      "mount the formatted namespace for partition qualification");
+		      "mount the formatted partition for qualification");
 		run_partition_command(args);
+		int root = open_file(ROOT);
+
+		check(report_metric(root, STATS_XATTR, "raw_extents") > 0 &&
+		      report_metric(root, STATS_XATTR, "zstd_extents") > 0 && close(root) == 0,
+		      "qualification committed both raw and compressed extents");
 		check(umount(ROOT) == 0, "unmount after the qualification writes");
 		expect_offline_check(device, "-n", NULL, 0);
 		check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,

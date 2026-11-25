@@ -87,8 +87,10 @@ the optional positional arguments `WORKERS SLOTS ROUNDS` to exercise
 larger volumes or longer runs. For the disposable NVMe guest, run
 `VM_PARTITION_WORKLOAD=1 make vm-nvme-indexed-mkfs` or use the
 `vm-nvme-indexed-mkfs-4kn` target for 4 KiB logical sectors. Both
-guest runs use two workers, two slots each, and three overwrite rounds
-on the 1 MiB fixture, then run offline fsck before read-only verification.
+guest runs use the default workload on a 64 MiB partition. The guest
+runs offline fsck before read-only verification. The host then compares
+the full MiB on each side of the partition and checks the extracted
+partition with fsck.
 
 The formatter accepts `--extended-format` for new indexed volumes.
 This selects checkpoint magic `CFSPG003` and requires updated kernel

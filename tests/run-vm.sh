@@ -199,6 +199,41 @@ stage_tool() {
   fi
 }
 
+make_nvme_partition() {
+  local mib=$1
+  truncate -s "$((mib + 2))M" "$work/powercut.cfs"
+  python3 - "$work/powercut.cfs" "$nvme_sector" "$mib" <<'PARTITION'
+import struct
+import sys
+
+mib = 1024 * 1024
+sector = int(sys.argv[2])
+length = int(sys.argv[3]) * mib
+mbr = bytearray(512)
+struct.pack_into("<I", mbr, 440, 0x53c0f501)
+struct.pack_into("<B3xB3xII", mbr, 446, 0, 0x83, mib // sector, length // sector)
+mbr[510:] = b"\x55\xaa"
+with open(sys.argv[1], "r+b") as disk:
+    disk.write(mbr)
+    disk.seek(mib - 4096)
+    disk.write(b"guard-before")
+    disk.seek(mib + length - 4096)
+    disk.write(b"stale")
+    disk.seek(mib + length)
+    disk.write(b"guard")
+PARTITION
+  dd if="$work/powercut.cfs" of="$work/partition-before" bs=1M count=1 status=none
+  dd if="$work/powercut.cfs" of="$work/partition-after" bs=1M skip="$((mib + 1))" count=1 status=none
+}
+
+check_nvme_partition() {
+  local mib=$1
+  cmp "$work/partition-before" <(dd if="$work/powercut.cfs" bs=1M count=1 status=none)
+  cmp "$work/partition-after" <(dd if="$work/powercut.cfs" bs=1M skip="$((mib + 1))" count=1 status=none)
+  dd if="$work/powercut.cfs" of="$work/partition.cfs" bs=1M skip=1 count="$mib" conv=sparse status=none
+  "$fsck" -n "$work/partition.cfs" | tee -a "$log"
+}
+
 if (( nvme )) && [[ -n "${NVME_MODULES:-}" ]]; then
   IFS=: read -ra nvme_modules <<< "$NVME_MODULES"
   mkdir "$work/root/modules"
@@ -319,25 +354,7 @@ LEAN_FIXTURE
   mkdir -p "$work/root/tree/inside"
   python3 -c 'import sys; sys.stdout.buffer.write(b"I" * 131072 + b"tail")' > "$work/root/tree/sample"
   printf 'nested' > "$work/root/tree/inside/sample"
-  # The partition occupies MiB 1 through 2. Leave guard space on both sides.
-  truncate -s 3M "$work/powercut.cfs"
-  python3 - "$work/powercut.cfs" "$nvme_sector" <<'PARTITION'
-import struct
-import sys
-
-mbr = bytearray(512)
-struct.pack_into("<I", mbr, 440, 0x53c0f501)
-partition_sectors = (1024 * 1024) // int(sys.argv[2])
-struct.pack_into("<B3xB3xII", mbr, 446, 0, 0x83, partition_sectors, partition_sectors)
-mbr[510:] = b"\x55\xaa"
-with open(sys.argv[1], "r+b") as disk:
-    disk.write(mbr)
-    disk.seek(2 * 1024 * 1024 - 4096)
-    disk.write(b"stale")
-    disk.seek(2 * 1024 * 1024)
-    disk.write(b"guard")
-PARTITION
-  dd if="$work/powercut.cfs" of="$work/mbr" bs=512 count=1 status=none
+  make_nvme_partition 1
 elif [[ "$mode" == --indexed-mkfs ]]; then
   if [[ "${VM_PARTITION_WORKLOAD:-0}" == 1 ]]; then
     TMPDIR="$work" "${WORKLOAD_RUSTC:-rustc}" --edition=2021 -O -D warnings tests/partition-workload.rs \
@@ -346,7 +363,11 @@ elif [[ "$mode" == --indexed-mkfs ]]; then
   fi
   stage_tool "${MKFS_HELPER:-target/release/mkfs-compressfs}" /mkfs.compressfs
   stage_tool "$fsck" /fsck.compressfs
-  truncate -s 1048576 "$work/powercut.cfs"
+  if [[ "${VM_PARTITION_WORKLOAD:-0}" == 1 ]]; then
+    make_nvme_partition 64
+  else
+    truncate -s 1048576 "$work/powercut.cfs"
+  fi
 elif [[ "$mode" == --indexed-salvage ]]; then
   stage_tool "$fsck" /fsck.compressfs
   stage_module "$LOOP_MODULE" "$work/root/loop.ko"
@@ -619,10 +640,7 @@ RULE
     cmdline+=" compressfs_lean_reference_crc=$lean_crcs"
   fi
   if rg -n "$faults" "$log"; then exit 1; fi
-  cmp -n 512 "$work/mbr" "$drive"
-  cmp <(printf 'guard') <(dd if="$drive" bs=4096 skip=512 count=1 status=none | head -c 5)
-  dd if="$drive" of="$work/partition.cfs" bs=1M skip=1 count=1 status=none
-  "$fsck" -n "$work/partition.cfs" | tee -a "$log"
+  check_nvme_partition 1
   if (( indexed_trim_fault )); then
     rg -q '^COMPRESSFS_INDEXED_TRIM_FAULT_PASS[[:space:]]*$' "$log"
     exit
@@ -1431,7 +1449,11 @@ if [[ "$mode" == --write-io-trace ]]; then
 fi
 
 if [[ "$mode" == --v4-limit || "$mode" == --indexed-wide || "$mode" == --indexed-salvage || "$mode" == --indexed-mkfs || "$mode" == --indexed-write-enospc || ( "$mode" == --concurrent-rw && "$concurrent_format" == indexed ) ]]; then
-  "$fsck" -n "$work/powercut.cfs" | tee -a "$log"
+  if [[ "$mode" == --indexed-mkfs && "${VM_PARTITION_WORKLOAD:-0}" == 1 ]]; then
+    check_nvme_partition 64
+  else
+    "$fsck" -n "$work/powercut.cfs" | tee -a "$log"
+  fi
 fi
 
 if (( sustained_mib )); then
