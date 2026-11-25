@@ -39,6 +39,10 @@ insertion into the batch reservations removed an objtool fall-through
 warning observed with the earlier Rust sort specialization.
 The integrated build passed the loop and block-device smoke suite and
 indexed NVMe partition qualification on both 512-byte and 4 KiB sectors.
+At `3ccf5c7`, all nine NVMe qualification scenarios passed on LTS,
+including delayed sync and freeze recovery, near-full overwrites, and
+the 700 GB logical compressed fixture. Offline fsck verified both
+retained checkpoints after the scale run.
 
 The matching signed Arch compiler and signed QEMU packages were unpacked
 locally. `/dev/kvm` was absent, so the VM used TCG. The host's static C
@@ -68,13 +72,30 @@ mkdir -p build/scratch
 TMPDIR="$PWD/build/scratch" \
 KERNEL_IMAGE="$release/vmlinuz" LOOP_MODULE="$deps/kernel/loop.ko" \
 QEMU="$deps/qemu/qemu" GUEST_CC="$deps/guest/cc" \
-GUEST_FSCK_RUNTIME="$deps/fsck-runtime" \
+GUEST_FSCK_RUNTIME="$deps/partition-runtime" \
+GUEST_PARTITION_TOOLS="$deps/partition-tools/usr/bin" \
 NVME_MODULES="$nvme/common/nvme-auth.ko.zst:$nvme/common/nvme-keyring.ko.zst:$nvme/host/nvme-core.ko.zst:$nvme/host/nvme.ko.zst" \
 make check-full KDIR="$release/build" KERNEL_RUSTC="$deps/tools/rustc"
 ```
 
-The generic guest libraries also cover the userspace tools that the
-matrix copies into the guest, including the SQLite accounting collector.
+The complete matrix needs the partition runtime because it stages
+`mount`, `modprobe`, and other system tools along with the SQLite
+collector. The smaller `fsck-runtime` directory suffices for the NVMe
+qualification target below.
+
+```sh
+deps="$PWD/build/deps"
+release=/usr/lib/modules/6.18.65-1-cachyos-lts
+nvme="$release/kernel/drivers/nvme"
+hkdf=$(find "$release/kernel" -name 'hkdf.ko.zst' -print -quit)
+test -f "$hkdf" && mkdir -p "$PWD/build/scratch" && \
+TMPDIR="$PWD/build/scratch" KERNEL_IMAGE="$release/vmlinuz" \
+QEMU="$deps/qemu/qemu" GUEST_CC="$deps/guest/cc" \
+GUEST_FSCK_RUNTIME="$deps/fsck-runtime" \
+NVME_MODULES="$hkdf:$nvme/common/nvme-keyring.ko.zst:$nvme/common/nvme-auth.ko.zst:$nvme/host/nvme-core.ko.zst:$nvme/host/nvme.ko.zst" \
+VM_LOG_PREFIX=build/lts-nvme-qualification \
+make LLVM= check-nvme-qualification KDIR="$release/build" KERNEL_RUSTC="$deps/tools/rustc"
+```
 
 To recover the kernel files from the local cache, extract the
 `linux-cachyos-headers-7.3.5-2-x86_64_v4.pkg.tar.zst` archive and the
