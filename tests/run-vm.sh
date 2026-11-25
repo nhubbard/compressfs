@@ -199,6 +199,28 @@ stage_tool() {
   fi
 }
 
+stage_partition_lean() {
+  local lean_toolchain file
+  lean_builds=${VM_LEAN_BUILDS:-1}
+  [[ "$lean_builds" =~ ^[1-9][0-9]*$ ]] || { printf 'VM_LEAN_BUILDS must be a positive decimal integer\n' >&2; exit 2; }
+  lean_toolchain=$(realpath -e -- "$VM_LEAN_TOOLCHAIN")
+  stage_tool "$lean_toolchain/bin/lean" /opt/lean/bin/lean "$lean_toolchain" /opt/lean
+  for file in "$lean_toolchain"/lib/lean/Init/Prelude.*; do
+    install -Dm644 "$file" "$work/root/opt/lean/lib/lean/Init/${file##*/}"
+  done
+  install -Dm644 tests/lean/Fixture.lean "$work/root/fixtures/Fixture.lean"
+  python3 - "$work/root/fixtures/Fixture.lean" "$1" <<'LEAN_FIXTURE'
+import pathlib
+import sys
+
+# Force the compiler's object and generated C to span multiple chunks.
+with pathlib.Path(sys.argv[1]).open("a") as fixture:
+    for index in range(int(sys.argv[2])):
+        fixture.write(f"\ndef generated{index} : Nat := stages {index % 4}\n")
+LEAN_FIXTURE
+  install -Dm644 tests/lean/Consumer.lean "$work/root/fixtures/Consumer.lean"
+}
+
 make_nvme_partition() {
   local mib=$1
   truncate -s "$((mib + 2))M" "$work/powercut.cfs"
@@ -313,24 +335,7 @@ elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
   before_trim=$(stat -c %b "$work/powercut.cfs")
 elif [[ "$mode" == --indexed-format ]]; then
   if [[ -n "${VM_LEAN_TOOLCHAIN:-}" ]]; then
-    lean_builds=${VM_LEAN_BUILDS:-1}
-    [[ "$lean_builds" =~ ^[1-9][0-9]*$ ]] || { printf 'VM_LEAN_BUILDS must be a positive decimal integer\n' >&2; exit 2; }
-    lean_toolchain=$(realpath -e -- "$VM_LEAN_TOOLCHAIN")
-    stage_tool "$lean_toolchain/bin/lean" /opt/lean/bin/lean "$lean_toolchain" /opt/lean
-    for file in "$lean_toolchain"/lib/lean/Init/Prelude.*; do
-      install -Dm644 "$file" "$work/root/opt/lean/lib/lean/Init/${file##*/}"
-    done
-    install -Dm644 tests/lean/Fixture.lean "$work/root/fixtures/Fixture.lean"
-    python3 - "$work/root/fixtures/Fixture.lean" <<'LEAN_FIXTURE'
-import pathlib
-import sys
-
-# Force the compiler's object and generated C to span multiple chunks.
-with pathlib.Path(sys.argv[1]).open("a") as fixture:
-    for index in range(512):
-        fixture.write(f"\ndef generated{index} : Nat := stages {index % 4}\n")
-LEAN_FIXTURE
-    install -Dm644 tests/lean/Consumer.lean "$work/root/fixtures/Consumer.lean"
+    stage_partition_lean 512
   fi
   stage_tool "$mkfs" /mkcompressfs
   stage_tool "$fsck" /sbin/fsck.compressfs
@@ -360,6 +365,10 @@ elif [[ "$mode" == --indexed-mkfs ]]; then
     TMPDIR="$work" "${WORKLOAD_RUSTC:-rustc}" --edition=2021 -O -D warnings tests/partition-workload.rs \
       -o "$work/partition-workload"
     stage_tool "$work/partition-workload" /partition-workload
+    if [[ -n "${VM_LEAN_TOOLCHAIN:-}" ]]; then
+      stage_partition_lean 4096
+      stage_tool "${CFSSTAT:-target/release/cfsstat}" /cfsstat
+    fi
   fi
   stage_tool "${MKFS_HELPER:-target/release/mkfs-compressfs}" /mkfs.compressfs
   stage_tool "$fsck" /fsck.compressfs
@@ -1277,6 +1286,9 @@ if [[ "$mode" == --indexed-write-enospc ]]; then
   probe_marker=COMPRESSFS_INDEXED_WRITE_ENOSPC_PASS
 elif [[ "$mode" == --indexed-mkfs ]]; then
   cmdline+=" compressfs_io_probe=indexed-mkfs"
+  if [[ "${VM_PARTITION_WORKLOAD:-0}" == 1 && -n "${VM_LEAN_TOOLCHAIN:-}" ]]; then
+    cmdline+=" compressfs_lean_builds=$lean_builds"
+  fi
   probe_marker=COMPRESSFS_INDEXED_MKFS_PASS
 elif [[ "$mode" == --indexed-salvage ]]; then
   cmdline+=" compressfs_io_probe=indexed-salvage"

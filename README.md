@@ -206,6 +206,20 @@ output bytes occupying 90,112 allocated bytes. The module recorded
 the guest RAM comparison and the remount and repair checks. This
 fixture covers two modules and runs independently of the full proof.
 
+For the larger compiler probe, set the same toolchain and runtime paths
+and run:
+
+```sh
+VM_PARTITION_WORKLOAD=1 VM_LEAN_BUILDS=3 VM_MEMORY_MIB=1536 VM_TIMEOUT=600 make vm-nvme-indexed-mkfs-4kn
+```
+
+Use `vm-nvme-indexed-mkfs` for 512-byte sectors. This variant uses the
+64 MiB guarded partition and adds 4,096 declarations to the fixture.
+It compiles with the earlier mixed and artifact workloads still on disk,
+captures the SQLite backing-write delta, and checks all outputs against
+the guest RAM reference before and after remount. It also checks the
+consumer import on both mounts.
+
 To format and mount a disposable partition, set
 `DEVICE` to an unmounted, dedicated test partition with zeroed checkpoint
 slots, `SOURCE` to an existing input directory (empty is fine), and

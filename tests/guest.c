@@ -4493,6 +4493,7 @@ static void verify_partition_lean(void)
 		run_partition_lean(compile);
 		check(report_metric(root, STATS_XATTR, "sequence") > sequence,
 		      "each Lean build publishes a new checkpoint");
+		printf("VM: Lean build %lu of %lu published\n", build + 1, builds);
 	}
 	uint64_t compile_ns = monotonic_ns() - start;
 	const char *outputs[] = {
@@ -8530,6 +8531,12 @@ static void verify_indexed_mkfs(void)
 		      "mount the formatted partition for qualification");
 		run_partition_command(args);
 		run_partition_command(artifacts);
+		bool lean = access("/opt/lean/bin/lean", X_OK) == 0;
+
+		if (lean) {
+			check(mkdir(ROOT "/work", 0755) == 0, "prepare the Lean partition workspace");
+			verify_partition_lean();
+		}
 		int root = open_file(ROOT);
 
 		check(report_metric(root, STATS_XATTR, "raw_extents") > 0 &&
@@ -8543,6 +8550,11 @@ static void verify_indexed_mkfs(void)
 		artifacts[1] = "verify";
 		run_partition_command(args);
 		run_partition_command(artifacts);
+		if (lean) {
+			compare_partition_lean_outputs();
+			consume_partition_lean();
+			puts("VM: expanded Lean outputs match the guest RAM reference after remount");
+		}
 		check(umount(ROOT) == 0, "unmount the verified qualification volume");
 		puts("VM: partition qualification workload verified after remount");
 	}
