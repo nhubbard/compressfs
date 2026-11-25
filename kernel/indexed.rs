@@ -138,8 +138,8 @@ struct IndexedMount {
     inode_height: u8,
     entries: KVVec<Name>,
     directory_branches: [KVVec<DirectoryBranch>; namespace_tree::MAX_LEVEL as usize],
-    last_inode_page: u64,
-    last_directory_page: u64,
+    inode_pages: KVVec<PagedClaim>,
+    directory_pages: KVVec<PagedClaim>,
     names: KVVec<u8>,
     space: PagedSpace,
     totals: Option<(u64, u64)>,
@@ -514,7 +514,8 @@ struct IndexedExtentEdit {
 fn merge_verified_extent_claims(
     edits: &[IndexedExtentEdit],
     previous: &PagedClaims,
-    last_namespace_page: u64,
+    previous_inode_pages: &[PagedClaim],
+    previous_directory_pages: &[PagedClaim],
     namespace: &[PagedClaim],
     mut record: impl FnMut(&[PagedClaim]) -> Result,
 ) -> Result {
@@ -578,30 +579,34 @@ fn merge_verified_extent_claims(
     sort_paged_claims(added);
     removed.sort_unstable();
     let mut pending = merge_indexed_claims(namespace.iter(), added.iter()).peekable();
-    // Claims beyond the highest verified namespace page need no kind scan.
-    let namespace_end = prior.partition_point(|claim| claim.offset <= last_namespace_page);
-    let mut start = 0;
-    for stop in removed.iter().copied().chain(core::iter::once(prior.len())) {
-        // Namespace claims are replaced as a set. Split again only where
-        // an insertion belongs inside an unchanged physical range.
-        let prefix_len = namespace_end.clamp(start, stop) - start;
-        let (prefix, extents) = prior[start..stop].split_at(prefix_len);
-        for mut run in prefix.split(|claim| claim.node_kind() != 0).chain(core::iter::once(extents)) {
-            if run.is_empty() {
-                continue;
-            }
-            while let Some(claim) = pending.peek() {
-                let split = run.partition_point(|old| old.offset < claim.offset);
-                if split == run.len() {
-                    break;
-                }
-                record(&run[..split])?;
-                record(core::slice::from_ref(*claim))?;
-                pending.next();
-                run = &run[split..];
-            }
-            record(run)?;
+    let namespace = merge_indexed_claims(previous_inode_pages.iter(), previous_directory_pages.iter());
+    let mut skipped = KVVec::with_capacity(
+        previous_inode_pages.len() + previous_directory_pages.len() + removed.len(), GFP_KERNEL,
+    )?;
+    for claim in namespace {
+        let index = prior.binary_search_by_key(&claim.offset, |entry| entry.offset)
+            .map_err(|_| EUCLEAN)?;
+        if prior[index] != *claim {
+            return Err(EUCLEAN);
         }
+        skipped.push(index, GFP_KERNEL)?;
+    }
+    skipped.extend_from_slice(removed, GFP_KERNEL)?;
+    skipped.sort_unstable();
+    let mut start = 0;
+    for stop in skipped.iter().copied().chain(core::iter::once(prior.len())) {
+        let mut run = prior.get(start..stop).ok_or(EUCLEAN)?;
+        while let Some(claim) = pending.peek() {
+            let split = run.partition_point(|old| old.offset < claim.offset);
+            if split == run.len() {
+                break;
+            }
+            record(&run[..split])?;
+            record(core::slice::from_ref(*claim))?;
+            pending.next();
+            run = &run[split..];
+        }
+        record(run)?;
         start = stop + 1;
     }
     for claim in pending {
@@ -737,8 +742,8 @@ fn load_namespace(
         inode_height: 0,
         entries: KVVec::new(),
         directory_branches: core::array::from_fn(|_| KVVec::new()),
-        last_inode_page: 0,
-        last_directory_page: 0,
+        inode_pages: KVVec::new(),
+        directory_pages: KVVec::new(),
         names: KVVec::new(),
         space: PagedSpace::default(),
         totals: None,
@@ -767,7 +772,6 @@ fn load_namespace(
                 mount.inode_height = level + 1;
             }
             if verify {
-                mount.last_inode_page = mount.last_inode_page.max(address);
                 claims.sorted.push(
                     PagedClaim::metadata(address, Index::Inode as u32),
                     GFP_KERNEL,
@@ -810,7 +814,6 @@ fn load_namespace(
         read,
         |address, level, page| {
             if verify {
-                mount.last_directory_page = mount.last_directory_page.max(address);
                 claims.sorted.push(
                     PagedClaim::metadata(address, Index::Directory as u32),
                     GFP_KERNEL,
@@ -875,8 +878,15 @@ fn load_namespace(
             .map(|previous| previous.allocator.as_ref().map(|(claims, _)| claims).ok_or(EUCLEAN))
             .transpose()?;
         let mut namespace = core::mem::take(&mut claims.sorted);
+        sort_paged_claims(&mut namespace);
+        for claim in &namespace {
+            if claim.node_kind() == Index::Inode as u32 {
+                mount.inode_pages.push(*claim, GFP_KERNEL)?;
+            } else {
+                mount.directory_pages.push(*claim, GFP_KERNEL)?;
+            }
+        }
         if let Some(previous) = verified_extents {
-            sort_paged_claims(&mut namespace);
             // The previous map includes its namespace and any replaced claims.
             // Counting them gives an upper bound without scanning the map.
             let additions = extent_edits.iter().map(|edit| edit.reservation.metadata().len() + 1).sum();
@@ -975,7 +985,8 @@ fn load_namespace(
             let staged = merge_verified_extent_claims(
                 extent_edits,
                 prior_claims,
-                previous.last_inode_page.max(previous.last_directory_page),
+                &previous.inode_pages,
+                &previous.directory_pages,
                 &namespace,
                 record_claims,
             );
@@ -1322,7 +1333,6 @@ unsafe fn prepare_indexed_attrs(
             return Err(EUCLEAN);
         }
         sort_paged_claims(&mut inode_pages);
-        let last_inode_page = inode_pages.last().ok_or(EUCLEAN)?.offset;
         let unchanged = current_claims
             .sorted
             .iter()
@@ -1340,17 +1350,17 @@ unsafe fn prepare_indexed_attrs(
         // SAFETY: The device is pinned for checkpoint validation.
         let (space, gaps) =
             unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity) }?;
-        Ok((claims, gaps, space, last_inode_page))
+        Ok((claims, gaps, space, inode_pages))
     })();
     // SAFETY: The caller pins the device until accounting and publication complete.
     unsafe { super::cfs_account_indexed_checkpoint(sb, started, true) };
-    let (claims, gaps, space, last_inode_page) = checked?;
+    let (claims, gaps, space, inode_pages) = checked?;
     let new_leaf = new_leaf.ok_or(EUCLEAN)?;
     let staged = KBox::new(IndexedUpdate {
         current,
         next,
         changes: IndexedChanges::Attributes(IndexedAttributeEdits {
-            edited, old_leaf, new_leaf, expected, last_inode_page, claims, gaps, space,
+            edited, old_leaf, new_leaf, expected, inode_pages, claims, gaps, space,
         }),
         slot: Buffer::new(PAGE)?,
         deferred_chunks: 0,
@@ -1474,7 +1484,7 @@ struct IndexedAttributeEdits {
     old_leaf: u64,
     new_leaf: u64,
     expected: InodeRecord,
-    last_inode_page: u64,
+    inode_pages: KVVec<PagedClaim>,
     claims: PagedClaims,
     gaps: PagedGaps,
     space: PagedSpace,
@@ -1930,7 +1940,7 @@ unsafe extern "C" fn cfs_apply_update_indexed(
             IndexedChanges::Replace(updated) => apply_indexed_update(mount, updated),
             IndexedChanges::Attributes(attrs) => {
                 mount.checkpoint = next;
-                mount.last_inode_page = attrs.last_inode_page;
+                mount.inode_pages = attrs.inode_pages;
                 mount.inodes[attrs.edited].record = attrs.expected;
                 for inode in &mut mount.inodes {
                     if inode.leaf == attrs.old_leaf {

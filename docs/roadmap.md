@@ -167,7 +167,17 @@ prefix. On the same million-extent workload, one run recorded 478 ms
 overall and 447 ms in the single validation. The byte comparison and
 offline fsck passed. Wall time varied across runs. The same probe
 creates and renames a directory with the extent root unchanged and
-checks the renamed directory after remount. Reusing runs of verified
+checks the renamed directory after remount. Each verified snapshot now
+keeps its inode and directory page claims in physical order. During a
+small edit, validation locates those pages in the old allocation map
+and copies the unchanged extent runs between them. This avoids scanning
+all claims below a namespace page that was allocated late on the device.
+Two baseline and two updated runs on the million-extent 4 KiB fixture
+took 171–685 ms and 156 ms for mkdir and rename. On the 700 GB fixture,
+the updated run took 1,612 ms versus 833 ms in the baseline run. The
+1 MiB batch took 445 ms in both 700 GB runs. These samples leave a
+repeatable wall-time improvement unverified.
+Reusing runs of verified
 extent claims reduced mkdir plus rename from 313 ms to 224 ms in
 one QEMU comparison on the million-extent fixture.
 Use `VM_INDEXED_WIDE_EXTENTS` to increase the number of mapped
