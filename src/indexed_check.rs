@@ -38,7 +38,7 @@ impl From<InvalidIndexedCheckpoint> for io::Error {
     }
 }
 
-fn unsupported_fields(error: &io::Error) -> bool {
+pub(crate) fn unsupported_fields(error: &io::Error) -> bool {
     error.get_ref().and_then(|cause| cause.downcast_ref::<InvalidIndexedCheckpoint>())
         == Some(&InvalidIndexedCheckpoint::UnsupportedFields)
 }
@@ -532,7 +532,7 @@ fn attribute_layout(
     Ok((retained, totals, usage))
 }
 
-fn verify_attributes(
+pub(crate) fn verify_attributes(
     file: &File,
     current: AttributeCheckpoint,
     previous: Option<AttributeCheckpoint>,

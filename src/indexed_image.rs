@@ -385,7 +385,11 @@ fn grow(path: &Path) -> io::Result<()> {
             "backing storage size must be aligned to 4096 bytes",
         ));
     }
-    let retained = indexed_check::load(&file, capacity)?;
+    let retained = match indexed_check::load(&file, capacity) {
+        Err(error) if indexed_check::unsupported_fields(&error) =>
+            return update_attribute_capacity(&file, capacity, true),
+        result => result?,
+    };
     if retained.degraded {
         return Err(invalid("repair indexed checkpoints before growing"));
     }
@@ -410,7 +414,11 @@ fn grow(path: &Path) -> io::Result<()> {
 
 fn reclaim(path: &Path) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(path, true)?;
-    let retained = indexed_check::load(&file, capacity)?;
+    let retained = match indexed_check::load(&file, capacity) {
+        Err(error) if indexed_check::unsupported_fields(&error) =>
+            return update_attribute_capacity(&file, capacity, false),
+        result => result?,
+    };
     if retained.degraded {
         return Err(invalid("repair indexed checkpoints before reclaiming"));
     }
@@ -442,6 +450,60 @@ fn reclaim(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn update_attribute_capacity(file: &File, capacity: u64, grow: bool) -> io::Result<()> {
+    let (current, previous, degraded) = indexed_check::load_attributes(file, capacity, true)?;
+    if degraded {
+        return Err(invalid(if grow {
+            "repair indexed checkpoints before growing"
+        } else {
+            "repair indexed checkpoints before reclaiming"
+        }));
+    }
+    let (totals, _) = indexed_check::verify_attributes(file, current, previous)?;
+    if grow && current.base.capacity == capacity {
+        println!("Indexed filesystem already uses {capacity} bytes");
+        return Ok(());
+    }
+    if grow || totals.retained_only_bytes != 0 {
+        let next = AttributeCheckpoint {
+            base: IndexedCheckpoint {
+                capacity: if grow { capacity } else { current.base.capacity },
+                sequence: current.base.sequence.checked_add(1)
+                    .ok_or_else(|| invalid("indexed checkpoint sequence exhausted"))?,
+                ..current.base
+            },
+            ..current
+        };
+        next.publish_successor(
+            current,
+            &mut [0; PAGE_SIZE],
+            |offset, page| file.write_all_at(page, offset),
+            || file.sync_all(),
+        ).map_err(checkpoint_publish_error)?;
+        if indexed_check::load_attributes(file, capacity, true)? != (next, Some(current), false) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "indexed attribute successor readback mismatch",
+            ));
+        }
+    }
+    if grow {
+        println!("Grew indexed filesystem to {capacity} bytes");
+    } else {
+        println!("Reclaimed {} bytes from the older indexed checkpoint", totals.retained_only_bytes);
+    }
+    Ok(())
+}
+
+fn checkpoint_publish_error(failure: PublishFailure<io::Error>) -> io::Error {
+    match failure {
+        PublishFailure::BeforeSlot(error) => error,
+        PublishFailure::SlotUncertain(error) => io::Error::other(format!(
+            "indexed successor checkpoint may have been published: {error}"
+        )),
+    }
+}
+
 fn publish_update(
     file: &File,
     capacity: u64,
@@ -469,12 +531,7 @@ fn publish_verified(file: &File, capacity: u64, expected: IndexedCheckpoints) ->
             |offset, page| file.write_all_at(page, offset),
             || file.sync_all(),
         )
-        .map_err(|failure| match failure {
-            PublishFailure::BeforeSlot(error) => error,
-            PublishFailure::SlotUncertain(error) => io::Error::other(format!(
-                "indexed successor checkpoint may have been published: {error}"
-            )),
-        })?;
+        .map_err(checkpoint_publish_error)?;
     if indexed_check::load(file, capacity)? != expected {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

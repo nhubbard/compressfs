@@ -1639,6 +1639,12 @@ with open(sys.argv[1], "rb") as image:
 latest = max(slots, key=lambda page: struct.unpack_from("<Q", page, 32)[0])
 assert struct.unpack_from("<Q", latest, 80)[0] == 0
 ATTRIBUTES_REAPED
+    "$mkfs" --indexed inspect "$work/powercut.cfs" --require-healthy |
+      rg '^retained_metadata_bytes=[1-9][0-9]*$' | tee -a "$log"
+    "$mkfs" --indexed reclaim "$work/powercut.cfs" | tee -a "$log"
+    "$mkfs" --indexed inspect "$work/powercut.cfs" --require-healthy |
+      rg '^retained_only_bytes=0$' | tee -a "$log"
+    "$fsck" -n "$work/powercut.cfs" | tee -a "$log"
   else
     # Use a fresh guest and an ordinary drive to verify the durable result.
     qemu_args[-1]="if=virtio,index=0,format=raw,readonly=on,file=$work/powercut.cfs"
