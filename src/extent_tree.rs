@@ -1539,13 +1539,25 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(new.allocation_delta, None);
         let mut keys = Vec::new();
-        walk(new, 4096, 65536, 0, read, |key, _| {
+        walk(new.root, 4096, 65536, 0, read, |key, _| {
             keys.push(key);
             Ok(())
         })
         .unwrap();
         assert_eq!(keys, [(2, 0), (4, 0)]);
         assert_eq!(disk.borrow().len(), 5);
+        let leaf_cut = crate::extent_wire::prune_inode(
+            12288,
+            Geometry::new(4096, 65536, 0).unwrap(),
+            3,
+            0,
+            &mut [[0; PAGE_SIZE]],
+            read,
+            |_| panic!("dropping the only leaf must not write a new page"),
+        ).unwrap();
+        assert_eq!(leaf_cut.root, 0);
+        assert_eq!(leaf_cut.allocation_delta, Some(-(PAGE_SIZE as i64)));
     }
 }

@@ -1070,9 +1070,9 @@ pub(crate) fn prune_inode<E: From<Invalid>>(
     scratch: &mut [Page],
     read: impl FnMut(u64, &mut Page) -> Result<(), E>,
     relocate: impl FnMut(&mut Page) -> Result<u64, E>,
-) -> Result<u64, E> {
+) -> Result<CutResult, E> {
     if root == 0 {
-        return Ok(0);
+        return Ok(CutResult { root: 0, allocation_delta: Some(0) });
     }
     let end = (
         inode
@@ -1125,7 +1125,7 @@ pub(crate) fn punch_inode<E: From<Invalid>>(
     scratch: &mut [Page],
     read: impl FnMut(u64, &mut Page) -> Result<(), E>,
     relocate: impl FnMut(&mut Page) -> Result<u64, E>,
-) -> Result<u64, E> {
+) -> Result<CutResult, E> {
     if start >= end {
         return Err(Invalid("invalid inode punch").into());
     }
@@ -1165,19 +1165,27 @@ struct Cut {
     replacements: [Option<BoundaryEdit>; 2],
 }
 
+/// The delta is unknown if a whole subtree was dropped without visiting its leaves.
+#[allow(dead_code, reason = "used by the indexed kernel writer")]
+pub(crate) struct CutResult {
+    pub(crate) root: u64,
+    pub(crate) allocation_delta: Option<i64>,
+}
+
 fn cut_inode<E: From<Invalid>>(
     root: u64,
     cut: Cut,
     scratch: &mut [Page],
     mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
     mut relocate: impl FnMut(&mut Page) -> Result<u64, E>,
-) -> Result<u64, E> {
+) -> Result<CutResult, E> {
     if root == 0 {
-        return Ok(0);
+        return Ok(CutResult { root: 0, allocation_delta: Some(0) });
     }
     fn descend<E: From<Invalid>>(
         reference: NodeRef,
         cut: &Cut,
+        delta: &mut Option<i64>,
         scratch: &mut [Page],
         read: &mut impl FnMut(u64, &mut Page) -> Result<(), E>,
         relocate: &mut impl FnMut(&mut Page) -> Result<u64, E>,
@@ -1196,7 +1204,10 @@ fn cut_inode<E: From<Invalid>>(
             let first = key(&page[offset..offset + width]);
             let kept_offset = HEADER + kept * width;
             if level == 0 {
+                let old_bytes = || u32_at(&page[offset..offset + width], 28);
+                let allocated = |stored| u64::from(stored).next_multiple_of(PAGE_SIZE as u64) as i64;
                 if first >= cut.remove && first < cut.end {
+                    *delta = delta.and_then(|value| value.checked_sub(allocated(old_bytes())));
                     changed = true;
                     continue;
                 }
@@ -1206,8 +1217,14 @@ fn cut_inode<E: From<Invalid>>(
                     .flatten()
                     .find(|edit| edit.key == first);
                 if edit.is_some_and(|edit| edit.extent.is_none()) {
+                    *delta = delta.and_then(|value| value.checked_sub(allocated(old_bytes())));
                     changed = true;
                     continue;
+                }
+                if let Some(extent) = edit.and_then(|edit| edit.extent) {
+                    *delta = delta.and_then(|value| {
+                        value.checked_add(allocated(extent.stored) - allocated(old_bytes()))
+                    });
                 }
                 page.copy_within(offset..offset + width, kept_offset);
                 let row = &mut page[kept_offset..kept_offset + width];
@@ -1226,6 +1243,7 @@ fn cut_inode<E: From<Invalid>>(
                     reference.upper
                 };
                 if first >= cut.remove && upper.is_some_and(|bound| bound <= cut.end) {
+                    *delta = None;
                     changed = true;
                     continue;
                 }
@@ -1240,6 +1258,7 @@ fn cut_inode<E: From<Invalid>>(
                                 upper,
                             },
                             cut,
+                            delta,
                             deeper,
                             read,
                             relocate,
@@ -1274,15 +1293,18 @@ fn cut_inode<E: From<Invalid>>(
         Ok(Some((relocate(page)?, first)))
     }
 
-    Ok(descend(
+    let mut allocation_delta = Some(0);
+    let root = descend(
         NodeRef {
             offset: root,
             ..NodeRef::default()
         },
         &cut,
+        &mut allocation_delta,
         scratch,
         &mut read,
         &mut relocate,
     )?
-    .map_or(0, |(address, _)| address))
+    .map_or(0, |(address, _)| address);
+    Ok(CutResult { root, allocation_delta })
 }

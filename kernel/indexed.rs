@@ -2370,7 +2370,7 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
                 })?;
                 Ok::<_, kernel::error::Error>(address)
             };
-            extent_root = if punch_end != 0 {
+            let cut = if punch_end != 0 {
                 extent_wire::punch_inode(
                     extent_root,
                     geometry,
@@ -2394,7 +2394,10 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
                     relocate,
                 )?
             };
-            if extent_root != current.extent_root {
+            extent_root = cut.root;
+            if let Some(delta) = cut.allocation_delta {
+                total = total.checked_add_signed(delta).ok_or_else(euclean)?;
+            } else if extent_root != current.extent_root {
                 // SAFETY: All extent pages are reserved. Complete their writes
                 // before walking the replacement tree to reconcile allocation.
                 unsafe { batch.flush_metadata(sb)? };
@@ -3330,7 +3333,7 @@ unsafe extern "C" fn cfs_prepare_reap_indexed(
                     })?;
                     Ok::<_, kernel::error::Error>(address)
                 },
-            )?
+            )?.root
         };
         let mut inodes = KVVec::new();
         for inode in mount
