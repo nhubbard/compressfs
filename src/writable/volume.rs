@@ -518,6 +518,21 @@ impl<D: Device> Volume<D> {
         Ok(())
     }
 
+    fn verify_extent(
+        &self,
+        extent: &Extent,
+        packed: &mut [u8],
+        scratch: &mut [u8],
+        decoder: &mut codec::Decoder,
+    ) -> io::Result<()> {
+        let frame = &mut packed[..extent.stored as usize];
+        self.read_payload(extent, frame)?;
+        if extent.codec == ZSTD {
+            decoder.verify(frame, &mut scratch[..extent.logical as usize])?;
+        }
+        Ok(())
+    }
+
     fn read_payload(&self, extent: &Extent, bytes: &mut [u8]) -> io::Result<()> {
         self.device.read(extent.offset, bytes)?;
         if crc32(bytes) != extent.crc {
@@ -571,6 +586,7 @@ impl<D: Device> Volume<D> {
         let ranges = self.retained_ranges()?;
         let mut packed = vec![0; MAX_STORED as usize];
         let mut decoded = vec![0; CHUNK];
+        let mut decoder = codec::Decoder::default();
         let mut scan = PayloadScan {
             checkpoints: self.checkpoint_count(),
             unique_payloads: ranges.len(),
@@ -578,7 +594,9 @@ impl<D: Device> Volume<D> {
             read_errors: false,
         };
         for entry in ranges.values() {
-            let error = match self.decode_extent(&entry.payload, &mut packed, &mut decoded) {
+            let error = match self.verify_extent(
+                &entry.payload, &mut packed, &mut decoded, &mut decoder,
+            ) {
                 Ok(()) => continue,
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => error,
                 Err(error) if error.raw_os_error() == Some(libc::EIO) => {
@@ -611,9 +629,10 @@ impl<D: Device> Volume<D> {
     fn verify_payloads<'a>(&self, extents: impl IntoIterator<Item = &'a Extent>) -> io::Result<()> {
         let mut packed = vec![0; MAX_STORED as usize];
         let mut output = vec![0; CHUNK];
+        let mut decoder = codec::Decoder::default();
         for extent in extents {
             let offset = extent.offset;
-            self.decode_extent(extent, &mut packed, &mut output)
+            self.verify_extent(extent, &mut packed, &mut output, &mut decoder)
                 .map_err(|error| {
                     io::Error::new(
                         error.kind(),
@@ -785,8 +804,9 @@ impl<D: Device> Volume<D> {
         let mut damaged = Vec::new();
         let mut packed = vec![0; MAX_STORED as usize];
         let mut decoded = vec![0; CHUNK];
+        let mut decoder = codec::Decoder::default();
         for (&key, &extent) in &self.snapshot.extents {
-            match self.decode_extent(&extent, &mut packed, &mut decoded) {
+            match self.verify_extent(&extent, &mut packed, &mut decoded, &mut decoder) {
                 Ok(()) => {}
                 Err(error)
                     if error.kind() == io::ErrorKind::InvalidData
