@@ -521,6 +521,11 @@ elif [[ "$mode" == --indexed-mkfs && -n "${VM_VFIO_NVME:-}" ]]; then
   fi
   test "${QEMU_ACCEL:-tcg}" = kvm
   stage_tool "$fsck" /fsck.compressfs
+  if [[ "${VM_VFIO_REPLAY:-0}" == 1 ]]; then
+    "${WORKLOAD_RUSTC:-rustc}" --edition=2021 -O -D warnings tests/partition-workload.rs \
+      -o "$work/partition-workload"
+    stage_tool "$work/partition-workload" /partition-workload
+  fi
 elif [[ "$mode" == --indexed-mkfs ]]; then
   if [[ "${VM_PARTITION_WORKLOAD:-0}" == 1 ]]; then
     "${WORKLOAD_RUSTC:-rustc}" --edition=2021 -O -D warnings tests/partition-workload.rs \
@@ -802,9 +807,14 @@ fi
 faults='COMPRESSFS_VM_FAIL|BUG:|Oops:|WARNING:|Kernel panic|general protection fault|KASAN:|UBSAN:'
 if [[ "$mode" == --indexed-mkfs && -n "${VM_VFIO_NVME:-}" ]]; then
   qemu_args+=(-device "vfio-pci,host=$VM_VFIO_NVME")
+  vfio_marker=COMPRESSFS_VFIO_INSPECT_PASS
+  if [[ "${VM_VFIO_REPLAY:-0}" == 1 ]]; then
+    cmdline+=" compressfs_vfio_replay=1"
+    vfio_marker=COMPRESSFS_VFIO_REPLAY_PASS
+  fi
   timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
     -append "$cmdline compressfs_nvme=1 compressfs_nvme_sector=$nvme_sector compressfs_vfio_partition_bytes=$VM_VFIO_PARTITION_BYTES compressfs_io_probe=vfio-inspect" 2>&1 | tee "$log"
-  rg -q '^COMPRESSFS_VFIO_INSPECT_PASS[[:space:]]*$' "$log"
+  rg -q "^$vfio_marker[[:space:]]*$" "$log"
   rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"
   if rg -n "$faults" "$log"; then exit 1; fi
   exit 0

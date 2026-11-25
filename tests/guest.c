@@ -9063,6 +9063,7 @@ static void verify_namespace_directory_cookies(void)
 static void inspect_vfio_partition(void)
 {
 	const char *partition = "/dev/nvme0n1p2";
+	bool replay = getenv("compressfs_vfio_replay") != NULL;
 	int read_only = 1;
 	uint64_t capacity = 0;
 
@@ -9070,8 +9071,13 @@ static void inspect_vfio_partition(void)
 	const char *disk = probe_device();
 	int fd = open_file(disk);
 	check(!strcmp(disk, "/dev/nvme0n1") &&
-	      ioctl(fd, BLKROSET, &read_only) == 0 && close(fd) == 0,
-	      "make the passed-through namespace read-only in the guest");
+	      (replay || ioctl(fd, BLKROSET, &read_only) == 0) && close(fd) == 0,
+	      "prepare the passed-through namespace");
+	if (replay) {
+		fd = open_file("/dev/nvme0n1p1");
+		check(ioctl(fd, BLKROSET, &read_only) == 0 && close(fd) == 0,
+		      "make the sibling partition read-only before replay");
+	}
 	fd = open_file(partition);
 	const char *expected = getenv("compressfs_vfio_partition_bytes");
 
@@ -9081,14 +9087,35 @@ static void inspect_vfio_partition(void)
 	errno = 0;
 	check(expected && capacity == strtoull(expected, NULL, 10),
 	      "confirm the exact test partition capacity");
-	check(ioctl(fd, BLKROSET, &read_only) == 0 && close(fd) == 0,
-	      "make the test partition read-only");
+	check((replay || ioctl(fd, BLKROSET, &read_only) == 0) && close(fd) == 0,
+	      "prepare the test partition");
 	expect_offline_check(partition, "-n", NULL, 0);
 	load("/compressfs.ko", "");
 	check(mount(partition, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "mount the physical CompressFS partition read-only");
 	check(umount(ROOT) == 0, "unmount the physical CompressFS partition");
 	puts("COMPRESSFS_VFIO_INSPECT_PASS");
+	if (!replay)
+		return;
+
+	char *workload[] = {"/partition-workload", "write", ROOT "/vfio-replay",
+			    "1", "32", "4", "24", NULL};
+	puts("VM: VFIO replay mounting writable");
+	check(mount(partition, ROOT, "compressfs", 0, "verify_allocations,pair_readahead") == 0,
+	      "mount the test partition writable for replay");
+	check(access(ROOT "/vfio-replay", F_OK) < 0 && errno == ENOENT,
+	      "require a fresh VFIO replay path");
+	puts("VM: VFIO replay starting the single-worker write and sync workload");
+	run_partition_command(workload);
+	puts("VM: VFIO replay unmounting before offline verification");
+	check(umount(ROOT) == 0, "unmount after VFIO replay writes");
+	expect_offline_check(partition, "-n", NULL, 0);
+	check(mount(partition, ROOT, "compressfs", MS_RDONLY, "verify_allocations,pair_readahead") == 0,
+	      "remount the test partition read-only after replay");
+	workload[1] = "verify";
+	run_partition_command(workload);
+	check(umount(ROOT) == 0, "unmount after VFIO replay verification");
+	puts("COMPRESSFS_VFIO_REPLAY_PASS");
 }
 
 static void verify_indexed_mkfs(void)
