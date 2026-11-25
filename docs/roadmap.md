@@ -440,6 +440,15 @@ gain on the regular-file fixture. The test environment denied ptrace,
 so the benchmark did not collect syscall counts. The batching regression
 checks read counts and verifies recovery of an exact failed extent.
 
+The shared portable IEEE CRC32 routine processes 16-byte blocks and
+uses the existing eight-byte fold for the remainder when applicable.
+In six alternating microbenchmark passes on this host, the median per
+call fell from 1.42 to 1.10 microseconds for 4,092 bytes and from 45.62 to
+35.32 microseconds for 128 KiB. At 13 bytes it was 3.68 and 3.84
+nanoseconds respectively. These figures measure the Rust checksum
+routine. The kernel payload read path also has access to Linux's CRC
+implementation.
+
 A CachyOS 7.3.5 rerun at `f0a5603` verified 5,340,577 payloads before
 boot and 5,340,587 after the guest edits. The remount validated both
 retained roots. The guest also counted all initial mappings through
