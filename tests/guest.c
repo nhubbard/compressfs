@@ -4262,6 +4262,31 @@ static void compare_partition_lean_outputs(void)
 	compare_lean_output(ROOT "/work/lean/Fixture.c", "/lean-reference/Fixture.c");
 }
 
+static void lean_output_checksums(const char *directory, uint32_t sums[3])
+{
+	const char *const names[] = {"Fixture.olean", "Fixture.ilean", "Fixture.c"};
+	unsigned char bytes[4096];
+	char path[128];
+
+	for (size_t file = 0; file < 3; file++) {
+		int length = snprintf(path, sizeof(path), "%s/%s", directory, names[file]);
+		check(length > 0 && (size_t)length < sizeof(path), "build the Lean checksum path");
+		int fd = open_file(path);
+		uint32_t crc = UINT32_MAX;
+		ssize_t count;
+
+		while ((count = read(fd, bytes, sizeof(bytes))) > 0) {
+			for (ssize_t i = 0; i < count; i++) {
+				crc ^= bytes[i];
+				for (unsigned int bit = 0; bit < 8; bit++)
+					crc = (crc >> 1) ^ (0xedb88320u & -(crc & 1));
+			}
+		}
+		check(count == 0 && close(fd) == 0, "checksum the complete Lean output");
+		sums[file] = ~crc;
+	}
+}
+
 static void verify_partition_lean(void)
 {
 	char *compile[] = {"/opt/lean/bin/lean", "--root=/fixtures", "-o",
@@ -4327,6 +4352,10 @@ static void verify_partition_lean(void)
 	run_partition_lean(reference);
 	compare_partition_lean_outputs();
 	puts("VM: all three Lean outputs match the guest RAM reference");
+	uint32_t reference_sums[3];
+	lean_output_checksums("/lean-reference", reference_sums);
+	printf("COMPRESSFS_LEAN_REFERENCE_CRC=%08x,%08x,%08x\n",
+	       reference_sums[0], reference_sums[1], reference_sums[2]);
 	consume_partition_lean();
 	puts("COMPRESSFS_LEAN_BUILD_PASS");
 }
@@ -5335,8 +5364,17 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 		      "recovery restores the earlier root permissions");
 		verify_partition_archive_file();
 		verify_final_partition_artifact();
-		if (access("/opt/lean/bin/lean", X_OK) == 0)
+		if (access("/opt/lean/bin/lean", X_OK) == 0) {
+			uint32_t recovered_sums[3];
+			char actual[27];
+			const char *reference = getenv("compressfs_lean_reference_crc");
+
+			lean_output_checksums(ROOT "/work/lean", recovered_sums);
+			snprintf(actual, sizeof(actual), "%08x,%08x,%08x",
+				 recovered_sums[0], recovered_sums[1], recovered_sums[2]);
+			check(reference && !strcmp(actual, reference), "all repaired Lean outputs match the reference CRCs");
 			consume_partition_lean();
+		}
 		verify_partition_sparse_file();
 		verify_partition_boundary_times();
 		verify_partition_shared_directory(false);

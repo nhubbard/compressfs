@@ -551,6 +551,9 @@ if [[ "$mode" == --indexed-format ]]; then
   rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"
   if [[ -n "${VM_LEAN_TOOLCHAIN:-}" ]]; then
     rg -q '^COMPRESSFS_LEAN_BUILD_PASS[[:space:]]*$' "$log"
+    lean_crcs=$(sed -nE 's/^COMPRESSFS_LEAN_REFERENCE_CRC=([0-9a-f]{8},[0-9a-f]{8},[0-9a-f]{8})[[:space:]]*$/\1/p' "$log")
+    [[ "$lean_crcs" =~ ^[0-9a-f]{8},[0-9a-f]{8},[0-9a-f]{8}$ ]]
+    cmdline+=" compressfs_lean_reference_crc=$lean_crcs"
   fi
   if rg -n "$faults" "$log"; then exit 1; fi
   cmp -n 512 "$work/mbr" "$drive"

@@ -153,8 +153,9 @@ blocks than its logical size.
 A second module imports the object to check two theorems. The probe
 reports compile time, output allocation, and backing writes from two
 SQLite samples. It repeats the import after remount and both offline
-repair modes. The probe uses the
-two checked-in modules and the disposable VM image.
+repair modes. Both repair boots also compare the three output checksums
+against the original RAM reference. The probe uses the two checked-in
+modules and the disposable VM image.
 
 To format and mount a disposable partition, set
 `DEVICE` to an unmounted, dedicated test partition with zeroed checkpoint
