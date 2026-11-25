@@ -260,6 +260,13 @@ check_nvme_partition() {
   "$fsck" -n "$work/partition.cfs" | tee -a "$log"
 }
 
+timed_indexed_fsck() {
+  local phase=$1
+  local TIMEFORMAT="Indexed fsck ($phase): %3R seconds"
+
+  { time "$fsck" -n "$work/powercut.cfs"; } 2>&1 | tee -a "$log"
+}
+
 if (( nvme )) && [[ -n "${NVME_MODULES:-}" ]]; then
   IFS=: read -ra nvme_modules <<< "$NVME_MODULES"
   mkdir "$work/root/modules"
@@ -541,7 +548,7 @@ elif [[ "$mode" == --indexed-wide ]]; then
     *) printf 'VM_INDEXED_WIDE_PAYLOAD must be sparse, compressed, or compressed-extended\n' >&2; exit 2 ;;
   esac
   python3 tests/fixtures.py "$work" "$mkfs" "$fixture" "$indexed_wide_extents" "${VM_INDEXED_WIDE_LAYOUT:-ordered}"
-  "$fsck" -n "$work/powercut.cfs" 2>&1 | tee -a "$log"
+  timed_indexed_fsck preflight
   if [[ "$fixture" == --indexed-wide-compressed ]]; then
     mv "$work/powercut.cfs" "$work/classic.cfs"
     "$mkfs" --indexed convert-copy "$work/classic.cfs" "$work/powercut.cfs"
@@ -1555,6 +1562,8 @@ fi
 if [[ "$mode" == --v4-limit || "$mode" == --indexed-wide || "$mode" == --indexed-salvage || "$mode" == --indexed-mkfs || "$mode" == --indexed-write-enospc || ( "$mode" == --concurrent-rw && "$concurrent_format" == indexed ) ]]; then
   if [[ "$mode" == --indexed-mkfs && "${VM_PARTITION_WORKLOAD:-0}" == 1 ]]; then
     check_nvme_partition 64
+  elif [[ "$mode" == --indexed-wide ]]; then
+    timed_indexed_fsck post-remount
   else
     "$fsck" -n "$work/powercut.cfs" | tee -a "$log"
   fi

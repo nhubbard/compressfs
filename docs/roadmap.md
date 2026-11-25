@@ -431,6 +431,15 @@ retained roots. The guest also counted all initial mappings through
 FIEMAP and handled dense sparse-seek queries without reading extent
 nodes. The fixture was removed after the successful check.
 
+The wide and scale VM targets record host fsck wall time before boot and
+after the guest remount. A separate warm-cache comparison on the same
+permuted 131,073-extent synthetic image measured median wall time of
+152 ms at `ef532ab` and 77 ms at `210f24d`. Median user CPU time fell
+from 97 ms to 22 ms. Each checker ran four measured passes in alternating
+order after a warm-up, and each verified all payloads. All synthetic
+payloads in the input are simple Zstd frames, so the result measures
+the verification fast path for that frame mix.
+
 The filesystem is a client of the Linux block layer. Backing reads
 submit up to 64 adjacent 4 KiB buffer heads. Aligned write windows can
 submit up to 64 blocks spanning multiple payloads.
