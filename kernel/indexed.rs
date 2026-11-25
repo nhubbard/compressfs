@@ -1483,10 +1483,16 @@ unsafe fn publish_indexed_checkpoint(
 
 struct IndexedUpdate {
     current: IndexedCheckpoint,
-    updated: IndexedMount,
+    next: IndexedCheckpoint,
+    changes: IndexedChanges,
     slot: Buffer,
     deferred_chunks: usize,
     deferred_bytes: usize,
+}
+
+enum IndexedChanges {
+    Replace(IndexedMount),
+    Reclaim { gaps: PagedGaps, space: PagedSpace },
 }
 
 // SAFETY: The caller pins the device and mount, serializes staging, and
@@ -1502,7 +1508,8 @@ unsafe fn prepare_indexed_update(
     let updated = unsafe { validate_indexed_update(sb, mount, next, extent_edits, scratch)? };
     let staged = KBox::new(IndexedUpdate {
         current: mount.checkpoint,
-        updated,
+        next,
+        changes: IndexedChanges::Replace(updated),
         slot: Buffer::new(PAGE)?,
         deferred_chunks: 0,
         deferred_bytes: 0,
@@ -1880,7 +1887,8 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
             };
             let staged = KBox::new(IndexedUpdate {
                 current,
-                updated,
+                next: updated.checkpoint,
+                changes: IndexedChanges::Replace(updated),
                 slot: Buffer::new(PAGE)?,
                 deferred_chunks,
                 deferred_bytes,
@@ -1908,7 +1916,7 @@ unsafe extern "C" fn cfs_publish_update_indexed(
     let staged = unsafe { &mut *prepared };
     // No reference to the live mount crosses the unlocked I/O phase.
     unsafe { publish_indexed_checkpoint(
-        sb, staged.current, staged.updated.checkpoint, &mut staged.slot, failure_stage,
+        sb, staged.current, staged.next, &mut staged.slot, failure_stage,
     ) }.map_or_else(|error| error.to_errno(), |()| 0)
 }
 
@@ -1923,10 +1931,23 @@ unsafe extern "C" fn cfs_apply_update_indexed(
     // SAFETY: C transfers its owned job back exactly once.
     let staged = unsafe { KBox::from_raw(prepared) };
     if published {
-        let IndexedUpdate { updated, deferred_chunks, deferred_bytes, .. } = KBox::into_inner(staged);
+        let IndexedUpdate { next, changes, deferred_chunks, deferred_bytes, .. } =
+            KBox::into_inner(staged);
         // SAFETY: The exclusive lock has been reacquired and pins the live mount.
         let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
-        apply_indexed_update(mount, updated);
+        match changes {
+            IndexedChanges::Replace(updated) => apply_indexed_update(mount, updated),
+            IndexedChanges::Reclaim { gaps, space } => {
+                // Preparation verified the allocator, and the reserved slot
+                // prevents another writer from replacing it before this install.
+                if let Some((_, old_gaps)) = mount.allocator.as_mut() {
+                    *old_gaps = gaps;
+                }
+                mount.checkpoint = next;
+                mount.space = space;
+                mount.roots = 2;
+            }
+        }
         // SAFETY: C lends an exclusive result and keeps the device live.
         unsafe {
             free_blocks.write(mount.space.free_bytes / PAGE as u64);
@@ -3443,15 +3464,13 @@ pub(super) unsafe fn read_span(
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_reclaim_indexed(
-    sb: *mut c_void,
-    state: *mut u8,
-    free_blocks: *mut u64,
-    failure_stage: *mut u32,
+unsafe extern "C" fn cfs_prepare_reclaim_indexed(
+    state: *const u8,
+    prepared: *mut *mut IndexedUpdate,
 ) -> i32 {
     let result = (|| -> Result<bool> {
         // SAFETY: The caller pins the mount and holds its exclusive snapshot lock.
-        let mount = unsafe { &mut *state.cast::<IndexedMount>() };
+        let mount = unsafe { &*state.cast::<IndexedMount>() };
         if mount.space.retained_payload_bytes == 0 {
             return Ok(false);
         }
@@ -3460,22 +3479,23 @@ unsafe extern "C" fn cfs_reclaim_indexed(
             sequence: current.sequence.checked_add(1).ok_or(ENOSPC)?,
             ..current
         };
-        let (claims, old_gaps) = mount.allocator.as_mut().ok_or(EROFS)?;
+        let (claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
         let mut gaps = PagedGaps::new();
         // Both slots will retain the current roots after publication.
         let space = merge_paged_claims(claims, &[], next.capacity, |gap| {
             gaps.push(gap, GFP_KERNEL)?;
             Ok(())
         })?;
-        let mut scratch = Buffer::new(PAGE)?;
-        // SAFETY: C pins the device and serializes checkpoint publication.
-        unsafe { publish_indexed_checkpoint(sb, current, next, &mut scratch, failure_stage)? };
-        *old_gaps = gaps;
-        mount.checkpoint = next;
-        mount.space = space;
-        mount.roots = 2;
-        // SAFETY: C lends the output slot exclusively.
-        unsafe { free_blocks.write(space.free_bytes / PAGE as u64) };
+        let staged = KBox::new(IndexedUpdate {
+            current,
+            next,
+            changes: IndexedChanges::Reclaim { gaps, space },
+            slot: Buffer::new(PAGE)?,
+            deferred_chunks: 0,
+            deferred_bytes: 0,
+        }, GFP_KERNEL)?;
+        // SAFETY: C lends an exclusive output slot and takes ownership.
+        unsafe { prepared.write(KBox::into_raw(staged)) };
         Ok(true)
     })();
     result.map_or_else(|error| error.to_errno(), i32::from)

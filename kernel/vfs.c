@@ -342,10 +342,12 @@ static void cfs_recompress_reclaim(struct cfs_sb *s)
 		return;
 	if (cfs_recompress_can_reclaim(s)) {
 		if (s->commit.version == CFS_INDEXED_VERSION) {
+			struct cfs_indexed_update *update;
 			u32 failure_stage = 0;
 
-			ret = cfs_reclaim_indexed(s->read.sb, s->metadata, &s->info.free_blocks,
-						  &failure_stage);
+			ret = cfs_prepare_reclaim_indexed(s->metadata, &update);
+			if (ret > 0)
+				ret = cfs_publish_indexed_update(s, update, &failure_stage) ?: ret;
 			if (ret > 0)
 				s->commit.sequence++;
 			else if (failure_stage)

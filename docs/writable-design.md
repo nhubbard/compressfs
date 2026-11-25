@@ -443,8 +443,11 @@ Indexed recompression normally retains the previous generation.
 When free space falls to two raw chunks or less, the idle worker can
 publish the current roots again to release payload blocks pinned by
 its preceding recompression. Reclaim derives the new free ranges
-from the verified current allocation map and skips namespace rereads. It skips the reclaim if another transaction
-has advanced the checkpoint.
+from the verified current allocation map and skips namespace rereads.
+It skips reclaim if another transaction has advanced the checkpoint.
+The worker reserves the checkpoint slot during reclaim I/O, and installs
+the new free ranges only after publication succeeds. Readers can keep
+using the current roots throughout that I/O.
 Writable mounts and read-only mounts with `verify_allocations` check
 ownership across both retained checkpoints and reconcile per-inode
 allocation totals.
