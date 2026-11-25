@@ -4835,6 +4835,22 @@ static void partition_range_copy(void)
 	      pread(output, bytes, sizeof(bytes), 0) == sizeof(bytes) &&
 	      !memcmp(bytes, "IIIItail", sizeof(bytes)) && close(output) == 0,
 	      "sendfile streams the copied range to a different filesystem");
+	int root = open_file(ROOT);
+	int queued[2];
+	off_t queued_at = start;
+	unsigned long long delivered = io_metric(root, "read_iter_bytes");
+
+	check(pipe(queued) == 0 &&
+	      splice(target, &queued_at, queued[1], NULL, sizeof(bytes), 0) == sizeof(bytes) &&
+	      io_metric(root, "read_iter_bytes") - delivered == sizeof(bytes),
+	      "indexed writable splice uses the serialized read path");
+	check(pwrite(target, "newbytes", sizeof(bytes), start) == sizeof(bytes) &&
+	      read(queued[0], bytes, sizeof(bytes)) == sizeof(bytes) &&
+	      !memcmp(bytes, "IIIItail", sizeof(bytes)),
+	      "queued indexed splice data survives a source overwrite");
+	close(queued[0]);
+	close(queued[1]);
+	close(root);
 	void *inaccessible = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	struct iovec partial[] = {
 		{ .iov_base = "done", .iov_len = 4 },

@@ -2400,6 +2400,18 @@ static int cfs_mmap_prepare(struct vm_area_desc *desc)
 	return generic_file_readonly_mmap_prepare(desc);
 }
 
+static ssize_t cfs_indexed_splice_read(struct file *file, loff_t *pos,
+				       struct pipe_inode_info *pipe, size_t len,
+				       unsigned int flags)
+{
+	struct cfs_sb *s = file_inode(file)->i_sb->s_fs_info;
+
+	/* Writable volumes need the same read serialization as buffered I/O. */
+	if (s->mounted_writable)
+		return copy_splice_read(file, pos, pipe, len, flags);
+	return filemap_splice_read(file, pos, pipe, len, flags);
+}
+
 static struct file_operations cfs_ro_fops;
 static struct file_operations cfs_indexed_fops;
 
@@ -4216,6 +4228,7 @@ int cfs_register(void)
 	cfs_indexed_fops.fsync = cfs_rw_fsync;
 	cfs_indexed_fops.fallocate = cfs_fallocate;
 	cfs_indexed_fops.write_iter = cfs_rw_write;
+	cfs_indexed_fops.splice_read = cfs_indexed_splice_read;
 	cfs_indexed_fops.splice_write = iter_file_splice_write;
 	return register_filesystem(&cfs_type);
 }
