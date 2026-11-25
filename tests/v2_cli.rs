@@ -2270,8 +2270,23 @@ fn indexed_conversion_preserves_both_checkpoints_and_source() {
     ])
     .status
     .success());
+    let no_previous = run(&["ls", "classic", "--previous"]);
+    assert!(!no_previous.status.success() && no_previous.stdout.is_empty());
     assert!(run(&["chmod", "classic", "2", "600"]).status.success());
     let classic = scratch.0.join("classic");
+    let file = OpenOptions::new().read(true).write(true).open(&classic).unwrap();
+    let mut page = [0; 4096];
+    file.read_exact_at(&mut page, 4096).unwrap();
+    let mut checkpoint = compressfs::indexed_checkpoint::IndexedCheckpoint::decode(&page, 4096, 65536).unwrap();
+    checkpoint.directory_root = 61440;
+    compressfs::directory_page::DirectoryLeaf::encode(
+        &mut page, checkpoint.directory_root, 8192, 65536,
+        &[compressfs::directory_page::DirectoryRecord { parent: 1, name: b"renamed", inode: 2 }],
+    ).unwrap();
+    file.write_all_at(&page, checkpoint.directory_root).unwrap();
+    checkpoint.encode(&mut page).unwrap();
+    file.write_all_at(&page, 4096).unwrap();
+    drop(file);
     let before = fs::read(&classic).unwrap();
     let converted = run(&["convert-copy", "classic", "extended"]);
     assert!(converted.status.success(), "{:?}", converted.stderr);
@@ -2290,6 +2305,15 @@ fn indexed_conversion_preserves_both_checkpoints_and_source() {
         );
     }
     assert_eq!(scratch.fsck(&["-n", "extended"]).status.code(), Some(0));
+    for (options, expected) in [
+        (&[][..], &b"2\trenamed\n"[..]),
+        (&["--previous"][..], &b"2\tsample\n"[..]),
+        (&["1", "--previous"][..], &b"2\tsample\n"[..]),
+    ] {
+        let listed = run(&[&["ls", "extended"][..], options].concat());
+        assert!(listed.status.success(), "{:?}", listed.stderr);
+        assert_eq!(listed.stdout, expected);
+    }
     let current = run(&["read", "extended", "2", "0", "7"]);
     let previous = run(&["read", "extended", "2", "0", "7", "--previous"]);
     assert!(current.status.success() && previous.status.success());

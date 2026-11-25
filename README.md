@@ -181,6 +181,8 @@ Use `mkcompressfs --indexed stat SOURCE INODE` to inspect the stored
 inode type and permissions as an octal mode, numeric ownership, link
 count, size, allocated bytes, and nanosecond timestamps. Add
 `--previous` to audit the same inode in the retained checkpoint.
+`mkcompressfs --indexed ls SOURCE [PARENT_INODE] --previous` lists the
+names in that checkpoint. Omit the parent inode to list its root.
 
 The partition test uses `modinfo`, `depmod`, and a guest-compatible
 `modprobe` to exercise automatic module loading. It requires guest

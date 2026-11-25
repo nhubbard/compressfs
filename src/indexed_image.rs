@@ -31,7 +31,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed inspect-file SOURCE INODE\n       mkcompressfs --indexed convert-copy SOURCE OUTPUT\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous] [--output FILE]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed readlink SOURCE INODE [--previous]\n       mkcompressfs --indexed stat SOURCE INODE [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed chown SOURCE INODE UID GID\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed inspect-file SOURCE INODE\n       mkcompressfs --indexed convert-copy SOURCE OUTPUT\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE] [--previous]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous] [--output FILE]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed readlink SOURCE INODE [--previous]\n       mkcompressfs --indexed stat SOURCE INODE [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed chown SOURCE INODE UID GID\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
 
 struct Input {
     inode: InodeRecord,
@@ -706,9 +706,9 @@ fn indexed_file_report(
     )
 }
 
-fn list(source: &Path, parent: u64) -> io::Result<()> {
+fn list(source: &Path, parent: u64, previous: bool) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(source, false)?;
-    let checkpoint = select_read_checkpoint(&file, capacity, false)?;
+    let checkpoint = select_read_checkpoint(&file, capacity, previous)?;
     if find_inode(&file, checkpoint, parent)?.mode & 0o170000 != 0o040000 {
         return Err(io::ErrorKind::NotADirectory.into());
     }
@@ -1010,10 +1010,19 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
-    if let [command, target] = args.as_slice() {
+    if let [command, target, options @ ..] = args.as_slice() {
         if command == "ls" {
-            return list(Path::new(target), 1);
+            let (parent, previous) = match options {
+                [] => (1, false),
+                [flag] if flag == "--previous" => (1, true),
+                [parent] => (number(parent)?, false),
+                [parent, flag] if flag == "--previous" => (number(parent)?, true),
+                _ => return Err(invalid(USAGE)),
+            };
+            return list(Path::new(target), parent, previous);
         }
+    }
+    if let [command, target] = args.as_slice() {
         if command == "inspect" {
             return inspect(Path::new(target), false);
         }
@@ -1054,9 +1063,6 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             return io::stdout()
                 .lock()
                 .write_all(inspect_indexed_file(Path::new(target), number(force)?)?.as_bytes());
-        }
-        if command == "ls" {
-            return list(Path::new(target), number(force)?);
         }
         if command == "trim-device" && force == "--force" {
             return trim(Path::new(target), true);
