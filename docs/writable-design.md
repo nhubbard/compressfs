@@ -179,6 +179,9 @@ including hard-link identity, file bytes, a binary user xattr, access
 ACLs, and directory default ACLs. It accepts the same
 `GUEST_PARTITION_TOOLS` and `GUEST_FSCK_RUNTIME` settings as the
 partition workflow.
+`make vm-nvme-indexed-attribute-tools-4kn` runs the same workflow
+on three emulated 4 KiB-sector NVMe namespaces, including the corrupted
+attribute fixture. It is part of `make check-nvme-qualification`.
 
 ## Buffered writes and writeback
 

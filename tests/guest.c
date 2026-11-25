@@ -9436,12 +9436,41 @@ static void verify_indexed_attributes(void)
 	char contents[16];
 	char value[4097], names[128];
 	const char expected_names[] = "system.compressfs.stats\0user.fixture\0user.inline";
-	const char *device = "/dev/vda";
+	const char *device;
+	bool nvme = getenv("compressfs_nvme") != NULL;
+	const char *bad_device = "/dev/vdb";
+	const char *acl_device = "/dev/vdc";
+	char nvme_devices[3][32];
 	int fd, root;
 	struct stat before, after;
 
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "attribute devtmpfs");
 	load("/compressfs.ko", "");
+	device = probe_device();
+	if (nvme) {
+		/* Resolve fixtures by volume UUID. Linux can register namespaces out of order. */
+		unsigned int found = 0;
+		for (int instance = 1; instance <= 3; instance++) {
+			unsigned char checkpoint[4096];
+			char path[32];
+			int sector;
+			snprintf(path, sizeof(path), "/dev/nvme0n%d", instance);
+			int ns = open_file(path);
+			check(ioctl(ns, BLKSSZGET, &sector) == 0 &&
+			      sector == atoi(getenv("compressfs_nvme_sector")) &&
+			      pread(ns, checkpoint, sizeof(checkpoint), 0) == sizeof(checkpoint) &&
+			      !memcmp(checkpoint, "CFSPG003", 8) && close(ns) == 0,
+			      "verify NVMe attribute fixture sector size and format");
+			int id = checkpoint[23] - 0x20;
+			check(id >= 0 && id < 3 && !(found & (1U << id)),
+			      "identify unique NVMe attribute fixture");
+			found |= 1U << id;
+			snprintf(nvme_devices[id], sizeof(nvme_devices[id]), "%s", path);
+		}
+		device = nvme_devices[0];
+		acl_device = nvme_devices[1];
+		bad_device = nvme_devices[2];
+	}
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "mount verified attribute volume");
 	fd = open_file(ROOT "/sample");
@@ -9464,9 +9493,9 @@ static void verify_indexed_attributes(void)
 	      flistxattr(fd, names, sizeof(expected_names) - 1) == -1 && errno == ERANGE,
 	      "list accounting and persistent attribute names");
 	check(close(fd) == 0 && umount(ROOT) == 0, "unmount attribute volume");
-	check(mount("/dev/vdb", ROOT, "compressfs", MS_RDONLY, "verify_allocations") == -1 &&
+	check(mount(bad_device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == -1 &&
 	      errno == EUCLEAN, "reject damaged attribute values in both checkpoints");
-	check(mount("/dev/vdc", ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	check(mount(acl_device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "mount persistent POSIX ACLs read-only");
 	fd = open_file(ROOT "/sample");
 	check(fgetxattr(fd, "system.posix_acl_access", value, sizeof(value)) == 44,
@@ -9497,7 +9526,7 @@ static void verify_indexed_attributes(void)
 		      !WEXITSTATUS(result), "enforce named-group ACL during path permission check");
 	}
 	check(umount(ROOT) == 0, "unmount POSIX ACL volume");
-	check(mount("/dev/vdc", ROOT, "compressfs", 0, NULL) == 0,
+	check(mount(acl_device, ROOT, "compressfs", 0, NULL) == 0,
 	      "mount writable volume with imported ACLs");
 	mode_t old_umask = umask(077);
 	fd = open(ROOT "/inherited", O_CREAT | O_EXCL | O_RDWR, 0666);
@@ -9532,7 +9561,7 @@ static void verify_indexed_attributes(void)
 	if (attribute_tools)
 		exercise_attribute_tools();
 	check(umount(ROOT) == 0 &&
-	      mount("/dev/vdc", ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0 &&
+	      mount(acl_device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0 &&
 	      stat(ROOT "/sample", &inherited) == 0 && (inherited.st_mode & 0777) == 0600 &&
 	      getxattr(ROOT "/sample", "system.posix_acl_access", value, sizeof(value)) == 44 &&
 	      value[30] == 0 &&

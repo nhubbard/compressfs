@@ -19,6 +19,7 @@ case "$mode" in
   --nvme-indexed-salvage) nvme=1; mode=--indexed-salvage ;;
   --nvme-indexed-write-enospc) nvme=1; mode=--indexed-write-enospc ;;
   --nvme-indexed-wide) nvme=1; mode=--indexed-wide ;;
+  --nvme-indexed-attributes) nvme=1; mode=--indexed-attributes ;;
   --nvme-indexed-format) nvme=1; mode=--indexed-format ;;
   --nvme-indexed-symlink-power-cut) nvme=1; mode=--indexed-symlink-power-cut ;;
   --nvme-indexed-tmpfile-power-cut) nvme=1; mode=--indexed-tmpfile-power-cut ;;
@@ -103,7 +104,7 @@ case "$indexed_trim_fault:$mode" in
 esac
 nvme_sector=${VM_NVME_LOGICAL_SECTOR:-512}
 case "$nvme_sector:$mode:$concurrent_format" in
-  512:*|4096:--indexed-format:*|4096:--indexed-mkfs:*|4096:--indexed-salvage:*|4096:--indexed-wide:*|4096:--indexed-write-enospc:*|4096:--indexed-power-cut:*|4096:--indexed-punch-power-cut:*|4096:--indexed-unlink-power-cut:*|4096:--indexed-tmpfile-power-cut:*|4096:--indexed-symlink-power-cut:*|4096:--paged-power-cut:*|4096:--fitrim:*|4096:--paged-fitrim:*|4096:--concurrent-rw:indexed) ;;
+  512:*|4096:--indexed-attributes:*|4096:--indexed-format:*|4096:--indexed-mkfs:*|4096:--indexed-salvage:*|4096:--indexed-wide:*|4096:--indexed-write-enospc:*|4096:--indexed-power-cut:*|4096:--indexed-punch-power-cut:*|4096:--indexed-unlink-power-cut:*|4096:--indexed-tmpfile-power-cut:*|4096:--indexed-symlink-power-cut:*|4096:--paged-power-cut:*|4096:--fitrim:*|4096:--paged-fitrim:*|4096:--concurrent-rw:indexed) ;;
   *) printf 'VM_NVME_LOGICAL_SECTOR=4096 requires a compatible indexed or paged NVMe probe\n' >&2; exit 2 ;;
 esac
 nvme_cache=${VM_NVME_CACHE:-writeback}
@@ -425,6 +426,21 @@ ATTRIBUTES
   "$fsck" -n "$work/powercut.cfs"
   cp --sparse=always "$work/powercut.cfs" "$work/bad-attributes.cfs"
   printf 'Y' | dd of="$work/bad-attributes.cfs" bs=4096 seek=254 conv=notrunc status=none
+  python3 - "$work/bad-attributes.cfs" <<'BAD_UUID'
+import struct
+import sys
+import zlib
+
+block = 4096
+with open(sys.argv[1], "r+b") as image:
+    for offset in (0, block):
+        image.seek(offset)
+        slot = bytearray(image.read(block))
+        slot[23] = 0x22
+        struct.pack_into("<I", slot, block - 4, zlib.crc32(slot[:-4]))
+        image.seek(offset)
+        image.write(slot)
+BAD_UUID
   if [[ "$attribute_fault" == none || "$attribute_fault" == acl-* ]]; then
     chmod 0640 "$work/tree/sample"
     python3 - "$work/tree" <<'ACL'
@@ -1463,10 +1479,24 @@ RULE
       ;;
     *) printf 'Invalid VM_ATTRIBUTE_FAULT: %s\n' "$attribute_fault" >&2; exit 2 ;;
   esac
-  qemu_args+=(-drive "if=virtio,index=0,format=raw,cache=writeback,werror=report,file=$drive")
-  if [[ "$attribute_fault" == none ]]; then
-    qemu_args+=(-drive "if=virtio,index=1,format=raw,file=$work/bad-attributes.cfs")
-    qemu_args+=(-drive "if=virtio,index=2,format=raw,file=$work/acl.cfs")
+  if (( nvme )); then
+    [[ "$attribute_fault" == none ]] || { echo "NVMe attribute mode requires VM_ATTRIBUTE_FAULT=none" >&2; exit 2; }
+    qemu_args+=(-device "nvme,id=attribute-nvme,serial=compressfs-xattr")
+    nsid=0
+    for fixture in "$attribute_image" "$work/bad-attributes.cfs" "$work/acl.cfs"; do
+      nsid=$((nsid + 1))
+      qemu_args+=(
+        -drive "if=none,id=attribute-$nsid,format=raw,cache=$nvme_cache,file=$fixture"
+        -device "nvme-ns,bus=attribute-nvme,drive=attribute-$nsid,nsid=$nsid,logical_block_size=$nvme_sector,physical_block_size=$nvme_sector"
+      )
+    done
+    cmdline+=" compressfs_nvme=1 compressfs_nvme_sector=$nvme_sector"
+  else
+    qemu_args+=(-drive "if=virtio,index=0,format=raw,cache=writeback,werror=report,file=$drive")
+    if [[ "$attribute_fault" == none ]]; then
+      qemu_args+=(-drive "if=virtio,index=1,format=raw,file=$work/bad-attributes.cfs")
+      qemu_args+=(-drive "if=virtio,index=2,format=raw,file=$work/acl.cfs")
+    fi
   fi
 elif [[ "$mode" == --indexed-salvage ]]; then
   cmdline+=" compressfs_io_probe=indexed-salvage"
@@ -1649,7 +1679,7 @@ elif [[ "$mode" == --write-io-trace ]]; then
 fi
 
 # The ordinary VM receives only the disposable initramfs and no drives.
-if (( nvme )); then
+if (( nvme )) && [[ "$mode" != --indexed-attributes ]]; then
   attach_nvme "$work/powercut.cfs"
 fi
 if [[ "$mode" == --indexed-attributes && "$attribute_fault" == *cut ]]; then
