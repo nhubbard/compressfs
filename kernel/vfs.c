@@ -145,6 +145,7 @@ enum cfs_metric {
 	CFS_RECOMPRESS_PUBLISH_NS,
 	CFS_RECOMPRESS_SAVED_BYTES,
 	CFS_RECOMPRESS_BUSY,
+	CFS_RECOMPRESS_SCAN_YIELDS,
 	CFS_RECOMPRESS_FOREGROUND_DEFERRALS,
 	CFS_RECOMPRESS_CPU_YIELDS,
 	CFS_RECOMPRESS_NO_SPACE,
@@ -432,10 +433,12 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		cfs_recompress_reclaim(s);
 	memalloc_nofs_restore(nofs);
 	sb_end_write(sb);
-	if (picked == -EAGAIN)
+	if (picked == -EAGAIN) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
-	else if (picked < 0)
+		atomic64_inc(&s->metrics[CFS_RECOMPRESS_SCAN_YIELDS]);
+	} else if (picked < 0) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_ERRORS]);
+	}
 	if (picked <= 0)
 		return false;
 	if (cfs_recompress_foreground(s)) {
@@ -3435,6 +3438,7 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_RECOMPRESS_PUBLISH_NS] = "recompress_publish_ns",
 		[CFS_RECOMPRESS_SAVED_BYTES] = "recompress_saved_bytes",
 		[CFS_RECOMPRESS_BUSY] = "recompress_busy",
+		[CFS_RECOMPRESS_SCAN_YIELDS] = "recompress_scan_yields",
 		[CFS_RECOMPRESS_FOREGROUND_DEFERRALS] = "recompress_foreground_deferrals",
 		[CFS_RECOMPRESS_CPU_YIELDS] = "recompress_cpu_yields",
 		[CFS_RECOMPRESS_NO_SPACE] = "recompress_no_space",

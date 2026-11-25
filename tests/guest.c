@@ -6689,6 +6689,7 @@ static void indexed_foreground_latency(const char *device)
 			check(mount(device, ROOT, "compressfs", MS_REMOUNT, "recompress=1") == 0,
 			      "enable background recompression for the second latency pass");
 		uint64_t deferrals = io_metric(root, "recompress_foreground_deferrals");
+		uint64_t yields = io_metric(root, "recompress_scan_yields");
 		uint64_t busy = io_metric(root, "recompress_busy");
 		uint64_t commits = io_metric(root, "level10_commits");
 		uint64_t started = monotonic_ns();
@@ -6705,6 +6706,7 @@ static void indexed_foreground_latency(const char *device)
 		}
 		uint64_t elapsed = monotonic_ns() - started;
 		unsigned long long deferred = io_metric(root, "recompress_foreground_deferrals") - deferrals;
+		unsigned long long yielded = io_metric(root, "recompress_scan_yields") - yields;
 		unsigned long long blocked = io_metric(root, "recompress_busy") - busy;
 		unsigned long long published = io_metric(root, "level10_commits") - commits;
 
@@ -6713,13 +6715,13 @@ static void indexed_foreground_latency(const char *device)
 		qsort(latency, SAMPLES, sizeof(*latency), compare_latency);
 		printf("VM: indexed %s foreground pwrite with recompression %s: %u samples in %llu ms, "
 		       "p50 %llu ns, p95 %llu ns, p99 %llu ns, busy %llu, "
-		       "foreground deferrals %llu, level10 commits %llu\n",
+		       "foreground deferrals %llu, scan yields %llu, level10 commits %llu\n",
 		       paced ? "paced" : "burst", enabled ? "enabled" : "disabled", SAMPLES,
 		       (unsigned long long)(elapsed / 1000000),
 		       (unsigned long long)latency[(SAMPLES * 50 + 99) / 100 - 1],
 		       (unsigned long long)latency[(SAMPLES * 95 + 99) / 100 - 1],
 		       (unsigned long long)latency[(SAMPLES * 99 + 99) / 100 - 1],
-		       blocked, deferred, published);
+		       blocked, deferred, yielded, published);
 		if (enabled && paced)
 			check(published > 0, "measure paced writes with a background commit during the pass");
 	}
