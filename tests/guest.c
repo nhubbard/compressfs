@@ -6242,9 +6242,20 @@ static void indexed_punch_powercut(bool fault, bool final)
 		      pread(fd, edges, sizeof(edges), 2 * CHUNK - 4) == sizeof(edges) &&
 		      !memcmp(edges, "BBBBCCCC", sizeof(edges)),
 		      "failed indexed data change leaves original data visible");
-		if (write_fault && final)
-			check(pwrite(fd, "retry", 5, 0) < 0 && errno == EIO,
-			      "uncertain indexed write freezes further publication");
+		if (write_fault && final) {
+			check(fsync(fd) < 0 && errno == error && fsync(fd) < 0 && errno == EIO,
+			      "indexed file sync reports the transport error and the frozen state");
+			check(fsync(root) < 0 && errno == EIO && syncfs(root) < 0 && errno == EIO &&
+			      ioctl(root, FIFREEZE, 0) < 0 && errno == EIO,
+			      "indexed directory sync, volume sync and freeze reject uncertain publication");
+			check(pwrite(fd, "retry", 5, 0) < 0 && errno == EIO &&
+			      mkdir(ROOT "/frozen-dir", 0700) < 0 && errno == EIO &&
+			      access(ROOT "/frozen-dir", F_OK) < 0 && errno == ENOENT,
+			      "uncertain indexed write blocks further data and namespace publication");
+		} else if (write_fault) {
+			check(fsync(fd) == 0 && fsync(root) == 0 && syncfs(root) == 0,
+			      "indexed preflush failure leaves the committed generation healthy");
+		}
 	} else if (write_fault) {
 		check(operation == 8 && fsync(fd) == 0 &&
 		      report_metric(root, STATS_XATTR, "sequence") == 1 &&
