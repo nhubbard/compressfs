@@ -368,7 +368,7 @@ elif [[ "$mode" == --indexed-attributes ]]; then
   attribute_fault=${VM_ATTRIBUTE_FAULT:-none}
   if (( nvme )) && [[ "$attribute_fault" == none ]]; then
     stage_tool "$mkfs_helper" /mkfs.compressfs
-    truncate -s 1048576 "$work/blank-attributes.cfs"
+    truncate -s $((8 * 4096)) "$work/blank-attributes.cfs"
   fi
   if [[ "$attribute_fault" == none ]]; then
     stage_tool "$cfsstat" /cfsstat

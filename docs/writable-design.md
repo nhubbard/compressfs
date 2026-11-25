@@ -182,8 +182,11 @@ partition workflow.
 `make vm-nvme-indexed-attribute-tools-4kn` runs the same workflow
 on emulated 4 KiB-sector NVMe namespaces, including the corrupted
 attribute fixture. It also formats a blank namespace with
-`mkfs.compressfs --force --attribute-format` and verifies a persistent
-attribute there. It is part of `make check-nvme-qualification`.
+`mkfs.compressfs --force --attribute-format`. The near-full fixture can
+stage a replacement value but lacks space for its metadata, so the
+write returns ENOSPC. After remount the original value is intact and a
+smaller retry can reuse the space. It is part of
+`make check-nvme-qualification`.
 The qualification also runs `make vm-nvme-indexed-attribute-powercut-4kn`,
 which abruptly stops the guest after syncing an xattr replacement or
 ACL-aware chmod on a 4 KiB-sector NVMe namespace. A fresh guest and

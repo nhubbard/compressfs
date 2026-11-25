@@ -9432,6 +9432,46 @@ static void verify_attribute_tools(void)
 	puts("VM: cp and tar preserve indexed data and metadata after remount");
 }
 
+static void verify_attribute_enospc(const char *device)
+{
+	char small[8];
+	char *external = malloc(3 * 4096);
+	struct stat before, after;
+	int root;
+	unsigned long long sequence, windows;
+
+	check(external != NULL, "allocate near-full attribute payload");
+	memset(external, 'x', 3 * 4096);
+	check(mount(device, ROOT, "compressfs", 0, NULL) == 0,
+	      "mount freshly formatted attribute volume");
+	root = open_file(ROOT);
+	check(fsetxattr(root, "user.mkfs", "ok", 2, XATTR_CREATE) == 0 &&
+	      fstat(root, &before) == 0 &&
+	      report_metric(root, STATS_XATTR, "free_data_bytes") == 3 * 4096 &&
+	      report_metric(root, STATS_XATTR, "largest_free_data_range_bytes") == 3 * 4096,
+	      "leave exactly enough contiguous space for the replacement value");
+	sequence = report_metric(root, STATS_XATTR, "sequence");
+	windows = io_metric(root, "write_windows");
+	check(fsetxattr(root, "user.mkfs", external, 3 * 4096, XATTR_REPLACE) == -1 &&
+	      errno == ENOSPC, "reject xattr replacement with no metadata space");
+	check(io_metric(root, "write_windows") > windows &&
+	      report_metric(root, STATS_XATTR, "sequence") == sequence &&
+	      !report_metric(root, STATS_XATTR, "frozen") &&
+	      report_metric(root, STATS_XATTR, "free_data_bytes") == 3 * 4096 &&
+	      fstat(root, &after) == 0 && before.st_ctim.tv_sec == after.st_ctim.tv_sec &&
+	      before.st_ctim.tv_nsec == after.st_ctim.tv_nsec &&
+	      fgetxattr(root, "user.mkfs", small, sizeof(small)) == 2 && !memcmp(small, "ok", 2),
+	      "ENOSPC after staging preserves the live attribute, ctime and free space");
+	check(close(root) == 0 && umount(ROOT) == 0 &&
+	      mount(device, ROOT, "compressfs", 0, NULL) == 0 &&
+	      getxattr(ROOT, "user.mkfs", small, sizeof(small)) == 2 && !memcmp(small, "ok", 2) &&
+	      setxattr(ROOT, "user.mkfs", "retry", 5, XATTR_REPLACE) == 0 &&
+	      getxattr(ROOT, "user.mkfs", small, sizeof(small)) == 5 && !memcmp(small, "retry", 5) &&
+	      umount(ROOT) == 0, "remount and reuse previously staged space for a smaller attribute");
+	free(external);
+	puts("VM: near-full xattr replacement preserves the committed checkpoint");
+}
+
 static void verify_indexed_attributes(void)
 {
 	char contents[16];
@@ -9475,11 +9515,7 @@ static void verify_indexed_attributes(void)
 		char *format[] = {"/mkfs.compressfs", "--force", "--attribute-format", "--uuid",
 				  "829e2b2fcbcd49d7a1dfbd492dfb4323", nvme_devices[3], NULL};
 		run_partition_command(format);
-		check(mount(nvme_devices[3], ROOT, "compressfs", 0, NULL) == 0 &&
-		      setxattr(ROOT, "user.mkfs", "ok", 2, XATTR_CREATE) == 0 &&
-		      getxattr(ROOT, "user.mkfs", value, sizeof(value)) == 2 &&
-		      !memcmp(value, "ok", 2) && umount(ROOT) == 0,
-		      "format and use attribute-capable NVMe volume with mkfs.compressfs");
+		verify_attribute_enospc(nvme_devices[3]);
 	}
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "mount verified attribute volume");
