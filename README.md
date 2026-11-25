@@ -672,7 +672,9 @@ checks that a mounted source is refused, and mounts the copy made from
 the detached source on a loop device. The runner checks the source
 checksum after salvage. The probe checks the removed aliases, preserved symlink, and zero-filled
 hole, then writes through the preserved link and verifies the bytes
-after remount and offline fsck.
+after remount and offline fsck. Use `make vm-nvme-indexed-salvage-4kn`
+for the 4 KiB logical-sector case. Both targets require the matching
+`LOOP_MODULE` and run under `make check-full`.
 [Recovery behavior and exit statuses](docs/format-v2.md#offline-checking-and-checkpoint-recovery)
 
 The system checker can dispatch through `fsck -t compressfs -a -f SOURCE`
