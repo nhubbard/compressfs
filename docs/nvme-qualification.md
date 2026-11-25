@@ -23,23 +23,47 @@ Run the checks below with device access and mount privileges. Use a fresh
 results directory for each run.
 
 ```sh
-set -e
+(
+set -eu
+test -b "$DEVICE"
+test "$(lsblk --noheadings --nodeps --output TYPE -- "$DEVICE")" = part
+test -d "$MOUNT"
+test -d "$RESULTS"
+mount_path=$(realpath -e -- "$MOUNT")
+results_path=$(realpath -e -- "$RESULTS")
+case "$results_path/" in
+    "$mount_path/"*) printf '%s\n' 'Results must be outside the test mount.' >&2; exit 1 ;;
+esac
+test -z "$(find "$mount_path" -mindepth 1 -maxdepth 1 -print -quit)"
+test -z "$(find "$results_path" -mindepth 1 -maxdepth 1 -print -quit)"
+if mountpoint -q -- "$mount_path"; then
+    printf '%s\n' 'Test mountpoint is already in use.' >&2
+    exit 1
+fi
+mounted=0
+trap 'if [ "$mounted" = 1 ]; then umount "$mount_path"; fi' EXIT
+
 rustc --edition=2021 -O tests/partition-workload.rs -o "$RESULTS/partition-workload"
 target/release/mkfs-compressfs --check "$DEVICE"
 target/release/mkfs-compressfs --force "$DEVICE"
-mount -t compressfs -o pair_readahead "$DEVICE" "$MOUNT"
-target/release/cfsstat --record "$RESULTS/history.sqlite" "$MOUNT"
-"$RESULTS/partition-workload" write "$MOUNT/qualification" 4 32 4 24 > "$RESULTS/write.json"
-target/release/cfsstat --record "$RESULTS/history.sqlite" "$MOUNT"
-umount "$MOUNT"
+mount -t compressfs -o pair_readahead "$DEVICE" "$mount_path"
+mounted=1
+target/release/cfsstat --record "$RESULTS/history.sqlite" "$mount_path"
+"$RESULTS/partition-workload" write "$mount_path/qualification" 4 32 4 24 > "$RESULTS/write.json"
+target/release/cfsstat --record "$RESULTS/history.sqlite" "$mount_path"
+umount "$mount_path"
+mounted=0
 target/release/fsck-compressfs -n "$DEVICE"
 target/release/cfsstat --record-offline-volume "$RESULTS/history.sqlite" "$DEVICE"
 target/release/cfsstat --check-space "$RESULTS/history.sqlite" 2 3
 target/release/cfsstat --history "$RESULTS/history.sqlite" > "$RESULTS/history.jsonl"
-mount -t compressfs -o ro,verify_allocations,pair_readahead "$DEVICE" "$MOUNT"
-"$RESULTS/partition-workload" verify "$MOUNT/qualification" 4 32 4 24 > "$RESULTS/verify.json"
-umount "$MOUNT"
+mount -t compressfs -o ro,verify_allocations,pair_readahead "$DEVICE" "$mount_path"
+mounted=1
+"$RESULTS/partition-workload" verify "$mount_path/qualification" 4 32 4 24 > "$RESULTS/verify.json"
+umount "$mount_path"
+mounted=0
 target/release/fsck-compressfs -n "$DEVICE"
+)
 ```
 
 The workload leaves about 384 MiB of logical file data. It syncs file
