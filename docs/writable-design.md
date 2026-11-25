@@ -46,6 +46,42 @@ this design. A v1 image keeps its read-only mount path.
   Reserve permanent space for the two checkpoint slots and a separate
   commit reserve sized for the worst-case metadata snapshot.
 
+## Shared writable mappings
+
+Indexed writes currently invalidate clean cached folios before
+publishing replacement extents. A shared read mapping can fault the
+new bytes back in after a buffered write. Shared write permission stays
+disabled, including upgrades through `mprotect`.
+
+Shared writable mappings need a different source of truth for each
+dirty chunk. The page cache must serve both mapped and syscall reads
+until the dirty data is committed. Use the VFS page-fault freeze guard
+and mapping invalidation lock to coordinate `page_mkwrite` with
+truncate and hole punch. Reserve space for a worst-case chunk and its
+copy-on-write metadata before granting write permission. The fault
+path needs to recheck that the folio still belongs to the inode and
+lies within EOF after locking it.
+
+Writeback must write-protect dirty mappings before copying their
+bytes, using the kernel folio dirty/writeback helpers. Merge dirty
+folios with the committed chunk while respecting EOF. Drop folio locks
+before waiting for checkpoint publication and keep a reference to
+the writeback snapshot until the new root is installed. A store that
+redirties the folio during I/O belongs to a later writeback epoch.
+Clear writeback state only for the completed snapshot and report
+errors through the mapping's writeback error sequence.
+
+Buffered writes, truncate, and punch must drain or merge overlapping
+dirty epochs before invalidating folios. Never wait for a folio while
+holding the checkpoint lock when its writeback needs that lock.
+`fsync` and `msync(MS_SYNC)` must wait for the checkpoint covering
+their dirty range. Freeze and remount read-only must stop new dirtying
+before draining outstanding epochs. Check the folio writeback and
+fault callbacks on both supported kernel lines before enabling shared
+write permissions. Qualify crossing a chunk boundary, concurrent
+mapped and buffered access, truncate, punch, ENOSPC, and abrupt
+shutdown after a successful sync.
+
 ## Persistent extended attributes and ACLs
 
 Indexed volumes currently expose generated accounting attributes. For

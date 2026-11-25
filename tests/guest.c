@@ -9643,10 +9643,16 @@ static void verify_indexed_attributes(void)
 	fd = open(ROOT "/sample", O_RDWR);
 	root = open_file(ROOT);
 	unsigned long long directory_reads = io_metric(root, "indexed_directory_page_reads");
-	check(fd >= 0 && pwrite(fd, "!", 1, 16) == 1 && fsync(fd) == 0 &&
+	check(fd >= 0, "open indexed attribute file for mapped-read coherence test");
+	char *mapping = mmap(NULL, sizeof(contents), PROT_READ, MAP_SHARED, fd, 0);
+	check(mapping != MAP_FAILED && mapping[0] == 'a' &&
+	      mprotect(mapping, sizeof(contents), PROT_READ | PROT_WRITE) == -1 && errno == EACCES,
+	      "read shared mapping and reject a writable protection upgrade");
+	check(pwrite(fd, "A", 1, 0) == 1 && fsync(fd) == 0 && *(volatile char *)mapping == 'A' &&
+	      munmap(mapping, sizeof(contents)) == 0 &&
 	      io_metric(root, "indexed_directory_page_reads") == directory_reads &&
 	      fgetxattr(fd, "user.fixture", value, sizeof(value)) == sizeof(value),
-	      "indexed write reuses verified namespace and attribute claims");
+	      "indexed write refreshes mapped reads and reuses verified attribute claims");
 	check(fstat(fd, &before) == 0, "read ctime before xattr update");
 	usleep(2000);
 	check(fsetxattr(fd, "user.empty", "", 0, XATTR_CREATE) == 0 &&
