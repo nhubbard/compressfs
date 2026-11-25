@@ -582,7 +582,7 @@ fn check_indexed_space(database: &Path, mounted: i64, offline: i64) -> io::Resul
     for key in [
         "volume_uuid_hi", "volume_uuid_lo", "sequence", "checkpoint_roots",
         "filesystem_bytes", "backing_device_bytes", "inodes", "orphan_inodes",
-        "orphan_allocated_bytes", "mapped_bytes", "stored_bytes", "allocated_bytes",
+        "orphan_allocated_bytes", "logical_bytes", "mapped_bytes", "stored_bytes", "allocated_bytes",
         "raw_extents", "zstd_extents", "retained_only_bytes", "retained_metadata_bytes",
         "retained_payload_bytes", "metadata_allocated_bytes", "checkpoint_slot_bytes",
         "free_data_bytes", "free_data_ranges", "largest_free_data_range_bytes",
@@ -613,6 +613,10 @@ fn check_space_totals(metrics: &BTreeMap<String, u64>) -> io::Result<()> {
     let ranges = metrics["free_data_ranges"];
     if occupied != u128::from(metrics["filesystem_bytes"])
         || retained != u128::from(metrics["retained_only_bytes"])
+        || metrics["mapped_bytes"] > metrics["logical_bytes"]
+        || metrics["stored_bytes"] > metrics["allocated_bytes"]
+        || metrics["orphan_inodes"] > metrics["inodes"]
+        || metrics["orphan_allocated_bytes"] > metrics["allocated_bytes"]
         || largest > free
         || (free == 0) != (largest == 0)
         || (free == 0) != (ranges == 0)
@@ -1275,6 +1279,12 @@ mod tests {
             ("largest_free_data_range_bytes", 4096),
             ("free_data_ranges", 2),
             ("filesystem_bytes", 32768),
+            ("logical_bytes", 8192),
+            ("mapped_bytes", 4096),
+            ("stored_bytes", 2048),
+            ("orphan_inodes", 0),
+            ("inodes", 2),
+            ("orphan_allocated_bytes", 0),
         ].into_iter().map(|(key, value)| (key.to_owned(), value)).collect();
         assert!(check_space_totals(&sample).is_ok());
         sample.insert("retained_payload_bytes".into(), u64::MAX);
@@ -1284,6 +1294,9 @@ mod tests {
         assert!(check_space_totals(&sample).is_err());
         sample.insert("allocated_bytes".into(), 4096);
         sample.insert("free_data_ranges".into(), 0);
+        assert!(check_space_totals(&sample).is_err());
+        sample.insert("free_data_ranges".into(), 2);
+        sample.insert("logical_bytes".into(), 1024);
         assert!(check_space_totals(&sample).is_err());
     }
 
