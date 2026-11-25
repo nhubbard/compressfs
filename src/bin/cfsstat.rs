@@ -54,6 +54,25 @@ extern "C" {
         arg: *mut c_void,
         error: *mut *mut c_char,
     ) -> c_int;
+    fn sqlite3_prepare_v2(
+        db: *mut c_void,
+        sql: *const c_char,
+        length: c_int,
+        statement: *mut *mut c_void,
+        tail: *mut *const c_char,
+    ) -> c_int;
+    fn sqlite3_bind_int64(statement: *mut c_void, slot: c_int, value: i64) -> c_int;
+    fn sqlite3_bind_blob(
+        statement: *mut c_void,
+        slot: c_int,
+        value: *const c_void,
+        length: c_int,
+        destructor: Option<unsafe extern "C" fn(*mut c_void)>,
+    ) -> c_int;
+    fn sqlite3_step(statement: *mut c_void) -> c_int;
+    fn sqlite3_reset(statement: *mut c_void) -> c_int;
+    fn sqlite3_clear_bindings(statement: *mut c_void) -> c_int;
+    fn sqlite3_finalize(statement: *mut c_void) -> c_int;
     fn sqlite3_errmsg(db: *mut c_void) -> *const c_char;
     fn sqlite3_close(db: *mut c_void) -> c_int;
 }
@@ -102,8 +121,63 @@ impl Database {
 
 impl Drop for Database {
     fn drop(&mut self) {
-        // SAFETY: This object owns the handle and prepares no outstanding statements.
+        // SAFETY: This object owns the handle, and statements borrow it.
         unsafe { sqlite3_close(self.0.as_ptr()) };
+    }
+}
+
+struct SampleInsert<'a> {
+    db: &'a Database,
+    statement: NonNull<c_void>,
+}
+
+impl<'a> SampleInsert<'a> {
+    fn prepare(db: &'a Database) -> io::Result<Self> {
+        let mut statement = ptr::null_mut();
+        let sql = c"INSERT INTO compressfs_samples_v1 (captured_ns, mount_path, space_json, io_json)
+                    VALUES (?1, ?2, CAST(?3 AS TEXT), CAST(?4 AS TEXT));";
+        // SAFETY: The database and SQL remain live and the output slot is exclusive.
+        db.check(unsafe {
+            sqlite3_prepare_v2(db.0.as_ptr(), sql.as_ptr(), -1, &mut statement, ptr::null_mut())
+        })?;
+        let statement = NonNull::new(statement)
+            .ok_or_else(|| io::Error::other("SQLite returned no insert statement"))?;
+        Ok(Self { db, statement })
+    }
+
+    fn insert(&mut self, captured_ns: i64, path: &[u8], space: &[u8], counters: &[u8]) -> io::Result<()> {
+        const SQLITE_DONE: c_int = 101;
+        let statement = self.statement.as_ptr();
+        let result = (|| {
+            // SAFETY: The statement is live and exclusively owned.
+            self.db.check(unsafe { sqlite3_bind_int64(statement, 1, captured_ns) })?;
+            for (slot, bytes) in [(2, path), (3, space), (4, counters)] {
+                let length = c_int::try_from(bytes.len())
+                    .map_err(|_| io::Error::other("SQLite sample field exceeds integer range"))?;
+                // SAFETY: A null destructor borrows bytes until bindings are cleared
+                // below. All inputs remain live even if a bind or step fails.
+                self.db.check(unsafe {
+                    sqlite3_bind_blob(statement, slot, bytes.as_ptr().cast(), length, None)
+                })?;
+            }
+            // SAFETY: All bound buffers and the statement are live.
+            match unsafe { sqlite3_step(statement) } {
+                SQLITE_DONE => Ok(()),
+                code => self.db.check(code),
+            }
+        })();
+        // SAFETY: Only this method owns the statement, and inputs remain live
+        // until both calls complete. Reset's status can repeat a step error.
+        let reset = unsafe { sqlite3_reset(statement) };
+        let cleared = unsafe { sqlite3_clear_bindings(statement) };
+        result.and_then(|()| self.db.check(reset)).and_then(|()| self.db.check(cleared))
+    }
+}
+
+impl Drop for SampleInsert<'_> {
+    fn drop(&mut self) {
+        // SAFETY: This object uniquely owns the statement and borrows its database.
+        unsafe { sqlite3_finalize(self.statement.as_ptr()) };
     }
 }
 
@@ -331,6 +405,7 @@ fn mounted_inventory(path: &Path) -> io::Result<BTreeMap<u64, (PathBuf, Vec<u8>)
     Ok(samples)
 }
 
+#[cfg(test)]
 fn sql_blob(bytes: &[u8]) -> String {
     let mut literal = String::from("X'");
     for byte in bytes {
@@ -391,16 +466,18 @@ fn save_samples<'a>(
     );
     let db = Database::open(&std::path::absolute(database)?, SQLITE_READWRITE_CREATE)?;
     db.exec(&sql)?;
+    let mut insert = SampleInsert::prepare(&db)?;
     for (path, space, io_stats) in samples {
-        let path = sql_blob(path.as_os_str().as_bytes());
-        let space = sql_blob(report_json(space, true)?.as_bytes());
+        let space = report_json(space, true)?;
         let io_json = io_stats.map(|report| report_json(report, false)).transpose()?;
-        let counters = sql_blob(io_json.as_deref().unwrap_or("{}").as_bytes());
-        db.exec(&format!(
-            "INSERT INTO compressfs_samples_v1 (captured_ns, mount_path, space_json, io_json)
-             VALUES ({captured_ns}, {path}, CAST({space} AS TEXT), CAST({counters} AS TEXT));"
-        ))?;
+        insert.insert(
+            captured_ns,
+            path.as_os_str().as_bytes(),
+            space.as_bytes(),
+            io_json.as_deref().unwrap_or("{}").as_bytes(),
+        )?;
     }
+    drop(insert);
     db.exec("COMMIT;")
 }
 
@@ -1150,6 +1227,20 @@ mod tests {
         write_history(&db, 0, None, None, &mut before).unwrap();
         let samples = [(path, b"version=1\n".as_slice(), None), (path, b"malformed".as_slice(), None)];
         assert!(save_samples(&db, 2, samples).is_err());
+
+        Database::open(&db, SQLITE_READWRITE_CREATE)
+            .unwrap()
+            .exec(
+                "CREATE TRIGGER reject_blocked BEFORE INSERT ON compressfs_samples_v1
+                 WHEN NEW.mount_path = CAST('/blocked' AS BLOB)
+                 BEGIN SELECT RAISE(ABORT, 'sample rejected'); END;",
+            )
+            .unwrap();
+        let valid = b"version=1\n".as_slice();
+        let error = save_samples(&db, 3, [(path, valid, None), (Path::new("/blocked"), valid, None)])
+            .unwrap_err();
+        assert!(error.to_string().contains("sample rejected"));
+
         let mut after = Vec::new();
         write_history(&db, 0, None, None, &mut after).unwrap();
         assert_eq!(before, after);
