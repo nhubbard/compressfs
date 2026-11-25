@@ -439,7 +439,9 @@ PYTHON
 elif [[ "$mode" == --indexed-write-enospc ]]; then
   mkdir "$work/tree"
   printf 'seed' > "$work/tree/sample"
-  "$mkfs" --indexed format "$work/powercut.cfs" 36864 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/tree"
+  blocks=9
+  if [[ "${VM_INDEXED_ENOSPC_COLD:-0}" == 1 ]]; then blocks=105; fi
+  "$mkfs" --indexed format "$work/powercut.cfs" "$((blocks * 4096))" 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/tree"
 elif [[ "$mode" == --indexed-wide ]]; then
   indexed_wide_extents=${VM_INDEXED_WIDE_EXTENTS:-131073}
   if [[ ! "$indexed_wide_extents" =~ ^[0-9]+$ ]]; then
@@ -1178,6 +1180,7 @@ fi
 probe_marker=
 if [[ "$mode" == --indexed-write-enospc ]]; then
   cmdline+=" compressfs_io_probe=indexed-write-enospc"
+  if [[ "${VM_INDEXED_ENOSPC_COLD:-0}" == 1 ]]; then cmdline+=" compressfs_enospc_cold=1"; fi
   probe_marker=COMPRESSFS_INDEXED_WRITE_ENOSPC_PASS
 elif [[ "$mode" == --indexed-mkfs ]]; then
   cmdline+=" compressfs_io_probe=indexed-mkfs"

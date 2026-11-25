@@ -89,6 +89,10 @@ chunk boundary. It verifies the exact byte count, file position,
 `EFAULT` with zero progress, and durable prefix after remount. The
 separate `vm-nvme-indexed-write-enospc` fixture leaves enough space for
 only the first chunk and verifies its committed prefix and retry behavior.
+With `VM_INDEXED_ENOSPC_COLD=1`, it starts with 99 free blocks and
+writes two full chunks. A correct batch defers the first chunk and
+compresses the second inline to preserve the raw-allocation reserve.
+The probe checks deferral accounting and both chunks after remount.
 Draft allocations exclude ranges owned by either published checkpoint
 and the current private root. The writer can publish a shorter staged
 prefix if a later edit fails. The indexed NVMe flush-fault suite writes

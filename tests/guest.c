@@ -7848,6 +7848,43 @@ static void verify_indexed_salvage(void)
 	puts("COMPRESSFS_INDEXED_SALVAGE_PASS");
 }
 
+static void verify_indexed_cold_batch_space(const char *device)
+{
+	unsigned char *expected = malloc(2 * CHUNK);
+	struct statfs space;
+	int fd, root;
+
+	check(expected != NULL, "allocate indexed cold batch data");
+	memset(expected, 'R', CHUNK);
+	memset(expected + CHUNK, 'Z', CHUNK);
+	check(mount(device, ROOT, "compressfs", 0, "verify_allocations,recompress=600") == 0,
+	      "mount indexed cold batch near the raw allocation reserve");
+	fd = open(ROOT "/sample", O_RDWR);
+	root = open_file(ROOT);
+	check(fd >= 0 && fstatfs(fd, &space) == 0 && space.f_bavail == 99,
+	      "allow one raw chunk and one compressed chunk without using the reserve");
+	check(write(fd, expected, 2 * CHUNK) == 2 * CHUNK && fsync(fd) == 0 &&
+	      report_metric(root, STATS_XATTR, "sequence") == 1,
+	      "publish both indexed chunks in one checkpoint");
+	check(report_metric(fd, STATS_XATTR, "raw_extents") == 1 &&
+	      report_metric(fd, STATS_XATTR, "zstd_extents") == 1 &&
+	      io_metric(root, "indexed_raw_deferrals") == 1 &&
+	      io_metric(root, "indexed_raw_deferred_bytes") == CHUNK,
+	      "account for raw deferral and inline compression within the batch");
+	close(root);
+	close(fd);
+	check(umount(ROOT) == 0 &&
+	      mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "remount the indexed cold batch");
+	fd = open_file(ROOT "/sample");
+	for (size_t offset = 0; offset < 2 * CHUNK; offset += 4096)
+		check_window(fd, expected, 2 * CHUNK, offset, 4096);
+	close(fd);
+	check(umount(ROOT) == 0, "unmount the checked indexed cold batch");
+	free(expected);
+	puts("VM: indexed cold batch falls back to inline compression near the reserve");
+}
+
 static void verify_indexed_write_enospc(void)
 {
 	struct statfs space;
@@ -7859,6 +7896,11 @@ static void verify_indexed_write_enospc(void)
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed ENOSPC devtmpfs");
 	load("/compressfs.ko", "");
 	device = probe_device();
+	if (getenv("compressfs_enospc_cold")) {
+		verify_indexed_cold_batch_space(device);
+		puts("COMPRESSFS_INDEXED_WRITE_ENOSPC_PASS");
+		return;
+	}
 	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
 	      "mount indexed volume with room for one write checkpoint");
 	fd = open(ROOT "/sample", O_RDWR);

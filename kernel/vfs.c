@@ -1994,13 +1994,10 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 		now_ns = timespec64_to_ns(&now);
 		if (input) {
 			struct cfs_indexed_write *prepared;
-			u64 reserve = s->info.chunk_size / CFS_BLOCK + 1;
-			u64 raw_budget = s->cold_seconds && s->info.free_blocks > reserve ?
-					 s->info.free_blocks - reserve : 0;
 
 			ret = cfs_prepare_write_indexed(&s->read, s->metadata, inode->i_ino, offset,
-						input, len, now_ns, raw_budget, &logical, &allocated,
-						&written, &prepared);
+						input, len, now_ns, s->cold_seconds != 0,
+						&logical, &allocated, &written, &prepared);
 			if (!ret) {
 				/* Readers can keep using the old roots during slot publication. */
 				WRITE_ONCE(s->private_checkpoint, true);

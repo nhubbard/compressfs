@@ -1493,7 +1493,7 @@ unsafe fn stage_indexed_chunk(
     offset: u64,
     input: &[u8],
     now_ns: i64,
-    raw_budget: u64,
+    defer_raw: bool,
     published_gaps: Option<&PagedGaps>,
 ) -> Result<StagedIndexedChunk> {
     use super::{disk_v2, kernel_crc32};
@@ -1572,12 +1572,28 @@ unsafe fn stage_indexed_chunk(
     // Legacy repacking always changes at least the leaf containing this inode.
     let inode_pages = if fits_timestamps { u64::from(mount.inode_height) } else { 1 };
     let metadata_pages = path.required() as u64 + inode_pages;
-    let defer = raw_bytes > PAGE as u64
+    let raw_blocks = raw_bytes / PAGE as u64;
+    let reserve_blocks = (CHUNK / PAGE + 1) as u64;
+    let required_blocks = raw_blocks + metadata_pages + reserve_blocks;
+    let allow_raw = defer_raw
+        && raw_blocks > 1
         && fits_timestamps
-        && raw_bytes / PAGE as u64 + metadata_pages <= raw_budget
-        && mount.space.largest_free_range >= raw_bytes
-        && (published_gaps.is_none()
-            || extent_wire::Reservation::plan(free_gaps(), raw_bytes, path.required()).is_some());
+        && required_blocks <= mount.space.free_bytes / PAGE as u64
+        && mount.space.largest_free_range >= raw_bytes;
+    let defer = allow_raw && if published_gaps.is_some() {
+        // Draft space can include blocks pinned by the older published root.
+        // Check both a contiguous payload and room for both metadata paths.
+        let mut blocks = 0;
+        let mut contiguous = false;
+        free_gaps().any(|gap| {
+            let pages = (gap.end - gap.start) / PAGE as u64;
+            blocks += pages;
+            contiguous |= pages >= raw_blocks;
+            contiguous && blocks >= required_blocks
+        })
+    } else {
+        true
+    };
     let packed = if !defer && raw_bytes > PAGE as u64 {
         // SAFETY: The transaction pins the device and owns the encoder workspace.
         unsafe { encode_indexed_payload(sb, &mut mount.encoder, &mut mount.encode_output, data)? }
@@ -1684,7 +1700,7 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
     input: *const u8,
     length: usize,
     now_ns: i64,
-    raw_budget: u64,
+    defer_raw: bool,
     logical: *mut u64,
     allocated: *mut u64,
     written: *mut usize,
@@ -1711,7 +1727,7 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
             let mut chunk = unsafe {
                 stage_indexed_chunk(
                     mount, scratch, state, number, offset, &input[..accepted],
-                    now_ns, raw_budget, None,
+                    now_ns, defer_raw, None,
                 )?
             };
             // SAFETY: C pins the device and serializes the live transaction.
@@ -1735,8 +1751,7 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
                     stage_indexed_chunk(
                         &mut updated, scratch, state, number, next_offset,
                         &input[accepted..accepted + size], now_ns,
-                        raw_budget.saturating_sub(deferred_bytes.div_ceil(PAGE) as u64),
-                        Some(published_gaps),
+                        defer_raw, Some(published_gaps),
                     )
                 };
                 core::mem::swap(&mut updated.encoder, &mut mount.encoder);

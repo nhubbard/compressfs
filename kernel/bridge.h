@@ -267,7 +267,7 @@ int cfs_overwrite_paged(struct cfs_read_state *read, u8 *state, u64 offset,
 			struct cfs_paged_space *verified_space, u32 *failure_stage);
 struct cfs_indexed_write;
 int cfs_prepare_write_indexed(struct cfs_read_state *read, u8 *state, u64 number,
-			      u64 offset, const u8 *input, size_t length, s64 now_ns, u64 raw_budget,
+			      u64 offset, const u8 *input, size_t length, s64 now_ns, bool defer_raw,
 			      u64 *logical, u64 *allocated, size_t *written,
 			      struct cfs_indexed_write **prepared);
 int cfs_publish_write_indexed(struct super_block *sb, struct cfs_indexed_write *prepared,
