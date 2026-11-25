@@ -69,6 +69,22 @@ targets and references whose extent does not fit its inode.
 
 ## NVMe and multiqueue I/O
 
+Run `VM_INDEXED_SUSTAINED_MIB=256 VM_TIMEOUT=300 make vm-nvme-indexed-concurrent-rw`
+to select a fully mapped write workload in place of the mixed-reader probe. The
+guest grows a file to the requested size, overwrites it in a second pass,
+and calls fsync after every MiB in each pass. After each pass it mounts
+read-only and compares every byte with a pattern that identifies the
+pass and logical sector. It also checks the file size and mapped bytes.
+The host then checks both retained checkpoints offline. The volume
+grows with the requested size, which can be set from 1 to 4096 MiB.
+This measures indexed commit costs on QEMU with a fixed sync cadence
+and deterministic data.
+A 256 MiB QEMU run verified growth and overwrite after remount. Each
+pass published 2,048 checkpoints. The indexed write iterator currently
+publishes each 128 KiB chunk separately even for a 1 MiB write. Bounded
+multi-chunk publication should keep existing short-write behavior on
+copy faults and ENOSPC, and retain the checkpoint flush ordering.
+
 The `vm-nvme-indexed-wide` probe mounts an indexed volume with 131,073
 extents by default, appends one more, and grows an existing extent. In
 sparse mode it also overwrites an interior extent and checks that the

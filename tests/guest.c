@@ -6952,10 +6952,77 @@ static void compare_sequential_nvme_folios(const char *device, dev_t dev)
 	free(data);
 }
 
+static void fill_sustained_batch(unsigned char *buffer, size_t bytes,
+				 uint64_t offset, unsigned int pass)
+{
+	for (size_t i = 0; i < bytes; i += 4096) {
+		uint64_t sector = (offset + i) / 4096;
+
+		memset(buffer + i, pass, 4096);
+		memcpy(buffer + i, &sector, sizeof(sector));
+	}
+}
+
+static void sustained_nvme_writes(const char *device, unsigned long mib)
+{
+	const size_t batch = 1024 * 1024;
+	const uint64_t length = (uint64_t)mib * batch;
+	unsigned char *expected = malloc(batch);
+	unsigned char *actual = malloc(batch);
+
+	check(expected && actual, "allocate sustained NVMe I/O buffers");
+	for (unsigned int pass = 1; pass <= 2; pass++) {
+		uint64_t start, elapsed;
+		unsigned long long sequence, commits;
+		struct stat st;
+		int fd, root;
+
+		check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
+		      "mount indexed NVMe for sustained writes");
+		root = open_file(ROOT);
+		sequence = report_metric(root, STATS_XATTR, "sequence");
+		fd = open(ROOT "/writer", O_WRONLY);
+		check(fd >= 0, "open sustained writer");
+		start = monotonic_ns();
+		for (uint64_t offset = 0; offset < length; offset += batch) {
+			fill_sustained_batch(expected, batch, offset, pass);
+			check(pwrite(fd, expected, batch, offset) == (ssize_t)batch,
+			      "write full sustained batch");
+			check(fsync(fd) == 0, "sync sustained batch");
+		}
+		elapsed = monotonic_ns() - start;
+		commits = report_metric(root, STATS_XATTR, "sequence") - sequence;
+		printf("VM: indexed NVMe %s %lu MiB with 1 MiB fsync cadence in %llu ns, "
+		       "%llu checkpoints\n", pass == 1 ? "growth" : "overwrite", mib,
+		       (unsigned long long)elapsed, commits);
+		close(root);
+		check(close(fd) == 0, "close sustained writer");
+		check(umount(ROOT) == 0, "unmount after sustained writes");
+		check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+		      "remount sustained volume read-only");
+		fd = open_file(ROOT "/writer");
+		check(fstat(fd, &st) == 0 && (uint64_t)st.st_size == length,
+		      "sustained file size after remount");
+		check(report_metric(fd, STATS_XATTR, "mapped_bytes") == length,
+		      "sustained file has no sparse holes");
+		for (uint64_t offset = 0; offset < length; offset += batch) {
+			fill_sustained_batch(expected, batch, offset, pass);
+			check(pread(fd, actual, batch, offset) == (ssize_t)batch &&
+			      !memcmp(expected, actual, batch), "verify sustained batch after remount");
+		}
+		close(fd);
+		check(umount(ROOT) == 0, "unmount verified sustained volume");
+	}
+	free(actual);
+	free(expected);
+}
+
 static void concurrent_nvme_probe(int writable)
 {
 	const char *device;
 	const char *workspace_option = getenv("compressfs_read_workspaces");
+	const char *sustained_option = getenv("compressfs_sustained_mib");
+	unsigned long sustained_mib = sustained_option ? strtoul(sustained_option, NULL, 10) : 0;
 	bool wide_payload = getenv("compressfs_nvme_wide") != NULL;
 	bool indexed = getenv("compressfs_concurrent_indexed") != NULL;
 	struct stat device_stat;
@@ -6983,6 +7050,10 @@ static void concurrent_nvme_probe(int writable)
 		compare_sequential_nvme_folios(device, device_stat.st_rdev);
 	}
 
+	if (indexed && sustained_mib) {
+		sustained_nvme_writes(device, sustained_mib);
+		goto unmount_sysfs;
+	}
 	for (int pass = 0; pass < (indexed ? 3 : writable ? 4 : 2); pass++) {
 		int concurrent = pass != 0;
 		int mixed = pass >= 2;
@@ -7186,6 +7257,7 @@ static void concurrent_nvme_probe(int writable)
 		}
 		check(umount(ROOT) == 0, "unmount NVMe image");
 	}
+unmount_sysfs:
 	check(umount("/sys") == 0, "unmount NVMe stats sysfs");
 	if (wide_payload) {
 		trace_setting("/trace/events/block/block_rq_issue/enable", "0");

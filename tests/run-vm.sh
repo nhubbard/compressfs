@@ -66,6 +66,14 @@ case "$concurrent_format:$mode" in
   v2:*|indexed:--concurrent-rw) ;;
   *) printf 'VM_CONCURRENT_RW_FORMAT must be v2 or indexed for the writable concurrency probe\n' >&2; exit 2 ;;
 esac
+sustained_mib=${VM_INDEXED_SUSTAINED_MIB:-0}
+if [[ "$sustained_mib" != 0 ]]; then
+  if [[ "$concurrent_format:$mode" != indexed:--concurrent-rw ||
+        ! "$sustained_mib" =~ ^[1-9][0-9]{0,3}$ ]] || (( sustained_mib > 4096 )); then
+    printf 'VM_INDEXED_SUSTAINED_MIB requires the indexed writable NVMe probe and a size from 1 to 4096 MiB\n' >&2
+    exit 2
+  fi
+fi
 nvme_sector=${VM_NVME_LOGICAL_SECTOR:-512}
 case "$nvme_sector:$mode" in
   512:*|4096:--indexed-format|4096:--indexed-mkfs|4096:--indexed-power-cut|4096:--indexed-punch-power-cut|4096:--paged-power-cut) ;;
@@ -199,7 +207,7 @@ print(f"{crc:08x}")' "$work/file0" > "$work/root/fixtures/nvme-file0.crc"
     mkdir "$work/tree"
     mv "$work/"file{0..3} "$work/tree/"
     touch "$work/tree/"writer{,2}
-    "$mkfs" --indexed format "$work/powercut.cfs" $((72 * 1024 * 1024)) \
+    "$mkfs" --indexed format "$work/powercut.cfs" $(((72 + sustained_mib) * 1024 * 1024)) \
       1f43bf7fc46843c0a82cfca781a438cc "$work/tree"
   elif [[ "$mode" == --concurrent-rw ]]; then
     "$mkfs" --v2 format "$work/powercut.cfs" $((72 * 1024 * 1024)) \
@@ -1274,7 +1282,7 @@ elif [[ "$mode" == --concurrent ]]; then
 elif [[ "$mode" == --concurrent-rw ]]; then
   cmdline+=" compressfs_io_probe=concurrent-rw"
   if [[ "$concurrent_format" == indexed ]]; then
-    cmdline+=" compressfs_concurrent_indexed=1"
+    cmdline+=" compressfs_concurrent_indexed=1 compressfs_sustained_mib=$sustained_mib"
   fi
   probe_marker=COMPRESSFS_CONCURRENT_NVME_PASS
 elif [[ "$mode" == --trim || "$mode" == --fitrim || "$mode" == --paged-fitrim ]]; then
