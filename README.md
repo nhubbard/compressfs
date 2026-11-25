@@ -187,6 +187,11 @@ Writable paged and indexed mounts automatically verify allocation ownership.
 Use `-o ro,verify_allocations` to request the same allocation walk on a
 read-only mount.
 
+Run `mkfs.compressfs --check "$DEVICE"` to verify the exclusive device
+claim, blank checkpoint slots, and capacity without writing to the device.
+The check needs the same access as formatting and releases its claim on
+exit. Formatting checks eligibility again.
+
 For an empty extended-format volume, install the tools and run
 `mkfs.compressfs --force "$DEVICE"`. The helper generates a random
 UUID and requires an unmounted block device with zeroed checkpoint slots.

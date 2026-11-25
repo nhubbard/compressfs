@@ -8279,6 +8279,10 @@ static void verify_indexed_mkfs(void)
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "native mkfs devtmpfs");
 	load("/compressfs.ko", "");
 	const char *device = probe_device();
+	char *preflight[] = {"/mkfs.compressfs", "--check", (char *)device, NULL};
+
+	expect_partition_command(preflight, 0);
+	expect_partition_command(preflight, 0);
 	expect_native_mkfs(device, false, NULL, 1);
 	expect_native_mkfs(device, true, "00000000000000000000000000000000", 1);
 	expect_native_mkfs(device, true, "829e2b2f-cbcd-49d7-a1df-bd492dfb432-", 1);
@@ -8293,12 +8297,14 @@ static void verify_indexed_mkfs(void)
 	      !memcmp(uuid.uuid, expected_uuid, sizeof(expected_uuid)),
 	      "native mkfs preserves the requested volume UUID");
 	close(fd);
+	expect_partition_command(preflight, 1);
 	expect_native_mkfs(device, true, NULL, 1);
 	fd = open(ROOT "/file", O_CREAT | O_EXCL | O_WRONLY, 0644);
 	check(fd >= 0 && write(fd, "seed", 4) == 4 && fsync(fd) == 0 && close(fd) == 0 &&
 	      symlink("file", ROOT "/link") == 0,
 	      "create a file and symbolic link on the newly formatted volume");
 	check(umount(ROOT) == 0, "unmount the newly initialized volume");
+	expect_partition_command(preflight, 1);
 	expect_native_mkfs(device, true, NULL, 1);
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "remount after the refusal to format an existing volume");

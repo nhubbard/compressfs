@@ -1115,9 +1115,25 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     }
 }
 
+fn open_empty_format_device(device: &Path) -> io::Result<(File, u64)> {
+    let (image, capacity) = crate::check::open_blank_format_device(device)?;
+    if !capacity.is_multiple_of(PAGE_SIZE as u64) {
+        return Err(invalid("backing storage size must be aligned to 4096 bytes"));
+    }
+    if capacity < DATA_START + PAGE_SIZE as u64 {
+        return Err(io::ErrorKind::StorageFull.into());
+    }
+    Ok((image, capacity))
+}
+
+/// Check the device claim, blank checkpoint slots, and empty-volume geometry.
+pub fn check_empty_format_device(device: &Path) -> io::Result<u64> {
+    open_empty_format_device(device).map(|(_, capacity)| capacity)
+}
+
 /// Claim and initialize a blank device with an empty extended indexed volume.
 pub fn format_empty_device(device: &Path, id: [u8; 16]) -> io::Result<()> {
-    let (image, capacity) = crate::check::open_blank_format_device(device)?;
+    let (image, capacity) = open_empty_format_device(device)?;
     let mut tree = SourceTree::default();
     tree.inputs.push(Input {
         inode: InodeRecord {

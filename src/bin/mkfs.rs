@@ -8,13 +8,18 @@ use std::{
     process::ExitCode,
 };
 
-const USAGE: &str = "Usage: mkfs.compressfs --force [--uuid UUID] DEVICE";
+const USAGE: &str = "Usage: mkfs.compressfs --force [--uuid UUID] DEVICE\n       mkfs.compressfs --check DEVICE";
 
 fn run() -> io::Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let (device, id) = match args.as_slice() {
         [help] if help == "--help" => {
             println!("{USAGE}");
+            return Ok(());
+        }
+        [check, device] if check == "--check" => {
+            let bytes = compressfs::check_empty_format_device(Path::new(device))?;
+            println!("Blank device with {bytes} bytes available for an empty CompressFS volume");
             return Ok(());
         }
         [force, device] if force == "--force" => (device, random_uuid()?),
