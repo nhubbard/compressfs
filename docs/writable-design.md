@@ -97,7 +97,9 @@ must also present the old reader with one new slot and one old slot.
 Attribute updates need the same copy-on-write publication and flush
 ordering as inode changes. Publish the new attribute root and the
 inode's ctime together. Claim variable-length value blocks as well as
-index pages in both retained roots. Keep attributes attached to the
+index pages in both retained roots. Transaction validation now includes
+these claims in the same allocation map used for extents and namespace
+metadata. Keep attributes attached to the
 inode across rename, hard links, and unlink with a live descriptor.
 Release their claims when the orphan is finally removed. Extend
 fsck, space inspection, trim, repair, and salvage to check attribute

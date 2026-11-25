@@ -139,6 +139,7 @@ struct IndexedMount {
     verified: bool,
     checkpoint: IndexedCheckpoint,
     attribute_root: Option<u64>,
+    attribute_allocations: KVVec<AttributeAllocation>,
     inodes: KVVec<MountedInode>,
     inode_height: u8,
     entries: KVVec<Name>,
@@ -785,6 +786,7 @@ fn load_namespace(
         verified: verify,
         checkpoint,
         attribute_root: None,
+        attribute_allocations: KVVec::new(),
         inodes: KVVec::new(),
         inode_height: 0,
         entries: KVVec::new(),
@@ -1145,13 +1147,24 @@ fn load_mount_namespace(
     verify: bool,
     writable: bool,
     pages: &mut [extent_wire::Page],
-) -> Result<(IndexedMount, PagedClaims, KVVec<AttributeAllocation>)> {
-    use super::attribute_page::{self, Value};
-
+) -> Result<(IndexedMount, PagedClaims)> {
     let (mut mount, mut claims) =
         load_namespace(sb, checkpoint, verify, writable, None, &[], true, None, pages)?;
+    load_attribute_claims(sb, attribute_root, &mut mount, &mut claims, pages)?;
+    Ok((mount, claims))
+}
+
+fn load_attribute_claims(
+    sb: *mut c_void,
+    attribute_root: Option<u64>,
+    mount: &mut IndexedMount,
+    claims: &mut PagedClaims,
+    pages: &mut [extent_wire::Page],
+) -> Result {
+    use super::attribute_page::{self, Value};
+
+    let checkpoint = mount.checkpoint;
     let mut values = KVVec::new();
-    mount.attribute_root = attribute_root;
     if let Some(attribute_root) = attribute_root.filter(|&root| root != 0) {
         let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
         let mut scratch = Buffer::new(64 * 1024)?;
@@ -1198,7 +1211,9 @@ fn load_mount_namespace(
         }
         values.sort_unstable_by_key(|claim| claim.range.start);
     }
-    Ok((mount, claims, values))
+    mount.attribute_root = attribute_root;
+    mount.attribute_allocations = values;
+    Ok(())
 }
 
 fn verify_retained_attribute_values(
@@ -1280,7 +1295,7 @@ unsafe extern "C" fn cfs_load_indexed(
             0
         };
         let recoverable = |error| !writable && (error == euclean() || error == EIO);
-        let (mut mount, claims, attributes) = match load_mount_namespace(
+        let (mut mount, claims) = match load_mount_namespace(
             sb, retained.current, current_attributes, verify, writable, pages,
         ) {
             Ok(loaded) => loaded,
@@ -1321,8 +1336,8 @@ unsafe extern "C" fn cfs_load_indexed(
         if retained.degraded {
             mount.space.payload = claims.payload;
         } else if verify {
-            if let Some((prior, _, prior_attributes)) = previous.as_ref() {
-                verify_retained_attribute_values(&attributes, prior_attributes)?;
+            if let Some((prior, _)) = previous.as_ref() {
+                verify_retained_attribute_values(&mount.attribute_allocations, &prior.attribute_allocations)?;
                 if mount.inodes.iter().any(|inode| {
                     inode.record.number < prior.checkpoint.next_inode
                         && prior.inode_index(inode.record.number).is_err()
@@ -1332,7 +1347,7 @@ unsafe extern "C" fn cfs_load_indexed(
             }
             let older = previous
                 .as_ref()
-                .map_or(&[][..], |(_, claims, _)| &claims.sorted);
+                .map_or(&[][..], |(_, claims)| &claims.sorted);
             let mut gaps = PagedGaps::new();
             mount.space = merge_paged_claims(&claims, older, checkpoint.capacity, |gap| {
                 if writable {
@@ -1610,15 +1625,23 @@ unsafe fn validate_indexed_update(
         let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
         // The prior totals cover unchanged extent claims. A path edit supplies
         // the precise removal and insertion; other tree edits require a walk.
-        let verified_mount = (next.capacity == current.capacity
+        let attribute_root = mount.attribute_root;
+        // The incremental merge currently tracks edits to extent and namespace
+        // claims. Attribute volumes with live attributes use a full walk.
+        let full_attribute_walk = attribute_root.is_some_and(|root| root != 0);
+        let verified_mount = (!full_attribute_walk
+            && next.capacity == current.capacity
             && (next.extent_root == current.extent_root || !extent_edits.is_empty()))
             .then_some(&*mount);
         let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
-        let (mut updated, claims) =
+        let tracked_edits = if full_attribute_walk { &[] } else { extent_edits };
+        let (mut updated, mut claims) =
             load_namespace(
                 sb, next, true, true, verified_mount,
-                extent_edits, false, Some(&mut claim_cache), pages,
+                tracked_edits, false, Some(&mut claim_cache), pages,
             )?;
+        load_attribute_claims(sb, attribute_root, &mut updated, &mut claims, pages)?;
+        verify_retained_attribute_values(&updated.attribute_allocations, &mount.attribute_allocations)?;
         // SAFETY: The device is pinned for checkpoint validation.
         let (space, gaps) =
             unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity) }?;
