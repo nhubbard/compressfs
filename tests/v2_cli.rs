@@ -2308,6 +2308,43 @@ fn indexed_formatter_imports_links_only_in_the_extended_format() {
     assert_eq!(previous.stdout, target);
     let path = scratch.0.join("index");
     let mut bytes = fs::read(&path).unwrap();
+
+    // Give the newest checkpoint a separate link target so its corruption
+    // cannot also damage the older checkpoint's copy.
+    let fallback = scratch.0.join("link-fallback");
+    fs::copy(&path, &fallback).unwrap();
+    let file = OpenOptions::new().read(true).write(true).open(&fallback).unwrap();
+    let mut slot = [0; 4096];
+    file.read_exact_at(&mut slot, 4096).unwrap();
+    let mut latest = compressfs::indexed_checkpoint::IndexedCheckpoint::decode(&slot, 4096, 65536).unwrap();
+    let mut records = Vec::new();
+    compressfs::extent_tree::walk(
+        latest.extent_root, 8192, latest.capacity, latest.sequence,
+        |offset, page| file.read_exact_at(page, offset),
+        |key, mut extent| {
+            if key == (2, 0) {
+                extent.offset = 15 * 4096;
+                extent.generation = latest.sequence;
+            }
+            records.push(Ok((key, extent)));
+            Ok(())
+        },
+    ).unwrap();
+    latest.extent_root = compressfs::extent_tree::build(
+        14 * 4096, 15 * 4096, 8192, latest.capacity, latest.sequence, records,
+        |offset, page| file.write_all_at(page, offset),
+    ).unwrap();
+    file.write_all_at(target, 15 * 4096).unwrap();
+    latest.encode(&mut slot).unwrap();
+    file.write_all_at(&slot, 4096).unwrap();
+    assert_eq!(scratch.fsck(&["-n", "link-fallback"]).status.code(), Some(0));
+    file.write_all_at(&[0], 15 * 4096).unwrap();
+    let recovered = run(&["readlink", "link-fallback", "2"]);
+    assert!(recovered.status.success(), "{:?}", recovered.stderr);
+    assert_eq!(recovered.stdout, target);
+    assert!(String::from_utf8_lossy(&recovered.stderr).contains("surviving checkpoint 0"));
+    assert_eq!(scratch.fsck(&["-n", "link-fallback"]).status.code(), Some(4));
+
     let mut damaged_payload = bytes.clone();
     let payload = damaged_payload
         .windows(b"salvage-payload".len())
