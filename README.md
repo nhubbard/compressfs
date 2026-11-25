@@ -470,6 +470,8 @@ measures `write` plus `fsync` without and then with concurrent discard,
 and verifies the final write after remount. Both passes report median
 and maximum latency. `make vm-nvme-fitrim-4kn` runs the fixed-table
 and paged variants on 4 KiB logical sectors. Both are in `make check-full`.
+The indexed partition suites also race FITRIM against synced overwrites,
+check both checkpoints offline, and verify the final bytes after remount.
 
 Run `make check-full` with the same kernel settings to run the complete
 guest regression matrix. It includes the block-device tools, injected

@@ -5771,6 +5771,30 @@ static void verify_accounting_series_unmount(void)
 	free(row);
 }
 
+enum { TRIM_RACE_SAMPLES = 16 };
+
+static void verify_trim_with_writes(int root, int fd);
+
+static void partition_indexed_trim_race(const char *device)
+{
+	const char *path = ROOT "/work/trim-race";
+	unsigned char expected[4096];
+	int root = open_file(ROOT);
+	int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+
+	check(fd >= 0, "create the indexed trim-race file");
+	verify_trim_with_writes(root, fd);
+	check(close(fd) == 0 && close(root) == 0 && umount(ROOT) == 0,
+	      "unmount after concurrent indexed writes and discard");
+	expect_offline_check(device, "-n", NULL, 0);
+	check(mount(device, ROOT, "compressfs", 0, "pair_readahead") == 0,
+	      "remount the indexed trim-race file");
+	fd = open_file(path);
+	memset(expected, 'a' + TRIM_RACE_SAMPLES - 1, sizeof(expected));
+	check_window(fd, expected, sizeof(expected), 0, sizeof(expected));
+	check(close(fd) == 0 && unlink(path) == 0, "remove the checked indexed trim-race file");
+}
+
 static void indexed_format_device(bool recovered, bool repair_in_place)
 {
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed format devtmpfs");
@@ -6002,6 +6026,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	partition_range_copy();
 	partition_indexed_model(device);
 	partition_indexed_append(device);
+	partition_indexed_trim_race(device);
 	verify_partition_short_write();
 	partition_file_commands();
 	punch_indexed_fixture();
@@ -8063,8 +8088,6 @@ static void paged_checkpoint_read_fault(void)
 	detach(loop);
 	puts("COMPRESSFS_PAGED_CHECKPOINT_READ_FAULT_PASS");
 }
-
-enum { TRIM_RACE_SAMPLES = 16 };
 
 struct trim_interval { uint64_t start, end; };
 
