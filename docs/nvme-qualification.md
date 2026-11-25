@@ -81,6 +81,26 @@ target/release/cfsstat --check-space "$RESULTS/history.sqlite" 4 3
 "$RESULTS/partition-workload" verify "$mount_path/qualification" 4 32 4 24 > "$RESULTS/verify.json"
 target/release/cfsstat --record "$RESULTS/history.sqlite" "$mount_path"
 target/release/cfsstat --delta "$RESULTS/history.sqlite" 4 5 > "$RESULTS/verify-io.json"
+python3 - "$RESULTS" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+results = Path(sys.argv[1])
+for phase in ("write", "verify"):
+    workload = json.loads((results / f"{phase}.json").read_text())
+    metrics = json.loads((results / f"{phase}-io.json").read_text())["io_delta"]
+    for counter, field in (
+        ("read_iter_bytes", "logical_read_bytes"),
+        ("indexed_write_committed_bytes", "logical_written_bytes"),
+    ):
+        actual = int(metrics[counter])
+        expected = workload[field]
+        if actual != expected:
+            raise SystemExit(f"{phase}: {counter}={actual}, expected {expected}")
+    if phase == "verify" and int(metrics["write_bytes"]) != 0:
+        raise SystemExit("verify: read-only verification issued backing writes")
+PYTHON
 target/release/cfsstat --history "$RESULTS/history.sqlite" > "$RESULTS/history.jsonl"
 umount "$mount_path"
 mounted=0
@@ -96,7 +116,9 @@ The space check compares the last mounted
 sample with the offline sample for the same volume UUID and checkpoint
 sequence. It checks allocation, retention, and free-space counters.
 The two I/O delta files cover the write and post-remount verification
-phases independently. Divide `backing_per_user_bps.indexed_write` from
+phases independently. The run checks that both deltas reconcile with the
+workload counts and that read-only verification issued no backing writes.
+Divide `backing_per_user_bps.indexed_write` from
 the write delta by 10,000 to report write amplification as a ratio.
 Each fsck writes a separate log, and
 either failure stops the qualification. The environment log captures the
