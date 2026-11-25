@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! Indexed extended-attribute leaves ordered by inode and full attribute name.
+
+use crate::{
+    extent_wire::{valid_offset, Geometry, Page, PAGE_SIZE},
+    format::crc32,
+    slotted_leaf::{u16_at, SlottedLeaf, CRC, HEADER, SLOT},
+};
+
+const MAGIC: &[u8; 8] = b"CFSXAT01";
+const PREFIX: usize = 28;
+const NAME_MAX: usize = 255;
+const INLINE_MAX: usize = 1024;
+const VALUE_MAX: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Value<'a> {
+    Inline(&'a [u8]),
+    External {
+        offset: u64,
+        len: u32,
+        checksum: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Attribute<'a> {
+    pub(crate) inode: u64,
+    pub(crate) name: &'a [u8],
+    pub(crate) value: Value<'a>,
+}
+
+impl<'a> Attribute<'a> {
+    fn key(self) -> (u64, &'a [u8]) {
+        (self.inode, self.name)
+    }
+
+    fn valid(self, geometry: Geometry, leaf: u64) -> bool {
+        if self.inode == 0
+            || self.name.len() > NAME_MAX
+            || self.name.contains(&0)
+            || self.name.starts_with(b"system.compressfs.")
+            || ![b"user.".as_slice(), b"trusted.", b"security.", b"system."]
+                .into_iter()
+                .any(|prefix| {
+                    self.name
+                        .strip_prefix(prefix)
+                        .is_some_and(|suffix| !suffix.is_empty())
+                })
+        {
+            return false;
+        }
+        match self.value {
+            Value::Inline(bytes) => bytes.len() <= INLINE_MAX,
+            Value::External { offset, len, .. } => {
+                if !(INLINE_MAX + 1..=VALUE_MAX).contains(&(len as usize)) {
+                    return false;
+                }
+                let allocated = u64::from(len).next_multiple_of(PAGE_SIZE as u64);
+                valid_offset(offset, allocated, geometry.start, geometry.capacity)
+                    && !(offset..offset + allocated).contains(&leaf)
+            }
+        }
+    }
+
+    fn row_len(self) -> usize {
+        PREFIX
+            + self.name.len()
+            + match self.value {
+                Value::Inline(bytes) => bytes.len(),
+                Value::External { .. } => 0,
+            }
+    }
+}
+
+fn decode_record(bytes: &[u8]) -> Option<Attribute<'_>> {
+    let (prefix, tail) = bytes.split_at_checked(PREFIX)?;
+    let (name, tail) = tail.split_at_checked(u16_at(prefix, 24))?;
+    let inode = u64::from_le_bytes(prefix[..8].try_into().ok()?);
+    let offset = u64::from_le_bytes(prefix[8..16].try_into().ok()?);
+    let len = u32::from_le_bytes(prefix[16..20].try_into().ok()?);
+    let checksum = u32::from_le_bytes(prefix[20..24].try_into().ok()?);
+    if prefix[26..28] != [0; 2] {
+        return None;
+    }
+    let value = if offset == 0 {
+        if checksum != 0 {
+            return None;
+        }
+        Value::Inline(tail.get(..len as usize)?)
+    } else {
+        Value::External {
+            offset,
+            len,
+            checksum,
+        }
+    };
+    Some(Attribute { inode, name, value })
+}
+
+pub(crate) struct AttributeLeaf<'a>(SlottedLeaf<'a>);
+
+impl<'a> AttributeLeaf<'a> {
+    pub(crate) fn decode(page: &'a Page, address: u64, geometry: Geometry) -> Option<Self> {
+        let mut previous = None;
+        SlottedLeaf::decode(page, MAGIC, address, geometry, PREFIX + 1, |bytes| {
+            let entry = decode_record(bytes)?;
+            if !entry.valid(geometry, address) || previous.is_some_and(|key| key >= entry.key()) {
+                return None;
+            }
+            previous = Some(entry.key());
+            Some(entry.row_len())
+        })
+        .map(Self)
+    }
+
+    pub(crate) fn records(&self) -> impl ExactSizeIterator<Item = Attribute<'a>> + '_ {
+        (0..self.0.count())
+            .map(|index| decode_record(self.0.row(index)).expect("validated attribute row"))
+    }
+
+    pub(crate) fn encode(
+        page: &mut Page,
+        address: u64,
+        geometry: Geometry,
+        records: &[Attribute<'_>],
+    ) -> Option<()> {
+        let count = records.len();
+        if !(1..=(CRC - HEADER) / (SLOT + PREFIX + 1)).contains(&count) {
+            return None;
+        }
+        page.fill(0);
+        page[..8].copy_from_slice(MAGIC);
+        page[8..16].copy_from_slice(&address.to_le_bytes());
+        page[16..18].copy_from_slice(&(count as u16).to_le_bytes());
+        let mut next = HEADER + count * SLOT;
+        for (index, entry) in records.iter().enumerate() {
+            if !entry.valid(geometry, address) {
+                return None;
+            }
+            let slot = HEADER + index * SLOT;
+            page[slot..slot + SLOT].copy_from_slice(&(next as u16).to_le_bytes());
+            let row = page.get_mut(next..CRC)?.get_mut(..entry.row_len())?;
+            row[..8].copy_from_slice(&entry.inode.to_le_bytes());
+            row[24..26].copy_from_slice(&(entry.name.len() as u16).to_le_bytes());
+            let value_at = PREFIX + entry.name.len();
+            row[PREFIX..value_at].copy_from_slice(entry.name);
+            match entry.value {
+                Value::Inline(bytes) => {
+                    row[16..20].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+                    row[value_at..].copy_from_slice(bytes);
+                }
+                Value::External {
+                    offset,
+                    len,
+                    checksum,
+                } => {
+                    row[8..16].copy_from_slice(&offset.to_le_bytes());
+                    row[16..20].copy_from_slice(&len.to_le_bytes());
+                    row[20..24].copy_from_slice(&checksum.to_le_bytes());
+                }
+            }
+            next += row.len();
+        }
+        let checksum = crc32(&page[..CRC]);
+        page[CRC..].copy_from_slice(&checksum.to_le_bytes());
+        AttributeLeaf::decode(page, address, geometry).map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BLOCK: u64 = PAGE_SIZE as u64;
+    const LEAF: u64 = 2 * BLOCK;
+
+    #[test]
+    fn attribute_leaf_round_trip_including_maximum_and_empty_values() {
+        let geometry = Geometry::new(LEAF, 32 * BLOCK, 1).unwrap();
+        let large = [39; VALUE_MAX];
+        let records = [
+            Attribute {
+                inode: 1,
+                name: b"user.empty",
+                value: Value::Inline(&[]),
+            },
+            Attribute {
+                inode: 1,
+                name: b"user.inline",
+                value: Value::Inline(b"abc\0def"),
+            },
+            Attribute {
+                inode: 2,
+                name: b"system.posix_acl_access",
+                value: Value::External {
+                    offset: 16 * BLOCK,
+                    len: large.len() as u32,
+                    checksum: crc32(&large),
+                },
+            },
+        ];
+        let mut page = [0; PAGE_SIZE];
+        AttributeLeaf::encode(&mut page, LEAF, geometry, &records).unwrap();
+        assert_eq!(
+            AttributeLeaf::decode(&page, LEAF, geometry)
+                .unwrap()
+                .records()
+                .collect::<Vec<_>>(),
+            records
+        );
+        page[24] ^= 1;
+        assert!(AttributeLeaf::decode(&page, LEAF, geometry).is_none());
+    }
+
+    #[test]
+    fn attribute_leaf_rejects_invalid_order_names_and_value_allocations() {
+        let geometry = Geometry::new(LEAF, 32 * BLOCK, 1).unwrap();
+        let mut page = [0; PAGE_SIZE];
+        let first = Attribute {
+            inode: 1,
+            name: b"user.valid",
+            value: Value::Inline(b"x"),
+        };
+        assert!(AttributeLeaf::encode(&mut page, LEAF, geometry, &[first, first]).is_none());
+        for name in [
+            b"user.".as_slice(),
+            b"user.bad\0name",
+            b"unknown.name",
+            b"system.compressfs.stats",
+        ] {
+            assert!(AttributeLeaf::encode(
+                &mut page,
+                LEAF,
+                geometry,
+                &[Attribute { name, ..first }]
+            )
+            .is_none());
+        }
+        for (offset, len) in [
+            (LEAF, 1025),
+            (31 * BLOCK, 4097),
+            (3 * BLOCK + 1, 1025),
+            (3 * BLOCK, 1024),
+            (3 * BLOCK, 65537),
+        ] {
+            let value = Value::External {
+                offset,
+                len,
+                checksum: 0,
+            };
+            assert!(AttributeLeaf::encode(
+                &mut page,
+                LEAF,
+                geometry,
+                &[Attribute { value, ..first }]
+            )
+            .is_none());
+        }
+        AttributeLeaf::encode(&mut page, LEAF, geometry, &[first]).unwrap();
+        let first_row = HEADER + SLOT;
+        page[first_row + 16..first_row + 20].copy_from_slice(&u32::MAX.to_le_bytes());
+        let checksum = crc32(&page[..CRC]);
+        page[CRC..].copy_from_slice(&checksum.to_le_bytes());
+        assert!(AttributeLeaf::decode(&page, LEAF, geometry).is_none());
+    }
+}

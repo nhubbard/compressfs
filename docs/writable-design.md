@@ -57,6 +57,19 @@ before reading or allocating. Apply the Linux xattr name and value size
 limits at the VFS boundary and at decode time. Keep accounting names
 reserved and synthesize their values as before.
 
+The leaf codec uses `CFSXAT01` and the directory leaf's checksummed
+slot framing. Rows are strictly ordered by inode number and raw name.
+A row contains a 64-bit inode, a 64-bit value offset, a 32-bit value
+length, a 32-bit value checksum, a 16-bit name length, and two reserved
+zero bytes, all little-endian. The name follows the prefix. An offset
+of zero means the value follows the name inline and the value checksum
+field is zero. The leaf checksum covers inline bytes. Inline values
+range from zero to 1,024 bytes. Larger values use a separate aligned
+allocation up to 65,536 bytes. Their checksum covers the exact value
+length, and allocation claims cover the block-rounded range.
+The codec is tested independently. Checkpoint roots and VFS operations
+still need to integrate it before a volume can store attributes.
+
 Use an incompatible checkpoint field for the attribute index. The
 existing indexed loader rejects either intact slot with nonzero
 unknown fields, even if the peer would otherwise mount. That behavior
