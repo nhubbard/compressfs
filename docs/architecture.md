@@ -37,8 +37,10 @@ A follow-up adapted those interfaces in a disposable workspace copy of
 loop and block-device smoke suite and the 4 KiB NVMe partition workload
 on the matching LTS guest. The LTS NVMe stack required `hkdf.ko` before
 `nvme-auth.ko`. Objtool reported a fall-through warning in a Rust slice
-sort specialization. The compatibility edits remain experimental, and
-the standard module build still targets the 7.3 headers.
+sort specialization. Incremental insertion into the already sorted
+batch reservations removed that warning on rebuild. The compatibility
+edits remain experimental, and the standard module build still targets
+the 7.3 headers.
 
 The matching signed Arch compiler and signed QEMU packages were unpacked
 locally. `/dev/kvm` was absent, so the VM used TCG. The host's static C

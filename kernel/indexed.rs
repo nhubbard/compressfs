@@ -1983,7 +1983,14 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
                             reservations.push(address..address + PAGE as u64, GFP_KERNEL)?;
                         }
                         reservations.extend_from_slice(&next.inode_reservations, GFP_KERNEL)?;
-                        reservations.sort_unstable_by_key(|range| range.start);
+                        // The retained prefix is already ordered. Insert
+                        // only the ranges added by this edit.
+                        for index in kept..reservations.len() {
+                            let start = reservations[index].start;
+                            let slot = reservations[..index]
+                                .partition_point(|range| range.start <= start);
+                            reservations[slot..=index].rotate_right(1);
+                        }
                         Ok(())
                     })();
                     if reserve.is_err() {
