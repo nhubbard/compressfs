@@ -1376,7 +1376,7 @@ sector = "$fault_sector"
 errno = "5"
 RULE
   qemu_args+=(-drive "if=virtio,format=raw,rerror=report,file=blkdebug:$work/blkdebug.conf:$work/powercut.cfs")
-  cmdline+=" compressfs_io_probe=indexed-checkpoint-error-$slot"
+  cmdline+=" loglevel=5 compressfs_io_probe=indexed-checkpoint-error-$slot"
   probe_marker=COMPRESSFS_INDEXED_CHECKPOINT_READ_FAULT_PASS
 elif [[ "$mode" == --paged-checkpoint-read-fault || "$mode" == --paged-older-root-read-fault ]]; then
   sector=0
@@ -1488,6 +1488,9 @@ if [[ -n "$probe_marker" ]] && ! rg -q "^$probe_marker[[:space:]]*$" "$log"; the
 fi
 if [[ "$mode" == --indexed-checkpoint-read-fault ]]; then
   rg -Fq "$probe_diagnostic" "$log"
+  if [[ "$slot" != payload ]]; then
+    rg -Fq "mounted degraded indexed checkpoint sequence $((1 - slot)), peer verification error -5" "$log"
+  fi
   if [[ "$slot" == payload ]]; then
     "$fsck" -n "$work/powercut.cfs" | tee -a "$log"
   fi

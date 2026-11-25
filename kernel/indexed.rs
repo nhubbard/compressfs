@@ -1047,6 +1047,7 @@ unsafe extern "C" fn cfs_load_indexed(
     uuid: *mut [u8; 16],
     sequence: *mut u64,
     degraded: *mut bool,
+    fallback_error: *mut i32,
 ) -> i32 {
     let result = (|| -> Result {
         let mut scratch = Buffer::new(PAGE * WALK_PAGES)?;
@@ -1077,6 +1078,11 @@ unsafe extern "C" fn cfs_load_indexed(
         if writable && retained.degraded {
             return Err(EUCLEAN);
         }
+        let mut fallback = if retained.degraded {
+            if read_error { EIO.to_errno() } else { EUCLEAN.to_errno() }
+        } else {
+            0
+        };
         let recoverable = |error| !writable && (error == EUCLEAN || error == EIO);
         let (mut mount, claims) = match load_namespace(
             sb, retained.current, verify, writable, None, &[], true, pages,
@@ -1087,6 +1093,7 @@ unsafe extern "C" fn cfs_load_indexed(
                 let loaded = load_namespace(sb, previous, verify, false, None, &[], true, pages)?;
                 retained.current = previous;
                 retained.degraded = true;
+                fallback = error.to_errno();
                 loaded
             }
             Err(error) => return Err(error),
@@ -1102,6 +1109,7 @@ unsafe extern "C" fn cfs_load_indexed(
                 Err(error) if recoverable(error) => {
                     retained.previous = None;
                     retained.degraded = true;
+                    fallback = error.to_errno();
                     None
                 }
                 Err(error) => return Err(error),
@@ -1161,6 +1169,7 @@ unsafe extern "C" fn cfs_load_indexed(
             uuid.write(checkpoint.uuid);
             sequence.write(checkpoint.sequence);
             degraded.write(retained.degraded);
+            fallback_error.write(fallback);
         }
         Ok(())
     })();

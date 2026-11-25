@@ -42,7 +42,7 @@ struct cfs_mount_info {
 
 int cfs_load_indexed(struct super_block *sb, u64 capacity, bool writable, bool verify,
 		     u8 **metadata, size_t *length, struct cfs_mount_info *info,
-		     u8 *uuid, u64 *sequence, bool *degraded);
+		     u8 *uuid, u64 *sequence, bool *degraded, int *fallback_error);
 void cfs_drop_indexed(u8 *metadata);
 int cfs_indexed_entry(const u8 *metadata, u64 parent, size_t selector,
 		      const u8 *name, struct cfs_entry *out);

@@ -3721,7 +3721,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	struct inode *root;
 	u64 size = bdev_nr_bytes(sb->s_bdev);
 	u64 magic = 0;
-	int ret;
+	int ret, indexed_fallback = 0;
 
 	if (!sb_set_blocksize(sb, CFS_BLOCK) || size < CFS_BLOCK)
 		return -EINVAL;
@@ -3768,7 +3768,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			ret = cfs_load_indexed(sb, size, !sb_rdonly(sb), verify,
 					       &s->metadata, &s->length,
 					       &s->info, s->commit.uuid, &s->commit.sequence,
-					       &s->commit.degraded);
+					       &s->commit.degraded, &indexed_fallback);
 			if (!ret)
 				s->commit.version = CFS_INDEXED_VERSION;
 		}
@@ -3868,7 +3868,11 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_root = d_make_root(root);
 	if (!sb->s_root)
 		return -ENOMEM;
-	return cfs_start_recompress(s, opts ? opts->cold_seconds : 0);
+	ret = cfs_start_recompress(s, opts ? opts->cold_seconds : 0);
+	if (!ret && indexed_fallback)
+		pr_warn("compressfs (%s): mounted degraded indexed checkpoint sequence %llu, peer verification error %d\n",
+			sb->s_id, s->commit.sequence, indexed_fallback);
+	return ret;
 }
 
 /* Serialized by s_umount during reconfigure and teardown. */
