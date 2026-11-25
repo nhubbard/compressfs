@@ -397,7 +397,7 @@ unsafe extern "C" fn cfs_fiemap_tree(
 ) -> i32 {
     use kernel::error::code::EINTR;
     let result = (|| -> Result<u32> {
-        let (root, geometry, mapped_inode, size) = if indexed {
+        let (root, geometry, mapped_inode, size, mapped_end) = if indexed {
             // SAFETY: C pins the indexed snapshot and selects its matching type.
             let mount = unsafe { &*metadata.cast::<IndexedMount>() };
             let inode = &mount.inodes[mount.inode_index(number)?];
@@ -409,7 +409,8 @@ unsafe extern "C" fn cfs_fiemap_tree(
             }
             let checkpoint = mount.checkpoint;
             let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
-            (checkpoint.extent_root, geometry, number, inode.record.size)
+            (checkpoint.extent_root, geometry, number, inode.record.size,
+             mount.verified.then_some(inode.payload_end))
         } else {
             // SAFETY: C pins the paged snapshot and selects its matching type.
             let mount = unsafe { &*metadata.cast::<super::PagedMount>() };
@@ -418,7 +419,7 @@ unsafe extern "C" fn cfs_fiemap_tree(
             let geometry = extent_wire::Geometry::new(
                 super::paged_wire::DATA_START, checkpoint.capacity, checkpoint.sequence,
             )?;
-            (checkpoint.extent_root, geometry, 1, inode.size)
+            (checkpoint.extent_root, geometry, 1, inode.size, None)
         };
         if start >= size {
             return Ok(0);
@@ -461,14 +462,22 @@ unsafe extern "C" fn cfs_fiemap_tree(
                     return Err(EINTR);
                 }
                 if logical + length > start {
-                    pending = Some(FiemapExtent {
+                    let record = FiemapExtent {
                         logical,
                         physical: extent.offset,
                         length,
                         encoded: extent.codec == super::disk_v2::ZSTD,
-                        last: false,
+                        last: mapped_end == Some(logical + length),
                         delalloc: false,
-                    });
+                    };
+                    if record.last {
+                        // The verified inode total identifies the final
+                        // mapping without reading ahead to the next leaf.
+                        emit(&mut emitted, record)?;
+                        stopped = true;
+                        return Err(EINTR);
+                    }
+                    pending = Some(record);
                 }
                 Ok(())
             },
