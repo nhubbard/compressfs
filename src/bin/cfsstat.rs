@@ -576,7 +576,7 @@ fn check_indexed_space(database: &Path, mounted: i64, offline: i64) -> io::Resul
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "space check requires a healthy mounted indexed volume sample followed by an offline volume sample",
+            "space check requires a healthy mounted indexed volume sample and an offline volume sample",
         ));
     }
     for key in [
@@ -864,7 +864,8 @@ fn run() -> io::Result<()> {
                 value.to_str().and_then(|value| value.parse::<i64>().ok())
             };
             match id(from).zip(id(to)) {
-                Some((from, to)) if from > 0 && from < to => {
+                Some((from, to)) if from > 0 && to > 0 &&
+                    (from < to || (flag == "--check-space" && from != to)) => {
                     if flag == "--check-space" {
                         check_indexed_space(Path::new(db), from, to)
                     } else {

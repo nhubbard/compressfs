@@ -674,6 +674,8 @@ Use `cfsstat --check-space DATABASE MOUNTED-ID OFFLINE-ID` to verify
 that two healthy indexed volume samples describe the same checkpoint
 and agree on allocations, retained space, and free space. The totals
 must also reconcile with the filesystem capacity.
+The mounted sample can come from a writable or an allocation-verified
+read-only mount, and either sample can be recorded first.
 `cfsstat --record-offline-inventory history.sqlite SOURCE` verifies the
 indexed layout once and records one sample per linked regular inode in
 a single SQLite transaction. Hard links share a sample. The inventory

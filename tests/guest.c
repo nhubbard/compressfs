@@ -8722,7 +8722,6 @@ static void verify_indexed_mkfs(void)
 		char *compare_space[] = {"/cfsstat", "--check-space", "/qualification.sqlite",
 				       "2", "3", NULL};
 
-
 		run_partition_command(mounted_sample);
 		run_partition_command(args);
 		run_partition_command(artifacts);
@@ -8749,6 +8748,14 @@ static void verify_indexed_mkfs(void)
 		puts("VM: stored indexed allocation reports agree only for matching checkpoints");
 		check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 		      "remount the qualification volume read-only");
+		root = open_file(ROOT);
+		check(report_metric(root, STATS_XATTR, "free_data_bytes") > 0 &&
+		      !report_metric(root, STATS_XATTR, "allocatable_data_bytes") && close(root) == 0,
+		      "read-only accounting preserves free space while reporting no allocatable space");
+		run_partition_command(mounted_sample);
+		compare_space[3] = "4";
+		run_partition_command(compare_space);
+		puts("VM: read-only accounting matches the offline sample of the same checkpoint");
 		args[1] = "verify";
 		artifacts[1] = "verify";
 		run_partition_command(args);

@@ -56,9 +56,11 @@ mounted=0
 target/release/fsck-compressfs -n "$DEVICE"
 target/release/cfsstat --record-offline-volume "$RESULTS/history.sqlite" "$DEVICE"
 target/release/cfsstat --check-space "$RESULTS/history.sqlite" 2 3
-target/release/cfsstat --history "$RESULTS/history.sqlite" > "$RESULTS/history.jsonl"
 mount -t compressfs -o ro,verify_allocations,pair_readahead "$DEVICE" "$mount_path"
 mounted=1
+target/release/cfsstat --record "$RESULTS/history.sqlite" "$mount_path"
+target/release/cfsstat --check-space "$RESULTS/history.sqlite" 4 3
+target/release/cfsstat --history "$RESULTS/history.sqlite" > "$RESULTS/history.jsonl"
 "$RESULTS/partition-workload" verify "$mount_path/qualification" 4 32 4 24 > "$RESULTS/verify.json"
 umount "$mount_path"
 mounted=0
