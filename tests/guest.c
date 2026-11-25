@@ -8890,6 +8890,21 @@ static void verify_indexed_write_enospc(void)
 		puts("COMPRESSFS_INDEXED_WRITE_ENOSPC_PASS");
 		return;
 	}
+	char *chmod_command[] = {"/mkcompressfs", "--indexed", "chmod",
+				 (char *)device, "2", "600", NULL};
+
+	run_partition_command(chmod_command);
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "mount the chmod-only checkpoint pair");
+	int metadata_root = open_file(ROOT);
+
+	check(report_metric(metadata_root, STATS_XATTR, "retained_metadata_bytes") == 4096 &&
+	      report_metric(metadata_root, STATS_XATTR, "retained_payload_bytes") == 0 &&
+	      report_metric(metadata_root, STATS_XATTR, "free_data_bytes") == 8192 &&
+	      close(metadata_root) == 0 && umount(ROOT) == 0,
+	      "only the old inode leaf pins space after chmod");
+	expect_device_maintenance_format(device, "reclaim", "--indexed", NULL, 0);
+	expect_offline_check(device, "-n", NULL, 0);
 	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
 	      "mount indexed volume with room for one write checkpoint");
 	fd = open(ROOT "/sample", O_RDWR);
