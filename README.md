@@ -549,7 +549,12 @@ database. Offline samples carry `source_path_hex`, an `offline` marker,
 and the checkpoint sequence and inode number. Use
 `cfsstat --record-offline-volume history.sqlite SOURCE` to capture
 volume totals from an unmounted indexed filesystem. Offline samples
-include compression savings from metadata and an empty I/O report. Live and offline samples from
+include compression savings from metadata and an empty I/O report.
+`cfsstat --record-offline-inventory history.sqlite SOURCE` verifies the
+indexed layout once and records one sample per linked regular inode in
+a single SQLite transaction. Hard links share a sample. The inventory
+includes empty files and uses the same volume UUID, checkpoint sequence,
+and capture time for every row. Live and offline samples from
 checkpointed formats also report whether the selected checkpoint set
 is degraded.
 The userspace build of `cfsstat` links against SQLite.

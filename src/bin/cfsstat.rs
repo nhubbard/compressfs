@@ -18,6 +18,7 @@ const USAGE: &str = "Usage: cfsstat PATH | cfsstat --summary PATH | cfsstat --io
                      cfsstat --record-file DATABASE FILE | \
                      cfsstat --record-offline-file DATABASE SOURCE INODE | \
                      cfsstat --record-offline-volume DATABASE SOURCE | \
+                     cfsstat --record-offline-inventory DATABASE SOURCE | \
                      cfsstat --history DATABASE [--after-id ID] [--limit COUNT] [--file UUID:INODE | --volume UUID] | \
                      cfsstat --delta DATABASE FROM-ID TO-ID";
 const SQLITE_READONLY: c_int = 0x01;
@@ -249,14 +250,18 @@ fn save_sample(
     space: &[u8],
     io_stats: Option<&[u8]>,
 ) -> io::Result<()> {
+    save_samples(database, path, captured_ns, [(space, io_stats)])
+}
+
+fn save_samples<'a>(
+    database: &Path,
+    path: &Path,
+    captured_ns: u128,
+    samples: impl IntoIterator<Item = (&'a [u8], Option<&'a [u8]>)>,
+) -> io::Result<()> {
     let captured_ns = i64::try_from(captured_ns)
         .map_err(|_| io::Error::other("sample timestamp exceeds SQLite integer range"))?;
     let path = sql_blob(path.as_os_str().as_bytes());
-    let space = sql_blob(report_json(space, true)?.as_bytes());
-    let io_json = io_stats
-        .map(|report| report_json(report, false))
-        .transpose()?;
-    let counters = sql_blob(io_json.as_deref().unwrap_or("{}").as_bytes());
     let sql = format!(
         "PRAGMA busy_timeout=5000;
          PRAGMA trusted_schema=OFF;
@@ -287,11 +292,20 @@ fn save_sample(
              json_extract(space_json, '$.volume_uuid_lo'),
              id
          ) WHERE {OFFLINE_VOLUME_SAMPLE};
-         INSERT INTO compressfs_samples_v1 (captured_ns, mount_path, space_json, io_json)
-         VALUES ({captured_ns}, {path}, CAST({space} AS TEXT), CAST({counters} AS TEXT));
-         COMMIT;"
+         "
     );
-    Database::open(&std::path::absolute(database)?, SQLITE_READWRITE_CREATE)?.exec(&sql)
+    let db = Database::open(&std::path::absolute(database)?, SQLITE_READWRITE_CREATE)?;
+    db.exec(&sql)?;
+    for (space, io_stats) in samples {
+        let space = sql_blob(report_json(space, true)?.as_bytes());
+        let io_json = io_stats.map(|report| report_json(report, false)).transpose()?;
+        let counters = sql_blob(io_json.as_deref().unwrap_or("{}").as_bytes());
+        db.exec(&format!(
+            "INSERT INTO compressfs_samples_v1 (captured_ns, mount_path, space_json, io_json)
+             VALUES ({captured_ns}, {path}, CAST({space} AS TEXT), CAST({counters} AS TEXT));"
+        ))?;
+    }
+    db.exec("COMMIT;")
 }
 
 fn write_query_rows(db: &Database, sql: &str, output: &mut dyn Write) -> io::Result<()> {
@@ -525,6 +539,20 @@ fn run() -> io::Result<()> {
                 .map_err(io::Error::other)?;
             save_sample(Path::new(db), source, captured.as_nanos(), space.as_bytes(), None)
         }
+        [flag, db, source] if flag == "--record-offline-inventory" => {
+            let source = Path::new(source);
+            let mut files = compressfs::inspect_indexed_inventory(source)?;
+            for file in &mut files {
+                file.push_str("offline=1\n");
+            }
+            let captured = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(io::Error::other)?;
+            save_samples(
+                Path::new(db), source, captured.as_nanos(),
+                files.iter().map(|file| (file.as_bytes(), None)),
+            )
+        }
         [flag, db, source, inode] if flag == "--record-offline-file" => {
             let inode = inode
                 .to_str()
@@ -612,6 +640,7 @@ fn run() -> io::Result<()> {
                 && path != "--record-file"
                 && path != "--record-offline-file"
                 && path != "--record-offline-volume"
+                && path != "--record-offline-inventory"
                 && path != "--history"
                 && path != "--delta" =>
         {
@@ -788,6 +817,21 @@ mod tests {
         let missing = scratch.0.join("missing.sqlite");
         assert!(write_history(&missing, 0, None, None, &mut Vec::new()).is_err());
         assert!(!missing.exists());
+    }
+
+    #[test]
+    fn inventory_insert_rolls_back_all_rows_on_error() {
+        let scratch = scratch();
+        let db = scratch.0.join("history.sqlite");
+        let path = Path::new("/volume");
+        save_sample(&db, path, 1, b"version=1\n", None).unwrap();
+        let mut before = Vec::new();
+        write_history(&db, 0, None, None, &mut before).unwrap();
+        let samples = [(b"version=1\n".as_slice(), None), (b"malformed".as_slice(), None)];
+        assert!(save_samples(&db, path, 2, samples).is_err());
+        let mut after = Vec::new();
+        write_history(&db, 0, None, None, &mut after).unwrap();
+        assert_eq!(before, after);
     }
 
     #[test]

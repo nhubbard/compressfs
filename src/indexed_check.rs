@@ -216,8 +216,25 @@ fn load_readable(file: &File, capacity: u64) -> io::Result<IndexedCheckpoints> {
     selected.map_err(|error| unreadable.unwrap_or(error))
 }
 
+#[derive(Clone, Copy)]
+enum FileSelection {
+    None,
+    Inode(u64),
+    LinkedFiles,
+}
+
+impl FileSelection {
+    fn includes(self, record: InodeRecord) -> bool {
+        match self {
+            Self::None => false,
+            Self::Inode(number) => record.number == number,
+            Self::LinkedFiles => record.links != 0 && record.mode & 0o170000 == 0o100000,
+        }
+    }
+}
+
 pub(crate) struct NamespaceTotals {
-    file: Option<(InodeRecord, PayloadTotals)>,
+    files: Vec<(InodeRecord, PayloadTotals)>,
     pub inodes: usize,
     pub orphan_inodes: usize,
     pub orphan_allocated_bytes: u64,
@@ -262,7 +279,7 @@ pub(crate) fn verify_layout(
     retained: &IndexedCheckpoints,
     verify_payload: impl FnMut(extent_tree::Extent) -> io::Result<()>,
 ) -> io::Result<(NamespaceTotals, extent_tree::AllocationUsage)> {
-    verify_layout_with_link_targets(file, retained, verify_payload, true, None)
+    verify_layout_with_link_targets(file, retained, verify_payload, true, FileSelection::None)
 }
 
 fn verify_layout_with_link_targets(
@@ -270,7 +287,7 @@ fn verify_layout_with_link_targets(
     retained: &IndexedCheckpoints,
     verify_payload: impl FnMut(extent_tree::Extent) -> io::Result<()>,
     verify_link_targets: bool,
-    file_number: Option<u64>,
+    file_selection: FileSelection,
 ) -> io::Result<(NamespaceTotals, extent_tree::AllocationUsage)> {
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
     let checkpoints: Vec<_> = retained
@@ -299,7 +316,7 @@ fn verify_layout_with_link_targets(
     }
     let current_index = usize::from(retained.previous.is_some());
     let mut recompress_candidates = 0;
-    let mut file_payload = PayloadTotals::default();
+    let mut file_payload = BTreeMap::<u64, PayloadTotals>::new();
     let mut usage = extent_tree::verify_root_allocations(
         &roots,
         DATA_START,
@@ -325,8 +342,8 @@ fn verify_layout_with_link_targets(
             if index == current_index && inode.record.links != 0 && allocated > PAGE_SIZE as u64 {
                 recompress_candidates += 1;
             }
-            if index == current_index && file_number == Some(number) {
-                file_payload.add(PayloadTotals::from_extent(extent))?;
+            if index == current_index && file_selection.includes(inode.record) {
+                file_payload.entry(number).or_default().add(PayloadTotals::from_extent(extent))?;
             }
             inode.allocated = inode
                 .allocated
@@ -363,10 +380,19 @@ fn verify_layout_with_link_targets(
         .last()
         .ok_or_else(|| malformed("missing indexed namespace"))?;
     let orphans = current.values().filter(|inode| inode.record.links == 0);
+    let sample = |inode: &InodeUsage| {
+        (inode.record, file_payload.remove(&inode.record.number).unwrap_or_default())
+    };
+    let files = match file_selection {
+        FileSelection::None => Vec::new(),
+        FileSelection::Inode(number) => current.get(&number).into_iter().map(sample).collect(),
+        FileSelection::LinkedFiles => current.values()
+            .filter(|inode| file_selection.includes(inode.record))
+            .map(sample)
+            .collect(),
+    };
     let totals = NamespaceTotals {
-        file: file_number
-            .and_then(|number| current.get(&number))
-            .map(|inode| (inode.record, file_payload)),
+        files,
         inodes: current.len(),
         retained_only_bytes,
         recompress_candidates,
@@ -439,7 +465,7 @@ pub(crate) fn readable_layout(
     NamespaceTotals,
     extent_tree::AllocationUsage,
 )> {
-    select_readable_layout(file, capacity, true, None)
+    select_readable_layout(file, capacity, true, FileSelection::None)
 }
 
 pub(crate) fn readable_file_totals(
@@ -447,18 +473,28 @@ pub(crate) fn readable_file_totals(
     capacity: u64,
     number: u64,
 ) -> io::Result<(IndexedCheckpoints, InodeRecord, PayloadTotals)> {
-    let (retained, totals, _) = select_readable_layout(file, capacity, true, Some(number))?;
+    let (retained, totals, _) = select_readable_layout(file, capacity, true, FileSelection::Inode(number))?;
     let (record, payload) = totals
-        .file
+        .files
+        .into_iter()
+        .next()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "indexed inode not found"))?;
     Ok((retained, record, payload))
+}
+
+pub(crate) fn readable_inventory(
+    file: &File,
+    capacity: u64,
+) -> io::Result<(IndexedCheckpoints, Vec<(InodeRecord, PayloadTotals)>)> {
+    let (retained, totals, _) = select_readable_layout(file, capacity, true, FileSelection::LinkedFiles)?;
+    Ok((retained, totals.files))
 }
 
 fn select_readable_layout(
     file: &File,
     capacity: u64,
     verify_link_targets: bool,
-    file_number: Option<u64>,
+    file_selection: FileSelection,
 ) -> io::Result<(
     IndexedCheckpoints,
     NamespaceTotals,
@@ -466,7 +502,7 @@ fn select_readable_layout(
 )> {
     let retained = load_readable(file, capacity)?;
     let layout = |roots: &IndexedCheckpoints| {
-        verify_layout_with_link_targets(file, roots, |_| Ok(()), verify_link_targets, file_number)
+        verify_layout_with_link_targets(file, roots, |_| Ok(()), verify_link_targets, file_selection)
     };
     let error = match layout(&retained) {
         Ok((totals, usage)) => return Ok((retained, totals, usage)),
@@ -682,7 +718,7 @@ pub(crate) fn convert_to_extended(
 /// Recover readable payloads from the newest structurally readable generation.
 /// Damaged regular-file extents become holes. Bad link targets lose all names.
 pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> io::Result<u8> {
-    let (retained, _, _) = select_readable_layout(file, capacity, false, None)?;
+    let (retained, _, _) = select_readable_layout(file, capacity, false, FileSelection::None)?;
     let selected = retained.current;
     let capacity = selected.capacity;
     let mut metadata = BTreeMap::new();

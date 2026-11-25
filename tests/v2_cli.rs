@@ -2757,6 +2757,47 @@ fn indexed_offline_range_read_crosses_sparse_chunks_and_stops_at_eof() {
 }
 
 #[test]
+fn offline_indexed_inventory_records_each_linked_regular_inode_once() {
+    let scratch = Scratch::create();
+    let tree = scratch.0.join("tree");
+    fs::create_dir(&tree).unwrap();
+    fs::write(tree.join("sample"), vec![b'A'; 131072]).unwrap();
+    fs::hard_link(tree.join("sample"), tree.join("alias")).unwrap();
+    fs::write(tree.join("empty"), []).unwrap();
+    std::os::unix::fs::symlink("sample", tree.join("link")).unwrap();
+    let formatted = scratch.run_version("--indexed", &[
+        "format", "inventory.cfs", "65536", "1bfb0449885b9ae2ce530fa87a304326",
+        "tree", "--extended-format",
+    ]);
+    assert!(formatted.status.success(), "{formatted:?}");
+    let stat = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cfsstat"))
+            .current_dir(&scratch.0)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let saved = stat(&["--record-offline-inventory", "history.sqlite", "inventory.cfs"]);
+    assert!(saved.status.success(), "{saved:?}");
+    let report = stat(&["--history", "history.sqlite"]);
+    assert!(report.status.success(), "{report:?}");
+    let rows = String::from_utf8(report.stdout).unwrap();
+    let rows: Vec<_> = rows.lines().collect();
+    assert_eq!(rows.len(), 2);
+    let timestamp = |row: &str| -> String {
+        row.split_once(r#""captured_ns":""#).unwrap().1.split('"').next().unwrap().to_owned()
+    };
+    assert_eq!(timestamp(rows[0]), timestamp(rows[1]));
+    for row in &rows {
+        assert!(row.contains(r#""offline":"1""#));
+        assert!(row.contains(r#""sequence":"0""#));
+    }
+    assert!(rows[0].contains(r#""logical_bytes":"131072""#));
+    assert!(rows[0].contains(r#""zstd_extents":"1""#));
+    assert!(rows[1].contains(r#""logical_bytes":"0""#));
+}
+
+#[test]
 fn indexed_offline_listing_preserves_aliases_and_filename_bytes() {
     use std::os::unix::ffi::OsStrExt;
 

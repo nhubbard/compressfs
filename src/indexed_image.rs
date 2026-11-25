@@ -640,7 +640,25 @@ pub fn inspect_indexed_file(source: &Path, inode: u64) -> io::Result<String> {
     if record.mode & 0o170000 != 0o100000 {
         return Err(invalid("indexed inode is not a regular file"));
     }
-    Ok(format!(
+    Ok(indexed_file_report(&retained, record, totals))
+}
+
+pub fn inspect_indexed_inventory(source: &Path) -> io::Result<Vec<String>> {
+    let (file, capacity) = crate::check::open_source(source, false)?;
+    let (retained, files) = indexed_check::readable_inventory(&file, capacity)?;
+    Ok(files.into_iter()
+        .map(|(record, totals)| indexed_file_report(&retained, record, totals))
+        .collect())
+}
+
+fn indexed_file_report(
+    retained: &IndexedCheckpoints,
+    record: InodeRecord,
+    totals: crate::extent_wire::PayloadTotals,
+) -> String {
+    let checkpoint = retained.current;
+    let inode = record.number;
+    format!(
         "version=1\nsequence={}\ncheckpoint_roots={}\ncheckpoint_degraded={}\nvolume_uuid_hi={}\nvolume_uuid_lo={}\ninode_number={inode}\nlogical_bytes={}\nmapped_bytes={}\nstored_bytes={}\nallocated_bytes={}\nraw_extents={}\nzstd_extents={}\n",
         checkpoint.sequence,
         1 + u8::from(retained.previous.is_some()),
@@ -648,7 +666,7 @@ pub fn inspect_indexed_file(source: &Path, inode: u64) -> io::Result<String> {
         u64::from_be_bytes(checkpoint.uuid[..8].try_into().unwrap()),
         u64::from_be_bytes(checkpoint.uuid[8..].try_into().unwrap()),
         record.size, totals.mapped, totals.stored, totals.allocated, totals.raw, totals.zstd,
-    ))
+    )
 }
 
 fn list(source: &Path, parent: u64) -> io::Result<()> {
