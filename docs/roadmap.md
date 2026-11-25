@@ -447,7 +447,12 @@ call fell from 1.42 to 1.10 microseconds for 4,092 bytes and from 45.62 to
 35.32 microseconds for 128 KiB. At 13 bytes it was 3.68 and 3.84
 nanoseconds respectively. These figures measure the Rust checksum
 routine. The kernel payload read path also has access to Linux's CRC
-implementation.
+implementation. A complete checker comparison on the 2,048-raw-chunk
+image, with the same 1 MiB read window in both builds, measured median
+warm-cache wall time of 113 ms at `dcacb69` and 93 ms at `2c7fbb8`.
+After advising cache eviction before each pass, median CPU time was 127
+and 110 ms respectively, with wall times of 390 and 382 ms. Both builds
+verified every payload on each of six alternating passes per condition.
 
 A CachyOS 7.3.5 rerun at `f0a5603` verified 5,340,577 payloads before
 boot and 5,340,587 after the guest edits. The remount validated both
