@@ -4529,6 +4529,47 @@ static void partition_sparse_copy(void)
 	puts("VM: cp and cross-filesystem mv preserve sparse files on NVMe");
 }
 
+static void verify_partition_short_write(void)
+{
+	const off_t start = CHUNK - 4;
+	char prefix[] = "crossing-data";
+	void *fault = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	struct iovec input[] = {
+		{ .iov_base = prefix, .iov_len = sizeof(prefix) - 1 },
+		{ .iov_base = fault, .iov_len = 4096 },
+	};
+	const off_t end = start + sizeof(prefix) - 1;
+	struct stat st;
+	int fd = open(ROOT "/work/short-write", O_CREAT | O_EXCL | O_RDWR, 0644);
+
+	check(fd >= 0 && fault != MAP_FAILED, "set up indexed copy fault");
+	check(lseek(fd, start, SEEK_SET) == start, "seek just before indexed chunk boundary");
+	check(writev(fd, input, 2) == sizeof(prefix) - 1,
+	      "indexed writev accepts only the copyable prefix across a chunk boundary");
+	check(lseek(fd, 0, SEEK_CUR) == end, "advance by accepted indexed prefix");
+	check(writev(fd, &input[1], 1) < 0 && errno == EFAULT &&
+	      lseek(fd, 0, SEEK_CUR) == end && fstat(fd, &st) == 0 && st.st_size == end,
+	      "indexed fault at first byte changes neither offset nor file size");
+	check(fsync(fd) == 0 && close(fd) == 0, "sync the indexed copy prefix");
+	check(munmap(fault, 4096) == 0, "unmap indexed faulting buffer");
+}
+
+static void verify_partition_short_write_data(void)
+{
+	const char expected[] = "\0crossing-data";
+	const off_t start = CHUNK - 5;
+	char actual[sizeof(expected)];
+	struct stat st;
+	int fd = open_file(ROOT "/work/short-write");
+
+	check(fstat(fd, &st) == 0 && st.st_size == start + sizeof(expected) - 1 &&
+	      pread(fd, actual, sizeof(actual), start) == sizeof(expected) - 1 &&
+	      !memcmp(actual, expected, sizeof(expected) - 1),
+	      "remount preserves the exact indexed short-write prefix and preceding zero");
+	close(fd);
+	puts("VM: indexed short write across a chunk boundary verified after remount");
+}
+
 static void partition_range_copy(void)
 {
 	const off_t start = CHUNK - 4;
@@ -5148,6 +5189,7 @@ static void punch_indexed_fixture(void)
 	close(fd);
 	free(data);
 	verify_indexed_punched_file();
+	verify_partition_short_write_data();
 }
 
 static void verify_indexed_symlink(void)
@@ -5604,6 +5646,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	      close(fd) == 0, "reject the sticky bit on a regular indexed file");
 	verify_partition_shared_directory(true);
 	partition_range_copy();
+	verify_partition_short_write();
 	partition_file_commands();
 	punch_indexed_fixture();
 	check(mkdir(ROOT "/work/empty", 0755) == 0 &&

@@ -84,6 +84,16 @@ pass published 2,048 checkpoints. The indexed write iterator currently
 publishes each 128 KiB chunk separately even for a 1 MiB write. Bounded
 multi-chunk publication should keep existing short-write behavior on
 copy faults and ENOSPC, and retain the checkpoint flush ordering.
+The partition suite checks a faulting `writev` that first crosses a
+chunk boundary. It verifies the exact byte count, file position,
+`EFAULT` with zero progress, and durable prefix after remount. The
+separate `vm-nvme-indexed-write-enospc` fixture leaves enough space for
+only the first chunk and verifies its committed prefix and retry behavior.
+A batched writer must reserve new payload and metadata outside both
+published generations before touching either checkpoint slot. It can
+publish a shorter staged prefix if a later allocation fails. A slot or
+final-flush failure still needs the existing uncertain-publication
+handling.
 
 The `vm-nvme-indexed-wide` probe mounts an indexed volume with 131,073
 extents by default, appends one more, and grows an existing extent. In
