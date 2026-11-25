@@ -115,8 +115,13 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     let first = primary_readable
         .then(|| CheckpointFamily::recognize(&header))
         .flatten();
+    let mut alternate = [0; 8];
+    let second = file
+        .read_exact_at(&mut alternate, PAGE_SIZE as u64)
+        .ok()
+        .and_then(|()| CheckpointFamily::recognize(&alternate));
     let checkpoint_bytes = 2 * PAGE_SIZE as u64;
-    if first.is_some() && capacity < checkpoint_bytes {
+    if (first.is_some() || second.is_some()) && capacity < checkpoint_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -124,11 +129,6 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             ),
         ));
     }
-    let mut alternate = [0; 8];
-    let second = file
-        .read_exact_at(&mut alternate, PAGE_SIZE as u64)
-        .ok()
-        .and_then(|()| CheckpointFamily::recognize(&alternate));
     let family = match (first, second) {
         (Some(first), Some(second)) if first != second => {
             match (

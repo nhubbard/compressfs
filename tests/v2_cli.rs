@@ -258,6 +258,14 @@ fn fsck_identifies_a_truncated_checkpoint_area() {
     }
     assert_eq!(fs::read(path).unwrap(), before);
     assert!(!scratch.0.join("copy").exists());
+    let mut alternate_only = vec![0; 4096];
+    alternate_only.extend_from_slice(&before[..8]);
+    fs::write(scratch.0.join("alternate-only"), &alternate_only).unwrap();
+    let output = scratch.fsck(&["-n", "alternate-only"]);
+    assert_eq!(output.status.code(), Some(4), "{:?}", output.stderr);
+    assert!(String::from_utf8_lossy(&output.stderr).contains(
+        "truncated checkpoint area: source has 4104 bytes, requires at least 8192"
+    ));
 }
 
 #[test]
