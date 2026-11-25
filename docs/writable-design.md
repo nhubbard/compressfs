@@ -350,7 +350,7 @@ count the whole requested range. On allocation-verified mounts,
 `statx` advertises `STATX_ATTR_COMPRESSED` for regular files and sets it
 when at least one current extent stores Zstd data. A resumed query starts at the chunk
 containing its requested offset and skips earlier extent leaves. Indexed mounts opened
-writable require `verify_allocations` and currently support permission
+writable verify allocations automatically and currently support permission
 changes and synchronous buffered writes to existing regular files.
 Each write commits up to one logical chunk, with partial overwrites
 and sparse extension. The new payload and both replacement tree paths
@@ -434,8 +434,9 @@ publish the current roots again to release payload blocks pinned by
 its preceding recompression. Reclaim derives the new free ranges
 from the verified current allocation map and skips namespace rereads. It skips the reclaim if another transaction
 has advanced the checkpoint.
-The optional `verify_allocations` mount checks ownership across both
-retained checkpoints and reconciles per-inode allocation totals.
+Writable mounts and read-only mounts with `verify_allocations` check
+ownership across both retained checkpoints and reconcile per-inode
+allocation totals.
 Verified mounts report the resulting free space through `statfs`.
 File data is checked when read or during a full offline check.
 Indexed volume and file reports are readable through
@@ -671,8 +672,9 @@ that froze publication. Verified mounts distinguish known free bytes
 from space available to a writable, healthy mount. `statfs` reports
 two inode slots, including the root, and one free slot before creation. A fresh image with a blank alternate slot
 reports zero. Fields that require a full
-extent walk are omitted by default. The paged `verify_allocations`
-mount option walks both retained trees before exposing the mount. It
+extent walk are omitted by default on read-only mounts. Writable paged
+mounts and read-only paged mounts with `verify_allocations` walk both
+retained trees before exposing the mount. This walk
 rejects degraded checkpoints, overlapping claims, and inconsistent
 inode block or metadata page totals. It reports free blocks through
 `statfs` after counting shared allocations once. The root accounting
@@ -719,7 +721,7 @@ page per level so it can feed an ownership map without putting wire
 pages on the kernel stack. The visitor remains responsible for detecting
 repeated references and conflicting allocations.
 
-A paged mount with `-o rw,verify_allocations` accepts writes within
+A writable paged mount accepts writes within
 mapped chunks and into holes. A full leaf splits and any full parent
 splits in turn. The reservation includes all split pages and a new
 branch root when needed. It can

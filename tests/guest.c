@@ -2568,8 +2568,8 @@ static void verify_indexed(void)
 	struct stat left, right;
 	unsigned char bytes[8];
 
-	check(mount(LOOP, ROOT, "compressfs", 0, NULL) < 0 && errno == EROFS,
-	      "indexed writable mount is refused");
+	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0 && umount(ROOT) == 0,
+	      "mount indexed writable with default allocation verification");
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations,pair_readahead") == 0,
 	      "mount formatter-generated indexed image");
 	struct statfs space;
@@ -2652,7 +2652,7 @@ static void verify_indexed(void)
 	}
 	detach(loop);
 	loop = attach("indexed-degraded", 1);
-	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") < 0 &&
+	check(mount(LOOP, ROOT, "compressfs", 0, NULL) < 0 &&
 	      errno == EUCLEAN, "degraded indexed checkpoints refuse writable mounts");
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "verify the surviving indexed checkpoint on a read-only mount");
@@ -3044,7 +3044,7 @@ static void verify_indexed(void)
 	const char *const damaged_roots[] = {"indexed-bad-newest-root", "indexed-bad-older-root"};
 	for (unsigned int i = 0; i < 2; i++) {
 		loop = attach(damaged_roots[i], 1);
-		check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") < 0 &&
+		check(mount(LOOP, ROOT, "compressfs", 0, NULL) < 0 &&
 		      errno == EUCLEAN, "damaged indexed root refuses writable mount");
 		check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 		      "mount the surviving indexed root after metadata damage");
@@ -3077,8 +3077,8 @@ static void verify_paged(void)
 	struct statfs space;
 	struct fsuuid2 uuid;
 
-	check(mount(LOOP, ROOT, "compressfs", 0, NULL) < 0 && errno == EROFS,
-	      "paged images refuse writable mounts");
+	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0 && umount(ROOT) == 0,
+	      "mount paged writable with default allocation verification");
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "pair_readahead") == 0, "mount paged image");
 	list(ROOT, 1 | 2 | 16);
 	int fd = open_file(ROOT "/sample");
@@ -5493,9 +5493,10 @@ static void verify_indexed_mount_lifecycle(void)
 static void mount_indexed_partition_from_fstab(const char *device)
 {
 	static const char entry[] =
-		"PARTUUID=53c0f501-01 " ROOT " compressfs ro,verify_allocations 0 2\n";
+		"PARTUUID=53c0f501-01 " ROOT " compressfs defaults 0 2\n";
 	char *check_cmd[] = {"/bin/fsck", "-A", "-T", "--", "-a", "-f", NULL};
 	char *mount_cmd[] = {"/bin/mount", "-T", "/fstab", ROOT, NULL};
+	char *mount_ro[] = {"/bin/mount", "-T", "/fstab", "-o", "ro,verify_allocations", ROOT, NULL};
 	struct statfs space;
 	struct stat source, mounted;
 	int fstab = open("/fstab", O_WRONLY | O_CREAT | O_EXCL, 0600);
@@ -5512,9 +5513,13 @@ static void mount_indexed_partition_from_fstab(const char *device)
 	run_partition_command(mount_cmd);
 	check(stat(device, &source) == 0 && stat(ROOT, &mounted) == 0 &&
 	      mounted.st_dev == source.st_rdev &&
-	      statfs(ROOT, &space) == 0 && (space.f_flags & ST_RDONLY),
-	      "fstab mounts the indexed partition read-only by PARTUUID");
+	      statfs(ROOT, &space) == 0 && !(space.f_flags & ST_RDONLY) && space.f_bavail,
+	      "fstab mounts the indexed partition writable by PARTUUID");
 	expect_partition_command(check_cmd, 8);
+	check(umount(ROOT) == 0, "unmount the fstab writable mount");
+	run_partition_command(mount_ro);
+	check(statfs(ROOT, &space) == 0 && (space.f_flags & ST_RDONLY),
+	      "fstab mount accepts an explicit read-only override");
 	check(unsetenv("FSTAB_FILE") == 0, "restore the default fstab path");
 	check(umount("/sys") == 0 && umount("/proc") == 0 &&
 	      rmdir("/proc") == 0,
@@ -5676,7 +5681,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	      statfs(ROOT, &space) == 0 && !space.f_bavail,
 	      "an initially read-only mount stays read-only after a rejected upgrade");
 	check(umount(ROOT) == 0, "unmount indexed NVMe partition");
-	check(mount(device, ROOT, "compressfs", 0, "verify_allocations,pair_readahead") == 0,
+	check(mount(device, ROOT, "compressfs", 0, "pair_readahead") == 0,
 	      "mount the NVMe partition writable with paired readahead");
 	int root_fd = open_file(ROOT);
 	struct fstrim_range protected = { .start = 0, .len = 12288 };

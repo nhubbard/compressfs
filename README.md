@@ -169,10 +169,14 @@ the selected partition. Run the commands with the necessary privileges.
 ```sh
 target/release/mkcompressfs --indexed format-device "$DEVICE" --force \
   "$(tr -d '-' </proc/sys/kernel/random/uuid)" "$SOURCE"
-mount -t compressfs -o verify_allocations "$DEVICE" "$MOUNT"
+mount -t compressfs "$DEVICE" "$MOUNT"
 umount "$MOUNT"
 target/release/fsck-compressfs -n "$DEVICE"
 ```
+
+Writable paged and indexed mounts automatically verify allocation ownership.
+Use `-o ro,verify_allocations` to request the same allocation walk on a
+read-only mount.
 
 For an empty extended-format volume, install the tools and run
 `mkfs.compressfs --force "$DEVICE"`. The helper generates a random
@@ -190,7 +194,7 @@ ID. Obtain it with `lsblk -no PARTUUID "$DEVICE"`, create the mountpoint,
 and substitute the ID and mountpoint in this example.
 
 ```fstab
-PARTUUID=53c0f501-01 /srv/compressfs compressfs defaults,verify_allocations 0 2
+PARTUUID=53c0f501-01 /srv/compressfs compressfs defaults 0 2
 ```
 
 The last field includes the volume in util-linux `fsck -A`, which
@@ -200,7 +204,8 @@ Use the explicit filesystem type and the partition ID with stock
 util-linux. The tested libblkid (2.42.4) has no CompressFS superblock
 probe for resolving the filesystem's own `UUID=` or detecting its type.
 The NVMe partition suite uses the same fstab entry for an offline
-`fsck -A` and a read-only `mount -T`. It checks the mounted device,
+`fsck -A` and `mount -T`, with both the default writable mode and an
+explicit read-only override. It checks the mounted device,
 its compressed contents, and refusal of the offline check while mounted.
 
 ## Build an image

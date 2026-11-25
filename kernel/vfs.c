@@ -3608,6 +3608,7 @@ static void cfs_free_read_state(struct cfs_read_state *state)
 static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 {
 	const struct cfs_mount_options *opts = fc->fs_private;
+	bool verify = opts->verify_allocations || !sb_rdonly(sb);
 	struct cfs_sb *s;
 	struct inode *root;
 	u64 size = bdev_nr_bytes(sb->s_bdev);
@@ -3648,7 +3649,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		    size >= 3 * CFS_BLOCK) {
 			ret = cfs_load_paged(sb, size, &s->metadata, &s->length, &s->info,
 					     s->commit.uuid, &s->commit.sequence, &s->commit.degraded,
-					     opts->verify_allocations ? &s->paged_space : NULL,
+					     verify ? &s->paged_space : NULL,
 					     !sb_rdonly(sb));
 			if (!ret)
 				s->commit.version = CFS_PAGED_VERSION;
@@ -3656,7 +3657,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		probe_io_error |= ret == -EIO;
 		if ((ret == -EUCLEAN || (ret == -EIO && sb_rdonly(sb))) &&
 		    size >= 3 * CFS_BLOCK) {
-			ret = cfs_load_indexed(sb, size, !sb_rdonly(sb), opts->verify_allocations,
+			ret = cfs_load_indexed(sb, size, !sb_rdonly(sb), verify,
 					       &s->metadata, &s->length,
 					       &s->info, s->commit.uuid, &s->commit.sequence,
 					       &s->commit.degraded);
@@ -3672,7 +3673,8 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (opts->verify_allocations && s->commit.version != CFS_PAGED_VERSION &&
 	    s->commit.version != CFS_INDEXED_VERSION)
 		return -EOPNOTSUPP;
-	s->verify_allocations = opts->verify_allocations;
+	s->verify_allocations = verify && (s->commit.version == CFS_PAGED_VERSION ||
+					  s->commit.version == CFS_INDEXED_VERSION);
 	if (!s->v2 && !sb_rdonly(sb)) {
 		if (!s->verify_allocations)
 			return -EROFS;
