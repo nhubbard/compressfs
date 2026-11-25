@@ -366,6 +366,10 @@ elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
   before_trim=$(stat -c %b "$work/powercut.cfs")
 elif [[ "$mode" == --indexed-attributes ]]; then
   attribute_fault=${VM_ATTRIBUTE_FAULT:-none}
+  if (( nvme )); then
+    stage_tool "$mkfs_helper" /mkfs.compressfs
+    truncate -s 1048576 "$work/blank-attributes.cfs"
+  fi
   if [[ "$attribute_fault" == none ]]; then
     stage_tool "$cfsstat" /cfsstat
     if [[ "${VM_ATTRIBUTE_TOOLS:-0}" == 1 ]]; then
@@ -1483,7 +1487,7 @@ RULE
     [[ "$attribute_fault" == none ]] || { echo "NVMe attribute mode requires VM_ATTRIBUTE_FAULT=none" >&2; exit 2; }
     qemu_args+=(-device "nvme,id=attribute-nvme,serial=compressfs-xattr")
     nsid=0
-    for fixture in "$attribute_image" "$work/bad-attributes.cfs" "$work/acl.cfs"; do
+    for fixture in "$attribute_image" "$work/bad-attributes.cfs" "$work/acl.cfs" "$work/blank-attributes.cfs"; do
       nsid=$((nsid + 1))
       qemu_args+=(
         -drive "if=none,id=attribute-$nsid,format=raw,cache=$nvme_cache,file=$fixture"
@@ -1700,6 +1704,9 @@ if [[ "$mode" == --indexed-attributes ]]; then
   "$fsck" -n "$attribute_image" | tee -a "$log"
   if [[ "$attribute_fault" == none ]]; then
     "$fsck" -n "$work/acl.cfs" | tee -a "$log"
+    if (( nvme )); then
+      "$fsck" -n "$work/blank-attributes.cfs" | tee -a "$log"
+    fi
     python3 - "$work/powercut.cfs" <<'ATTRIBUTES_REAPED'
 import struct
 import sys

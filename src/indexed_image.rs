@@ -1445,6 +1445,15 @@ pub fn check_empty_format_device(device: &Path) -> io::Result<u64> {
 
 /// Claim and initialize a blank device with an empty extended indexed volume.
 pub fn format_empty_device(device: &Path, id: [u8; 16]) -> io::Result<()> {
+    format_empty_indexed_device(device, id, false)
+}
+
+/// Claim and initialize a blank device with an empty attribute-capable volume.
+pub fn format_empty_attribute_device(device: &Path, id: [u8; 16]) -> io::Result<()> {
+    format_empty_indexed_device(device, id, true)
+}
+
+fn format_empty_indexed_device(device: &Path, id: [u8; 16], attributes: bool) -> io::Result<()> {
     let (image, capacity) = open_empty_format_device(device)?;
     let mut tree = SourceTree::default();
     tree.inputs.push(Input {
@@ -1463,7 +1472,7 @@ pub fn format_empty_device(device: &Path, id: [u8; 16]) -> io::Result<()> {
         source: None,
         target: None,
     });
-    write_image(&image, capacity, id, tree, IndexedFormat::Extended, false)
+    write_image(&image, capacity, id, tree, IndexedFormat::Extended, attributes)
 }
 
 fn format(

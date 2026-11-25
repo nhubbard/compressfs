@@ -8,11 +8,11 @@ use std::{
     process::ExitCode,
 };
 
-const USAGE: &str = "Usage: mkfs.compressfs --force [--uuid UUID] DEVICE\n       mkfs.compressfs --check DEVICE";
+const USAGE: &str = "Usage: mkfs.compressfs --force [--attribute-format] [--uuid UUID] DEVICE\n       mkfs.compressfs --check DEVICE";
 
 fn run() -> io::Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let (device, id) = match args.as_slice() {
+    let (device, id, attributes) = match args.as_slice() {
         [help] if help == "--help" => {
             println!("{USAGE}");
             return Ok(());
@@ -22,12 +22,29 @@ fn run() -> io::Result<()> {
             println!("Device has {bytes} bytes and zeroed CompressFS checkpoint slots");
             return Ok(());
         }
-        [force, device] if force == "--force" => (device, random_uuid()?),
-        [force, option, uuid, device] if force == "--force" && option == "--uuid" =>
-            (device, compressfs::parse_uuid(uuid)?),
+        [force, options @ .., device] if force == "--force" && !device.as_encoded_bytes().starts_with(b"-") => {
+            let mut attributes = false;
+            let mut id = None;
+            let mut options = options.iter();
+            while let Some(option) = options.next() {
+                if option == "--attribute-format" && !attributes {
+                    attributes = true;
+                } else if option == "--uuid" && id.is_none() {
+                    let uuid = options.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?;
+                    id = Some(compressfs::parse_uuid(uuid)?);
+                } else {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE));
+                }
+            }
+            (device, id.map_or_else(random_uuid, Ok)?, attributes)
+        }
         _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
     };
-    compressfs::format_empty_device(Path::new(device), id)
+    if attributes {
+        compressfs::format_empty_attribute_device(Path::new(device), id)
+    } else {
+        compressfs::format_empty_device(Path::new(device), id)
+    }
 }
 
 fn random_uuid() -> io::Result<[u8; 16]> {

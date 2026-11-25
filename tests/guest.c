@@ -9440,7 +9440,7 @@ static void verify_indexed_attributes(void)
 	bool nvme = getenv("compressfs_nvme") != NULL;
 	const char *bad_device = "/dev/vdb";
 	const char *acl_device = "/dev/vdc";
-	char nvme_devices[3][32];
+	char nvme_devices[4][32];
 	int fd, root;
 	struct stat before, after;
 
@@ -9450,7 +9450,7 @@ static void verify_indexed_attributes(void)
 	if (nvme) {
 		/* Resolve fixtures by volume UUID. Linux can register namespaces out of order. */
 		unsigned int found = 0;
-		for (int instance = 1; instance <= 3; instance++) {
+		for (int instance = 1; instance <= 4; instance++) {
 			unsigned char checkpoint[4096];
 			char path[32];
 			int sector;
@@ -9459,10 +9459,11 @@ static void verify_indexed_attributes(void)
 			check(ioctl(ns, BLKSSZGET, &sector) == 0 &&
 			      sector == atoi(getenv("compressfs_nvme_sector")) &&
 			      pread(ns, checkpoint, sizeof(checkpoint), 0) == sizeof(checkpoint) &&
-			      !memcmp(checkpoint, "CFSPG003", 8) && close(ns) == 0,
+			      close(ns) == 0,
 			      "verify NVMe attribute fixture sector size and format");
-			int id = checkpoint[23] - 0x20;
-			check(id >= 0 && id < 3 && !(found & (1U << id)),
+			int id = checkpoint[0] ? checkpoint[23] - 0x20 : 3;
+			check(id >= 0 && id < 4 && !(found & (1U << id)) &&
+			      (id == 3 ? !checkpoint[0] : !memcmp(checkpoint, "CFSPG003", 8)),
 			      "identify unique NVMe attribute fixture");
 			found |= 1U << id;
 			snprintf(nvme_devices[id], sizeof(nvme_devices[id]), "%s", path);
@@ -9470,6 +9471,14 @@ static void verify_indexed_attributes(void)
 		device = nvme_devices[0];
 		acl_device = nvme_devices[1];
 		bad_device = nvme_devices[2];
+		char *format[] = {"/mkfs.compressfs", "--force", "--attribute-format", "--uuid",
+				  "829e2b2fcbcd49d7a1dfbd492dfb4323", nvme_devices[3], NULL};
+		run_partition_command(format);
+		check(mount(nvme_devices[3], ROOT, "compressfs", 0, NULL) == 0 &&
+		      setxattr(ROOT, "user.mkfs", "ok", 2, XATTR_CREATE) == 0 &&
+		      getxattr(ROOT, "user.mkfs", value, sizeof(value)) == 2 &&
+		      !memcmp(value, "ok", 2) && umount(ROOT) == 0,
+		      "format and use attribute-capable NVMe volume with mkfs.compressfs");
 	}
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "mount verified attribute volume");

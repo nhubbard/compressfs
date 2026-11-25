@@ -72,7 +72,8 @@ are optional.
 
 Use regular files and directories for these experiments. Indexed volumes
 created with `--attribute-format` support `user.*`, `trusted.*`, and
-POSIX ACLs. The VM suite verifies that recursive copies and archives
+POSIX ACLs. For an empty partition, pass `--force --attribute-format`
+to `mkfs.compressfs`. The VM suite verifies that recursive copies and archives
 preserve file data, hard links, user attributes, and ACLs. Persistent
 security labels and shared writable mappings are pending. Keep the
 original data on a mature filesystem while evaluating
