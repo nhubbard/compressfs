@@ -47,6 +47,9 @@ set -eu
 test -b "$DEVICE"
 DEVICE=$(realpath -e -- "$DEVICE")
 test "$(lsblk --noheadings --nodeps --output TYPE -- "$DEVICE")" = part
+device_number=$(lsblk --noheadings --nodeps --output MAJ:MIN -- "$DEVICE")
+partition_stat="/sys/dev/block/$device_number/stat"
+test -r "$partition_stat"
 test -d "$MOUNT"
 test -d "$RESULTS"
 mount_path=$(realpath -e -- "$MOUNT")
@@ -93,7 +96,9 @@ mounted=1
 test ! -e "$mount_path/qualification"
 test ! -L "$mount_path/qualification"
 target/release/cfsstat --record "$RESULTS/history.sqlite" "$mount_path"
+cat "$partition_stat" > "$RESULTS/write-block-before.stat"
 "$RESULTS/partition-workload" write "$mount_path/qualification" 4 32 4 24 > "$RESULTS/write.json"
+cat "$partition_stat" > "$RESULTS/write-block-after.stat"
 target/release/cfsstat --record "$RESULTS/history.sqlite" "$mount_path"
 target/release/cfsstat --delta "$RESULTS/history.sqlite" 1 2 > "$RESULTS/write-io.json"
 umount "$mount_path"
@@ -105,7 +110,9 @@ mount -t compressfs -o ro,verify_allocations,pair_readahead "$DEVICE" "$mount_pa
 mounted=1
 target/release/cfsstat --record "$RESULTS/history.sqlite" "$mount_path"
 target/release/cfsstat --check-space "$RESULTS/history.sqlite" 4 3
+cat "$partition_stat" > "$RESULTS/verify-block-before.stat"
 "$RESULTS/partition-workload" verify "$mount_path/qualification" 4 32 4 24 > "$RESULTS/verify.json"
+cat "$partition_stat" > "$RESULTS/verify-block-after.stat"
 target/release/cfsstat --record "$RESULTS/history.sqlite" "$mount_path"
 target/release/cfsstat --delta "$RESULTS/history.sqlite" 4 5 > "$RESULTS/verify-io.json"
 python3 - "$RESULTS" <<'PYTHON'
@@ -114,7 +121,26 @@ import sys
 from pathlib import Path
 
 results = Path(sys.argv[1])
+
+def block_stat(phase, when):
+    fields = (results / f"{phase}-block-{when}.stat").read_text().split()
+    if len(fields) < 11:
+        raise SystemExit(f"{phase}: incomplete partition block statistics")
+    return list(map(int, fields))
+
 for phase in ("write", "verify"):
+    before, after = block_stat(phase, "before"), block_stat(phase, "after")
+    block = {}
+    for direction, index in (("read", 0), ("write", 4)):
+        requests, merges, sectors = (
+            after[field] - before[field] for field in range(index, index + 3)
+        )
+        if min(requests, merges, sectors) < 0:
+            raise SystemExit(f"{phase}: partition block counters went backwards")
+        block[f"{direction}_requests"] = requests
+        block[f"{direction}_merges"] = merges
+        block[f"{direction}_bytes"] = sectors * 512
+    (results / f"{phase}-block.json").write_text(json.dumps(block) + "\n")
     workload = json.loads((results / f"{phase}.json").read_text())
     metrics = json.loads((results / f"{phase}-io.json").read_text())["io_delta"]
     for counter, field in (
@@ -127,6 +153,8 @@ for phase in ("write", "verify"):
             raise SystemExit(f"{phase}: {counter}={actual}, expected {expected}")
     if phase == "verify" and int(metrics["write_bytes"]) != 0:
         raise SystemExit("verify: read-only verification issued backing writes")
+    if phase == "verify" and (block["write_requests"] or block["write_bytes"]):
+        raise SystemExit("verify: block layer recorded writes to the read-only partition")
 PYTHON
 target/release/cfsstat --history "$RESULTS/history.sqlite" > "$RESULTS/history.jsonl"
 umount "$mount_path"
@@ -147,6 +175,15 @@ phases independently. The run checks that both deltas reconcile with the
 workload counts and that read-only verification issued no backing writes.
 Divide `backing_per_user_bps.indexed_write` from
 the write delta by 10,000 to report write amplification as a ratio.
+The `*-block.json` reports capture completed partition requests, merges, and
+transferred bytes during the workload commands. Linux reports these sector
+counters in 512-byte units on both 512-byte and 4 KiB devices. The read-only
+pass checks for zero completed partition writes. Compare block bytes with
+the filesystem counters to see the effects of buffer-cache hits, alignment,
+and readahead. The partition counters include other I/O to the test
+partition and do not measure controller-internal traffic.
+[Linux block statistics](https://docs.kernel.org/block/stat.html)
+
 Each fsck writes a separate log, and
 any failure stops the qualification. The environment log captures the
 installed module path, SHA-256, vermagic, signer, and partition details.
