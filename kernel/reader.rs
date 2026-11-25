@@ -3554,9 +3554,16 @@ unsafe extern "C" fn cfs_recompress_pick(
             } else {
                 (19, 2)
             };
+            if attempt.levels & bit != 0 {
+                continue;
+            }
             // SAFETY: The worker has a live superblock and a valid file index.
-            if attempt.levels & bit != 0 || !unsafe { cfs_recompress_cold(state.sb, index, level) }
-            {
+            let cold = unsafe { cfs_recompress_probe(state.sb, index, level) };
+            if let Err(error) = kernel::error::to_result(cold) {
+                *cursor = slot;
+                return Err(error);
+            }
+            if cold == 0 {
                 continue;
             }
             attempt.levels |= bit;
@@ -3635,8 +3642,16 @@ unsafe extern "C" fn cfs_recompress_pick_paged(
             } else {
                 (19, 2)
             };
+            if attempt.levels & bit != 0 {
+                continue;
+            }
             // SAFETY: The caller pins the superblock and the single file slot.
-            if attempt.levels & bit != 0 || !unsafe { cfs_recompress_cold(state.sb, 0, level) } {
+            let cold = unsafe { cfs_recompress_probe(state.sb, 0, level) };
+            if let Err(error) = kernel::error::to_result(cold) {
+                *cursor = position;
+                return Err(error);
+            }
+            if cold == 0 {
                 continue;
             }
             // SAFETY: Worker scratch is exclusive and the claim was validated.

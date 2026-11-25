@@ -668,7 +668,7 @@ picker skips inode lookups for warm extents and
 those whose selected level is already recorded. The indexed worker's
 4,096-entry attempt cache uses four slots per bucket. Collisions can
 evict records and cause later encode retries on unchanged extents.
-If foreground I/O blocks the indexed picker during a scan, it stops
+If foreground I/O blocks a picker during a scan, it stops
 and retries from the same candidate on a later poll. The
 `recompress_scan_yields` counter counts these interruptions separately
 from deferrals before the scan starts.
