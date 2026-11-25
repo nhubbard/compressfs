@@ -336,6 +336,9 @@ a volume sample.
   cached window skips the block plug. A miss can share an in-flight read
   with another caller, so use device statistics or block traces for
   physical I/O counts.
+- `read_workspace_fallbacks` counts demand reads that acquire an idle,
+  already-initialized decoder workspace while their preferred one is busy.
+  Readahead retains its preferred-workspace placement.
 - `read_iter_bytes` counts bytes returned by successful file read
   iterators, including resident and NOWAIT reads. The counter uses
   per-CPU updates and sums them when reporting. Memory-mapped page

@@ -465,6 +465,15 @@ lowest elapsed time and p99 in this sample. The default stays at four.
 Repeat the sweep on physical NVMe with representative chunk sizes and
 reader counts before using these results to size production mounts.
 
+Demand reads can use another initialized workspace when their preferred
+slot is busy. In an old/new/new/old QEMU comparison on the wide fixture
+with four vCPUs and four workspaces, the new passes used alternate
+workspaces 154 and 146 times and recorded no lock wait. The old passes
+recorded 59 and 126 ms of cumulative lock wait. All passes read the
+same device bytes and verified the same pages. Elapsed times were
+82, 70, 486, and 118 ms, so this comparison establishes a reduction in
+workspace waiting while leaving end-to-end latency uncertain.
+
 With four vCPUs, the guest enumerated four blk-mq hardware queues.
 Four readers finished in 16.50 ms with four workspaces and 16.18 ms
 with eight workspaces. The respective p99 latencies were 2.08 ms and

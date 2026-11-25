@@ -7360,7 +7360,7 @@ static void concurrent_nvme_probe(int writable)
 		unsigned long long contentions, wait, decode, crc, sectors, user_bytes;
 		unsigned long long snapshot_contentions, snapshot_wait;
 		unsigned long long buffer_hits, buffer_misses;
-		unsigned long long workspaces;
+		unsigned long long workspaces, fallbacks;
 		const char *options = indexed ? "verify_allocations" : deferred ? "writeback" : NULL;
 		char option_buffer[64];
 
@@ -7484,7 +7484,11 @@ static void concurrent_nvme_probe(int writable)
 		      !io_metric(root, "decode_errors"), "one decode per sampled chunk");
 		check(io_metric(root, "payload_crc_calls") >= samples && crc &&
 		      !io_metric(root, "payload_crc_errors"), "sampled chunks pass payload CRC");
-		check(concurrent || (!contentions && !wait), "serial reads have uncontended mount lock");
+		fallbacks = io_metric(root, "read_workspace_fallbacks");
+		check(concurrent || (!contentions && !wait && !fallbacks),
+		      "serial reads have uncontended mount lock and no workspace fallbacks");
+		check(workspaces > 1 || !fallbacks, "single-workspace mount cannot fall back");
+		printf("VM: %llu demand reads used an alternate decode workspace\n", fallbacks);
 		printf("VM: %s mount, %d NVMe reader(s)%s, %llu decode workspaces, %zu cold pages, %llu ns elapsed, "
 		       "p50 %llu ns, p99 %llu ns, %llu device bytes read, "
 		       "%llu lock contentions, %llu ns waiting, %llu ns decoding, %llu ns checking payload CRC, "

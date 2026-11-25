@@ -63,6 +63,7 @@
 
 enum cfs_metric {
 	CFS_READ_WORKSPACE_INITS,
+	CFS_READ_WORKSPACE_FALLBACKS,
 	CFS_READ_WINDOWS,
 	CFS_READ_BYTES,
 	CFS_READ_NS,
@@ -1257,17 +1258,37 @@ static void cfs_fill_folio(struct cfs_sb *s, struct folio *folio, const u8 *data
 		atomic64_inc(&s->metrics[CFS_LARGE_READ_FOLIOS]);
 }
 
-static void cfs_lock_read_span(struct cfs_sb *s, struct mutex *lock)
+static struct cfs_read_workspace *cfs_lock_read_span(struct cfs_sb *s, unsigned int slot)
 {
+	struct cfs_read_workspace *preferred = &s->parallel_reads[slot];
 	u64 start;
 
-	if (mutex_trylock(lock))
-		return;
+	if (mutex_trylock(&preferred->lock))
+		return preferred;
+
+	/* Keep the normal hash placement for cache locality. Only look for
+	 * an alternate workspace when the preferred one is busy, and avoid
+	 * initializing extra decoder state merely to resolve contention.
+	 */
+	for (unsigned int step = 1; step < s->read_workspaces; step++) {
+		unsigned int index = (slot + step) & (s->read_workspaces - 1);
+		struct cfs_read_workspace *workspace = &s->parallel_reads[index];
+
+		if (!mutex_trylock(&workspace->lock))
+			continue;
+		if (!workspace->state.decoder) {
+			mutex_unlock(&workspace->lock);
+			continue;
+		}
+		atomic64_inc(&s->metrics[CFS_READ_WORKSPACE_FALLBACKS]);
+		return workspace;
+	}
 
 	start = ktime_get_ns();
-	mutex_lock(lock);
+	mutex_lock(&preferred->lock);
 	atomic64_inc(&s->metrics[CFS_READ_LOCK_CONTENTIONS]);
 	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_READ_LOCK_WAIT_NS]);
+	return preferred;
 }
 
 /*
@@ -1287,7 +1308,8 @@ static struct cfs_read_workspace *cfs_begin_read(struct cfs_sb *s, struct inode 
 	u64 chunk = div_u64(offset, s->info.chunk_size);
 	/* Fold higher bits into the index so regular strides spread across slots. */
 	u64 key = inode->i_ino + (chunk ^ (chunk >> ilog2(s->read_workspaces)));
-	struct cfs_read_workspace *workspace = &s->parallel_reads[key & (s->read_workspaces - 1)];
+	unsigned int slot = key & (s->read_workspaces - 1);
+	struct cfs_read_workspace *workspace = &s->parallel_reads[slot];
 
 	if (readahead) {
 		if (!mutex_trylock(&workspace->lock))
@@ -1300,7 +1322,7 @@ static struct cfs_read_workspace *cfs_begin_read(struct cfs_sb *s, struct inode 
 	}
 
 	/* A reader queued for scratch must not pin the checkpoint. */
-	cfs_lock_read_span(s, &workspace->lock);
+	workspace = cfs_lock_read_span(s, slot);
 	if (s->mounted_writable && !down_read_trylock(&s->snapshot_lock)) {
 		u64 start = ktime_get_ns();
 		u64 wait;
@@ -3392,6 +3414,7 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 {
 	static const char * const keys[CFS_METRICS] = {
 		[CFS_READ_WORKSPACE_INITS] = "read_workspace_inits",
+		[CFS_READ_WORKSPACE_FALLBACKS] = "read_workspace_fallbacks",
 		[CFS_READ_WINDOWS] = "read_windows",
 		[CFS_READ_BYTES] = "read_bytes",
 		[CFS_READ_NS] = "read_ns",
