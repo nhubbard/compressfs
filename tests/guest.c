@@ -1167,9 +1167,12 @@ static void verify_low_space_recompression(void)
 	      "enable recompression after writing to a mount without a worker");
 	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT, "recompress=0") == 0,
 	      "pause recompression with candidates pending");
+	uint64_t paused_runs = io_metric(root, "recompress_runs");
+
 	sleep(3);
-	check(space_stats(fd).raw == 2 && io_metric(root, "encode_attempts") == 0,
-	      "paused worker leaves cold data raw");
+	check(space_stats(fd).raw == 2 && io_metric(root, "encode_attempts") == 0 &&
+	      io_metric(root, "recompress_runs") == paused_runs,
+	      "paused worker leaves cold data raw and schedules no scans");
 	check(mount(LOOP, ROOT, "compressfs", MS_REMOUNT, "recompress=1") == 0,
 	      "resume recompression");
 

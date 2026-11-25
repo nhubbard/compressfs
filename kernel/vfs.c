@@ -422,7 +422,8 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	int picked;
 
 	/* Foreground operations win both snapshot lock acquisitions. */
-	if (!(READ_ONCE(sb->s_flags) & SB_ACTIVE) || sb_rdonly(sb))
+	if (!READ_ONCE(s->cold_seconds) ||
+	    !(READ_ONCE(sb->s_flags) & SB_ACTIVE) || sb_rdonly(sb))
 		return false;
 	if (cfs_recompress_foreground(s) || !sb_start_write_trylock(sb)) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
@@ -502,8 +503,8 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		u64 reserve = s->info.free_blocks > chunk_blocks ? chunk_blocks : 1;
 
 		/* Below one raw chunk, allow reclamation while leaving a data block. */
-		if (s->remounting_ro || s->private_checkpoint || s->pending ||
-		    s->commit.frozen || cfs_recompress_foreground(s))
+		if (!s->cold_seconds || s->remounting_ro || s->private_checkpoint ||
+		    s->pending || s->commit.frozen || cfs_recompress_foreground(s))
 			picked = -EAGAIN;
 		else if (s->info.free_blocks < reserve + blocks)
 			picked = -ENOSPC;
@@ -599,15 +600,15 @@ static void cfs_recompress_work(struct work_struct *work)
 	unsigned int i;
 
 	for (i = 0; i < CFS_RECOMPRESS_BATCH; i++) {
+		if (need_resched()) {
+			atomic64_inc(&s->metrics[CFS_RECOMPRESS_CPU_YIELDS]);
+			break;
+		}
 		if (!cfs_recompress_one(s)) {
 			delay = HZ;
 			break;
 		}
 		delay = msecs_to_jiffies(CFS_RECOMPRESS_ACTIVE_MS);
-		if (need_resched()) {
-			atomic64_inc(&s->metrics[CFS_RECOMPRESS_CPU_YIELDS]);
-			break;
-		}
 		if (ktime_get_ns() - start >= CFS_RECOMPRESS_BUDGET_NS) {
 			atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUDGET_YIELDS]);
 			break;
@@ -618,7 +619,8 @@ static void cfs_recompress_work(struct work_struct *work)
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BATCH_YIELDS]);
 	atomic64_inc(&s->metrics[CFS_RECOMPRESS_RUNS]);
 	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_RECOMPRESS_RUN_NS]);
-	queue_delayed_work(s->recompress_wq, &s->recompress, delay);
+	if (READ_ONCE(s->cold_seconds))
+		queue_delayed_work(s->recompress_wq, &s->recompress, delay);
 }
 
 static int cfs_start_recompress(struct cfs_sb *s, u32 delay)

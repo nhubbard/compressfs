@@ -777,8 +777,8 @@ If foreground I/O blocks a picker during a scan, it stops
 and retries from the same candidate on a later poll. The
 `recompress_scan_yields` counter counts these interruptions separately
 from deferrals before the scan starts.
-Between candidates, the worker ends its batch early if the scheduler requests
-rescheduling. The `recompress_cpu_yields` counter records these early
+Before starting a candidate, including the first in a batch, the worker
+yields if the scheduler requests rescheduling. The `recompress_cpu_yields` counter records these early
 exits. `recompress_budget_yields` counts early exits after reaching
 the 20 ms elapsed-time budget. `recompress_batch_yields` counts runs
 that reach the eight-candidate limit. `recompress_runs` counts completed
