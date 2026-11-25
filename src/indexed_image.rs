@@ -515,7 +515,7 @@ fn read_checkpoints(
             previous: None,
             degraded: true,
         };
-        indexed_check::verify_layout(file, &selected, |_| Ok(()))?;
+        indexed_check::verify_layout(file, &selected)?;
         eprintln!(
             "reading indexed data from previous checkpoint {}",
             checkpoint.sequence
@@ -732,7 +732,7 @@ fn recompress(source: &Path, number: u64, chunk: u32, level: i32) -> io::Result<
     if retained.degraded {
         return Err(invalid("repair indexed checkpoints before recompressing"));
     }
-    let (_, usage) = indexed_check::verify_layout(&file, &retained, |_| Ok(()))?;
+    let (_, usage) = indexed_check::verify_layout(&file, &retained)?;
     let current = retained.current;
     if find_inode(&file, current, number)?.is_symlink() {
         return Err(invalid("indexed symbolic link targets are stored raw"));
@@ -825,7 +825,7 @@ fn recompress(source: &Path, number: u64, chunk: u32, level: i32) -> io::Result<
         previous: Some(current),
         degraded: false,
     };
-    indexed_check::verify_layout(&file, &expected, |_| Ok(()))?;
+    indexed_check::verify_layout(&file, &expected)?;
     let installed = extent_tree::lookup(
         next.extent_root,
         DATA_START,

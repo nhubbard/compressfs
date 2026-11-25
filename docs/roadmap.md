@@ -405,7 +405,10 @@ FIEMAP coverage, reads a cross-chunk marker and a sequential sample,
 then appends and overwrites data and verifies the results after remount.
 The repeated-byte fixture exercises the address range, validation, and
 metadata scaling. Its compression ratio and single large file differ
-from the Lean artifact workload.
+from the Lean artifact workload. Indexed fsck validates the namespace and
+allocation map before checking the unique payloads in physical offset order.
+This makes the payload pass sequential on this fixture even though its
+extent-tree keys resolve to permuted offsets.
 
 The filesystem is a client of the Linux block layer. Backing reads
 submit up to 64 adjacent 4 KiB buffer heads. Aligned write windows can

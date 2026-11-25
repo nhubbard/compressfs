@@ -250,9 +250,15 @@ pub(crate) fn verify(
     let mut packed = vec![0; MAX_STORED];
     let mut decoded = vec![0; CHUNK];
     let mut decoder = crate::codec::Decoder::default();
-    verify_layout(file, retained, |extent| {
+    let (totals, usage) = verify_layout(file, retained)?;
+    let mut sequences = [retained.current.sequence; 2];
+    if let Some(previous) = retained.previous {
+        sequences[0] = previous.sequence;
+    }
+    usage.verify_payloads(sequences, |extent| {
         read_paged_payload_with_decoder(file, extent, &mut packed, &mut decoded, &mut decoder)
-    })
+    })?;
+    Ok((totals, usage))
 }
 
 pub(crate) fn read_link_target(
@@ -277,15 +283,13 @@ pub(crate) fn read_link_target(
 pub(crate) fn verify_layout(
     file: &File,
     retained: &IndexedCheckpoints,
-    verify_payload: impl FnMut(extent_tree::Extent) -> io::Result<()>,
 ) -> io::Result<(NamespaceTotals, extent_tree::AllocationUsage)> {
-    verify_layout_with_link_targets(file, retained, verify_payload, true, FileSelection::None)
+    verify_layout_with_link_targets(file, retained, true, FileSelection::None)
 }
 
 fn verify_layout_with_link_targets(
     file: &File,
     retained: &IndexedCheckpoints,
-    verify_payload: impl FnMut(extent_tree::Extent) -> io::Result<()>,
     verify_link_targets: bool,
     file_selection: FileSelection,
 ) -> io::Result<(NamespaceTotals, extent_tree::AllocationUsage)> {
@@ -351,7 +355,7 @@ fn verify_layout_with_link_targets(
                 .ok_or_else(|| malformed("inode allocation total overflows"))?;
             Ok(())
         },
-        verify_payload,
+        |_| Ok(()),
     )?;
     let retained_namespace_pages = metadata
         .values()
@@ -502,7 +506,7 @@ fn select_readable_layout(
 )> {
     let retained = load_readable(file, capacity)?;
     let layout = |roots: &IndexedCheckpoints| {
-        verify_layout_with_link_targets(file, roots, |_| Ok(()), verify_link_targets, file_selection)
+        verify_layout_with_link_targets(file, roots, verify_link_targets, file_selection)
     };
     let error = match layout(&retained) {
         Ok((totals, usage)) => return Ok((retained, totals, usage)),

@@ -164,7 +164,8 @@ pub fn verify_retained_allocations(
 
 struct Allocation {
     end: u64,
-    root_index: usize,
+    first_root: u32,
+    last_root: u32,
     payload: Option<(Key, Extent)>,
 }
 
@@ -179,6 +180,21 @@ pub(crate) struct AllocationUsage {
 }
 
 impl AllocationUsage {
+    /// Visit unique payloads in physical order after validating ownership.
+    pub(crate) fn verify_payloads(
+        &self,
+        sequences: [u64; 2],
+        mut verify: impl FnMut(Extent) -> io::Result<()>,
+    ) -> io::Result<()> {
+        for allocation in self.occupied.values() {
+            if let Some((key, extent)) = allocation.payload {
+                let sequence = sequences[allocation.first_root as usize];
+                verify(extent).map_err(|error| payload_error(error, sequence, key, extent.offset))?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn copy_ranges(&self) -> impl Iterator<Item = core::ops::Range<u64>> + '_ {
         self.occupied.iter().map(|(&offset, allocation)| {
             let end = allocation.payload.map_or(allocation.end, |(_, extent)| {
@@ -202,7 +218,8 @@ impl AllocationUsage {
             offset,
             Allocation {
                 end,
-                root_index: 0,
+                first_root: 0,
+                last_root: 0,
                 payload: None,
             },
         );
@@ -245,15 +262,8 @@ pub(crate) fn replacement_path_pages(
     Ok(usize::from(root.level) + 1)
 }
 
-pub(crate) fn verify_root_allocations(
-    roots: &[(u64, u64, u64)],
-    start: u64,
-    mut read: impl FnMut(u64, &mut Page) -> io::Result<()>,
-    mut verify_record: impl FnMut(usize, Key, Extent) -> io::Result<()>,
-    mut verify_payload: impl FnMut(Extent) -> io::Result<()>,
-) -> io::Result<AllocationUsage> {
-    let payload_error = |error: io::Error, sequence, (inode, chunk), offset| {
-        match error.kind() {
+fn payload_error(error: io::Error, sequence: u64, (inode, chunk): Key, offset: u64) -> io::Error {
+    match error.kind() {
         io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => io::Error::new(
             error.kind(),
             format!(
@@ -262,7 +272,15 @@ pub(crate) fn verify_root_allocations(
         ),
         _ => error,
     }
-    };
+}
+
+pub(crate) fn verify_root_allocations(
+    roots: &[(u64, u64, u64)],
+    start: u64,
+    mut read: impl FnMut(u64, &mut Page) -> io::Result<()>,
+    mut verify_record: impl FnMut(usize, Key, Extent) -> io::Result<()>,
+    mut verify_payload: impl FnMut(Extent) -> io::Result<()>,
+) -> io::Result<AllocationUsage> {
     let mut occupied: BTreeMap<u64, Allocation> = BTreeMap::new();
     let mut usage = AllocationUsage::default();
     for (root_index, &(root, sequence, capacity)) in roots.iter().enumerate() {
@@ -300,10 +318,10 @@ pub(crate) fn verify_root_allocations(
                     if previous.end > offset {
                         if previous_start == offset
                             && previous.end == end
-                            && previous.root_index != root_index
+                            && previous.last_root as usize != root_index
                             && previous.payload == payload
                         {
-                            previous.root_index = root_index;
+                            previous.last_root = root_index as u32;
                             return Ok(());
                         }
                         let location = |slot, start, end, record: Option<(Key, Extent)>| {
@@ -317,7 +335,7 @@ pub(crate) fn verify_root_allocations(
                         };
                         let left = location(sequence, offset, end, payload);
                         let right = location(
-                            roots[previous.root_index].1,
+                            roots[previous.last_root as usize].1,
                             previous_start,
                             previous.end,
                             previous.payload,
@@ -340,7 +358,8 @@ pub(crate) fn verify_root_allocations(
                     offset,
                     Allocation {
                         end,
-                        root_index,
+                        first_root: root_index as u32,
+                        last_root: root_index as u32,
                         payload,
                     },
                 );
@@ -1305,6 +1324,43 @@ mod tests {
             assert!(error.contains("checkpoint sequence 2, inode 5, chunk"));
             assert!(error.contains("conflicts with checkpoint sequence 1,"));
         }
+    }
+
+    #[test]
+    fn verifies_shared_payload_once_in_physical_order() {
+        let older = page(4096, 0, &[((5, 0), 20480), ((5, 1), 12288)]);
+        let newer = page(8192, 0, &[((5, 0), 20480), ((5, 2), 16384)]);
+        let usage = verify_root_allocations(
+            &[(4096, 7, 24576), (8192, 8, 24576)],
+            4096,
+            |offset, dest| {
+                *dest = match offset {
+                    4096 => older,
+                    8192 => newer,
+                    _ => panic!("unexpected node address"),
+                };
+                Ok(())
+            },
+            |_, _, _| Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap();
+
+        let mut verified = Vec::new();
+        let error = usage
+            .verify_payloads([7, 8], |extent| {
+                verified.push(extent.offset);
+                if extent.offset == 20480 {
+                    return Err(invalid("bad payload"));
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(verified, [12288, 16384, 20480]);
+        assert_eq!(
+            error.to_string(),
+            "checkpoint sequence 7, inode 5, chunk 0, byte offset 20480: bad payload"
+        );
     }
 
     #[test]
