@@ -116,7 +116,11 @@ superseded private paths. The final validation folds all extent edits
 against the published predecessor, including when it publishes a short
 prefix. On the same million-extent workload, one run recorded 478 ms
 overall and 447 ms in the single validation. The byte comparison and
-offline fsck passed. Wall time varied across runs.
+offline fsck passed. Wall time varied across runs. The same probe
+creates and renames a directory with the extent root unchanged and
+checks the renamed directory after remount. Reusing runs of verified
+extent claims reduced mkdir plus rename from 313 ms to 224 ms in
+one QEMU comparison on the million-extent fixture.
 Use `VM_INDEXED_WIDE_EXTENTS` to increase the number of mapped
 chunks. For example, 1048577 extents exercise writes beyond 128 GiB.
 With 1,048,577 permuted sparse extents and a 1 GiB QEMU guest, the

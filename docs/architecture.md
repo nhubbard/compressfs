@@ -380,8 +380,9 @@ a volume sample.
   when namespace validation reuses a verified snapshot. The separate
   attribute-only fast path is outside this counter.
   `indexed_claim_stage_ns` measures construction of that map for a
-  write or recompression edit, including any recompression candidate scan. Both
-  counters are separate parts of `indexed_validation_ns`.
+  write, recompression, or namespace edit that reuses verified extent
+  claims. It includes any recompression candidate scan. Both counters
+  are separate parts of `indexed_validation_ns`.
 - `indexed_sort_compact` counts large disordered claim maps sorted using
   compact scratch records. `indexed_sort_packed` counts the subset that
   fit both their block number and source index in a single 64-bit record.

@@ -511,7 +511,7 @@ struct IndexedExtentEdit {
     payload: PagedClaim,
 }
 
-fn merge_extent_edits(
+fn merge_verified_extent_claims(
     edits: &[IndexedExtentEdit],
     previous: &PagedClaims,
     last_namespace_page: u64,
@@ -521,14 +521,14 @@ fn merge_extent_edits(
     let prior = &previous.sorted[..];
     const ADDED: usize = extent_wire::MAX_UPDATE_PAGES + 1;
     const REMOVED: usize = extent_wire::MAX_LEVEL as usize + 2;
-    if !(1..=super::MAX_BATCH_CHUNKS).contains(&edits.len()) {
+    if edits.len() > super::MAX_BATCH_CHUNKS {
         return Err(EUCLEAN);
     }
     let mut single_added = [PagedClaim::node(0); ADDED];
     let mut single_removed = [0; REMOVED];
     let mut batch_added = KVVec::new();
     let mut batch_removed = KVVec::new();
-    let (added, removed) = if edits.len() == 1 {
+    let (added, removed) = if edits.len() <= 1 {
         (&mut single_added[..], &mut single_removed[..])
     } else {
         batch_added.resize(edits.len() * ADDED, PagedClaim::node(0), GFP_KERNEL)?;
@@ -968,12 +968,11 @@ fn load_namespace(
             claims.sorted.extend_from_slice(batch, GFP_KERNEL)?;
             Ok(())
         };
-        if !extent_edits.is_empty() {
-            let previous = verified_mount.ok_or(EUCLEAN)?;
+        if let Some(previous) = verified_mount {
             let prior_claims = verified_extents.ok_or(EUCLEAN)?;
             // SAFETY: The clock takes no arguments and sb remains pinned for validation.
             let started = unsafe { super::cfs_measure_start() };
-            let staged = merge_extent_edits(
+            let staged = merge_verified_extent_claims(
                 extent_edits,
                 prior_claims,
                 previous.last_inode_page.max(previous.last_directory_page),
@@ -983,11 +982,6 @@ fn load_namespace(
             // SAFETY: Validation owns a live superblock for metric accounting.
             unsafe { super::cfs_account_indexed_claims(sb, started, false) };
             staged?;
-        } else if let Some(verified) = verified_extents {
-            let extents = verified.sorted.iter().filter(|claim| claim.node_kind() == 0);
-            for claim in merge_indexed_claims(namespace.iter(), extents) {
-                record_claims(core::slice::from_ref(claim))?;
-            }
         } else {
             extent_wire::walk_items(checkpoint.extent_root, geometry, pages, read, |item| {
                 match item {

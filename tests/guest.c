@@ -8087,6 +8087,25 @@ static void verify_indexed_wide(void)
 		       (io_metric(root, "indexed_claim_reserve_ns") - reserve) / 1000000,
 		       (io_metric(root, "checkpoint_io_ns") - checkpoint_io) / 1000000);
 	}
+	if (batch) {
+		const unsigned long long sequence = report_metric(root, STATS_XATTR, "sequence");
+		const unsigned long long mapped_before = report_metric(root, STATS_XATTR, "mapped_bytes");
+
+		validation = io_metric(root, "indexed_validation_ns");
+		stage = io_metric(root, "indexed_claim_stage_ns");
+		start = monotonic_ns();
+		check(mkdir(ROOT "/new-dir", 0755) == 0 &&
+		      rename(ROOT "/new-dir", ROOT "/renamed-dir") == 0 &&
+		      fsync(root) == 0, "create, rename, and sync a directory on a wide volume");
+		uint64_t elapsed = monotonic_ns() - start;
+		check(report_metric(root, STATS_XATTR, "sequence") == sequence + 2 &&
+		      report_metric(root, STATS_XATTR, "mapped_bytes") == mapped_before,
+		      "wide namespace edits preserve mapped data and publish two generations");
+		printf("VM: indexed wide mkdir and rename took %llu ms, validation %llu ms, claim staging %llu ms\n",
+		       (unsigned long long)elapsed / 1000000,
+		       (io_metric(root, "indexed_validation_ns") - validation) / 1000000,
+		       (io_metric(root, "indexed_claim_stage_ns") - stage) / 1000000);
+	}
 	close(root);
 	close(fd);
 	puts("VM: indexed wide synced mutations complete, verifying both roots on remount");
@@ -8111,6 +8130,10 @@ static void verify_indexed_wide(void)
 	      "verify the midpoint, grown extent, and appended extent after remount");
 	if (batch) {
 		unsigned char actual[4096];
+
+		check(stat(ROOT "/renamed-dir", &info) == 0 && S_ISDIR(info.st_mode) &&
+		      stat(ROOT "/new-dir", &info) < 0 && errno == ENOENT,
+		      "verify the wide directory rename after remount");
 
 		for (size_t offset = 0; offset < batch_size; offset += sizeof(actual))
 			check(pread(fd, actual, sizeof(actual), batch_start + offset) == sizeof(actual) &&
