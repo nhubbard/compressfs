@@ -2555,6 +2555,17 @@ static void verify_indexed_fiemap(int fd)
 	      !(map->fm_extents[1].fe_flags & FIEMAP_EXTENT_ENCODED) &&
 	      (map->fm_extents[1].fe_flags & FIEMAP_EXTENT_LAST),
 	      "indexed FIEMAP skips holes and marks the final visible extent");
+	map->fm_length = 1;
+	check(ioctl(fd, FS_IOC_FIEMAP, map) == 0 && map->fm_mapped_extents == 1 &&
+	      map->fm_extents[0].fe_logical == CHUNK && map->fm_extents[0].fe_length == CHUNK &&
+	      (map->fm_extents[0].fe_flags & FIEMAP_EXTENT_ENCODED) &&
+	      !(map->fm_extents[0].fe_flags & FIEMAP_EXTENT_LAST),
+	      "a narrow FIEMAP query returns the whole compressed extent without marking it last");
+	map->fm_start = 3 * CHUNK + 1;
+	check(ioctl(fd, FS_IOC_FIEMAP, map) == 0 && map->fm_mapped_extents == 1 &&
+	      map->fm_extents[0].fe_logical == 3 * CHUNK && map->fm_extents[0].fe_length == 3 &&
+	      (map->fm_extents[0].fe_flags & FIEMAP_EXTENT_LAST),
+	      "a narrow FIEMAP query marks the final extent when it intersects only one byte");
 	free(map);
 }
 
