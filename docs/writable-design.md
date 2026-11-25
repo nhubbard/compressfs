@@ -155,6 +155,12 @@ ownership changes, and restart with an ACL, including failure before
 checkpoint publication. Add archive and recursive-copy tests once
 attributes are persistent so those paths verify actual round trips.
 
+Offline verification checks the Linux POSIX ACL version, entry order,
+permission bits, and inode type. Access ACLs must agree with the inode's
+permission bits, including the group-class mask. The kernel refuses
+volumes containing these ACL records until VFS enforcement and
+inheritance are implemented.
+
 ## Buffered writes and writeback
 
 ### Preallocation and zero range

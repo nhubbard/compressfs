@@ -437,7 +437,8 @@ fn verify_layout_with_attributes(
                     address.set(offset);
                     file.read_exact_at(bytes, offset)
                 },
-                |inode| namespace.contains_key(&inode),
+                |entry| namespace.get(&entry.inode).map(|inode| inode.record.mode)
+                    .ok_or_else(|| malformed("attribute points to a missing inode")),
                 |range, record| {
                     let owner = record.map(|entry| {
                         let Value::External { len, checksum, .. } = entry.value else {
@@ -1183,9 +1184,9 @@ fn salvage_attribute_tree(
             let leaf = AttributeLeaf::decode(page, at, geometry)
                 .ok_or_else(|| malformed("invalid salvage attribute leaf"))?;
             for entry in leaf.records() {
-                if !inodes.contains_key(&entry.inode) {
+                let Some(inode) = inodes.get(&entry.inode) else {
                     continue;
-                }
+                };
                 let value = match entry.value {
                     Value::Inline(bytes) => SalvagedAttributeValue::Inline(bytes.to_vec()),
                     value @ Value::External { len, checksum, .. } => {
@@ -1194,8 +1195,12 @@ fn salvage_attribute_tree(
                         let allocated = range.end - range.start;
                         let bytes = &mut values[..allocated as usize];
                         let checked = source.read_exact_at(bytes, range.start).and_then(|()| {
-                            value.verify_external(geometry, bytes)
-                                .ok_or_else(|| malformed("invalid attribute value checksum"))
+                            let bytes = value.verify_external(geometry, bytes)
+                                .ok_or_else(|| malformed("invalid attribute value checksum"))?;
+                            if !attribute_page::valid_acl(entry.name, inode.record.mode, bytes) {
+                                return Err(malformed("invalid POSIX attribute ACL"));
+                            }
+                            Ok(bytes)
                         });
                         let verified = match checked {
                             Ok(bytes) => bytes,

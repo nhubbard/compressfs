@@ -130,6 +130,61 @@ fn decode_record(bytes: &[u8]) -> Option<Attribute<'_>> {
     Some(Attribute { inode, name, value })
 }
 
+pub(crate) fn is_acl(name: &[u8]) -> bool {
+    matches!(name, b"system.posix_acl_access" | b"system.posix_acl_default")
+}
+
+pub(crate) fn valid_acl(name: &[u8], mode: u16, bytes: &[u8]) -> bool {
+    if !is_acl(name) {
+        return true;
+    }
+    let kind = mode & 0o170000;
+    let default = name == b"system.posix_acl_default";
+    if !matches!(kind, 0o040000 | 0o100000) || (default && kind != 0o040000) {
+        return false;
+    }
+    let Some((header, entries)) = bytes.split_at_checked(4) else {
+        return false;
+    };
+    if header != 2u32.to_le_bytes() || !entries.len().is_multiple_of(8) {
+        return false;
+    }
+    let mut entries = entries.chunks_exact(8).map(|entry| {
+        let tag = u16_at(entry, 0);
+        let perm = u16_at(entry, 2);
+        let id = u32::from_le_bytes(entry[4..8].try_into().unwrap());
+        (tag, perm as u16, id)
+    }).peekable();
+    fn fixed(entry: Option<(usize, u16, u32)>, expected: usize) -> Option<u16> {
+        let (tag, perm, id) = entry?;
+        (tag == expected && perm <= 7 && id == u32::MAX).then_some(perm)
+    }
+    let Some(owner) = fixed(entries.next(), 1) else { return false; };
+    let mut named = false;
+    while entries.peek().is_some_and(|&(tag, _, _)| tag == 2) {
+        let (_, perm, id) = entries.next().unwrap();
+        if perm > 7 || id == u32::MAX { return false; }
+        named = true;
+    }
+    let Some(group) = fixed(entries.next(), 4) else { return false; };
+    while entries.peek().is_some_and(|&(tag, _, _)| tag == 8) {
+        let (_, perm, id) = entries.next().unwrap();
+        if perm > 7 || id == u32::MAX { return false; }
+        named = true;
+    }
+    let group_class = if entries.peek().is_some_and(|&(tag, _, _)| tag == 16) {
+        let Some(mask) = fixed(entries.next(), 16) else { return false; };
+        mask
+    } else if named {
+        return false;
+    } else {
+        group
+    };
+    let Some(other) = fixed(entries.next(), 32) else { return false; };
+    let acl_mode = (owner << 6) | (group_class << 3) | other;
+    entries.next().is_none() && (default || mode & 0o777 == acl_mode)
+}
+
 pub(crate) struct AttributeLeaf<'a>(SlottedLeaf<'a>);
 
 /// Validate an attribute index reachable from one checkpoint. The caller
@@ -143,7 +198,7 @@ pub(crate) fn verify_tree<E: From<Invalid>>(
     geometry: Geometry,
     scratch: (&mut [Page], Option<&mut [u8]>),
     read: impl Fn(u64, &mut [u8]) -> Result<(), E>,
-    inode_exists: impl Fn(u64) -> bool,
+    inode_mode: impl Fn(Attribute<'_>) -> Result<u16, E>,
     mut claim: impl FnMut(Range<u64>, Option<Attribute<'_>>) -> Result<(), E>,
 ) -> Result<(), E> {
     let (pages, mut values) = scratch;
@@ -161,8 +216,11 @@ pub(crate) fn verify_tree<E: From<Invalid>>(
             let leaf = AttributeLeaf::decode(page, address, geometry)
                 .ok_or(Invalid("invalid attribute index leaf"))?;
             for record in leaf.records() {
-                if !inode_exists(record.inode) {
-                    return Err(Invalid("attribute points to a missing inode").into());
+                let mode = inode_mode(record)?;
+                if let Value::Inline(bytes) = record.value {
+                    if !valid_acl(record.name, mode, bytes) {
+                        return Err(Invalid("invalid POSIX attribute ACL").into());
+                    }
                 }
                 if let Value::External { .. } = record.value {
                     let range = record
@@ -176,8 +234,11 @@ pub(crate) fn verify_tree<E: From<Invalid>>(
                         let bytes = values.get_mut(..len)
                             .ok_or(Invalid("attribute value scratch buffer too small"))?;
                         read(offset, bytes)?;
-                        record.value.verify_external(geometry, bytes)
+                        let data = record.value.verify_external(geometry, bytes)
                             .ok_or(Invalid("invalid attribute value checksum"))?;
+                        if !valid_acl(record.name, mode, data) {
+                            return Err(Invalid("invalid POSIX attribute ACL").into());
+                        }
                     }
                 }
             }
@@ -276,6 +337,32 @@ mod tests {
     const LEAF: u64 = 2 * BLOCK;
 
     #[test]
+    fn acl_checks_mode_mask_inode_type_and_entry_order() {
+        let acl = |rows: &[(u16, u16, u32)]| {
+            let mut bytes = 2u32.to_le_bytes().to_vec();
+            for &(tag, perm, id) in rows {
+                bytes.extend(tag.to_le_bytes());
+                bytes.extend(perm.to_le_bytes());
+                bytes.extend(id.to_le_bytes());
+            }
+            bytes
+        };
+        let id = u32::MAX;
+        let mut rows = [(1, 7, id), (2, 7, 1000), (4, 1, id), (16, 5, id), (32, 0, id)];
+        let access = b"system.posix_acl_access";
+        let default = b"system.posix_acl_default";
+        assert!(valid_acl(access, 0o100750, &acl(&rows)));
+        assert!(!valid_acl(access, 0o100710, &acl(&rows)));
+        assert!(valid_acl(default, 0o040755, &acl(&rows)));
+        assert!(!valid_acl(default, 0o100750, &acl(&rows)));
+        assert!(!valid_acl(access, 0o120750, &acl(&rows)));
+        assert!(!valid_acl(access, 0o100750, &acl(&rows)[..43]));
+        assert!(!valid_acl(access, 0o100710, &acl(&[rows[0], rows[1], rows[2], rows[4]])));
+        rows.swap(1, 2);
+        assert!(!valid_acl(access, 0o100750, &acl(&rows)));
+    }
+
+    #[test]
     fn attribute_leaf_fit_counts_slots_and_inline_bytes() {
         let geometry = Geometry::new(LEAF, 32 * BLOCK, 1).unwrap();
         let mut page = [0; PAGE_SIZE];
@@ -332,7 +419,8 @@ mod tests {
                     }
                     Ok(())
                 },
-                |inode| exists && inode == record.inode,
+                |entry| (exists && entry.inode == record.inode).then_some(0o100644)
+                    .ok_or_else(|| Invalid("attribute points to a missing inode").into()),
                 |range, owner| {
                     if owner.is_some() {
                         if overlap {

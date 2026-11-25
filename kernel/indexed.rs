@@ -1179,7 +1179,13 @@ fn load_attribute_claims(
                     cfs_read_bytes(sb, offset, bytes.as_mut_ptr(), bytes.len())
                 })
             },
-            |inode| mount.inode_index(inode).is_ok(),
+            |entry| {
+                if attribute_page::is_acl(entry.name) {
+                    // Interpreting ACLs requires VFS permission and inheritance support.
+                    return Err(eopnotsupp());
+                }
+                mount.inode(entry.inode).map(|record| record.mode).map_err(|_| euclean())
+            },
             |range, owner| {
                 let before_end = claims.sorted.partition_point(|claim| claim.offset < range.end);
                 if before_end != 0 && claims.sorted[before_end - 1].end() > range.start {
