@@ -5879,6 +5879,34 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 		live[i] = report_metric(sample, STATS_XATTR, fields[i]);
 	snprintf(inode, sizeof(inode), "%llu", report_metric(sample, STATS_XATTR, "inode_number"));
 	check(close(sample) == 0, "close the accounting sample");
+	char *inventory[] = {"/cfsstat", "--record-inventory", "/inventory.sqlite", ROOT, NULL};
+
+	check(mkdir("/proc", 0755) == 0 && mount("proc", "/proc", "proc", 0, NULL) == 0,
+	      "mount procfs for descriptor-based inventory");
+	check(mount("tmpfs", ROOT "/work/sticky", "tmpfs", 0, NULL) == 0,
+	      "hide an indexed directory behind a nested mount");
+	int outside = open(ROOT "/work/sticky/not-indexed", O_CREAT | O_EXCL | O_WRONLY, 0600);
+
+	check(outside >= 0 && close(outside) == 0, "populate the nested inventory mount");
+	run_partition_command(inventory);
+	check(umount(ROOT "/work/sticky") == 0, "release the nested inventory mount");
+	check(umount("/proc") == 0 && rmdir("/proc") == 0, "release inventory procfs");
+	export_stats("/inventory.sqlite", "/inventory.jsonl", false);
+	FILE *inventory_history = fopen("/inventory.jsonl", "r");
+	char inventory_row[2048], identity[64], sequence_field[64];
+	unsigned int sample_rows = 0, inventory_rows = 0;
+
+	check(inventory_history != NULL, "open the mounted inventory export");
+	snprintf(identity, sizeof(identity), "\"inode_number\":\"%s\"", inode);
+	snprintf(sequence_field, sizeof(sequence_field), "\"sequence\":\"%llu\"", live[0]);
+	while (fgets(inventory_row, sizeof(inventory_row), inventory_history)) {
+		check(strstr(inventory_row, sequence_field) && strstr(inventory_row, "\"file_path_hex\""),
+		      "mounted inventory rows share the captured checkpoint");
+		sample_rows += strstr(inventory_row, identity) != NULL;
+		inventory_rows++;
+	}
+	check(fclose(inventory_history) == 0 && inventory_rows > 1 && sample_rows == 1,
+	      "mounted inventory counts a hard-linked file once");
 	check(umount(ROOT) == 0, "unmount the checked NVMe partition");
 	inspect_device("--indexed", device, inode, offline, sizeof(offline));
 	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)

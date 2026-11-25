@@ -543,6 +543,12 @@ Run `cfsstat --record history.sqlite /path/to/mount` to persist both
 reports in SQLite. Use `cfsstat --record-file history.sqlite PATH` to
 save a regular file’s compression accounting. File samples carry
 `file_path_hex` and an empty `io` object in the history export.
+`cfsstat --record-inventory history.sqlite MOUNT-ROOT` records linked
+regular files on a mounted indexed volume in one transaction. It keeps
+one observed path per inode, skips symlinks and nested mounts, and
+requires procfs to reopen verified descriptors. If the checkpoint
+changes during collection, it returns a retryable error before writing
+any rows.
 Use `cfsstat --record-offline-file history.sqlite SOURCE INODE` to
 append a file sample from an unmounted indexed volume to the same
 database. Offline samples carry `source_path_hex`, an `offline` marker,

@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 use std::{
+    collections::BTreeMap,
     env,
     ffi::{c_char, c_int, c_void, CStr, CString},
     fmt::Write as _,
-    fs::{File, OpenOptions},
+    fs::{self, File, OpenOptions, ReadDir},
     io::{self, Write},
-    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawFd},
-    path::Path,
+    os::unix::{ffi::OsStrExt, fs::{MetadataExt, OpenOptionsExt}, io::{AsRawFd, FromRawFd}},
+    path::{Path, PathBuf},
     process::ExitCode,
     ptr::{self, NonNull},
     time::{SystemTime, UNIX_EPOCH},
@@ -16,6 +17,7 @@ use std::{
 const USAGE: &str = "Usage: cfsstat PATH | cfsstat --summary PATH | cfsstat --io MOUNT-ROOT | \
                      cfsstat --record DATABASE MOUNT-ROOT | \
                      cfsstat --record-file DATABASE FILE | \
+                     cfsstat --record-inventory DATABASE MOUNT-ROOT | \
                      cfsstat --record-offline-file DATABASE SOURCE INODE | \
                      cfsstat --record-offline-volume DATABASE SOURCE | \
                      cfsstat --record-offline-inventory DATABASE SOURCE | \
@@ -234,6 +236,89 @@ fn sample_volume_reports(
     ))
 }
 
+fn open_inventory_entry(parent: &File, name: &std::ffi::OsStr) -> io::Result<Option<File>> {
+    let name = CString::new(name.as_bytes())?;
+    // SAFETY: open_how contains only integer fields and zero is valid for each.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_XDEV | libc::RESOLVE_NO_SYMLINKS;
+    // SAFETY: The directory descriptor, terminated name and open_how remain live.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2, parent.as_raw_fd(), name.as_ptr(), &how,
+            std::mem::size_of_val(&how),
+        )
+    };
+    if fd >= 0 {
+        // SAFETY: The successful syscall returned a new owned descriptor.
+        return Ok(Some(unsafe { File::from_raw_fd(fd as c_int) }));
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ELOOP | libc::EXDEV | libc::ENOENT) => Ok(None),
+        _ => Err(error),
+    }
+}
+
+fn descriptor_path(file: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+fn inventory_identity(report: &[u8]) -> io::Result<[u64; 3]> {
+    let mut identity = [0; 3];
+    for (value, field) in identity.iter_mut().zip(["sequence=", "mount_id_hi=", "mount_id_lo="]) {
+        *value = report.split(|byte| *byte == b'\n')
+            .find_map(|line| line.strip_prefix(field.as_bytes()))
+            .and_then(|bytes| std::str::from_utf8(bytes).ok()?.parse().ok())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing inventory identity"))?;
+    }
+    Ok(identity)
+}
+
+fn mounted_inventory(path: &Path) -> io::Result<BTreeMap<u64, (PathBuf, Vec<u8>)>> {
+    let root = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(path)?;
+    let before = report(&root, SPACE)?;
+    if !before.split(|byte| *byte == b'\n').any(|line| line == b"format=6") {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected an indexed mount root"));
+    }
+    // Only the mount root exposes mount I/O accounting.
+    report(&root, IO)?;
+    let identity = inventory_identity(&before)?;
+    let changed = || io::Error::new(io::ErrorKind::WouldBlock, "checkpoint changed during inventory");
+    let mut samples = BTreeMap::new();
+    let mut stack: Vec<(File, PathBuf, ReadDir)> = vec![(
+        root.try_clone()?, path.to_owned(), fs::read_dir(descriptor_path(&root))?,
+    )];
+    while let Some((parent, path, entries)) = stack.last_mut() {
+        let Some(entry) = entries.next() else {
+            stack.pop();
+            continue;
+        };
+        let name = entry?.file_name();
+        let Some(child) = open_inventory_entry(parent, &name)? else {
+            continue;
+        };
+        let metadata = child.metadata()?;
+        if metadata.is_dir() {
+            let entries = fs::read_dir(descriptor_path(&child))?;
+            let path = path.join(name);
+            stack.push((child, path, entries));
+        } else if metadata.is_file() && !samples.contains_key(&metadata.ino()) {
+            // Reopen the verified descriptor, independent of later pathname changes.
+            let readable = File::open(descriptor_path(&child))?;
+            let space = report(&readable, SPACE)?;
+            if inventory_identity(&space)? != identity {
+                return Err(changed());
+            }
+            samples.insert(metadata.ino(), (path.join(name), space));
+        }
+    }
+    if inventory_identity(&report(&root, SPACE)?)? != identity {
+        return Err(changed());
+    }
+    Ok(samples)
+}
+
 fn sql_blob(bytes: &[u8]) -> String {
     let mut literal = String::from("X'");
     for byte in bytes {
@@ -250,18 +335,16 @@ fn save_sample(
     space: &[u8],
     io_stats: Option<&[u8]>,
 ) -> io::Result<()> {
-    save_samples(database, path, captured_ns, [(space, io_stats)])
+    save_samples(database, captured_ns, [(path, space, io_stats)])
 }
 
 fn save_samples<'a>(
     database: &Path,
-    path: &Path,
     captured_ns: u128,
-    samples: impl IntoIterator<Item = (&'a [u8], Option<&'a [u8]>)>,
+    samples: impl IntoIterator<Item = (&'a Path, &'a [u8], Option<&'a [u8]>)>,
 ) -> io::Result<()> {
     let captured_ns = i64::try_from(captured_ns)
         .map_err(|_| io::Error::other("sample timestamp exceeds SQLite integer range"))?;
-    let path = sql_blob(path.as_os_str().as_bytes());
     let sql = format!(
         "PRAGMA busy_timeout=5000;
          PRAGMA trusted_schema=OFF;
@@ -296,7 +379,8 @@ fn save_samples<'a>(
     );
     let db = Database::open(&std::path::absolute(database)?, SQLITE_READWRITE_CREATE)?;
     db.exec(&sql)?;
-    for (space, io_stats) in samples {
+    for (path, space, io_stats) in samples {
+        let path = sql_blob(path.as_os_str().as_bytes());
         let space = sql_blob(report_json(space, true)?.as_bytes());
         let io_json = io_stats.map(|report| report_json(report, false)).transpose()?;
         let counters = sql_blob(io_json.as_deref().unwrap_or("{}").as_bytes());
@@ -531,6 +615,16 @@ fn run() -> io::Result<()> {
                 io_stats.as_deref(),
             )
         }
+        [flag, db, mount] if flag == "--record-inventory" => {
+            let files = mounted_inventory(Path::new(mount))?;
+            let captured = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(io::Error::other)?;
+            save_samples(
+                Path::new(db), captured.as_nanos(),
+                files.values().map(|(path, report)| (path.as_path(), report.as_slice(), None)),
+            )
+        }
         [flag, db, source] if flag == "--record-offline-volume" => {
             let source = Path::new(source);
             let space = compressfs::inspect_indexed_volume(source)?;
@@ -549,8 +643,8 @@ fn run() -> io::Result<()> {
                 .duration_since(UNIX_EPOCH)
                 .map_err(io::Error::other)?;
             save_samples(
-                Path::new(db), source, captured.as_nanos(),
-                files.iter().map(|file| (file.as_bytes(), None)),
+                Path::new(db), captured.as_nanos(),
+                files.iter().map(|file| (source, file.as_bytes(), None)),
             )
         }
         [flag, db, source, inode] if flag == "--record-offline-file" => {
@@ -638,6 +732,7 @@ fn run() -> io::Result<()> {
                 && path != "--summary"
                 && path != "--record"
                 && path != "--record-file"
+                && path != "--record-inventory"
                 && path != "--record-offline-file"
                 && path != "--record-offline-volume"
                 && path != "--record-offline-inventory"
@@ -827,8 +922,8 @@ mod tests {
         save_sample(&db, path, 1, b"version=1\n", None).unwrap();
         let mut before = Vec::new();
         write_history(&db, 0, None, None, &mut before).unwrap();
-        let samples = [(b"version=1\n".as_slice(), None), (b"malformed".as_slice(), None)];
-        assert!(save_samples(&db, path, 2, samples).is_err());
+        let samples = [(path, b"version=1\n".as_slice(), None), (path, b"malformed".as_slice(), None)];
+        assert!(save_samples(&db, 2, samples).is_err());
         let mut after = Vec::new();
         write_history(&db, 0, None, None, &mut after).unwrap();
         assert_eq!(before, after);
