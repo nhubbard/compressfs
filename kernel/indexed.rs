@@ -728,7 +728,7 @@ fn load_namespace(
     sb: *mut c_void,
     checkpoint: IndexedCheckpoint,
     verify: bool,
-    track_recompression: bool,
+    writable: bool,
     verified_mount: Option<&IndexedMount>,
     extent_edits: &[IndexedExtentEdit],
     count_claims: bool,
@@ -825,7 +825,7 @@ fn load_namespace(
                 for entry in leaf.records() {
                     mount.add_entry(address, entry)?;
                 }
-            } else if verify {
+            } else if writable {
                 // Preorder traversal reaches each branch before its first entry.
                 // Branches at the same level are visited in key order.
                 mount.directory_branches[usize::from(level - 1)].push(
@@ -852,10 +852,10 @@ fn load_namespace(
                 && (mount.orphans.inodes == 0 || previous.orphan_numbers().eq(mount.orphan_numbers()))
         })
         .and_then(|previous| previous.recompressible_offsets.as_ref());
-    let rebuild_candidates = track_recompression && prior_candidates.is_none();
+    let rebuild_candidates = writable && prior_candidates.is_none();
     if rebuild_candidates {
         mount.recompressible_offsets = Some(KVVec::new());
-    } else if let Some(prior) = prior_candidates.filter(|_| track_recompression && !candidate_unchanged) {
+    } else if let Some(prior) = prior_candidates.filter(|_| writable && !candidate_unchanged) {
         let capacity = prior.len().checked_add(extent_edits.len()).ok_or(EOVERFLOW)?;
         let mut candidates = KVVec::with_capacity(capacity, GFP_KERNEL)?;
         for &offset in prior {
@@ -878,12 +878,15 @@ fn load_namespace(
             .map(|previous| previous.allocator.as_ref().map(|(claims, _)| claims).ok_or(EUCLEAN))
             .transpose()?;
         let mut namespace = core::mem::take(&mut claims.sorted);
-        sort_paged_claims(&mut namespace);
-        for claim in &namespace {
-            if claim.node_kind() == Index::Inode as u32 {
-                mount.inode_pages.push(*claim, GFP_KERNEL)?;
-            } else {
-                mount.directory_pages.push(*claim, GFP_KERNEL)?;
+        if writable {
+            // Only the writable snapshot can become a transaction predecessor.
+            sort_paged_claims(&mut namespace);
+            for claim in &namespace {
+                if claim.node_kind() == Index::Inode as u32 {
+                    mount.inode_pages.push(*claim, GFP_KERNEL)?;
+                } else {
+                    mount.directory_pages.push(*claim, GFP_KERNEL)?;
+                }
             }
         }
         if let Some(previous) = verified_extents {
