@@ -60,7 +60,7 @@ trap 'if [ "$mounted" = 1 ]; then umount "$mount_path"; fi' EXIT
 } > "$results_path/environment.log" 2>&1
 RESULTS=$results_path
 
-rustc --edition=2021 -O tests/partition-workload.rs -o "$RESULTS/partition-workload"
+TMPDIR="$RESULTS" rustc --edition=2021 -O tests/partition-workload.rs -o "$RESULTS/partition-workload"
 target/release/mkfs-compressfs --check "$DEVICE"
 target/release/mkfs-compressfs --force "$DEVICE"
 mount -t compressfs -o pair_readahead "$DEVICE" "$mount_path"
@@ -126,6 +126,49 @@ installed module vermagic and partition details. It includes controller identify
 fields from the parent device. Record the loaded module build if it
 differs from the installed one. Retain any kernel I/O errors
 or warnings from the test interval.
+
+## Discard qualification
+
+Run this after the durability checks on the same disposable partition.
+Use a controller and namespace with discard enabled. This phase uses a
+separate SQLite database so the sample IDs start at one. It verifies the
+workload again after discard and runs offline fsck.
+
+```sh
+(
+set -eu
+mount_path=$(realpath -e -- "$MOUNT")
+results_path=$(realpath -e -- "$RESULTS")
+test ! -e "$results_path/trim.sqlite"
+mount -t compressfs -o verify_allocations "$DEVICE" "$mount_path"
+trap 'umount "$mount_path"' EXIT
+target/release/cfsstat --record "$results_path/trim.sqlite" "$mount_path"
+fstrim --verbose "$mount_path" > "$results_path/fstrim.log"
+target/release/cfsstat --record "$results_path/trim.sqlite" "$mount_path"
+target/release/cfsstat --delta "$results_path/trim.sqlite" 1 2 > "$results_path/trim-io.json"
+python3 - "$results_path/trim-io.json" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+delta = json.loads(Path(sys.argv[1]).read_text())
+metrics = delta["io_delta"]
+count = int(metrics["discard_calls"])
+if count == 0 or int(metrics["discard_bytes"]) == 0:
+    raise SystemExit("discard: no free space was discarded")
+if int(metrics["discard_errors"]) or int(metrics["write_bytes"]):
+    raise SystemExit("discard: operation failed or issued filesystem writes")
+if int(delta["mean_operation_ns"]["discard"]) != int(metrics["discard_ns"]) // count:
+    raise SystemExit("discard: reported mean does not match the counters")
+PYTHON
+umount "$mount_path"
+trap - EXIT
+target/release/fsck-compressfs -n "$DEVICE" > "$results_path/fsck-after-trim.log" 2>&1
+mount -t compressfs -o ro,verify_allocations "$DEVICE" "$mount_path"
+trap 'umount "$mount_path"' EXIT
+"$results_path/partition-workload" verify "$mount_path/qualification" 4 32 4 24 > "$results_path/verify-after-trim.json"
+)
+```
 
 ## Performance comparison
 
