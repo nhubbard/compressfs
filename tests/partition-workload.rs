@@ -94,18 +94,31 @@ fn next(state: &mut u64) -> u64 {
     *state
 }
 
-fn fill(buffer: &mut [u8], worker: usize, slot: usize, generation: usize) {
+fn fill(buffer: &mut [u8], file: usize, slot: usize, generation: usize) {
     let mut state = 0x9e3779b97f4a7c15u64
-        .wrapping_add((worker as u64).wrapping_mul(0xbf58476d1ce4e5b9))
+        .wrapping_add((file as u64).wrapping_mul(0xbf58476d1ce4e5b9))
         .wrapping_add((slot as u64).wrapping_mul(0x94d049bb133111eb))
         .wrapping_add((generation as u64).wrapping_mul(2))
         | 1;
-    let high_entropy = (worker + slot) % 2 != 0;
+    let high_entropy = (file ^ slot) & 1 != 0;
     let mut word = next(&mut state);
     for bytes in buffer.chunks_mut(8) {
         bytes.copy_from_slice(&word.to_le_bytes()[..bytes.len()]);
         if high_entropy {
             word = next(&mut state);
+        }
+    }
+
+    // Make record identity independent of the pseudo-random seed. Include
+    // it at both ends so even a stale record tail can be identified.
+    const TAG_LEN: usize = 3 * size_of::<u64>();
+    let tail = buffer.len() - TAG_LEN;
+    for offset in [0, tail] {
+        for (field, value) in buffer[offset..offset + TAG_LEN]
+            .chunks_exact_mut(size_of::<u64>())
+            .zip([file, slot, generation])
+        {
+            field.copy_from_slice(&(value as u64).to_le_bytes());
         }
     }
 }
