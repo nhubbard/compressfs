@@ -36,6 +36,15 @@ target/release/mkfs-compressfs --check "$DEVICE" &&
     target/release/mkfs-compressfs --force --attribute-format "$DEVICE"
 ```
 
+If the preflight reports nonzero checkpoint slots, confirm that the
+unmounted partition is disposable before using the explicit overwrite flag.
+The formatter clears both slots under the same device claim it uses to
+create the new filesystem.
+
+```sh
+target/release/mkfs-compressfs --force --overwrite --attribute-format "$DEVICE"
+```
+
 ## Durability and accounting
 
 Run the checks below with device access and mount privileges. Use a fresh

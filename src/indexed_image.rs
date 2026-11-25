@@ -1502,16 +1502,35 @@ pub fn check_empty_format_device(device: &Path) -> io::Result<u64> {
 
 /// Claim and initialize a blank device with an empty extended indexed volume.
 pub fn format_empty_device(device: &Path, id: [u8; 16]) -> io::Result<()> {
-    format_empty_indexed_device(device, id, false)
+    format_empty_indexed_device(device, id, false, false)
 }
 
 /// Claim and initialize a blank device with an empty attribute-capable volume.
 pub fn format_empty_attribute_device(device: &Path, id: [u8; 16]) -> io::Result<()> {
-    format_empty_indexed_device(device, id, true)
+    format_empty_indexed_device(device, id, true, false)
 }
 
-fn format_empty_indexed_device(device: &Path, id: [u8; 16], attributes: bool) -> io::Result<()> {
-    let (image, capacity) = open_empty_format_device(device)?;
+/// Replace the checkpoint area while holding an exclusive writable device claim.
+pub fn overwrite_empty_device(device: &Path, id: [u8; 16], attributes: bool) -> io::Result<()> {
+    format_empty_indexed_device(device, id, attributes, true)
+}
+
+fn format_empty_indexed_device(
+    device: &Path,
+    id: [u8; 16],
+    attributes: bool,
+    overwrite: bool,
+) -> io::Result<()> {
+    let (image, capacity) = if overwrite {
+        let (image, capacity) = crate::check::open_format_device(device)?;
+        check_format_capacity(capacity)?;
+        if id == [0; 16] {
+            return Err(invalid("UUID must be nonzero"));
+        }
+        (image, capacity)
+    } else {
+        open_empty_format_device(device)?
+    };
     let mut tree = SourceTree::default();
     tree.inputs.push(Input {
         inode: InodeRecord {
@@ -1529,6 +1548,11 @@ fn format_empty_indexed_device(device: &Path, id: [u8; 16], attributes: bool) ->
         source: None,
         target: None,
     });
+    if overwrite {
+        // Make the old roots unavailable before reusing their allocation area.
+        image.write_all_at(&[0; DATA_START as usize], 0)?;
+        image.sync_all()?;
+    }
     write_image(&image, capacity, id, tree, IndexedFormat::Extended, attributes)
 }
 

@@ -9089,8 +9089,11 @@ static void verify_indexed_mkfs(void)
 		      "confirm the disposable qualification partition capacity");
 	}
 	char *preflight[] = {"/mkfs.compressfs", "--check", (char *)device, NULL};
+	char *overwrite[] = {"/mkfs.compressfs", "--force", "--overwrite", (char *)device, NULL};
+	char *overwrite_without_force[] = {"/mkfs.compressfs", "--overwrite", (char *)device, NULL};
 
 	expect_partition_command(preflight, 0);
+	expect_partition_command(overwrite_without_force, 1);
 	int read_only = 1;
 
 	fd = open_file(device);
@@ -9125,6 +9128,7 @@ static void verify_indexed_mkfs(void)
 	close(fd);
 	expect_partition_command(preflight, 1);
 	expect_native_mkfs(device, true, NULL, 1);
+	expect_partition_command(overwrite, 1);
 	fd = open(ROOT "/file", O_CREAT | O_EXCL | O_WRONLY, 0644);
 	check(fd >= 0 && write(fd, "seed", 4) == 4 && fsync(fd) == 0 && close(fd) == 0 &&
 	      symlink("file", ROOT "/link") == 0,
@@ -9140,6 +9144,7 @@ static void verify_indexed_mkfs(void)
 
 	read_only = 1;
 	check(ioctl(block, BLKROSET, &read_only) == 0, "protect the formatted NVMe namespace");
+	expect_partition_command(overwrite, 1);
 	expect_offline_check(device, "-n", NULL, 0);
 	expect_offline_check(device, "--repair-in-place", NULL, 8);
 	check(mount(device, ROOT, "compressfs", 0, NULL) < 0 &&
@@ -9281,6 +9286,18 @@ static void verify_indexed_mkfs(void)
 		expect_offline_check(device, "-n", NULL, 0);
 		puts("VM: separate SQLite deltas verified for writes and post-remount reads");
 		puts("VM: partition qualification workload verified after remount");
+	} else {
+		char *with_attributes[] = {"/mkfs.compressfs", "--force", "--overwrite",
+					   "--attribute-format", (char *)device, NULL};
+
+		expect_partition_command(with_attributes, 0);
+		expect_offline_check(device, "-n", NULL, 0);
+		expect_partition_command(overwrite, 0);
+		expect_offline_check(device, "-n", NULL, 0);
+		check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0 &&
+		      statfs(ROOT, &space) == 0 && space.f_files == 1 &&
+		      access(ROOT "/file", F_OK) < 0 && errno == ENOENT &&
+		      umount(ROOT) == 0, "overwrite replaces both checkpoints with an empty volume");
 	}
 	puts("COMPRESSFS_INDEXED_MKFS_PASS");
 }

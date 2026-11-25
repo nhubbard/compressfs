@@ -80,6 +80,12 @@ original data on a mature filesystem while evaluating
 CompressFS. Physical-drive qualification and validation at the scale of
 the Lean workload are still pending. [Physical NVMe qualification runbook](docs/nvme-qualification.md)
 
+To replace the contents of an unmounted disposable device, add
+`--overwrite` to `mkfs.compressfs --force`. The formatter holds an exclusive
+writable block-device claim while clearing both checkpoint slots and
+creating the new volume. This destroys the old filesystem's initial
+metadata. Data and signatures elsewhere on the device may remain.
+
 For an integrity workload on an already mounted disposable volume, point
 the following commands at a fresh scratch directory. Run the verification
 after unmounting and remounting the volume. Use the same worker, slot, and

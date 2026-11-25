@@ -21,7 +21,7 @@ pub mod indexed_checkpoint;
 mod indexed_image;
 pub use indexed_image::{
     check_empty_format_device, format_empty_attribute_device, format_empty_device, inspect_indexed_file, inspect_previous_indexed_file,
-    inspect_indexed_inventory, inspect_indexed_volume,
+    inspect_indexed_inventory, inspect_indexed_volume, overwrite_empty_device,
 };
 #[path = "../format/inode_page.rs"]
 pub mod inode_page;

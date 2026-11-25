@@ -627,6 +627,16 @@ pub(super) fn open_block_device(path: &Path, writable: bool) -> io::Result<(File
 }
 
 pub(super) fn open_blank_format_device(path: &Path) -> io::Result<(File, u64)> {
+    let (file, capacity) = open_format_device(path)?;
+    let mut slots = [0; paged_checkpoint::DATA_START as usize];
+    file.read_exact_at(&mut slots, 0)?;
+    if slots.iter().any(|&byte| byte != 0) {
+        return Err(invalid("format-device requires zeroed checkpoint slots"));
+    }
+    Ok((file, capacity))
+}
+
+pub(super) fn open_format_device(path: &Path) -> io::Result<(File, u64)> {
     let (file, capacity) = open_block_device(path, true)?;
     if capacity < paged_checkpoint::DATA_START {
         return Err(io::ErrorKind::StorageFull.into());
@@ -640,11 +650,6 @@ pub(super) fn open_blank_format_device(path: &Path) -> io::Result<(File, u64)> {
         return Err(invalid(&format!(
             "logical sector size {sector_size} is incompatible with 4096-byte CompressFS blocks"
         )));
-    }
-    let mut slots = [0; paged_checkpoint::DATA_START as usize];
-    file.read_exact_at(&mut slots, 0)?;
-    if slots.iter().any(|&byte| byte != 0) {
-        return Err(invalid("format-device requires zeroed checkpoint slots"));
     }
     Ok((file, capacity))
 }
