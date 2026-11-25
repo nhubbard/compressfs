@@ -113,6 +113,7 @@ struct Name {
     len: usize,
 }
 
+#[derive(Clone, Copy)]
 struct DirectoryBranch {
     first_entry: usize,
     address: u64,
@@ -217,9 +218,7 @@ impl IndexedMount {
             self.inodes[target].links = self.inodes[target].links.checked_add(1).ok_or(EUCLEAN)?;
         }
         let start = self.names.len();
-        for &byte in entry.name {
-            self.names.push(byte, GFP_KERNEL)?;
-        }
+        self.names.extend_from_slice(entry.name, GFP_KERNEL)?;
         self.entries.push(
             Name {
                 leaf,
@@ -825,39 +824,57 @@ fn load_namespace(
         },
     )?;
     mount.inode(1)?;
-    namespace_tree::walk_nodes(
-        checkpoint.directory_root,
-        Index::Directory,
-        geometry,
-        pages,
-        read,
-        |address, level, page| {
-            if verify {
-                claims.sorted.push(
-                    PagedClaim::metadata(address, Index::Directory as u32),
-                    GFP_KERNEL,
-                )?;
-            }
-            if let Some(page) = page {
-                let leaf = DirectoryLeaf::decode(page, address, START, checkpoint.capacity)
-                    .map_err(|_| EUCLEAN)?;
-                for entry in leaf.records() {
-                    mount.add_entry(address, entry)?;
+    if let Some(previous) = verified_mount.filter(|previous| {
+        previous.checkpoint.directory_root == checkpoint.directory_root
+    }) {
+        // The directory root is immutable and the prior snapshot verified
+        // every page. Check its links against the new inode table as usual.
+        claims.sorted.extend_from_slice(&previous.directory_pages, GFP_KERNEL)?;
+        for (branches, old) in mount.directory_branches.iter_mut().zip(&previous.directory_branches) {
+            branches.extend_from_slice(old, GFP_KERNEL)?;
+        }
+        for entry in &previous.entries {
+            mount.add_entry(entry.leaf, DirectoryRecord {
+                parent: entry.parent,
+                name: previous.label(entry),
+                inode: entry.inode,
+            })?;
+        }
+    } else {
+        namespace_tree::walk_nodes(
+            checkpoint.directory_root,
+            Index::Directory,
+            geometry,
+            pages,
+            read,
+            |address, level, page| {
+                if verify {
+                    claims.sorted.push(
+                        PagedClaim::metadata(address, Index::Directory as u32),
+                        GFP_KERNEL,
+                    )?;
                 }
-            } else if writable {
-                // Preorder traversal reaches each branch before its first entry.
-                // Branches at the same level are visited in key order.
-                mount.directory_branches[usize::from(level - 1)].push(
-                    DirectoryBranch {
-                        first_entry: mount.entries.len(),
-                        address,
-                    },
-                    GFP_KERNEL,
-                )?;
-            }
-            Ok::<_, kernel::error::Error>(())
-        },
-    )?;
+                if let Some(page) = page {
+                    let leaf = DirectoryLeaf::decode(page, address, START, checkpoint.capacity)
+                        .map_err(|_| EUCLEAN)?;
+                    for entry in leaf.records() {
+                        mount.add_entry(address, entry)?;
+                    }
+                } else if writable {
+                    // Preorder traversal reaches each branch before its first entry.
+                    // Branches at the same level are visited in key order.
+                    mount.directory_branches[usize::from(level - 1)].push(
+                        DirectoryBranch {
+                            first_entry: mount.entries.len(),
+                            address,
+                        },
+                        GFP_KERNEL,
+                    )?;
+                }
+                Ok::<_, kernel::error::Error>(())
+            },
+        )?;
+    }
     mount.verify_namespace(writable)?;
     // One-block extents never enter the recompression scan. When orphan
     // membership is unchanged, a path edit affects only its own payload.
