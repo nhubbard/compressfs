@@ -8213,6 +8213,42 @@ static void indexed_checkpoint_read_fault(bool newest_unreadable)
 	puts("COMPRESSFS_INDEXED_CHECKPOINT_READ_FAULT_PASS");
 }
 
+static void indexed_payload_overwrite_fault(void)
+{
+	static const unsigned char replacement[] = "indexed replacement data";
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed overwrite fault devtmpfs");
+	load("/compressfs.ko", "");
+	const char *device = probe_device();
+
+	expect_offline_check(device, "-n", NULL, 4);
+	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount indexed metadata writable with the payload fault");
+	int fd = open(ROOT "/sample", O_RDWR);
+	int root = open_file(ROOT);
+
+	check(fd >= 0 && pwrite(fd, "X", 1, 0) < 0 && errno == EIO &&
+	      report_metric(root, STATS_XATTR, "sequence") == 1,
+	      "partial overwrite cannot preserve unreadable bytes");
+	unsigned long long failures = io_metric(root, "read_errors");
+
+	check(pwrite(fd, replacement, sizeof(replacement) - 1, 0) == sizeof(replacement) - 1 &&
+	      fsync(fd) == 0 && io_metric(root, "read_errors") == failures &&
+	      report_metric(root, STATS_XATTR, "sequence") == 2,
+	      "replace the entire unreadable extent without another device error");
+	check(close(fd) == 0 && close(root) == 0 && umount(ROOT) == 0,
+	      "unmount the overwritten indexed payload");
+	expect_offline_check(device, "-n", NULL, 4);
+	expect_offline_check(device, "--repair-in-place", NULL, 1);
+	expect_offline_check(device, "-n", NULL, 0);
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "mount the recovered indexed overwrite");
+	fd = open_file(ROOT "/sample");
+	check_window(fd, replacement, sizeof(replacement) - 1, 0, sizeof(replacement) - 1);
+	check(close(fd) == 0 && umount(ROOT) == 0, "verify the replacement survived remount");
+	puts("COMPRESSFS_INDEXED_CHECKPOINT_READ_FAULT_PASS");
+}
+
 static void indexed_checkpoint_contents_read_fault(bool metadata_fault)
 {
 	static const unsigned char payload[] = "indexed recovery payload";
@@ -9619,6 +9655,8 @@ int main(void)
 			paged_fitrim_probe();
 		else if (probe && (!strcmp(probe, "trim") || !strcmp(probe, "fitrim")))
 			nvme_trim_probe(!strcmp(probe, "fitrim"));
+		else if (probe && !strcmp(probe, "indexed-checkpoint-error-payload-overwrite"))
+			indexed_payload_overwrite_fault();
 		else if (probe && (!strcmp(probe, "indexed-checkpoint-error-payload") ||
 				   !strcmp(probe, "indexed-checkpoint-error-inode") ||
 				   !strcmp(probe, "indexed-checkpoint-error-extent") ||

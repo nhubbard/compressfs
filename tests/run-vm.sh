@@ -479,7 +479,7 @@ elif [[ "$mode" == --indexed-checkpoint-read-fault ]]; then
   mkdir "$work/tree"
   printf 'indexed recovery payload' > "$work/tree/sample"
   capacity=65536
-  if [[ "${VM_INDEXED_FAULT_SLOT:-0}" == payload || "${VM_INDEXED_FAULT_SLOT:-0}" == inode ||
+  if [[ "${VM_INDEXED_FAULT_SLOT:-0}" == payload* || "${VM_INDEXED_FAULT_SLOT:-0}" == inode ||
         "${VM_INDEXED_FAULT_SLOT:-0}" == extent || "${VM_INDEXED_FAULT_SLOT:-0}" == directory ]]; then
     capacity=4194304
   fi
@@ -1331,7 +1331,7 @@ elif [[ "$mode" == --v4-limit ]]; then
   probe_marker=COMPRESSFS_V4_LIMIT_PASS
 elif [[ "$mode" == --indexed-checkpoint-read-fault ]]; then
   slot=${VM_INDEXED_FAULT_SLOT:-0}
-  if [[ "$slot" == payload || "$slot" == inode || "$slot" == extent || "$slot" == directory ]]; then
+  if [[ "$slot" == payload* || "$slot" == inode || "$slot" == extent || "$slot" == directory ]]; then
     fault_offset=$(python3 - "$work/powercut.cfs" "$slot" <<'INDEXED_READ_FAULT'
 import struct
 import sys
@@ -1387,7 +1387,7 @@ INDEXED_READ_FAULT
     "$fsck" -n "$work/powercut.cfs"
     fault_sector=$((fault_offset / 512))
     location="inode 2, chunk 0"
-    if [[ "$slot" != payload ]]; then location="$slot index"; fi
+    if [[ "$slot" != payload* ]]; then location="$slot index"; fi
     probe_diagnostic="checkpoint sequence 1, $location, byte offset $fault_offset: Input/output error"
   else
     [[ "$slot" == 0 || "$slot" == 1 ]]
@@ -1515,7 +1515,7 @@ if [[ "$mode" == --indexed-checkpoint-read-fault ]]; then
   rg -Fq "$probe_diagnostic" "$log"
   case "$slot" in
     0|1) rg -Fq "mounted degraded indexed checkpoint sequence $((1 - slot)), peer verification error -5" "$log" ;;
-    inode|directory|extent|payload) "$fsck" -n "$work/powercut.cfs" | tee -a "$log" ;;
+    inode|directory|extent|payload*) "$fsck" -n "$work/powercut.cfs" | tee -a "$log" ;;
   esac
 fi
 if [[ "$mode" == --paged-checkpoint-read-fault ]]; then
