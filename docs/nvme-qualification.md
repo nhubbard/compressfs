@@ -51,20 +51,23 @@ mounted=1
 target/release/cfsstat --record "$RESULTS/history.sqlite" "$mount_path"
 "$RESULTS/partition-workload" write "$mount_path/qualification" 4 32 4 24 > "$RESULTS/write.json"
 target/release/cfsstat --record "$RESULTS/history.sqlite" "$mount_path"
+target/release/cfsstat --delta "$RESULTS/history.sqlite" 1 2 > "$RESULTS/write-io.json"
 umount "$mount_path"
 mounted=0
-target/release/fsck-compressfs -n "$DEVICE"
+target/release/fsck-compressfs -n "$DEVICE" > "$RESULTS/fsck-before-remount.log" 2>&1
 target/release/cfsstat --record-offline-volume "$RESULTS/history.sqlite" "$DEVICE"
 target/release/cfsstat --check-space "$RESULTS/history.sqlite" 2 3
 mount -t compressfs -o ro,verify_allocations,pair_readahead "$DEVICE" "$mount_path"
 mounted=1
 target/release/cfsstat --record "$RESULTS/history.sqlite" "$mount_path"
 target/release/cfsstat --check-space "$RESULTS/history.sqlite" 4 3
-target/release/cfsstat --history "$RESULTS/history.sqlite" > "$RESULTS/history.jsonl"
 "$RESULTS/partition-workload" verify "$mount_path/qualification" 4 32 4 24 > "$RESULTS/verify.json"
+target/release/cfsstat --record "$RESULTS/history.sqlite" "$mount_path"
+target/release/cfsstat --delta "$RESULTS/history.sqlite" 4 5 > "$RESULTS/verify-io.json"
+target/release/cfsstat --history "$RESULTS/history.sqlite" > "$RESULTS/history.jsonl"
 umount "$mount_path"
 mounted=0
-target/release/fsck-compressfs -n "$DEVICE"
+target/release/fsck-compressfs -n "$DEVICE" > "$RESULTS/fsck-after-remount.log" 2>&1
 )
 ```
 
@@ -73,8 +76,12 @@ contents and directories and compares each byte against a deterministic
 reference after remount. The space check compares the last mounted
 sample with the offline sample for the same volume UUID and checkpoint
 sequence. It checks allocation, retention, and free-space counters.
-Check the two fsck exit statuses and retain any kernel I/O errors or
-warnings from the test interval.
+The two I/O delta files cover the write and post-remount verification
+phases independently. Divide `backing_per_user_bps.indexed_write` from
+the write delta by 10,000 to report write amplification as a ratio.
+Each fsck writes a separate log, and
+either failure stops the qualification. Retain any kernel I/O errors
+or warnings from the test interval.
 
 ## Performance comparison
 
