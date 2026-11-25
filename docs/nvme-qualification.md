@@ -198,7 +198,10 @@ or warnings from the test interval.
 Run this after the durability checks on the same disposable partition.
 Use a controller and namespace with discard enabled. This phase uses a
 separate SQLite database so the sample IDs start at one. It verifies the
-workload again after discard and runs offline fsck.
+workload again after discard and runs offline fsck. It also compares
+completed partition discard bytes in `trim-block.json` with filesystem
+discard bytes in `trim-io.json`. Request counts may differ because the
+block layer can split or merge discard ranges.
 
 ```sh
 (
@@ -206,18 +209,24 @@ set -eu
 mount_path=$(realpath -e -- "$MOUNT")
 results_path=$(realpath -e -- "$RESULTS")
 test ! -e "$results_path/trim.sqlite"
+device_number=$(lsblk --noheadings --nodeps --output MAJ:MIN -- "$DEVICE")
+partition_stat="/sys/dev/block/$device_number/stat"
+test -r "$partition_stat"
 mount -t compressfs -o verify_allocations "$DEVICE" "$mount_path"
 trap 'umount "$mount_path"' EXIT
 target/release/cfsstat --record "$results_path/trim.sqlite" "$mount_path"
+cat "$partition_stat" > "$results_path/trim-block-before.stat"
 fstrim --verbose "$mount_path" > "$results_path/fstrim.log"
+cat "$partition_stat" > "$results_path/trim-block-after.stat"
 target/release/cfsstat --record "$results_path/trim.sqlite" "$mount_path"
 target/release/cfsstat --delta "$results_path/trim.sqlite" 1 2 > "$results_path/trim-io.json"
-python3 - "$results_path/trim-io.json" <<'PYTHON'
+python3 - "$results_path" <<'PYTHON'
 import json
 import sys
 from pathlib import Path
 
-delta = json.loads(Path(sys.argv[1]).read_text())
+results = Path(sys.argv[1])
+delta = json.loads((results / "trim-io.json").read_text())
 metrics = delta["io_delta"]
 count = int(metrics["discard_calls"])
 if count == 0 or int(metrics["discard_bytes"]) == 0:
@@ -226,6 +235,25 @@ if int(metrics["discard_errors"]) or int(metrics["write_bytes"]):
     raise SystemExit("discard: operation failed or issued filesystem writes")
 if int(delta["mean_operation_ns"]["discard"]) != int(metrics["discard_ns"]) // count:
     raise SystemExit("discard: reported mean does not match the counters")
+
+def read_stat(when):
+    fields = (results / f"trim-block-{when}.stat").read_text().split()
+    if len(fields) < 14:
+        raise SystemExit("discard: incomplete partition block statistics")
+    return list(map(int, fields))
+
+before, after = read_stat("before"), read_stat("after")
+block = {
+    "write_requests": after[4] - before[4],
+    "write_bytes": (after[6] - before[6]) * 512,
+    "discard_requests": after[11] - before[11],
+    "discard_bytes": (after[13] - before[13]) * 512,
+}
+(results / "trim-block.json").write_text(json.dumps(block) + "\n")
+if block["write_requests"] or block["write_bytes"]:
+    raise SystemExit("discard: partition write counters changed during fstrim")
+if block["discard_requests"] <= 0 or block["discard_bytes"] != int(metrics["discard_bytes"]):
+    raise SystemExit("discard: partition block statistics disagree with filesystem discard bytes")
 PYTHON
 umount "$mount_path"
 trap - EXIT

@@ -5948,6 +5948,31 @@ static void verify_indexed_mount_lifecycle(void)
 	      fsync(dir) == 0 && close(dir) == 0, "retire the indexed lifecycle fixture");
 }
 
+struct partition_trim_stats {
+	unsigned long long write_sectors;
+	unsigned long long discard_requests;
+	unsigned long long discard_sectors;
+};
+
+static struct partition_trim_stats read_partition_trim_stats(int fd)
+{
+	struct stat device;
+	char path[80];
+	unsigned long long fields[14];
+
+	check(fstat(fd, &device) == 0 && S_ISBLK(device.st_mode),
+	      "identify the trim test partition");
+	snprintf(path, sizeof(path), "/sys/dev/block/%u:%u/stat",
+		 major(device.st_rdev), minor(device.st_rdev));
+	FILE *stats = fopen(path, "r");
+
+	check(stats != NULL, "open partition block statistics");
+	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
+		check(fscanf(stats, "%llu", &fields[i]) == 1, "read partition block statistics");
+	check(fclose(stats) == 0, "close partition block statistics");
+	return (struct partition_trim_stats){ fields[6], fields[11], fields[13] };
+}
+
 static void mount_indexed_partition_from_fstab(const char *device)
 {
 	static const char entry[] =
@@ -6239,11 +6264,23 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 		return;
 	}
 	record_volume_sample("/trim-history.sqlite");
+	check(mount("sysfs", "/sys", "sysfs", 0, NULL) == 0,
+	      "mount sysfs for partition discard accounting");
+	struct partition_trim_stats before_trim = read_partition_trim_stats(raw);
+
 	check(ioctl(root_fd, FITRIM, &stale) == 0 && stale.len == 4096 &&
 	      io_metric(root_fd, "discard_bytes") == 4096 &&
 	      pread(raw, aligned, 4096, stale.start) == 4096 &&
 	      !memcmp(aligned, "\0\0\0\0\0", 5),
 	      "indexed FITRIM discards the selected free block");
+	struct partition_trim_stats after_trim = read_partition_trim_stats(raw);
+
+	check(after_trim.write_sectors == before_trim.write_sectors &&
+	      after_trim.discard_requests > before_trim.discard_requests &&
+	      after_trim.discard_sectors >= before_trim.discard_sectors &&
+	      after_trim.discard_sectors - before_trim.discard_sectors == stale.len / 512,
+	      "partition block statistics agree with indexed FITRIM bytes");
+	check(umount("/sys") == 0, "unmount sysfs after sampling partition discard");
 	record_volume_sample("/trim-history.sqlite");
 	export_stats_range("/trim-history.sqlite", "/trim-delta.json", "1", "2");
 	{
