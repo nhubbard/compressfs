@@ -335,6 +335,7 @@ PARTITION
   dd if="$work/powercut.cfs" of="$work/mbr" bs=512 count=1 status=none
 elif [[ "$mode" == --indexed-mkfs ]]; then
   stage_tool "${MKFS_HELPER:-target/release/mkfs-compressfs}" /mkfs.compressfs
+  stage_tool "$fsck" /fsck.compressfs
   truncate -s 1048576 "$work/powercut.cfs"
 elif [[ "$mode" == --indexed-salvage ]]; then
   stage_tool "$fsck" /fsck.compressfs

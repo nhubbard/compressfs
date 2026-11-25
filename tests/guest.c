@@ -8315,13 +8315,24 @@ static void verify_indexed_mkfs(void)
 	check(umount(ROOT) == 0, "unmount the newly initialized volume");
 	expect_partition_command(preflight, 1);
 	expect_native_mkfs(device, true, NULL, 1);
+	int block = open_file(device);
+
+	read_only = 1;
+	check(ioctl(block, BLKROSET, &read_only) == 0, "protect the formatted NVMe namespace");
+	expect_offline_check(device, "-n", NULL, 0);
+	expect_offline_check(device, "--repair-in-place", NULL, 8);
+	check(mount(device, ROOT, "compressfs", 0, NULL) < 0 &&
+	      (errno == EACCES || errno == EROFS), "reject a writable mount of the read-only namespace");
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
-	      "remount after the refusal to format an existing volume");
+	      "mount the validated read-only namespace");
 	fd = open_file(ROOT "/link");
 	check(read(fd, target, sizeof(target)) == 4 && !memcmp(target, "seed", 4),
 	      "check the existing volume remained intact");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount the checked mkfs volume");
+	read_only = 0;
+	check(ioctl(block, BLKROSET, &read_only) == 0 && close(block) == 0,
+	      "restore writes after the read-only lifecycle checks");
 	puts("COMPRESSFS_INDEXED_MKFS_PASS");
 }
 

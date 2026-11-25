@@ -201,6 +201,9 @@ UUID in hyphenated or 32-digit hexadecimal form.
 `mkfs -t compressfs --force "$DEVICE"` dispatches to the same helper.
 `make vm-nvme-indexed-mkfs` tests formatting on emulated NVMe,
 including refusal to reformat a mounted or already initialized volume.
+The guest also verifies that a namespace marked read-only can be checked
+with fsck and mounted read-only, while writable mounting and in-place
+repair are refused.
 Use `make vm-nvme-indexed-mkfs-4kn` for the same test with 4 KiB logical
 sectors. `make check-full` runs both.
 
