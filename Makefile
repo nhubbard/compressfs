@@ -127,6 +127,17 @@ vm-nvme-indexed-powercut: tools module
 vm-nvme-indexed-punch-powercut: tools module
 	VM_LOG="$${VM_LOG:-build/vm-nvme-indexed-punch-powercut.log}" ./tests/run-vm.sh --nvme-indexed-punch-power-cut
 
+.PHONY: vm-nvme-indexed-sync-lifecycle
+vm-nvme-indexed-sync-lifecycle: tools module
+	for sector in 512 4096; do \
+		for probe in syncfs freeze; do \
+			delay=$$probe; if [ "$$probe" = syncfs ]; then delay=1; fi; \
+			VM_NVME_LOGICAL_SECTOR=$$sector VM_INDEXED_DATA_OP=write VM_INDEXED_SYNC_DELAY=$$delay VM_INDEXED_PUNCH_FAULT= \
+				VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme-indexed-sync-lifecycle}-$$sector-$$probe.log" \
+				./tests/run-vm.sh --nvme-indexed-punch-power-cut || exit $$?; \
+		done; \
+	done
+
 .PHONY: vm-nvme-indexed-punch-flush-fault
 vm-nvme-indexed-punch-flush-fault: tools module
 	VM_INDEXED_PUNCH_FAULT=preflush VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme-indexed-punch}-preflush.log" ./tests/run-vm.sh --nvme-indexed-punch-power-cut

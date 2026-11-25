@@ -84,13 +84,11 @@ recorded directory fsync p99 of 8.7–15 ms before and 60–104 µs after.
 At least 255 of 256 calls overlapped a writer in each run. All runs
 passed remount and offline fsck.
 
-Run `VM_INDEXED_SYNC_DELAY=1 VM_INDEXED_DATA_OP=write make
-vm-nvme-indexed-punch-powercut` with QEMU 11.1 or later to delay the
-first flush. The guest reads an unrelated inode while the publication
-slot is held, then verifies that syncfs waits for the new checkpoint.
-Set `VM_INDEXED_SYNC_DELAY=freeze` to verify that filesystem freeze
-waits for the same delayed write, then thaw it. The runner cuts power
-and verifies the recovered data in both modes.
+Run `make vm-nvme-indexed-sync-lifecycle` with QEMU 11.1 or later to
+test delayed-flush syncfs and freeze on both logical sector sizes.
+The guest reads an unrelated inode while the publication slot is held,
+then verifies that syncfs or freeze waits for the new checkpoint.
+The runner cuts power and verifies the recovered data in each case.
 
 Run `make vm-nvme-indexed-mixed-truncate` to run the mixed reader probe
 with two writers alternating sparse extension and shrink on separate
