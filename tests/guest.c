@@ -1442,7 +1442,8 @@ static void record_volume_sample(const char *database)
 	      WEXITSTATUS(status) == 0, "record volume accounting sample");
 }
 
-static void export_stats(const char *database, const char *path, bool delta)
+static void export_stats_range(const char *database, const char *path,
+			       const char *from, const char *to)
 {
 	int status;
 	pid_t child = fork();
@@ -1454,8 +1455,8 @@ static void export_stats(const char *database, const char *path, bool delta)
 		check(fd >= 0 && dup2(fd, STDOUT_FILENO) == STDOUT_FILENO,
 		      "capture accounting history");
 		close(fd);
-		if (delta)
-			execl("/cfsstat", "cfsstat", "--delta", database, "1", "2", NULL);
+		if (from)
+			execl("/cfsstat", "cfsstat", "--delta", database, from, to, NULL);
 		else
 			execl("/cfsstat", "cfsstat", "--history", database, NULL);
 		perror("exec cfsstat history");
@@ -1463,6 +1464,11 @@ static void export_stats(const char *database, const char *path, bool delta)
 	}
 	check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
 	      WEXITSTATUS(status) == 0, "export accounting history after unmount");
+}
+
+static void export_stats(const char *database, const char *path, bool delta)
+{
+	export_stats_range(database, path, delta ? "1" : NULL, delta ? "2" : NULL);
 }
 
 static void verify_stats_history(const uint64_t counters[2][HISTORY_METRICS])
@@ -8833,6 +8839,9 @@ static void verify_indexed_mkfs(void)
 					(char *)device, NULL};
 		char *compare_space[] = {"/cfsstat", "--check-space", "/qualification.sqlite",
 				       "2", "3", NULL};
+		char *delta = NULL;
+		size_t delta_capacity = 0;
+		FILE *report;
 
 		run_partition_command(mounted_sample);
 		run_partition_command(args);
@@ -8851,6 +8860,14 @@ static void verify_indexed_mkfs(void)
 		      report_metric(root, STATS_XATTR, "zstd_extents") > 0 && close(root) == 0,
 		      "qualification committed both raw and compressed extents");
 		run_partition_command(mounted_sample);
+		export_stats_range("/qualification.sqlite", "/qualification-write.json", "1", "2");
+		report = fopen("/qualification-write.json", "r");
+		check(report && getline(&delta, &delta_capacity, report) > 0 &&
+		      strstr(delta, "\"backing_per_user_bps\":{") &&
+		      strstr(delta, "\"indexed_write_committed_bytes\":\"") &&
+		      !strstr(delta, "\"indexed_write_committed_bytes\":\"0\""),
+		      "qualification write delta accounts for committed user bytes and backing I/O");
+		fclose(report);
 		check(umount(ROOT) == 0, "unmount after the qualification writes");
 		expect_offline_check(device, "-n", NULL, 0);
 		run_partition_command(offline_sample);
@@ -8883,7 +8900,18 @@ static void verify_indexed_mkfs(void)
 			consume_partition_lean();
 			puts("VM: expanded Lean outputs match the guest RAM reference after remount");
 		}
+		run_partition_command(mounted_sample);
+		export_stats_range("/qualification.sqlite", "/qualification-read.json", "4", "5");
+		report = fopen("/qualification-read.json", "r");
+		check(report && getline(&delta, &delta_capacity, report) > 0 &&
+		      strstr(delta, "\"backing_per_user_bps\":{\"read\":\"") &&
+		      strstr(delta, "\"write_bytes\":\"0\""),
+		      "qualification read delta accounts for reads without backing writes");
+		fclose(report);
+		free(delta);
 		check(umount(ROOT) == 0, "unmount the verified qualification volume");
+		expect_offline_check(device, "-n", NULL, 0);
+		puts("VM: separate SQLite deltas verified for writes and post-remount reads");
 		puts("VM: partition qualification workload verified after remount");
 	}
 	puts("COMPRESSFS_INDEXED_MKFS_PASS");
