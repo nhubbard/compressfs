@@ -110,7 +110,14 @@ both generations. A
 sequences 2047 and 2048. The overwrite left 4,354,048 bytes allocatable
 on a 1,032 MiB emulated NVMe device. Set
 `VM_NVME_LOGICAL_SECTOR=4096` to run either the sustained or mixed
-indexed workload on a 4 KiB logical-sector namespace.
+indexed workload on a 4 KiB logical-sector namespace. On commit
+`3c16341`, a 4 KiB-sector pressure run with `VM_INDEXED_SUSTAINED_PASSES=3`
+grew and then overwrote 1 GiB twice. Both overwrite passes left
+4,354,048 bytes allocatable and transferred 1,212,153,856 backing bytes
+per 1,073,741,824 committed user bytes. The guest verified every pass
+after remount. Offline fsck and full-file comparisons verified
+sequences 3071 and 3072. Growth took 55 seconds and the two overwrite
+passes took 60 and 45 seconds under QEMU.
 The original 256 MiB QEMU run published 2,048 checkpoints per pass.
 The indexed writer now stages up to eight chunks and publishes 256
 checkpoints per pass on the same workload. Each edit updates private
