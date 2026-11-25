@@ -9057,6 +9057,18 @@ static void verify_indexed_wide(void)
 	       (long long)count, (unsigned long long)((monotonic_ns() - start) / 1000000));
 	int fd = open(ROOT "/sample", O_RDWR);
 	int root = open_file(ROOT);
+	char report[1536];
+	ssize_t report_size = fgetxattr(root, STATS_XATTR, NULL, 0);
+
+	check(report_size > 0 && (size_t)report_size < sizeof(report) &&
+	      fgetxattr(root, STATS_XATTR, report, report_size - 1) < 0 && errno == ERANGE &&
+	      fgetxattr(root, STATS_XATTR, report, report_size) == report_size,
+	      "read the complete large-volume accounting report with an exact buffer");
+	report[report_size] = 0;
+	check(metric_value(report, "checkpoint_fallback_error") == 0 &&
+	      metric_value(report, "mapped_bytes") == mapped &&
+	      metric_value(report, "allocated_bytes") == (uint64_t)count * 4096,
+	      "large-volume accounting reports the full mapped and allocated sizes");
 	unsigned long long compact = io_metric(root, "indexed_sort_compact");
 	unsigned long long fallback = io_metric(root, "indexed_sort_fallback");
 	check(compact + fallback == (unsigned int)permuted, "record indexed sort path at first mount");
