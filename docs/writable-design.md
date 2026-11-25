@@ -81,9 +81,9 @@ Offline file reads, directory listings, and per-file accounting also
 validate the selected generation's attribute tree.
 The indexed
 formatter's experimental `--attribute-format` option creates two
-attribute-capable checkpoints with empty attribute indexes. It imports
-the source tree using the existing extended-format importer. Source
-xattr import is pending. Salvage copies preserve inline values and
+attribute-capable checkpoints. It imports `user.*` attributes and
+any `trusted.*` attributes visible to the formatter, once per inode.
+Salvage copies preserve inline values and
 relocate verified external values. They report and omit damaged
 external values. Attribute-capable volumes mount
 with allocation verification, which is automatic for writable mounts.

@@ -20,7 +20,7 @@ use crate::{
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
-    ffi::{OsStr, OsString},
+    ffi::{CString, OsStr, OsString},
     fs::{self, File, Metadata, OpenOptions},
     io::{self, Write},
     ops::Range,
@@ -49,6 +49,8 @@ struct Name {
 struct SourceTree {
     preserve_mtime: bool,
     allow_symlinks: bool,
+    import_attributes: bool,
+    attribute_sources: Vec<(u64, PathBuf)>,
     inputs: Vec<Input>,
     entries: Vec<Name>,
     hardlinks: BTreeMap<(u64, u64), usize>,
@@ -171,6 +173,9 @@ impl SourceTree {
             }
             Some((path.to_owned(), metadata, mapped))
         };
+        if self.import_attributes {
+            self.attribute_sources.push((number, path.to_owned()));
+        }
         self.inputs.push(Input {
             inode,
             source,
@@ -376,6 +381,105 @@ pub(crate) fn write_namespace(
         write_branch(Index::Directory, level, group, page)
     })?;
     Ok((inode_root, directory_root))
+}
+
+fn read_source_attributes(
+    path: &Path,
+    mut visit: impl FnMut(&[u8], &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    use crate::attribute_page::{valid_name, VALUE_MAX};
+
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: The path is NUL-terminated and this call only returns the list size.
+    let size = unsafe { libc::llistxattr(path.as_ptr(), std::ptr::null_mut(), 0) };
+    if size < 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EOPNOTSUPP) {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    if size == 0 {
+        return Ok(());
+    }
+    if size as usize > VALUE_MAX {
+        return Err(invalid("source xattr list exceeds Linux limit"));
+    }
+    let mut names = vec![0; size as usize];
+    // SAFETY: The path is live and the buffer has exactly the requested capacity.
+    let size = unsafe { libc::llistxattr(path.as_ptr(), names.as_mut_ptr().cast(), names.len()) };
+    if size < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    names.truncate(size as usize);
+    let names = names.strip_suffix(&[0])
+        .ok_or_else(|| invalid("source attribute list changed during import"))?;
+    let mut names: Vec<_> = names.split(|&byte| byte == 0)
+        .filter(|name| name.starts_with(b"user.") || name.starts_with(b"trusted."))
+        .collect();
+    names.sort_unstable();
+    let mut value = Vec::new();
+    for name in names {
+        if !valid_name(name) {
+            return Err(invalid("invalid source attribute name"));
+        }
+        let key = CString::new(name)?;
+        if value.is_empty() {
+            value.resize(VALUE_MAX, 0);
+        }
+        // SAFETY: Both strings are NUL-terminated and the value buffer is writable.
+        let len = unsafe {
+            libc::lgetxattr(path.as_ptr(), key.as_ptr(), value.as_mut_ptr().cast(), value.len())
+        };
+        if len < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        visit(name, &value[..len as usize])?;
+    }
+    Ok(())
+}
+
+enum ImportedValue {
+    Inline(Vec<u8>),
+    External { offset: u64, len: u32, checksum: u32 },
+}
+
+fn write_source_attributes(
+    image: &File,
+    sources: &[(u64, PathBuf)],
+    offset: &Cell<u64>,
+    geometry: crate::extent_wire::Geometry,
+    page: &mut [u8; PAGE_SIZE],
+) -> io::Result<u64> {
+    use crate::attribute_page::{Attribute, Value, INLINE_MAX};
+    let mut rows = Vec::new();
+    for (inode, path) in sources {
+        read_source_attributes(path, |name, bytes| {
+            let value = if bytes.len() <= INLINE_MAX {
+                ImportedValue::Inline(bytes.to_vec())
+            } else {
+                let start = offset.get();
+                let blocks = crate::disk_v2::blocks(bytes.len() as u64);
+                let end = start.checked_add(blocks)
+                    .filter(|&end| end <= geometry.capacity)
+                    .ok_or(io::ErrorKind::StorageFull)?;
+                image.write_all_at(bytes, start)?;
+                offset.set(end);
+                ImportedValue::External { offset: start, len: bytes.len() as u32, checksum: crc32(bytes) }
+            };
+            rows.push((*inode, name.to_vec(), value));
+            Ok(())
+        })?;
+    }
+    let records: Vec<_> = rows.iter().map(|(inode, name, value)| Attribute {
+        inode: *inode,
+        name,
+        value: match value {
+            ImportedValue::Inline(bytes) => Value::Inline(bytes),
+            &ImportedValue::External { offset, len, checksum } => Value::External { offset, len, checksum },
+        },
+    }).collect();
+    write_attribute_index(image, &records, offset, geometry, page)
 }
 
 pub(crate) fn write_attribute_index(
@@ -1374,6 +1478,7 @@ fn format(
     let mut tree = SourceTree {
         preserve_mtime,
         allow_symlinks: disk_format == IndexedFormat::Extended,
+        import_attributes: attributes,
         ..SourceTree::default()
     };
     tree.collect(source)?;
@@ -1501,11 +1606,12 @@ fn write_image(
         previous: None,
         degraded: false,
     };
-    checkpoint.encode(&mut page)?;
-    indexed_check::verify(image, &expected)?;
-    tree.verify_sources()?;
     if attributes {
-        let first = AttributeCheckpoint { base: checkpoint, root: 0 };
+        let geometry = crate::extent_wire::Geometry::new(DATA_START, capacity, checkpoint.sequence)?;
+        let root = write_source_attributes(image, &tree.attribute_sources, &offset, geometry, &mut page)?;
+        let first = AttributeCheckpoint { base: checkpoint, root };
+        indexed_check::verify_attributes(image, first, None)?;
+        tree.verify_sources()?;
         let second = AttributeCheckpoint {
             base: IndexedCheckpoint { sequence: 1, ..checkpoint },
             ..first
@@ -1527,6 +1633,9 @@ fn write_image(
         }
         return Ok(());
     }
+    checkpoint.encode(&mut page)?;
+    indexed_check::verify(image, &expected)?;
+    tree.verify_sources()?;
     publish_slot(
         0,
         &page,
@@ -1546,6 +1655,51 @@ fn write_image(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attribute_formatter_imports_binary_values_once_per_inode() {
+        use crate::attribute_page::{AttributeLeaf, Value};
+        use crate::extent_wire::Geometry;
+
+        let scratch = crate::tests::Scratch::new();
+        let source = scratch.0.join("source");
+        fs::create_dir(&source).unwrap();
+        let path = source.join("a");
+        fs::write(&path, b"file").unwrap();
+        fs::hard_link(&path, source.join("b")).unwrap();
+        let set = |path: &Path, name: &std::ffi::CStr, value: &[u8]| {
+            let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: Both strings and the exact value buffer remain live.
+            let status = unsafe {
+                libc::lsetxattr(path.as_ptr(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0)
+            };
+            assert_eq!(status, 0, "{}", io::Error::last_os_error());
+        };
+        let large = [0x5a; 2048];
+        set(&source, c"user.root", b"a\0b");
+        set(&path, c"user.large", &large);
+        set(&path, c"user.empty", b"");
+        let image = File::options().read(true).write(true).create_new(true)
+            .open(scratch.0.join("output")).unwrap();
+        let capacity = 64 * 1024;
+        image.set_len(capacity).unwrap();
+        format(&image, capacity, [1; 16], &source, false, IndexedFormat::Extended, true).unwrap();
+        let (current, previous, degraded) = indexed_check::load_attributes(&image, capacity, true).unwrap();
+        assert!(!degraded);
+        assert_eq!(previous.unwrap().root, current.root);
+        let geometry = Geometry::new(DATA_START, capacity, current.base.sequence).unwrap();
+        let mut page = [0; PAGE_SIZE];
+        image.read_exact_at(&mut page, current.root).unwrap();
+        let leaf = AttributeLeaf::decode(&page, current.root, geometry).unwrap();
+        let rows: Vec<_> = leaf.records().collect();
+        assert_eq!(rows.iter().map(|row| row.key()).collect::<Vec<_>>(),
+            [(1, &b"user.root"[..]), (2, &b"user.empty"[..]), (2, &b"user.large"[..])]);
+        assert_eq!(rows[0].value, Value::Inline(b"a\0b"));
+        assert_eq!(rows[1].value, Value::Inline(b""));
+        let mut value = [0; PAGE_SIZE];
+        image.read_exact_at(&mut value, rows[2].value.external_range(geometry).unwrap().start).unwrap();
+        assert_eq!(rows[2].value.verify_external(geometry, &value), Some(large.as_slice()));
+    }
 
     #[test]
     fn indexed_formatter_preserves_file_and_directory_mtime_on_request() {
