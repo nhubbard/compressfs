@@ -502,6 +502,7 @@ fn merge_indexed_claims<'a>(
     })
 }
 
+#[derive(Clone, Copy)]
 struct IndexedExtentEdit {
     reservation: extent_wire::Reservation,
     obsolete: [u64; extent_wire::MAX_LEVEL as usize + 1],
@@ -510,75 +511,103 @@ struct IndexedExtentEdit {
     payload: PagedClaim,
 }
 
-impl IndexedExtentEdit {
-    fn merge_claims(
-        &self,
-        previous: &PagedClaims,
-        last_namespace_page: u64,
-        namespace: &[PagedClaim],
-        mut record: impl FnMut(&[PagedClaim]) -> Result,
-    ) -> Result {
-        let mut added = [self.payload; extent_wire::MAX_UPDATE_PAGES + 1];
-        let metadata = self.reservation.metadata();
-        for (claim, &offset) in added[1..].iter_mut().zip(metadata) {
-            *claim = PagedClaim::node(offset);
-        }
-        let added = &mut added[..=metadata.len()];
-        sort_paged_claims(added);
-
-        let prior = &previous.sorted[..];
-        let mut removed = [0; extent_wire::MAX_LEVEL as usize + 2];
-        let replacements = self.obsolete[..self.obsolete_count]
+fn merge_extent_edits(
+    edits: &[IndexedExtentEdit],
+    previous: &PagedClaims,
+    last_namespace_page: u64,
+    namespace: &[PagedClaim],
+    mut record: impl FnMut(&[PagedClaim]) -> Result,
+) -> Result {
+    let prior = &previous.sorted[..];
+    const ADDED: usize = extent_wire::MAX_UPDATE_PAGES + 1;
+    const REMOVED: usize = extent_wire::MAX_LEVEL as usize + 2;
+    if !(1..=super::MAX_BATCH_CHUNKS).contains(&edits.len()) {
+        return Err(EUCLEAN);
+    }
+    let mut single_added = [PagedClaim::node(0); ADDED];
+    let mut single_removed = [0; REMOVED];
+    let mut batch_added = KVVec::new();
+    let mut batch_removed = KVVec::new();
+    let (added, removed) = if edits.len() == 1 {
+        (&mut single_added[..], &mut single_removed[..])
+    } else {
+        batch_added.resize(edits.len() * ADDED, PagedClaim::node(0), GFP_KERNEL)?;
+        batch_removed.resize(edits.len() * REMOVED, 0, GFP_KERNEL)?;
+        (&mut batch_added[..], &mut batch_removed[..])
+    };
+    let (mut added_count, mut removed_count) = (0, 0);
+    for edit in edits {
+        let obsolete = edit.obsolete[..edit.obsolete_count]
             .iter()
             .copied()
             .map(PagedClaim::node)
-            .chain(self.replaced);
-        let removed_count = self.obsolete_count + usize::from(self.replaced.is_some());
-        let removed = &mut removed[..removed_count];
-        for (index, expected) in removed.iter_mut().zip(replacements) {
-            *index = prior
-                .binary_search_by_key(&expected.offset, |claim| claim.offset)
-                .map_err(|_| EUCLEAN)?;
-            if prior[*index] != expected {
+            .chain(edit.replaced);
+        for expected in obsolete {
+            // A later edit can obsolete a node emitted by an earlier draft.
+            // Match its complete claim before cancelling the private allocation.
+            if let Some(index) = added[..added_count].iter().position(|claim| claim.offset == expected.offset) {
+                if added[index] != expected {
+                    return Err(EUCLEAN);
+                }
+                added_count -= 1;
+                added[index] = added[added_count];
+            } else {
+                let index = prior
+                    .binary_search_by_key(&expected.offset, |claim| claim.offset)
+                    .map_err(|_| EUCLEAN)?;
+                if prior[index] != expected || removed[..removed_count].contains(&index) {
+                    return Err(EUCLEAN);
+                }
+                removed[removed_count] = index;
+                removed_count += 1;
+            }
+        }
+        let emitted = edit.reservation.metadata().iter().copied()
+            .map(PagedClaim::node)
+            .chain(core::iter::once(edit.payload));
+        for claim in emitted {
+            if added[..added_count].iter().any(|prior| prior.offset == claim.offset) {
                 return Err(EUCLEAN);
             }
+            added[added_count] = claim;
+            added_count += 1;
         }
-        removed.sort_unstable();
-        if removed.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(EUCLEAN);
-        }
-        let mut pending = merge_indexed_claims(namespace.iter(), added.iter()).peekable();
-        // Claims beyond the highest verified namespace page need no kind scan.
-        let namespace_end = prior.partition_point(|claim| claim.offset <= last_namespace_page);
-        let mut start = 0;
-        for stop in removed.iter().copied().chain(core::iter::once(prior.len())) {
-            // Namespace claims are replaced as a set. Split again only where
-            // an insertion belongs inside an unchanged physical range.
-            let prefix_len = namespace_end.clamp(start, stop) - start;
-            let (prefix, extents) = prior[start..stop].split_at(prefix_len);
-            for mut run in prefix.split(|claim| claim.node_kind() != 0).chain(core::iter::once(extents)) {
-                if run.is_empty() {
-                    continue;
-                }
-                while let Some(claim) = pending.peek() {
-                    let split = run.partition_point(|old| old.offset < claim.offset);
-                    if split == run.len() {
-                        break;
-                    }
-                    record(&run[..split])?;
-                    record(core::slice::from_ref(*claim))?;
-                    pending.next();
-                    run = &run[split..];
-                }
-                record(run)?;
-            }
-            start = stop + 1;
-        }
-        for claim in pending {
-            record(core::slice::from_ref(claim))?;
-        }
-        Ok(())
     }
+    let added = &mut added[..added_count];
+    let removed = &mut removed[..removed_count];
+    sort_paged_claims(added);
+    removed.sort_unstable();
+    let mut pending = merge_indexed_claims(namespace.iter(), added.iter()).peekable();
+    // Claims beyond the highest verified namespace page need no kind scan.
+    let namespace_end = prior.partition_point(|claim| claim.offset <= last_namespace_page);
+    let mut start = 0;
+    for stop in removed.iter().copied().chain(core::iter::once(prior.len())) {
+        // Namespace claims are replaced as a set. Split again only where
+        // an insertion belongs inside an unchanged physical range.
+        let prefix_len = namespace_end.clamp(start, stop) - start;
+        let (prefix, extents) = prior[start..stop].split_at(prefix_len);
+        for mut run in prefix.split(|claim| claim.node_kind() != 0).chain(core::iter::once(extents)) {
+            if run.is_empty() {
+                continue;
+            }
+            while let Some(claim) = pending.peek() {
+                let split = run.partition_point(|old| old.offset < claim.offset);
+                if split == run.len() {
+                    break;
+                }
+                record(&run[..split])?;
+                record(core::slice::from_ref(*claim))?;
+                pending.next();
+                run = &run[split..];
+            }
+            record(run)?;
+        }
+        start = stop + 1;
+    }
+    for claim in pending {
+        record(core::slice::from_ref(claim))?;
+    }
+    Ok(())
 }
 
 fn sort_payload_claims(sb: *mut c_void, payload: &mut [PagedClaim]) -> Result {
@@ -696,7 +725,7 @@ fn load_namespace(
     verify: bool,
     track_recompression: bool,
     verified_mount: Option<&IndexedMount>,
-    extent_edit: Option<&IndexedExtentEdit>,
+    extent_edits: &[IndexedExtentEdit],
     count_claims: bool,
     pages: &mut [extent_wire::Page],
     claim_buffer: Option<&mut KVVec<PagedClaim>>,
@@ -810,7 +839,7 @@ fn load_namespace(
     )?;
     mount.verify_namespace()?;
     // One-block extents never enter the recompression scan.
-    let candidate_unchanged = extent_edit.is_none_or(|edit| {
+    let candidate_unchanged = extent_edits.iter().all(|edit| {
         let one_block = |claim: PagedClaim| claim.allocated() <= PAGE as u64;
         one_block(edit.payload) && edit.replaced.is_none_or(one_block)
     });
@@ -830,7 +859,7 @@ fn load_namespace(
             sort_paged_claims(&mut namespace);
             // The previous map includes its namespace and any replaced claims.
             // Counting them gives an upper bound without scanning the map.
-            let additions = extent_edit.map_or(0, |edit| edit.reservation.metadata().len() + 1);
+            let additions = extent_edits.iter().map(|edit| edit.reservation.metadata().len() + 1).sum();
             let capacity = previous.sorted.len()
                 .checked_add(namespace.len())
                 .and_then(|count| count.checked_add(additions))
@@ -876,7 +905,7 @@ fn load_namespace(
             }
             claims.payload = verified_extents.ok_or(EUCLEAN)?.payload;
         }
-        if let Some(edit) = extent_edit {
+        for edit in extent_edits {
             let (key, extent) = edit.payload.as_payload().ok_or(EUCLEAN)?;
             let index = mount.inode_index(key.0)?;
             let inode = &mut mount.inodes[index];
@@ -933,12 +962,13 @@ fn load_namespace(
             claims.sorted.extend_from_slice(batch, GFP_KERNEL)?;
             Ok(())
         };
-        if let Some(edit) = extent_edit {
+        if !extent_edits.is_empty() {
             let previous = verified_mount.ok_or(EUCLEAN)?;
             let prior_claims = verified_extents.ok_or(EUCLEAN)?;
             // SAFETY: The clock takes no arguments and sb remains pinned for validation.
             let started = unsafe { super::cfs_measure_start() };
-            let staged = edit.merge_claims(
+            let staged = merge_extent_edits(
+                extent_edits,
                 prior_claims,
                 previous.last_inode_page.max(previous.last_directory_page),
                 &namespace,
@@ -1029,12 +1059,12 @@ unsafe extern "C" fn cfs_load_indexed(
         }
         let recoverable = |error| !writable && (error == EUCLEAN || error == EIO);
         let (mut mount, claims) = match load_namespace(
-            sb, retained.current, verify, writable, None, None, true, pages, None,
+            sb, retained.current, verify, writable, None, &[], true, pages, None,
         ) {
             Ok(loaded) => loaded,
             Err(error) if recoverable(error) => {
                 let previous = retained.previous.take().ok_or(error)?;
-                let loaded = load_namespace(sb, previous, verify, false, None, None, true, pages, None)?;
+                let loaded = load_namespace(sb, previous, verify, false, None, &[], true, pages, None)?;
                 retained.current = previous;
                 retained.degraded = true;
                 loaded
@@ -1045,7 +1075,7 @@ unsafe extern "C" fn cfs_load_indexed(
         let previous = if verify {
             match retained
                 .previous
-                .map(|previous| load_namespace(sb, previous, true, false, None, None, true, pages, None))
+                .map(|previous| load_namespace(sb, previous, true, false, None, &[], true, pages, None))
                 .transpose()
             {
                 Ok(previous) => previous,
@@ -1346,7 +1376,7 @@ unsafe fn finish_indexed(
     failure_stage: *mut u32,
 ) -> Result {
     // SAFETY: C pins the device and serializes validation and publication.
-    let updated = unsafe { validate_indexed_update(sb, mount, next, extent_edit, scratch, None, None)? };
+    let updated = unsafe { validate_indexed_update(sb, mount, next, extent_edit.map_or(&[], core::slice::from_ref), scratch, None, None)? };
     unsafe { publish_indexed_checkpoint(sb, mount.checkpoint, next, scratch, failure_stage)? };
     apply_indexed_update(mount, updated);
     Ok(())
@@ -1357,7 +1387,7 @@ unsafe fn validate_indexed_update(
     sb: *mut c_void,
     mount: &IndexedMount,
     next: IndexedCheckpoint,
-    extent_edit: Option<&IndexedExtentEdit>,
+    extent_edits: &[IndexedExtentEdit],
     scratch: &mut Buffer,
     retained: Option<&PagedClaims>,
     claim_buffer: Option<&mut KVVec<PagedClaim>>,
@@ -1370,13 +1400,13 @@ unsafe fn validate_indexed_update(
         // The prior totals cover unchanged extent claims. A path edit supplies
         // the precise removal and insertion; other tree edits require a walk.
         let verified_mount = (next.capacity == current.capacity
-            && (next.extent_root == current.extent_root || extent_edit.is_some()))
+            && (next.extent_root == current.extent_root || !extent_edits.is_empty()))
             .then_some(&*mount);
         let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
         let (mut updated, claims) =
             load_namespace(
                 sb, next, true, true, verified_mount,
-                extent_edit, false, pages, claim_buffer,
+                extent_edits, false, pages, claim_buffer,
             )?;
         // SAFETY: The device is pinned for checkpoint validation.
         let (space, gaps) =
@@ -1747,10 +1777,18 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
             };
             let mut claim_buffer = KVVec::new();
             let batching = accepted < input.len();
+            let mut edits = if batching {
+                KVVec::with_capacity(super::MAX_BATCH_CHUNKS, GFP_KERNEL)?
+            } else {
+                KVVec::new()
+            };
+            if batching {
+                edits.push(chunk.edit, GFP_KERNEL)?;
+            }
             // SAFETY: C pins the device and serializes the live transaction.
             let mut updated = unsafe {
                 validate_indexed_update(
-                    state.sb, mount, chunk.checkpoint, Some(&chunk.edit), scratch, None,
+                    state.sb, mount, chunk.checkpoint, core::slice::from_ref(&chunk.edit), scratch, None,
                     batching.then_some(&mut claim_buffer),
                 )?
             };
@@ -1775,11 +1813,20 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
                 core::mem::swap(&mut updated.encoder, &mut mount.encoder);
                 core::mem::swap(&mut updated.encode_output, &mut mount.encode_output);
                 let Ok(next) = next else { break };
+                if edits.push(next.edit, GFP_KERNEL).is_err() {
+                    break;
+                }
+                let final_edit = accepted + size == input.len();
+                let (base, changes) = if final_edit {
+                    (&*mount, &edits[..])
+                } else {
+                    (&updated, core::slice::from_ref(&next.edit))
+                };
                 // SAFETY: The draft and both published roots stay pinned. The
-                // retained map must describe the published predecessor.
+                // final validation combines all edits against the published root.
                 let validated = unsafe {
                     validate_indexed_update(
-                        state.sb, &updated, next.checkpoint, Some(&next.edit), scratch,
+                        state.sb, base, next.checkpoint, changes, scratch,
                         Some(published_claims), Some(&mut claim_buffer),
                     )
                 };

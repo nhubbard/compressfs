@@ -113,8 +113,12 @@ consumed 5 ms. This measures the cost of rebuilding the allocation
 claims for each private edit on a wide volume. Alternating two temporary
 claim buffers reduces allocations during an eight-edit batch from eight
 to two. The million-extent probe recorded six reuses, with 204 ms spent
-on claim reservation in that run. Batch wall time still varied across
-runs, and all eight validations remained on the write path.
+on claim reservation in that run. The final validation of a complete
+batch folds all extent edits against the published predecessor. It
+cancels superseded private claims before rebuilding the retained map.
+Earlier validations still supply the allocator for each draft and keep
+a validated prefix available on short writes. Batch wall time varied
+across runs.
 Use `VM_INDEXED_WIDE_EXTENTS` to increase the number of mapped
 chunks. For example, 1048577 extents exercise writes beyond 128 GiB.
 With 1,048,577 permuted sparse extents and a 1 GiB QEMU guest, the
