@@ -6663,8 +6663,10 @@ static void verify_recovered_indexed_overwrite(void)
 	puts("COMPRESSFS_INDEXED_OVERWRITE_RECOVERED");
 }
 
-static ssize_t indexed_write_during_sync(int fd, int root, bool freeze)
+static ssize_t indexed_write_during_sync(int fd, int root, const char *probe)
 {
+	bool freeze = !strcmp(probe, "freeze");
+	bool fiemap = !strcmp(probe, "fiemap");
 	unsigned long long waits = io_metric(root, "checkpoint_slot_waits");
 	pid_t child = fork();
 	int status;
@@ -6687,7 +6689,12 @@ static ssize_t indexed_write_during_sync(int fd, int root, bool freeze)
 	      "read an unrelated inode while the checkpoint slot is held");
 	if (freeze)
 		check(ioctl(root, FIFREEZE, 0) == 0, "freeze drains the delayed indexed write");
-	else
+	else if (fiemap) {
+		struct fiemap map = { .fm_length = UINT64_MAX, .fm_flags = FIEMAP_FLAG_SYNC };
+
+		check(ioctl(fd, FS_IOC_FIEMAP, &map) == 0 && map.fm_mapped_extents == 3,
+		      "synchronized FIEMAP waits for the delayed indexed write");
+	} else
 		check(syncfs(root) == 0 && io_metric(root, "checkpoint_slot_waits") > waits,
 		      "syncfs waits for indexed publication");
 	check(!io_metric(root, "checkpoint_slot_busy") &&
@@ -6697,7 +6704,7 @@ static ssize_t indexed_write_during_sync(int fd, int root, bool freeze)
 		check(ioctl(root, FITHAW, 0) == 0, "thaw the committed indexed volume");
 	check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
 	      WEXITSTATUS(status) == 0, "join the delayed indexed writer");
-	printf("VM: %s waited for delayed indexed publication\n", freeze ? "freeze" : "syncfs");
+	printf("VM: %s waited for delayed indexed publication\n", fiemap ? "FIEMAP" : freeze ? "freeze" : "syncfs");
 	return 8;
 }
 
@@ -6717,7 +6724,7 @@ static void indexed_punch_powercut(bool fault, bool final)
 	check(fd >= 0, "open indexed punch power-cut file");
 	const char *delay_probe = getenv("compressfs_indexed_sync_delay");
 	ssize_t operation = delay_probe ?
-		indexed_write_during_sync(fd, root, !strcmp(delay_probe, "freeze")) :
+		indexed_write_during_sync(fd, root, delay_probe) :
 		write_fault ? pwrite(fd, "new-data", 8, 2 * CHUNK - 4) :
 		fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, CHUNK - 4, CHUNK + 8);
 	int error = errno;

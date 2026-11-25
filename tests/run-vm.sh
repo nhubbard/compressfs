@@ -916,7 +916,7 @@ if [[ "$mode" == --indexed-punch-power-cut ]]; then
   case "$stage" in
     '')
       delay_probe=${VM_INDEXED_SYNC_DELAY:-0}
-      case "$delay_probe" in 0|1|freeze) ;; *) exit 2 ;; esac
+      case "$delay_probe" in 0|1|freeze|fiemap) ;; *) exit 2 ;; esac
       if [[ "$delay_probe" != 0 ]]; then
         [[ "$operation" == write ]]
         cat > "$work/sync-delay.conf" <<'RULE'

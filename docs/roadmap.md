@@ -85,9 +85,10 @@ At least 255 of 256 calls overlapped a writer in each run. All runs
 passed remount and offline fsck.
 
 Run `make vm-nvme-indexed-sync-lifecycle` with QEMU 11.1 or later to
-test delayed-flush syncfs and freeze on both logical sector sizes.
+test delayed-flush syncfs, freeze, and synchronized FIEMAP on both logical sector sizes.
 The guest reads an unrelated inode while the publication slot is held,
-then verifies that syncfs or freeze waits for the new checkpoint.
+then verifies that each operation waits for the new checkpoint. FIEMAP
+with `FIEMAP_FLAG_SYNC` waits for writes to the requested inode.
 The runner cuts power and verifies the recovered data in each case.
 
 Run `make vm-nvme-indexed-mixed-truncate` to run the mixed reader probe

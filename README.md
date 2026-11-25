@@ -559,11 +559,11 @@ compression test. It needs about 21 GiB of workspace storage and a
 
 Run `make check-nvme-qualification` for the guarded partition workload
 with 1,024 additional files on both logical sector sizes, the indexed
-`syncfs` and freeze abrupt-stop cases, sustained overwrites near full
+`syncfs`, freeze, and synchronized FIEMAP abrupt-stop cases, sustained overwrites near full
 capacity on both sector sizes, and the 700 GB compressed fixture.
 Use QEMU 11.1 or later for the injected flush-delay cases. The partition
 portion also accepts the optional Lean toolchain settings above.
-Set `VM_LOG_PREFIX` to keep all nine guest logs under a common prefix.
+Set `VM_LOG_PREFIX` to keep the guest logs under a common prefix.
 
 Run `make check-full` with the same kernel settings to run the complete
 guest regression matrix. It includes the block-device tools, injected

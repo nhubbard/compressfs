@@ -1970,6 +1970,7 @@ static int cfs_fiemap(struct inode *inode, struct fiemap_extent_info *info,
 	u32 count = 0;
 	bool indexed = s->commit.version == CFS_INDEXED_VERSION;
 	bool sync = info->fi_flags & FIEMAP_FLAG_SYNC;
+	bool lock_inode = sync && (indexed || s->writeback);
 	int ret;
 
 	ret = fiemap_prep(inode, info, start, &length, 0);
@@ -1980,16 +1981,15 @@ static int cfs_fiemap(struct inode *inode, struct fiemap_extent_info *info,
 		if (!records)
 			return -ENOMEM;
 	}
-	if (sync && s->writeback) {
+	if (lock_inode)
 		inode_lock_shared(inode);
+	if (sync && s->writeback)
 		cfs_drain_writeback(s);
-	}
 	down_read(&s->snapshot_lock);
-	if (s->v2) {
-		if (sync && s->commit.frozen)
-			ret = -EIO;
-		else
-			ret = cfs_fiemap_fixed(s->commit.version, s->metadata, s->length,
+	if (sync && s->commit.frozen) {
+		ret = -EIO;
+	} else if (s->v2) {
+		ret = cfs_fiemap_fixed(s->commit.version, s->metadata, s->length,
 					       s->pending_inode == inode ? s->pending : NULL,
 					       inode->i_ino - CFS_FIRST_INO, start, start + length,
 					       records, limit, &count);
@@ -2009,7 +2009,7 @@ static int cfs_fiemap(struct inode *inode, struct fiemap_extent_info *info,
 				     start + length, records, limit, &count);
 	}
 	up_read(&s->snapshot_lock);
-	if (sync && s->writeback)
+	if (lock_inode)
 		inode_unlock_shared(inode);
 	if (ret)
 		goto out;
