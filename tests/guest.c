@@ -7513,6 +7513,7 @@ static void concurrent_nvme_probe(int writable)
 	unsigned long sustained_mib = sustained_option ? strtoul(sustained_option, NULL, 10) : 0;
 	bool wide_payload = getenv("compressfs_nvme_wide") != NULL;
 	bool indexed = getenv("compressfs_concurrent_indexed") != NULL;
+	bool truncate = getenv("compressfs_mixed_truncate") != NULL;
 	struct stat device_stat;
 	const size_t samples = NVME_FILES * NVME_SAMPLES_PER_FILE;
 	struct nvme_samples *timing = mmap(NULL, sizeof(*timing), PROT_READ | PROT_WRITE,
@@ -7621,8 +7622,12 @@ static void concurrent_nvme_probe(int writable)
 					for (int i = 0; i < NVME_WRITES; i++) {
 						memset(payload, i + NVME_WRITES * w, sizeof(payload));
 						timing->writes[w][i].start = monotonic_ns();
-						check(pwrite(fd, payload, sizeof(payload), 0) == sizeof(payload),
-						      "publish mixed workload checkpoint");
+						if (truncate)
+							check(ftruncate(fd, i % 2 ? 4096 : CHUNK + 19) == 0,
+							      "publish mixed workload truncate");
+						else
+							check(pwrite(fd, payload, sizeof(payload), 0) == sizeof(payload),
+							      "publish mixed workload overwrite");
 						if (deferred) {
 							check(fsync(clean) == 0, "sync unrelated clean file during writeback");
 							check(fsync(fd) == 0, "drain mixed workload writeback");
@@ -7690,7 +7695,9 @@ static void concurrent_nvme_probe(int writable)
 		       "%llu lock contentions, %llu ns waiting, %llu ns decoding, %llu ns checking payload CRC, "
 		       "%llu snapshot contentions, %llu ns snapshot wait\n",
 		       writable ? "writable" : "read-only", concurrent ? NVME_FILES : 1,
-		       deferred ? " with writeback and fsync" : mixed ? " with synchronous checkpoint writers" : "",
+		       deferred ? " with writeback and fsync" :
+		       mixed && truncate ? " with synchronous truncates" :
+		       mixed ? " with synchronous checkpoint writers" : "",
 		       workspaces, samples,
 		       (unsigned long long)elapsed,
 		       (unsigned long long)latencies[(samples + 1) / 2 - 1],
@@ -7761,7 +7768,15 @@ static void concurrent_nvme_probe(int writable)
 			      "reopen mixed NVMe image read-only");
 			for (int w = 0; w < NVME_WRITERS; w++) {
 				fd = open_file(paths[w]);
-				memset(expected, NVME_WRITES * (w + 1) - 1, sizeof(expected));
+				if (truncate) {
+					struct stat st;
+
+					check(fstat(fd, &st) == 0 && st.st_size == sizeof(expected),
+					      "final truncate size survives remount");
+					memset(expected, 0, sizeof(expected));
+				} else {
+					memset(expected, NVME_WRITES * (w + 1) - 1, sizeof(expected));
+				}
 				check_window(fd, expected, sizeof(expected), 0, sizeof(expected));
 				close(fd);
 			}

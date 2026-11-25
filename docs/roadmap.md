@@ -69,6 +69,24 @@ targets and references whose extent does not fit its inode.
 
 ## NVMe and multiqueue I/O
 
+Set `VM_INDEXED_MIXED_TRUNCATE=1` with
+`make vm-nvme-indexed-concurrent-rw` to run the mixed reader probe
+with two writers alternating sparse extension and shrink on separate
+files. It verifies 64 checkpoint advances, the final sizes and
+contents after remount, and the resulting image with offline fsck.
+Compare snapshot wait, read-call overlap, and p99 with equivalent
+runs of the same workload on another module build. The sparse files
+avoid data encoding in the writer.
+
+Two QEMU runs per module compared commit `1537608` with `0591c24`
+in old/new/new/old order. Each mixed pass read 256 pages and 1 MiB from
+the emulated device. Cumulative reader wait for the snapshot lock fell
+from 564–711 ms to 121–309 ms. Per-read p99 was 14–41 ms before the
+change and 12–13 ms after it. The number of read syscalls that overlapped
+a writer rose from 144–145 to 250–256. All four runs passed remount and
+offline fsck. Total reader elapsed time varied between runs, and these
+measurements cover sparse truncation on emulated NVMe.
+
 Run `VM_INDEXED_SUSTAINED_MIB=256 VM_TIMEOUT=300 make vm-nvme-indexed-concurrent-rw`
 to select a fully mapped write workload in place of the mixed-reader probe. The
 guest grows a file to the requested size, overwrites it in a second pass,

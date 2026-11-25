@@ -74,6 +74,11 @@ if [[ "$sustained_mib" != 0 ]]; then
     exit 2
   fi
 fi
+mixed_truncate=${VM_INDEXED_MIXED_TRUNCATE:-0}
+case "$mixed_truncate:$concurrent_format:$mode:$sustained_mib" in
+  0:*|1:indexed:--concurrent-rw:0) ;;
+  *) printf 'VM_INDEXED_MIXED_TRUNCATE must be 0 or 1 and requires the indexed mixed NVMe probe\n' >&2; exit 2 ;;
+esac
 sustained_passes=${VM_INDEXED_SUSTAINED_PASSES:-2}
 if [[ ! "$sustained_passes" =~ ^[1-9][0-9]{0,2}$ ]] ||
    (( sustained_passes < 2 || sustained_passes > 255 || (sustained_mib == 0 && sustained_passes != 2) )); then
@@ -1306,6 +1311,7 @@ elif [[ "$mode" == --concurrent-rw ]]; then
   cmdline+=" compressfs_io_probe=concurrent-rw"
   if [[ "$concurrent_format" == indexed ]]; then
     cmdline+=" compressfs_concurrent_indexed=1 compressfs_sustained_mib=$sustained_mib compressfs_sustained_passes=$sustained_passes"
+    if (( mixed_truncate )); then cmdline+=" compressfs_mixed_truncate=1"; fi
     if (( sustained_pressure )); then cmdline+=" compressfs_sustained_pressure=1"; fi
   fi
   probe_marker=COMPRESSFS_CONCURRENT_NVME_PASS
