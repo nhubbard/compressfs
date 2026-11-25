@@ -191,6 +191,7 @@ struct cfs_sb {
 	struct cfs_mount_info info;
 	struct cfs_commit_state commit;
 	u32 checkpoint_error_stage;
+	int indexed_fallback_error;
 	int checkpoint_error;
 	bool v2;
 	bool mounted_writable;
@@ -3380,6 +3381,8 @@ static int cfs_get_stats(const struct xattr_handler *handler, struct dentry *den
 			if (s->commit.version == CFS_INDEXED_VERSION) {
 				seq_buf_printf(&report, "inodes=%llu\norphan_inodes=%llu\n",
 					       (u64)s->info.entries + 1, indexed.orphans.inodes);
+				seq_buf_printf(&report, "checkpoint_fallback_error=%u\n",
+					       (unsigned int)-s->indexed_fallback_error);
 				if (s->verify_allocations)
 					seq_buf_printf(&report, "orphan_allocated_bytes=%llu\n",
 						       indexed.orphans.allocated_bytes);
@@ -3721,7 +3724,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	struct inode *root;
 	u64 size = bdev_nr_bytes(sb->s_bdev);
 	u64 magic = 0;
-	int ret, indexed_fallback = 0;
+	int ret;
 
 	if (!sb_set_blocksize(sb, CFS_BLOCK) || size < CFS_BLOCK)
 		return -EINVAL;
@@ -3768,7 +3771,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			ret = cfs_load_indexed(sb, size, !sb_rdonly(sb), verify,
 					       &s->metadata, &s->length,
 					       &s->info, s->commit.uuid, &s->commit.sequence,
-					       &s->commit.degraded, &indexed_fallback);
+					       &s->commit.degraded, &s->indexed_fallback_error);
 			if (!ret)
 				s->commit.version = CFS_INDEXED_VERSION;
 		}
@@ -3869,9 +3872,9 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (!sb->s_root)
 		return -ENOMEM;
 	ret = cfs_start_recompress(s, opts ? opts->cold_seconds : 0);
-	if (!ret && indexed_fallback)
+	if (!ret && s->indexed_fallback_error)
 		pr_warn("compressfs (%s): mounted degraded indexed checkpoint sequence %llu, peer verification error %d\n",
-			sb->s_id, s->commit.sequence, indexed_fallback);
+			sb->s_id, s->commit.sequence, s->indexed_fallback_error);
 	return ret;
 }
 

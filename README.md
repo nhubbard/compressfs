@@ -680,7 +680,10 @@ a single SQLite transaction. Hard links share a sample. The inventory
 includes empty files and uses the same volume UUID, checkpoint sequence,
 and capture time for every row. Live and offline samples from
 checkpointed formats also report whether the selected checkpoint set
-is degraded.
+is degraded. The mounted indexed volume report includes
+`checkpoint_fallback_error`, the positive errno for a rejected peer
+checkpoint, or zero when no fallback was needed. Publication
+errors are tracked separately in `checkpoint_error`.
 The userspace build of `cfsstat` links against SQLite.
 Volume recording checks that the allocation and I/O reports refer to
 the same committed checkpoint. It retries up to eight times when

@@ -8130,9 +8130,20 @@ static void indexed_checkpoint_read_fault(bool newest_unreadable)
 	check(report_metric(root, STATS_XATTR, "checkpoint_degraded") == 1 &&
 	      report_metric(root, STATS_XATTR, "checkpoint_roots") == 1 &&
 	      report_metric(root, STATS_XATTR, "sequence") == !newest_unreadable &&
+	      report_metric(root, STATS_XATTR, "checkpoint_fallback_error") == EIO &&
+	      report_metric(root, STATS_XATTR, "checkpoint_error") == 0 &&
 	      io_metric(root, "read_errors") > 0 &&
 	      fstat(fd, &info) == 0 && (info.st_mode & 0777) == (newest_unreadable ? 0644 : 0600),
 	      "indexed read-only mount reports the surviving checkpoint");
+	record_volume_sample("/degraded.sqlite");
+	export_stats("/degraded.sqlite", "/degraded.jsonl", false);
+	char saved[4096];
+	FILE *history = fopen("/degraded.jsonl", "r");
+
+	check(history && fgets(saved, sizeof(saved), history) &&
+	      strstr(saved, "\"checkpoint_fallback_error\":\"5\"") &&
+	      strstr(saved, "\"checkpoint_error\":\"0\"") && fclose(history) == 0,
+	      "persist mount fallback independently of write errors in SQLite");
 	check(report_metric(fd, STATS_XATTR, "checkpoint_degraded") == 1 &&
 	      report_metric(fd, STATS_XATTR, "checkpoint_roots") == 1,
 	      "file accounting reports degraded checkpoint redundancy");

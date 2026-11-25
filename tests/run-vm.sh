@@ -472,6 +472,7 @@ elif [[ "$mode" == --indexed-checkpoint-read-fault ]]; then
   stage_tool "$mkfs" /mkcompressfs
   stage_module "$LOOP_MODULE" "$work/root/loop.ko"
   stage_tool "$fsck" /fsck.compressfs
+  stage_tool "${CFSSTAT:-target/release/cfsstat}" /cfsstat
   mkdir "$work/tree"
   printf 'indexed recovery payload' > "$work/tree/sample"
   capacity=65536
