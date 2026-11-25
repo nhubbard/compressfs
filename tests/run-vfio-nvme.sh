@@ -51,7 +51,8 @@ for namespace in "/sys/class/nvme/${disk%%n[0-9]*}"/nvme*n*; do
 done
 bytes=$(lsblk -bdnr -o SIZE -- "$partition")
 [[ "$bytes" == 68718428160 ]] || fail "Unexpected test partition size $bytes."
-[[ "$(lsblk -dnr -o LOG-SEC -- "$disk")" == 512 ]] || fail "Unexpected NVMe sector size."
+sector=$(lsblk -dnr -o LOG-SEC -- "/dev/$disk") || fail "Could not read the NVMe sector size."
+[[ "$sector" == 512 ]] || fail "Unexpected NVMe sector size $sector."
 
 release=$(uname -r)
 modules="/lib/modules/$release"
@@ -105,5 +106,5 @@ GUEST_CC="$deps/guest/cc" GUEST_FSCK_RUNTIME="$deps/partition-runtime" \
 WORKLOAD_RUSTC="$deps/tools/rustc" \
 NVME_MODULES="$nvme/common/nvme-keyring.ko.zst:$nvme/common/nvme-auth.ko.zst:$nvme/host/nvme-core.ko.zst:$nvme/host/nvme.ko.zst" \
 VM_VFIO_NVME="$pci" VM_VFIO_PARTITION_BYTES="$bytes" VM_VFIO_REPLAY="$replay" \
-VM_NVME_LOGICAL_SECTOR=512 VM_LOG="$log" \
+VM_NVME_LOGICAL_SECTOR="$sector" VM_LOG="$log" \
 /usr/bin/bash tests/run-vm.sh --nvme-indexed-mkfs
