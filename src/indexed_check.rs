@@ -519,6 +519,7 @@ fn attribute_layout(
     current: AttributeCheckpoint,
     previous: Option<AttributeCheckpoint>,
     degraded: bool,
+    selection: FileSelection,
 ) -> io::Result<(IndexedCheckpoints, NamespaceTotals, extent_tree::AllocationUsage)> {
     let roots = previous.map_or([current.root, 0], |previous| [previous.root, current.root]);
     let retained = IndexedCheckpoints {
@@ -527,7 +528,7 @@ fn attribute_layout(
         degraded,
     };
     let (totals, usage) =
-        verify_layout_with_attributes(file, &retained, true, FileSelection::None, roots)?;
+        verify_layout_with_attributes(file, &retained, true, selection, roots)?;
     Ok((retained, totals, usage))
 }
 
@@ -536,7 +537,7 @@ fn verify_attributes(
     current: AttributeCheckpoint,
     previous: Option<AttributeCheckpoint>,
 ) -> io::Result<(NamespaceTotals, extent_tree::AllocationUsage)> {
-    let (retained, totals, usage) = attribute_layout(file, current, previous, false)?;
+    let (retained, totals, usage) = attribute_layout(file, current, previous, false, FileSelection::None)?;
     verify_payloads(file, &retained, &usage)?;
     Ok((totals, usage))
 }
@@ -545,15 +546,43 @@ pub(crate) fn inspect_layout(
     file: &File,
     capacity: u64,
 ) -> io::Result<(IndexedCheckpoints, NamespaceTotals, extent_tree::AllocationUsage, bool)> {
-    match readable_layout(file, capacity) {
+    read_selected_layout(file, capacity, false, FileSelection::None)
+}
+
+fn read_selected_layout(
+    file: &File,
+    capacity: u64,
+    previous: bool,
+    selection: FileSelection,
+) -> io::Result<(IndexedCheckpoints, NamespaceTotals, extent_tree::AllocationUsage, bool)> {
+    let no_previous = || io::Error::new(io::ErrorKind::NotFound, "no previous indexed checkpoint");
+    let legacy = if previous {
+        load(file, capacity).and_then(|retained| {
+            let checkpoint = retained.previous.ok_or_else(no_previous)?;
+            let selected = IndexedCheckpoints { current: checkpoint, previous: None, degraded: false };
+            let (totals, usage) = verify_layout_with_link_targets(file, &selected, true, selection)?;
+            Ok((selected, totals, usage))
+        })
+    } else {
+        select_readable_layout(file, capacity, true, selection)
+    };
+    match legacy {
         Ok((retained, totals, usage)) => return Ok((retained, totals, usage, false)),
         Err(error) if unsupported_fields(&error) => {}
         Err(error) => return Err(error),
     }
+    if previous {
+        let (_, older, _) = load_attribute_pair(capacity, &mut [0; PAGE_SIZE], |offset, page| {
+            file.read_exact_at(page, offset)
+        })?;
+        let (retained, totals, usage) =
+            attribute_layout(file, older.ok_or_else(no_previous)?, None, false, selection)?;
+        return Ok((retained, totals, usage, true));
+    }
     let (current, previous, degraded) = load_attributes(file, capacity, false)?;
-    let (retained, totals, usage) = match (attribute_layout(file, current, previous, degraded), previous) {
+    let (retained, totals, usage) = match (attribute_layout(file, current, previous, degraded, selection), previous) {
         (Err(error), Some(previous)) if recoverable(&error) => {
-            let candidate = |checkpoint| match attribute_layout(file, checkpoint, None, true) {
+            let candidate = |checkpoint| match attribute_layout(file, checkpoint, None, true, selection) {
                 Ok(layout) => Ok(Some(layout)),
                 Err(error) if recoverable(&error) => Ok(None),
                 Err(error) => Err(error),
@@ -749,15 +778,13 @@ fn surviving(checkpoint: IndexedCheckpoint) -> IndexedCheckpoints {
     }
 }
 
-pub(crate) fn readable_layout(
+pub(crate) fn readable_roots(
     file: &File,
     capacity: u64,
-) -> io::Result<(
-    IndexedCheckpoints,
-    NamespaceTotals,
-    extent_tree::AllocationUsage,
-)> {
-    select_readable_layout(file, capacity, true, FileSelection::None)
+    previous: bool,
+) -> io::Result<IndexedCheckpoints> {
+    read_selected_layout(file, capacity, previous, FileSelection::None)
+        .map(|(retained, _, _, _)| retained)
 }
 
 pub(crate) fn readable_file_totals(
@@ -767,16 +794,7 @@ pub(crate) fn readable_file_totals(
     previous: bool,
 ) -> io::Result<(IndexedCheckpoints, InodeRecord, PayloadTotals)> {
     let selection = FileSelection::Inode(number);
-    let (retained, totals, _) = if previous {
-        let checkpoint = load(file, capacity)?.previous.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "no previous indexed checkpoint")
-        })?;
-        let selected = IndexedCheckpoints { current: checkpoint, previous: None, degraded: false };
-        let (totals, usage) = verify_layout_with_link_targets(file, &selected, true, selection)?;
-        (selected, totals, usage)
-    } else {
-        select_readable_layout(file, capacity, true, selection)?
-    };
+    let (retained, totals, _, _) = read_selected_layout(file, capacity, previous, selection)?;
     let (record, payload) = totals
         .files
         .into_iter()
@@ -789,7 +807,7 @@ pub(crate) fn readable_inventory(
     file: &File,
     capacity: u64,
 ) -> io::Result<(IndexedCheckpoints, Vec<(InodeRecord, PayloadTotals)>)> {
-    let (retained, totals, _) = select_readable_layout(file, capacity, true, FileSelection::LinkedFiles)?;
+    let (retained, totals, _, _) = read_selected_layout(file, capacity, false, FileSelection::LinkedFiles)?;
     Ok((retained, totals.files))
 }
 

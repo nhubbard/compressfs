@@ -75,6 +75,8 @@ verified copy with the surviving attribute allocations.
 generation, including its attribute data. Offline inspection and
 `cfsstat` include attribute metadata in space totals. Offline trim
 verifies both retained generations before discarding free ranges.
+Offline file reads, directory listings, and per-file accounting also
+validate the selected generation's attribute tree.
 The indexed
 formatter's experimental `--attribute-format` option creates two
 attribute-capable checkpoints with empty attribute indexes. It imports

@@ -2482,6 +2482,21 @@ fn indexed_formatter_publishes_two_attribute_capable_checkpoints() {
         let output = scratch.run_version("--indexed", &args);
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         assert!(String::from_utf8_lossy(&output.stdout).contains(&format!("sequence {sequence},")));
+
+        let args = [&["ls", "first"][..], flag].concat();
+        let output = scratch.run_version("--indexed", &args);
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("2\tsample"));
+
+        let args = [&["read", "first", "2", "7", "23"][..], flag].concat();
+        let output = scratch.run_version("--indexed", &args);
+        assert!(output.status.success());
+        assert_eq!(output.stdout, [42; 23]);
+
+        let args = [&["inspect-file", "first", "2"][..], flag].concat();
+        let output = scratch.run_version("--indexed", &args);
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("logical_bytes=4096"));
     }
 }
 

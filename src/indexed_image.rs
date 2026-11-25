@@ -564,32 +564,14 @@ fn read_checkpoints(
     capacity: u64,
     previous: bool,
 ) -> io::Result<IndexedCheckpoints> {
+    let mut retained = indexed_check::readable_roots(file, capacity, previous)?;
     if previous {
-        let retained = indexed_check::load(file, capacity)?;
-        let checkpoint = retained.previous.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "no previous indexed checkpoint")
-        })?;
-        let selected = IndexedCheckpoints {
-            current: checkpoint,
-            previous: None,
-            degraded: true,
-        };
-        indexed_check::verify_layout(file, &selected)?;
-        eprintln!(
-            "reading indexed data from previous checkpoint {}",
-            checkpoint.sequence
-        );
-        Ok(selected)
-    } else {
-        let (retained, _, _) = indexed_check::readable_layout(file, capacity)?;
-        if retained.degraded {
-            eprintln!(
-                "reading indexed data from surviving checkpoint {}",
-                retained.current.sequence
-            );
-        }
-        Ok(retained)
+        eprintln!("reading indexed data from previous checkpoint {}", retained.current.sequence);
+        retained.degraded = true;
+    } else if retained.degraded {
+        eprintln!("reading indexed data from surviving checkpoint {}", retained.current.sequence);
     }
+    Ok(retained)
 }
 
 fn stat_inode(source: &Path, number: u64, previous: bool) -> io::Result<()> {
