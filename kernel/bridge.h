@@ -150,6 +150,17 @@ struct cfs_recompress_candidate {
 	u32 attempt_slot;
 };
 
+/* Matches the Rust ReadState and its cached Extent. */
+struct cfs_prefetched_extent {
+	u64 offset;
+	u64 generation;
+	u32 stored;
+	u32 logical;
+	u32 visible;
+	u32 codec;
+	u32 crc;
+};
+
 struct cfs_read_state {
 	struct super_block *sb;
 	struct cfs_decoder *decoder;
@@ -158,6 +169,10 @@ struct cfs_read_state {
 	u64 cached_offset;
 	u64 cached_id;
 	u32 version;
+	u32 prefetched_chunk;
+	u64 prefetched_inode;
+	u64 prefetched_sequence;
+	struct cfs_prefetched_extent prefetched_extent;
 };
 
 int cfs_prepare_reclaim(const struct cfs_commit_state *commit, u64 capacity,

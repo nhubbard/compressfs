@@ -3533,7 +3533,8 @@ pub(super) unsafe fn prefetch_pair(
     // SAFETY: The metadata pins the extent root and device during this lookup.
     unsafe {
         super::prefetch_tree_pair(
-            state, checkpoint.extent_root, geometry, number, inode.size, offset, |_, _| true,
+            state, checkpoint.extent_root, geometry, checkpoint.sequence, number, inode.size,
+            offset, |_, _| true,
         )
     }
 }
@@ -3557,23 +3558,25 @@ pub(super) unsafe fn read_span(
         return Ok((state.decoded, 0));
     }
     let checkpoint = mount.checkpoint;
-    // SAFETY: The stored workspace covers at least a complete metadata page.
-    let page = unsafe { &mut *state.stored.cast::<extent_wire::Page>() };
     let chunk = offset / format::CHUNK as u64;
-    let Some(extent) = extent_wire::lookup(
-        checkpoint.extent_root,
-        START,
-        checkpoint.capacity,
-        checkpoint.sequence,
-        (number, chunk as u32),
-        page,
-        |at, page| {
-            // SAFETY: The mount and writable page stay live through the read.
-            kernel::error::to_result(unsafe {
-                cfs_read_bytes(state.sb, at, page.as_mut_ptr(), PAGE)
-            })
-        },
-    )?
+    let key = (number, chunk as u32);
+    let extent = match state.take_prefetched(checkpoint.sequence, key) {
+        Some(extent) => Some(extent),
+        None => {
+            // SAFETY: The stored workspace covers at least a complete metadata page.
+            let page = unsafe { &mut *state.stored.cast::<extent_wire::Page>() };
+            extent_wire::lookup(
+                checkpoint.extent_root, START, checkpoint.capacity, checkpoint.sequence, key,
+                page, |at, page| {
+                    // SAFETY: The mount and writable page stay live through the read.
+                    kernel::error::to_result(unsafe {
+                        cfs_read_bytes(state.sb, at, page.as_mut_ptr(), PAGE)
+                    })
+                },
+            )?
+        }
+    };
+    let Some(extent) = extent
     else {
         return if inode.record.is_symlink() {
             Err(euclean())

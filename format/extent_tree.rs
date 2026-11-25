@@ -15,6 +15,7 @@ pub(crate) const MAX_LEVEL: u8 = 8;
 /// Inode number and zero-based logical chunk number.
 pub type Key = (u64, u32);
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Extent {
     pub offset: u64,

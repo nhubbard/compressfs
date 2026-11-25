@@ -5566,10 +5566,14 @@ static void indexed_readahead_probe(const char *device, bool paired)
 	trace_setting("/trace/tracing_on", "0");
 	trace_setting("/trace/trace", "\n");
 	trace_setting("/trace/tracing_on", "1");
+	unsigned long long windows = io_metric(root, "read_windows");
+
 	check(posix_fadvise(fd, CHUNK - 4096, 8192, POSIX_FADV_WILLNEED) == 0 &&
 	      io_metric(root, "readahead_pairs") == (paired ? 1 : 0) &&
 	      io_metric(root, "readahead_pair_bytes") == (paired ? 4100 : 0),
 	      "indexed readahead honors the pair option");
+	check(io_metric(root, "read_windows") - windows == 4,
+	      "paired readahead avoids an extra metadata read window");
 	check(pread(fd, data, sizeof(data), CHUNK - 4) == sizeof(data) &&
 	      !memcmp(data, "IIIItail", sizeof(data)), "read the indexed chunk boundary");
 	check(io_metric(root, "read_workspace_inits") == 2 &&

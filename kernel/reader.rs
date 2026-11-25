@@ -158,6 +158,18 @@ struct ReadState {
     cached_offset: u64,
     cached_id: u64,
     version: u32,
+    prefetched_chunk: u32,
+    prefetched_inode: u64,
+    prefetched_sequence: u64,
+    prefetched_extent: extent_wire::Extent,
+}
+
+impl ReadState {
+    fn take_prefetched(&mut self, sequence: u64, key: extent_wire::Key) -> Option<extent_wire::Extent> {
+        let inode = core::mem::take(&mut self.prefetched_inode);
+        (inode == key.0 && self.prefetched_chunk == key.1 && self.prefetched_sequence == sequence)
+            .then_some(self.prefetched_extent)
+    }
 }
 
 fn status(_: format::Invalid) -> i32 {
@@ -1724,7 +1736,7 @@ unsafe fn paged_prefetch_pair(
     // SAFETY: The mount pins the root and device throughout the lookup.
     unsafe {
         prefetch_tree_pair(
-            state, checkpoint.extent_root, geometry, 1, inode.size, offset,
+            state, checkpoint.extent_root, geometry, checkpoint.sequence, 1, inode.size, offset,
             |chunk, extent| checkpoint.validate_extent((1, chunk), extent).is_ok(),
         )
     }
@@ -1735,6 +1747,7 @@ unsafe fn prefetch_tree_pair(
     state: &mut ReadState,
     root: u64,
     geometry: extent_wire::Geometry,
+    sequence: u64,
     inode: u64,
     size: u64,
     offset: u64,
@@ -1767,6 +1780,10 @@ unsafe fn prefetch_tree_pair(
     {
         return None;
     }
+    state.prefetched_inode = inode;
+    state.prefetched_sequence = sequence;
+    state.prefetched_chunk = chunk;
+    state.prefetched_extent = first;
     Some((first.offset, (second.offset - first.offset) as usize + second.stored as usize))
 }
 
@@ -1899,14 +1916,20 @@ unsafe fn paged_read_span(
         return Ok((state.decoded, 0));
     }
     let key = (1, (offset / CHUNK as u64) as u32);
-    // SAFETY: This workspace is exclusively borrowed and its stored buffer is
-    // larger than a metadata page. The lookup does not retain it.
-    let page = unsafe { &mut *state.stored.cast::<extent_wire::Page>() };
-    let Some(extent) = checkpoint.lookup_with_page(key, page, |at, page| {
-        // SAFETY: The live mount and full writable metadata page are borrowed.
-        kernel::error::to_result(unsafe { cfs_read_bytes(state.sb, at, page.as_mut_ptr(), page.len()) })
-    })? else {
-        return Ok((state.decoded, 0));
+    let extent = if let Some(extent) = state.take_prefetched(checkpoint.sequence, key) {
+        extent
+    } else {
+        // SAFETY: The exclusive stored workspace contains a metadata page.
+        let page = unsafe { &mut *state.stored.cast::<extent_wire::Page>() };
+        let Some(extent) = checkpoint.lookup_with_page(key, page, |at, page| {
+            // SAFETY: The mount and writable page stay live through the read.
+            kernel::error::to_result(unsafe {
+                cfs_read_bytes(state.sb, at, page.as_mut_ptr(), page.len())
+            })
+        })? else {
+            return Ok((state.decoded, 0));
+        };
+        extent
     };
     let within = (offset % CHUNK as u64) as usize;
     let len = span_len.min((extent.visible as usize).saturating_sub(within));
