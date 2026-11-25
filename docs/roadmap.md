@@ -765,6 +765,10 @@ isolate checksum cost.
   Both order-one controls also issued 128 requests per pass, with or
   without pairing, while filling 2,044 large folios. In this fixture,
   coalescing across compressed chunks was observed at order two.
+  On CachyOS 6.18 LTS, the same wide fixture issued 128 requests with
+  pairing on and off. The regression checks that pairing adds no
+  requests and logs both counts. The indexed partition trace separately
+  requires that two adjacent payload reads merge into one request.
 - Evaluate direct multi-page bios and bounded in-flight chunks against the
   existing plugged read batches. Preserve buffer-cache coherence and use
   multiple bios for parallelism when the underlying queue can use them. Keep sleeping decode

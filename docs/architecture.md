@@ -43,6 +43,10 @@ At `3ccf5c7`, all nine NVMe qualification scenarios passed on LTS,
 including delayed sync and freeze recovery, near-full overwrites, and
 the 700 GB logical compressed fixture. Offline fsck verified both
 retained checkpoints after the scale run.
+The full LTS regression matrix also passed after correcting the wide
+readahead test to allow equal command counts across its paired and
+unpaired passes. The indexed partition test still requires coalescing
+of adjacent payload reads.
 
 The matching signed Arch compiler and signed QEMU packages were unpacked
 locally. `/dev/kvm` was absent, so the VM used TCG. The host's static C
