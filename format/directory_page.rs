@@ -2,13 +2,14 @@
 
 //! Slotted directory leaves ordered by parent inode number and raw name.
 
-use crate::{extent_wire::PAGE_SIZE, format::crc32};
+use crate::{
+    extent_wire::{Geometry, PAGE_SIZE},
+    format::crc32,
+    slotted_leaf::{u16_at, SlottedLeaf, CRC, HEADER, SLOT},
+};
 
 const MAGIC: &[u8; 8] = b"CFSDIR01";
-const HEADER: usize = 32;
-const SLOT: usize = 2;
 const PREFIX: usize = 18;
-const CRC: usize = PAGE_SIZE - 4;
 const MAX_RECORDS: usize = (CRC - HEADER) / (SLOT + PREFIX + 1);
 pub const NAME_MAX: usize = 255;
 
@@ -39,10 +40,6 @@ impl<'a> DirectoryRecord<'a> {
     }
 }
 
-fn u16_at(bytes: &[u8], offset: usize) -> usize {
-    u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap()) as usize
-}
-
 fn u64_at(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
 }
@@ -56,8 +53,7 @@ fn record(bytes: &[u8]) -> DirectoryRecord<'_> {
 }
 
 pub struct DirectoryLeaf<'a> {
-    page: &'a [u8; PAGE_SIZE],
-    count: usize,
+    slots: SlottedLeaf<'a>,
 }
 
 impl<'a> DirectoryLeaf<'a> {
@@ -67,53 +63,29 @@ impl<'a> DirectoryLeaf<'a> {
         data_start: u64,
         capacity: u64,
     ) -> Result<Self, InvalidDirectoryPage> {
-        let count = u16_at(page, 16);
-        let stored_crc = u32::from_le_bytes(page[CRC..].try_into().unwrap());
-        if &page[..8] != MAGIC
-            || u64_at(page, 8) != address
-            || data_start < PAGE_SIZE as u64
-            || !data_start.is_multiple_of(PAGE_SIZE as u64)
-            || address < data_start
-            || !address.is_multiple_of(PAGE_SIZE as u64)
-            || address
-                .checked_add(PAGE_SIZE as u64)
-                .is_none_or(|end| end > capacity)
-            || !(1..=MAX_RECORDS).contains(&count)
-            || page[18..HEADER].iter().any(|&byte| byte != 0)
-            || stored_crc != crc32(&page[..CRC])
-        {
-            return Err(InvalidDirectoryPage);
-        }
-        let mut next = HEADER + count * SLOT;
+        let geometry = Geometry::new(data_start, capacity, 0).map_err(|_| InvalidDirectoryPage)?;
         let mut previous = None;
-        for index in 0..count {
-            if u16_at(page, HEADER + index * SLOT) != next || next + PREFIX > CRC {
-                return Err(InvalidDirectoryPage);
-            }
-            let length = u16_at(page, next + 16);
-            if next + PREFIX + length > CRC {
-                return Err(InvalidDirectoryPage);
-            }
-            let entry = record(&page[next..CRC]);
+        let slots = SlottedLeaf::decode(page, MAGIC, address, geometry, PREFIX + 1, |bytes| {
+            bytes.get(..PREFIX)?;
+            let length = PREFIX + u16_at(bytes, 16);
+            let entry = record(bytes.get(..length)?);
             if !entry.valid() || previous.is_some_and(|old| old >= entry.key()) {
-                return Err(InvalidDirectoryPage);
+                return None;
             }
             previous = Some(entry.key());
-            next += PREFIX + length;
-        }
-        if page[next..CRC].iter().any(|&byte| byte != 0) {
-            return Err(InvalidDirectoryPage);
-        }
-        Ok(Self { page, count })
+            Some(length)
+        })
+        .ok_or(InvalidDirectoryPage)?;
+        Ok(Self { slots })
     }
 
     fn entry(&self, index: usize) -> DirectoryRecord<'a> {
-        record(&self.page[u16_at(self.page, HEADER + index * SLOT)..CRC])
+        record(self.slots.row(index))
     }
 
     pub fn lookup(&self, parent: u64, name: &[u8]) -> Option<u64> {
         let mut left = 0;
-        let mut right = self.count;
+        let mut right = self.slots.count();
         while left < right {
             let mid = left + (right - left) / 2;
             let entry = self.entry(mid);
@@ -127,7 +99,7 @@ impl<'a> DirectoryLeaf<'a> {
     }
 
     pub fn records(&self) -> impl ExactSizeIterator<Item = DirectoryRecord<'a>> + '_ {
-        (0..self.count).map(|index| self.entry(index))
+        (0..self.slots.count()).map(|index| self.entry(index))
     }
 
     pub(crate) fn fit(records: &[DirectoryRecord<'_>]) -> usize {
@@ -232,6 +204,12 @@ mod tests {
         }
         DirectoryLeaf::encode(&mut page, START, START, SIZE, &[valid]).unwrap();
         page[HEADER] ^= 1;
+        let checksum = crc32(&page[..CRC]);
+        page[CRC..].copy_from_slice(&checksum.to_le_bytes());
+        assert!(DirectoryLeaf::decode(&page, START, START, SIZE).is_err());
+
+        DirectoryLeaf::encode(&mut page, START, START, SIZE, &[valid]).unwrap();
+        page[CRC - 1] = 1;
         let checksum = crc32(&page[..CRC]);
         page[CRC..].copy_from_slice(&checksum.to_le_bytes());
         assert!(DirectoryLeaf::decode(&page, START, START, SIZE).is_err());

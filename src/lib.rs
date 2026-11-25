@@ -36,6 +36,8 @@ mod writable;
 pub use writable::uuid as parse_uuid;
 #[path = "../format/zstd.rs"]
 mod zstd_frame;
+#[path = "../format/slotted_leaf.rs"]
+mod slotted_leaf;
 
 use format::{aligned, crc32, valid_name, Image, CHUNK, DIR, ENTRY, EXTENT, FILE};
 use std::{

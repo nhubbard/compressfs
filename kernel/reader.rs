@@ -48,6 +48,8 @@ impl From<extent_wire::Invalid> for kernel::error::Error {
 mod zstd;
 #[path = "../format/zstd.rs"]
 mod zstd_frame;
+#[path = "../format/slotted_leaf.rs"]
+mod slotted_leaf;
 use disk_v2::{Checkpoint, Range, View};
 
 const MAX_BATCH_CHUNKS: usize = 8;
