@@ -479,7 +479,9 @@ elif [[ "$mode" == --indexed-checkpoint-read-fault ]]; then
   mkdir "$work/tree"
   printf 'indexed recovery payload' > "$work/tree/sample"
   capacity=65536
-  if [[ "${VM_INDEXED_FAULT_SLOT:-0}" == payload ]]; then capacity=4194304; fi
+  if [[ "${VM_INDEXED_FAULT_SLOT:-0}" == payload || "${VM_INDEXED_FAULT_SLOT:-0}" == inode ]]; then
+    capacity=4194304
+  fi
   "$mkfs" --indexed format "$work/powercut.cfs" "$capacity" 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/tree"
   "$mkfs" --indexed chmod "$work/powercut.cfs" 2 600
 elif [[ "$mode" == --paged-checkpoint-read-fault || "$mode" == --paged-older-root-read-fault ]]; then
@@ -1328,8 +1330,8 @@ elif [[ "$mode" == --v4-limit ]]; then
   probe_marker=COMPRESSFS_V4_LIMIT_PASS
 elif [[ "$mode" == --indexed-checkpoint-read-fault ]]; then
   slot=${VM_INDEXED_FAULT_SLOT:-0}
-  if [[ "$slot" == payload ]]; then
-    fault_offset=$(python3 - "$work/powercut.cfs" <<'PAYLOAD_FAULT'
+  if [[ "$slot" == payload || "$slot" == inode ]]; then
+    fault_offset=$(python3 - "$work/powercut.cfs" "$slot" <<'INDEXED_READ_FAULT'
 import struct
 import sys
 import zlib
@@ -1338,6 +1340,20 @@ block = 4096
 with open(sys.argv[1], "r+b") as image:
     image.seek(block)
     checkpoint = bytearray(image.read(block))
+    if sys.argv[2] == "inode":
+        address = 2 * 1024 * 1024
+        image.seek(struct.unpack_from("<Q", checkpoint, 40)[0])
+        page = bytearray(image.read(block))
+        struct.pack_into("<Q", page, 8, address)
+        struct.pack_into("<I", page, block - 4, zlib.crc32(page[:-4]))
+        image.seek(address)
+        image.write(page)
+        struct.pack_into("<Q", checkpoint, 40, address)
+        struct.pack_into("<I", checkpoint, block - 4, zlib.crc32(checkpoint[:-4]))
+        image.seek(block)
+        image.write(checkpoint)
+        print(address)
+        sys.exit(0)
     old_root = struct.unpack_from("<Q", checkpoint, 56)[0]
     image.seek(old_root)
     leaf = bytearray(image.read(block))
@@ -1363,11 +1379,13 @@ with open(sys.argv[1], "r+b") as image:
     struct.pack_into("<Q", checkpoint, 56, new_root)
     write_page(block, checkpoint)
     print(payload)
-PAYLOAD_FAULT
+INDEXED_READ_FAULT
 )
     "$fsck" -n "$work/powercut.cfs"
     fault_sector=$((fault_offset / 512))
-    probe_diagnostic="checkpoint sequence 1, inode 2, chunk 0, byte offset $fault_offset: Input/output error"
+    location="inode 2, chunk 0"
+    if [[ "$slot" == inode ]]; then location="inode index"; fi
+    probe_diagnostic="checkpoint sequence 1, $location, byte offset $fault_offset: Input/output error"
   else
     [[ "$slot" == 0 || "$slot" == 1 ]]
     fault_sector=$((slot * 8))
@@ -1492,12 +1510,10 @@ if [[ -n "$probe_marker" ]] && ! rg -q "^$probe_marker[[:space:]]*$" "$log"; the
 fi
 if [[ "$mode" == --indexed-checkpoint-read-fault ]]; then
   rg -Fq "$probe_diagnostic" "$log"
-  if [[ "$slot" != payload ]]; then
-    rg -Fq "mounted degraded indexed checkpoint sequence $((1 - slot)), peer verification error -5" "$log"
-  fi
-  if [[ "$slot" == payload ]]; then
-    "$fsck" -n "$work/powercut.cfs" | tee -a "$log"
-  fi
+  case "$slot" in
+    0|1) rg -Fq "mounted degraded indexed checkpoint sequence $((1 - slot)), peer verification error -5" "$log" ;;
+    inode|payload) "$fsck" -n "$work/powercut.cfs" | tee -a "$log" ;;
+  esac
 fi
 if [[ "$mode" == --paged-checkpoint-read-fault ]]; then
   rg -Fq "verified paged sequence $((1 - slot)), checkpoint slot $slot unreadable" "$log"

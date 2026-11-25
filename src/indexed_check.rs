@@ -60,6 +60,9 @@ fn namespace(
                 address.get()
             ),
         ),
+        _ if error.raw_os_error() == Some(libc::EIO) => extent_tree::IndexedReadIo::context(
+            error, checkpoint.sequence, format!("{name} index"), address.get(),
+        ),
         _ => error,
     };
     let mut scratch = vec![[0; PAGE_SIZE]; usize::from(namespace_tree::MAX_LEVEL) + 1];
@@ -451,7 +454,7 @@ pub(crate) fn recoverable(error: &io::Error) -> bool {
         error.kind(),
         io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
     ) || error.raw_os_error() == Some(libc::EIO)
-        || error.get_ref().is_some_and(|cause| cause.is::<extent_tree::IndexedPayloadIo>())
+        || error.get_ref().is_some_and(|cause| cause.is::<extent_tree::IndexedReadIo>())
 }
 
 fn surviving(checkpoint: IndexedCheckpoint) -> IndexedCheckpoints {

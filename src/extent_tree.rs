@@ -191,12 +191,10 @@ impl AllocationUsage {
                 let sequence = sequences[allocation.first_root as usize];
                 verify(extent).map_err(|error| {
                     if error.raw_os_error() == Some(libc::EIO) {
-                        return io::Error::other(IndexedPayloadIo {
-                            sequence,
-                            key,
-                            offset: extent.offset,
-                            source: error,
-                        });
+                        let (inode, chunk) = key;
+                        return IndexedReadIo::context(
+                            error, sequence, format!("inode {inode}, chunk {chunk}"), extent.offset,
+                        );
                     }
                     payload_error(error, sequence, key, extent.offset)
                 })?;
@@ -285,25 +283,30 @@ pub(crate) fn replacement_path_pages(
 }
 
 #[derive(Debug)]
-pub(crate) struct IndexedPayloadIo {
+pub(crate) struct IndexedReadIo {
     sequence: u64,
-    key: Key,
+    location: String,
     offset: u64,
     source: io::Error,
 }
 
-impl fmt::Display for IndexedPayloadIo {
+impl IndexedReadIo {
+    pub(crate) fn context(source: io::Error, sequence: u64, location: String, offset: u64) -> io::Error {
+        io::Error::other(Self { sequence, location, offset, source })
+    }
+}
+
+impl fmt::Display for IndexedReadIo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (inode, chunk) = self.key;
         write!(
             f,
-            "checkpoint sequence {}, inode {inode}, chunk {chunk}, byte offset {}: {}",
-            self.sequence, self.offset, self.source,
+            "checkpoint sequence {}, {}, byte offset {}: {}",
+            self.sequence, self.location, self.offset, self.source,
         )
     }
 }
 
-impl std::error::Error for IndexedPayloadIo {
+impl std::error::Error for IndexedReadIo {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.source)
     }
@@ -1457,7 +1460,7 @@ mod tests {
             "checkpoint sequence 8, inode 5, chunk 2, byte offset 16384: "
         ));
         assert!(crate::indexed_check::recoverable(&error));
-        let cause = error.get_ref().unwrap().downcast_ref::<IndexedPayloadIo>().unwrap();
+        let cause = error.get_ref().unwrap().downcast_ref::<IndexedReadIo>().unwrap();
         assert_eq!(cause.source.raw_os_error(), Some(libc::EIO));
     }
 
