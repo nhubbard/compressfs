@@ -5481,6 +5481,19 @@ static void verify_indexed_cold_write(const char *device)
 	check(!io_metric(root, "level10_commits") &&
 	      report_metric(fd, STATS_XATTR, "raw_extents") == 1,
 	      "demand reads postpone indexed recompression");
+	check(close(fd) == 0 && mount(NULL, ROOT, "compressfs", MS_REMOUNT | MS_RDONLY, NULL) == 0,
+	      "remount the indexed volume read-only with cold data queued");
+	fd = open_file(ROOT "/work/cold");
+	uint64_t suspended_runs = io_metric(root, "recompress_runs");
+	uint64_t suspended_sequence = report_metric(root, STATS_XATTR, "sequence");
+
+	usleep(1200000);
+	check(io_metric(root, "recompress_runs") == suspended_runs &&
+	      report_metric(root, STATS_XATTR, "sequence") == suspended_sequence &&
+	      report_metric(fd, STATS_XATTR, "raw_extents") == 1,
+	      "read-only remount suspends recompression without dropping the raw extent");
+	check(mount(NULL, ROOT, "compressfs", MS_REMOUNT, NULL) == 0,
+	      "resume writable indexed mount with cold recompression enabled");
 	for (unsigned int attempt = 0; attempt < 100 && !io_metric(root, "level10_commits"); attempt++)
 		usleep(100000);
 	check(io_metric(root, "level10_commits") == 1 &&

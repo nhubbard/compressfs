@@ -601,6 +601,10 @@ directory, including dependencies of `mount`, `fsck`, and `modprobe`.
 The paged NVMe tests cover direct formatting, recovery of a synced write
 after an abrupt stop, cold recompression, online and offline discard,
 offline reclaim, and growth followed by a verified remount.
+The indexed NVMe format tests exercise cold recompression across
+read-only and read-write remounts. They verify that maintenance pauses
+while read-only and resumes afterward without changing file contents
+or inode timestamps.
 `make vm-nvme-indexed-powercut` checks the indexed cold-write lifecycle.
 It cuts power after an `O_DSYNC` write returns, before any separate
 sync or close, then checks the raw checkpoint and later recompression.
