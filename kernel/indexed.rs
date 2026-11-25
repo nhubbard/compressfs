@@ -139,6 +139,7 @@ struct IndexedMount {
     verified: bool,
     checkpoint: IndexedCheckpoint,
     attribute_root: Option<u64>,
+    enforce_acl: bool,
     attribute_allocations: KVVec<AttributeAllocation>,
     inodes: KVVec<MountedInode>,
     inode_height: u8,
@@ -786,6 +787,7 @@ fn load_namespace(
         verified: verify,
         checkpoint,
         attribute_root: None,
+        enforce_acl: false,
         attribute_allocations: KVVec::new(),
         inodes: KVVec::new(),
         inode_height: 0,
@@ -1220,6 +1222,7 @@ fn load_attribute_claims(
         values.sort_unstable_by_key(|claim| claim.range.start);
     }
     mount.attribute_root = attribute_root;
+    mount.enforce_acl = enforce_acl;
     mount.attribute_allocations = values;
     Ok(())
 }
@@ -1473,7 +1476,7 @@ unsafe extern "C" fn cfs_prepare_set_indexed_attrs(
             };
             // SAFETY: The caller pins the device and serializes the transaction.
             unsafe {
-                if repack {
+                if repack || (mount.enforce_acl && inode.mode & 0o777 != mode & 0o777) {
                     prepare_indexed_update(sb, mount, next, &[], scratch, prepared)?;
                 } else {
                     let mut expected = inode;
@@ -1653,7 +1656,7 @@ unsafe fn validate_indexed_update(
                 sb, next, true, true, verified_mount,
                 tracked_edits, false, Some(&mut claim_cache), pages,
             )?;
-        load_attribute_claims(sb, attribute_root, false, &mut updated, &mut claims, pages)?;
+        load_attribute_claims(sb, attribute_root, mount.enforce_acl, &mut updated, &mut claims, pages)?;
         verify_retained_attribute_values(&updated.attribute_allocations, &mount.attribute_allocations)?;
         // SAFETY: The device is pinned for checkpoint validation.
         let (space, gaps) =

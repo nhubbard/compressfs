@@ -1935,6 +1935,18 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	if (uid == (uid_t)-1 || gid == (gid_t)-1)
 		return -EOVERFLOW;
 
+#ifdef CONFIG_FS_POSIX_ACL
+	if (IS_POSIXACL(inode) && ((mode ^ inode->i_mode) & 0777)) {
+		struct posix_acl *acl = get_inode_acl(inode, ACL_TYPE_ACCESS);
+
+		if (IS_ERR(acl))
+			return PTR_ERR(acl);
+		if (acl) {
+			posix_acl_release(acl);
+			return -EOPNOTSUPP;
+		}
+	}
+#endif
 	atime = set_atime ? attr->ia_atime : (struct timespec64){};
 	mtime = set_mtime ? attr->ia_mtime : (struct timespec64){};
 	ctime = current_time(inode);
@@ -2744,6 +2756,40 @@ static void cfs_indexed_update_dir_times(struct inode *dir, struct timespec64 no
 	inode_set_ctime_to_ts(dir, now);
 }
 
+#ifdef CONFIG_FS_POSIX_ACL
+static int cfs_inherit_acls(struct inode *dir, umode_t *mode,
+			    struct cfs_inherited_acls *values)
+{
+	struct posix_acl *default_acl = NULL, *access = NULL;
+	void *value;
+	int ret;
+
+	ret = posix_acl_create(dir, mode, &default_acl, &access);
+	if (ret)
+		return ret;
+	if (access) {
+		value = posix_acl_to_xattr(i_user_ns(dir), access, &values->access_len, GFP_NOFS);
+		if (IS_ERR(value)) {
+			ret = PTR_ERR(value);
+			goto out;
+		}
+		values->access = value;
+	}
+	if (default_acl) {
+		value = posix_acl_to_xattr(i_user_ns(dir), default_acl, &values->default_len, GFP_NOFS);
+		if (IS_ERR(value)) {
+			ret = PTR_ERR(value);
+			goto out;
+		}
+		values->default_acl = value;
+	}
+out:
+	posix_acl_release(access);
+	posix_acl_release(default_acl);
+	return ret;
+}
+#endif
+
 static int cfs_indexed_create_node(struct mnt_idmap *idmap, struct inode *dir,
 				   struct dentry *dentry, umode_t mode,
 				   const char *target, size_t target_len, struct file *tmpfile)
@@ -2760,6 +2806,7 @@ static int cfs_indexed_create_node(struct mnt_idmap *idmap, struct inode *dir,
 		.directory = directory,
 		.links = 1,
 	};
+	struct cfs_inherited_acls acls = {};
 	struct inode *inode = NULL;
 	struct timespec64 now;
 	struct cfs_indexed_update *prepared;
@@ -2773,6 +2820,14 @@ static int cfs_indexed_create_node(struct mnt_idmap *idmap, struct inode *dir,
 	if (entry.mode & (S_ISUID | (directory ? 0 : S_ISVTX | S_ISGID)))
 		return -EOPNOTSUPP;
 	nofs = memalloc_nofs_save();
+#ifdef CONFIG_FS_POSIX_ACL
+	/* VFS holds the parent inode lock, and reading the ACL takes snapshot_lock. */
+	if (IS_POSIXACL(dir) && !target) {
+		ret = cfs_inherit_acls(dir, &entry.mode, &acls);
+		if (ret)
+			goto free_acls;
+	}
+#endif
 	cfs_lock_checkpoint(s);
 	if (s->remounting_ro || sb_rdonly(sb) || s->commit.frozen) {
 		ret = s->commit.frozen ? -EIO : -EROFS;
@@ -2796,7 +2851,8 @@ static int cfs_indexed_create_node(struct mnt_idmap *idmap, struct inode *dir,
 	entry.uid = i_uid_read(inode);
 	entry.gid = i_gid_read(inode);
 	ret = cfs_prepare_indexed_name(sb, s->metadata, dir->i_ino, &entry, false, false,
-				 target, target_len, NULL, &prepared);
+				 target, target_len,
+				 acls.access || acls.default_acl ? &acls : NULL, &prepared);
 	if (!ret)
 		ret = cfs_publish_indexed_update(s, prepared, &failure_stage);
 	if (!ret) {
@@ -2823,6 +2879,11 @@ out:
 		remove_inode_hash(inode);
 		iput(inode);
 	}
+#ifdef CONFIG_FS_POSIX_ACL
+free_acls:
+#endif
+	kfree(acls.access);
+	kfree(acls.default_acl);
 	memalloc_nofs_restore(nofs);
 	return ret;
 }
@@ -3993,13 +4054,13 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		if ((ret == -EUCLEAN || (ret == -EIO && sb_rdonly(sb))) &&
 		    size >= 3 * CFS_BLOCK) {
 			ret = cfs_load_indexed(sb, size, !sb_rdonly(sb), verify,
-					       IS_ENABLED(CONFIG_FS_POSIX_ACL) && sb_rdonly(sb),
+					       IS_ENABLED(CONFIG_FS_POSIX_ACL),
 					       &s->metadata, &s->length,
 					       &s->info, s->commit.uuid, &s->commit.sequence,
 					       &s->commit.degraded, &s->indexed_fallback_error);
 			if (!ret) {
 				s->commit.version = CFS_INDEXED_VERSION;
-				if (IS_ENABLED(CONFIG_FS_POSIX_ACL) && sb_rdonly(sb) &&
+				if (IS_ENABLED(CONFIG_FS_POSIX_ACL) &&
 				    cfs_indexed_has_attribute_index(s->metadata))
 					sb->s_flags |= SB_POSIXACL;
 			}

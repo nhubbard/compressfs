@@ -83,7 +83,8 @@ The indexed
 formatter's experimental `--attribute-format` option creates two
 attribute-capable checkpoints. It imports `user.*` attributes, visible
 `trusted.*` attributes, and POSIX access and default ACLs once per inode.
-Images containing ACLs currently require a read-only mount.
+When mounted writable, default ACLs are inherited as part of the
+checkpoint that creates a file or directory.
 Salvage copies preserve inline values and
 relocate verified external values. They report and omit damaged
 external values. Attribute-capable volumes mount
@@ -160,9 +161,11 @@ Offline verification checks the Linux POSIX ACL version, entry order,
 permission bits, and inode type. Access ACLs must agree with the inode's
 permission bits, including the group-class mask. With kernel POSIX ACL
 support enabled, read-only mounts enforce access ACLs through Linux VFS
-and expose stored ACLs through its ACL interface. Writable mounts with
-ACL records require atomic updates and default ACL inheritance before
-they can be enabled.
+and expose stored ACLs through its ACL interface. Writable mounts enforce
+the same rules and use Linux's inheritance helper before allocating the
+new inode. Existing ACLs can be read, inherited, or removed with their
+inode. Direct ACL mutations and permission-changing chmod on inodes
+with access ACLs are pending.
 
 ## Buffered writes and writeback
 

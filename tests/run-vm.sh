@@ -1653,6 +1653,7 @@ fi
 if [[ "$mode" == --indexed-attributes ]]; then
   "$fsck" -n "$work/powercut.cfs" | tee -a "$log"
   if [[ "$attribute_fault" == none ]]; then
+    "$fsck" -n "$work/acl.cfs" | tee -a "$log"
     python3 - "$work/powercut.cfs" <<'ATTRIBUTES_REAPED'
 import struct
 import sys

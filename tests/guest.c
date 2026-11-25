@@ -9404,8 +9404,6 @@ static void verify_indexed_attributes(void)
 	check(close(fd) == 0 && umount(ROOT) == 0, "unmount attribute volume");
 	check(mount("/dev/vdb", ROOT, "compressfs", MS_RDONLY, "verify_allocations") == -1 &&
 	      errno == EUCLEAN, "reject damaged attribute values in both checkpoints");
-	check(mount("/dev/vdc", ROOT, "compressfs", 0, NULL) == -1 && errno == EOPNOTSUPP,
-	      "refuse writable mount with persistent POSIX ACLs");
 	check(mount("/dev/vdc", ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "mount persistent POSIX ACLs read-only");
 	fd = open_file(ROOT "/sample");
@@ -9437,6 +9435,26 @@ static void verify_indexed_attributes(void)
 		      !WEXITSTATUS(result), "enforce named-group ACL during path permission check");
 	}
 	check(umount(ROOT) == 0, "unmount POSIX ACL volume");
+	check(mount("/dev/vdc", ROOT, "compressfs", 0, NULL) == 0,
+	      "mount writable volume with imported ACLs");
+	mode_t old_umask = umask(077);
+	fd = open(ROOT "/inherited", O_CREAT | O_EXCL | O_RDWR, 0666);
+	struct stat inherited;
+	check(fd >= 0 && fstat(fd, &inherited) == 0 &&
+	      (inherited.st_mode & 0777) == 0640 &&
+	      fgetxattr(fd, "system.posix_acl_access", value, sizeof(value)) == 44 &&
+	      fchmod(fd, 0600) == -1 && errno == EOPNOTSUPP &&
+	      close(fd) == 0, "new file inherits access ACL and matching mode");
+	check(mkdir(ROOT "/child", 0777) == 0 &&
+	      getxattr(ROOT "/child", "system.posix_acl_access", value, sizeof(value)) == 44 &&
+	      getxattr(ROOT "/child", "system.posix_acl_default", value, sizeof(value)) == 44,
+	      "new directory inherits access and default ACLs");
+	umask(old_umask);
+	check(umount(ROOT) == 0 &&
+	      mount("/dev/vdc", ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0 &&
+	      getxattr(ROOT "/inherited", "system.posix_acl_access", value, sizeof(value)) == 44 &&
+	      getxattr(ROOT "/child", "system.posix_acl_default", value, sizeof(value)) == 44 &&
+	      umount(ROOT) == 0, "inherited ACLs survive remount");
 	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
 	      "mount writable attribute volume");
 	fd = open(ROOT "/sample", O_RDWR);
