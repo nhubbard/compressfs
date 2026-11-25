@@ -36,7 +36,7 @@ case "$mode" in
   --nvme-sync-final-flush-fault) nvme=1; mode=--sync-final-flush-fault ;;
 esac
 case "$mode" in
-  ''|--concurrent|--concurrent-rw|--power-cut|--paged-power-cut|--indexed-power-cut|--indexed-punch-power-cut|--paged-unlink-power-cut|--indexed-unlink-power-cut|--indexed-tmpfile-power-cut|--indexed-symlink-power-cut|--indexed-format|--indexed-wide|--indexed-write-enospc|--indexed-salvage|--indexed-mkfs|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--indexed-checkpoint-read-fault|--paged-older-root-read-fault|--paged-preflush-fault|--paged-final-flush-fault|--paged-slot-fault|--paged-batch-fault|--paged-truncate-batch-fault|--paged-create-final-flush-fault|--paged-rename-final-flush-fault|--v4-limit|--trim|--fitrim|--paged-fitrim) ;;
+  ''|--concurrent|--concurrent-rw|--power-cut|--paged-power-cut|--indexed-power-cut|--indexed-punch-power-cut|--paged-unlink-power-cut|--indexed-unlink-power-cut|--indexed-tmpfile-power-cut|--indexed-symlink-power-cut|--indexed-format|--indexed-attributes|--indexed-wide|--indexed-write-enospc|--indexed-salvage|--indexed-mkfs|--writeback-fault|--flush-fault|--final-flush-fault|--sync-final-flush-fault|--payload-write-fault|--punch-fault|--reclaim-fault|--orphan-recovery-fault|--create-fault|--rename-fault|--io-trace|--write-io-trace|--read-fault|--checkpoint-read-fault|--paged-checkpoint-read-fault|--indexed-checkpoint-read-fault|--paged-older-root-read-fault|--paged-preflush-fault|--paged-final-flush-fault|--paged-slot-fault|--paged-batch-fault|--paged-truncate-batch-fault|--paged-create-final-flush-fault|--paged-rename-final-flush-fault|--v4-limit|--trim|--fitrim|--paged-fitrim) ;;
   *) printf 'Unexpected VM test mode %s\n' "$mode" >&2; exit 2 ;;
 esac
 paged_flush=0
@@ -363,6 +363,44 @@ elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
     "$mkfs" --v3 write "$work/powercut.cfs" sample 0 "$work/expected"
   done
   before_trim=$(stat -c %b "$work/powercut.cfs")
+elif [[ "$mode" == --indexed-attributes ]]; then
+  mkdir "$work/tree"
+  printf 'attribute volume' > "$work/tree/sample"
+  "$mkfs" --indexed format "$work/powercut.cfs" 1048576 \
+    829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/tree" --attribute-format
+  python3 - "$work/powercut.cfs" <<'ATTRIBUTES'
+import struct
+import sys
+import zlib
+
+block = 4096
+address, value_offset = 253 * block, 254 * block
+name, value = b"user.fixture", b"X" * 4097
+leaf = bytearray(block)
+struct.pack_into("<8sQH", leaf, 0, b"CFSXAT01", address, 1)
+struct.pack_into("<H", leaf, 32, 34)
+struct.pack_into("<QQIIH", leaf, 34, 2, value_offset, len(value), zlib.crc32(value), len(name))
+leaf[62:62 + len(name)] = name
+
+def seal(page):
+    struct.pack_into("<I", page, block - 4, zlib.crc32(page[:-4]))
+
+seal(leaf)
+with open(sys.argv[1], "r+b") as image:
+    for offset in (0, block):
+        image.seek(offset)
+        checkpoint = bytearray(image.read(block))
+        struct.pack_into("<Q", checkpoint, 80, address)
+        seal(checkpoint)
+        image.seek(offset)
+        image.write(checkpoint)
+    image.seek(address)
+    image.write(leaf)
+    image.write(value)
+ATTRIBUTES
+  "$fsck" -n "$work/powercut.cfs"
+  cp --sparse=always "$work/powercut.cfs" "$work/bad-attributes.cfs"
+  printf 'Y' | dd of="$work/bad-attributes.cfs" bs=4096 seek=254 conv=notrunc status=none
 elif [[ "$mode" == --indexed-format ]]; then
   if [[ -n "${VM_LEAN_TOOLCHAIN:-}" ]]; then
     stage_partition_lean 512
@@ -1342,6 +1380,11 @@ elif [[ "$mode" == --indexed-mkfs ]]; then
     cmdline+=" compressfs_lean_builds=$lean_builds"
   fi
   probe_marker=COMPRESSFS_INDEXED_MKFS_PASS
+elif [[ "$mode" == --indexed-attributes ]]; then
+  qemu_args+=(-drive "if=virtio,format=raw,file=$work/powercut.cfs")
+  qemu_args+=(-drive "if=virtio,format=raw,file=$work/bad-attributes.cfs")
+  cmdline+=" compressfs_io_probe=indexed-attributes"
+  probe_marker=COMPRESSFS_INDEXED_ATTRIBUTES_PASS
 elif [[ "$mode" == --indexed-salvage ]]; then
   cmdline+=" compressfs_io_probe=indexed-salvage"
   probe_marker=COMPRESSFS_INDEXED_SALVAGE_PASS

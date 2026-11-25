@@ -52,6 +52,7 @@ mod zstd_frame;
 mod slotted_leaf;
 #[path = "../format/attribute_page.rs"]
 mod attribute_page;
+use indexed::namespace_tree;
 use disk_v2::{Checkpoint, Range, View};
 
 const MAX_BATCH_CHUNKS: usize = 8;

@@ -9313,6 +9313,28 @@ static void verify_indexed_salvage_volume(const char *device)
 	free(expected);
 }
 
+static void verify_indexed_attributes(void)
+{
+	char contents[16];
+	const char *device = "/dev/vda";
+	int fd;
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "attribute devtmpfs");
+	load("/compressfs.ko", "");
+	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == -1 &&
+	      errno == EOPNOTSUPP, "attribute volume rejects writable mount");
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "mount verified attribute volume");
+	fd = open_file(ROOT "/sample");
+	check(read(fd, contents, sizeof(contents)) == sizeof(contents) &&
+	      !memcmp(contents, "attribute volume", sizeof(contents)),
+	      "read a regular file from the attribute volume");
+	check(close(fd) == 0 && umount(ROOT) == 0, "unmount attribute volume");
+	check(mount("/dev/vdb", ROOT, "compressfs", MS_RDONLY, "verify_allocations") == -1 &&
+	      errno == EUCLEAN, "reject damaged attribute values in both checkpoints");
+	puts("COMPRESSFS_INDEXED_ATTRIBUTES_PASS");
+}
+
 static void verify_indexed_salvage(void)
 {
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed salvage devtmpfs");
@@ -10068,6 +10090,8 @@ int main(void)
 			verify_indexed_mkfs();
 		else if (probe && !strcmp(probe, "indexed-decode-cache-fault"))
 			verify_indexed_decode_cache_fault();
+		else if (probe && !strcmp(probe, "indexed-attributes"))
+			verify_indexed_attributes();
 		else if (probe && !strcmp(probe, "indexed-salvage"))
 			verify_indexed_salvage();
 		else if (probe && !strcmp(probe, "indexed-write-enospc"))

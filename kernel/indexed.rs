@@ -31,11 +31,11 @@ mod inode_page;
     unreachable_pub,
     reason = "shared namespace traversal and offline encoder"
 )]
-mod namespace_tree;
+pub(super) mod namespace_tree;
 
 use super::compat_errno::{enotempty, eopnotsupp, euclean};
 use directory_page::{DirectoryLeaf, DirectoryRecord};
-use indexed_checkpoint::{IndexedCheckpoint, IndexedCheckpoints};
+use indexed_checkpoint::{load_attribute_pair, IndexedCheckpoint, IndexedCheckpoints};
 use inode_page::{InodeLeaf, InodeRecord};
 use namespace_tree::{Branch, Child, Index, Key};
 
@@ -1124,6 +1124,98 @@ fn load_namespace(
     Ok((mount, claims))
 }
 
+#[derive(Eq, PartialEq)]
+struct AttributeAllocation {
+    range: core::ops::Range<u64>,
+    inode: u64,
+    name: [u8; 255],
+    len: u32,
+    checksum: u32,
+}
+
+// Distinguish external value blocks from all namespace and extent nodes.
+const ATTRIBUTE_VALUE_CLAIM: u32 = 4;
+
+fn load_mount_namespace(
+    sb: *mut c_void,
+    checkpoint: IndexedCheckpoint,
+    attribute_root: u64,
+    verify: bool,
+    writable: bool,
+    pages: &mut [extent_wire::Page],
+) -> Result<(IndexedMount, PagedClaims, KVVec<AttributeAllocation>)> {
+    use super::attribute_page::{self, Value};
+
+    let (mount, mut claims) =
+        load_namespace(sb, checkpoint, verify, writable, None, &[], true, None, pages)?;
+    let mut values = KVVec::new();
+    if attribute_root != 0 {
+        let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
+        let mut scratch = Buffer::new(64 * 1024)?;
+        let mut metadata = KVVec::new();
+        attribute_page::verify_tree(
+            attribute_root,
+            geometry,
+            (pages, scratch.bytes_mut()),
+            |offset, bytes| {
+                // SAFETY: The mount pins sb and bytes is exclusive through the read.
+                kernel::error::to_result(unsafe {
+                    cfs_read_bytes(sb, offset, bytes.as_mut_ptr(), bytes.len())
+                })
+            },
+            |inode| mount.inode_index(inode).is_ok(),
+            |range, owner| {
+                let before_end = claims.sorted.partition_point(|claim| claim.offset < range.end);
+                if before_end != 0 && claims.sorted[before_end - 1].end() > range.start {
+                    return Err(euclean());
+                }
+                let kind = if let Some(record) = owner {
+                    let Value::External { len, checksum, .. } = record.value else {
+                        return Err(euclean());
+                    };
+                    let mut name = [0; 255];
+                    name[..record.name.len()].copy_from_slice(record.name);
+                    values.push(AttributeAllocation {
+                        range: range.clone(), inode: record.inode, name, len, checksum,
+                    }, GFP_KERNEL)?;
+                    ATTRIBUTE_VALUE_CLAIM
+                } else {
+                    Index::Attribute as u32
+                };
+                for offset in range.step_by(PAGE) {
+                    metadata.push(PagedClaim::metadata(offset, kind), GFP_KERNEL)?;
+                }
+                Ok(())
+            },
+        )?;
+        claims.sorted.extend_from_slice(&metadata, GFP_KERNEL)?;
+        sort_paged_claims(&mut claims.sorted);
+        if claims.sorted.windows(2).any(|pair| pair[0].end() > pair[1].offset) {
+            return Err(euclean());
+        }
+        values.sort_unstable_by_key(|claim| claim.range.start);
+    }
+    Ok((mount, claims, values))
+}
+
+fn verify_retained_attribute_values(
+    current: &[AttributeAllocation],
+    mut previous: &[AttributeAllocation],
+) -> Result {
+    for claim in current {
+        while let [first, rest @ ..] = previous {
+            if first.range.end > claim.range.start {
+                if first.range.start < claim.range.end && first != claim {
+                    return Err(euclean());
+                }
+                break;
+            }
+            previous = rest;
+        }
+    }
+    Ok(())
+}
+
 #[no_mangle]
 unsafe extern "C" fn cfs_load_indexed(
     sb: *mut c_void,
@@ -1142,25 +1234,37 @@ unsafe extern "C" fn cfs_load_indexed(
         let mut scratch = Buffer::new(PAGE * WALK_PAGES)?;
         let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
         let mut read_error = false;
-        let selected = IndexedCheckpoints::load(
-            capacity,
-            pages.first_mut().ok_or(euclean())?,
-            |offset, page| {
-                // SAFETY: The block device stays live and page is exclusive.
-                let result = kernel::error::to_result(unsafe {
-                    cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE)
-                });
-                if !writable && result == Err(EIO) {
-                    read_error = true;
-                    // A failed read is neither a valid checkpoint nor a blank slot.
-                    page.fill(0xff);
-                    Ok(())
-                } else {
-                    result
+        let mut read = |offset, page: &mut extent_wire::Page| {
+            // SAFETY: The block device stays live and page is exclusive.
+            let result = kernel::error::to_result(unsafe {
+                cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE)
+            });
+            if !writable && result == Err(EIO) {
+                read_error = true;
+                // A failed read is neither a valid checkpoint nor a blank slot.
+                page.fill(0xff);
+                Ok(())
+            } else {
+                result
+            }
+        };
+        let slot = pages.first_mut().ok_or(euclean())?;
+        let mut current_attributes = 0;
+        let mut previous_attributes = 0;
+        let mut retained = match IndexedCheckpoints::load(capacity, slot, &mut read) {
+            Err(error) if error == eopnotsupp() && !writable && verify => {
+                let (current, previous, degraded) =
+                    load_attribute_pair(capacity, slot, &mut read)?;
+                current_attributes = current.root;
+                previous_attributes = previous.map_or(0, |slot| slot.root);
+                IndexedCheckpoints {
+                    current: current.base,
+                    previous: previous.map(|slot| slot.base),
+                    degraded,
                 }
-            },
-        );
-        let mut retained = selected.map_err(|error| if read_error { EIO } else { error })?;
+            }
+            selected => selected.map_err(|error| if read_error { EIO } else { error })?,
+        };
         if writable && !verify {
             return Err(EROFS);
         }
@@ -1173,13 +1277,13 @@ unsafe extern "C" fn cfs_load_indexed(
             0
         };
         let recoverable = |error| !writable && (error == euclean() || error == EIO);
-        let (mut mount, claims) = match load_namespace(
-            sb, retained.current, verify, writable, None, &[], true, None, pages,
+        let (mut mount, claims, attributes) = match load_mount_namespace(
+            sb, retained.current, current_attributes, verify, writable, pages,
         ) {
             Ok(loaded) => loaded,
             Err(error) if recoverable(error) => {
                 let previous = retained.previous.take().ok_or(error)?;
-                let loaded = load_namespace(sb, previous, verify, false, None, &[], true, None, pages)?;
+                let loaded = load_mount_namespace(sb, previous, previous_attributes, verify, false, pages)?;
                 retained.current = previous;
                 retained.degraded = true;
                 fallback = error.to_errno();
@@ -1191,7 +1295,7 @@ unsafe extern "C" fn cfs_load_indexed(
         let previous = if verify {
             match retained
                 .previous
-                .map(|previous| load_namespace(sb, previous, true, false, None, &[], true, None, pages))
+                .map(|previous| load_mount_namespace(sb, previous, previous_attributes, true, false, pages))
                 .transpose()
             {
                 Ok(previous) => previous,
@@ -1214,7 +1318,8 @@ unsafe extern "C" fn cfs_load_indexed(
         if retained.degraded {
             mount.space.payload = claims.payload;
         } else if verify {
-            if let Some((prior, _)) = previous.as_ref() {
+            if let Some((prior, _, prior_attributes)) = previous.as_ref() {
+                verify_retained_attribute_values(&attributes, prior_attributes)?;
                 if mount.inodes.iter().any(|inode| {
                     inode.record.number < prior.checkpoint.next_inode
                         && prior.inode_index(inode.record.number).is_err()
@@ -1224,7 +1329,7 @@ unsafe extern "C" fn cfs_load_indexed(
             }
             let older = previous
                 .as_ref()
-                .map_or(&[][..], |(_, claims)| &claims.sorted);
+                .map_or(&[][..], |(_, claims, _)| &claims.sorted);
             let mut gaps = PagedGaps::new();
             mount.space = merge_paged_claims(&claims, older, checkpoint.capacity, |gap| {
                 if writable {
