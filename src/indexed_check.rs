@@ -8,7 +8,7 @@ use crate::{
     extent_wire::{Geometry, PayloadTotals},
     format::{CHUNK, MAX_STORED},
     indexed_checkpoint::{
-        load_attribute_pair, IndexedCheckpoint, IndexedCheckpoints, IndexedFormat,
+        load_attribute_pair, AttributeCheckpoint, IndexedCheckpoint, IndexedCheckpoints, IndexedFormat,
         InvalidIndexedCheckpoint,
     },
     inode_page::{InodeLeaf, InodeRecord},
@@ -218,24 +218,35 @@ pub(crate) fn load(file: &File, capacity: u64) -> io::Result<IndexedCheckpoints>
     })
 }
 
-// Read-only recovery may examine a surviving slot after a device read error.
 // A failed read must never be mistaken for a blank alternate slot.
+fn read_checkpoint(
+    file: &File,
+    offset: u64,
+    page: &mut [u8; PAGE_SIZE],
+    unreadable: &mut Option<io::Error>,
+) -> io::Result<()> {
+    match file.read_exact_at(page, offset) {
+        Err(error) if error.raw_os_error() == Some(libc::EIO) => {
+            eprintln!("indexed checkpoint at byte {offset} could not be read");
+            *unreadable = Some(error);
+            page.fill(0xff);
+            Ok(())
+        }
+        result => result,
+    }
+}
+
 fn load_readable(file: &File, capacity: u64) -> io::Result<IndexedCheckpoints> {
     let mut unreadable = None;
-    let selected =
-        IndexedCheckpoints::load(capacity, &mut [0; PAGE_SIZE], |offset, page| {
-            match file.read_exact_at(page, offset) {
-                Err(error) if error.raw_os_error() == Some(libc::EIO) => {
-                    eprintln!("indexed checkpoint at byte {offset} could not be read");
-                    unreadable = Some(error);
-                    page.fill(0xff);
-                    Ok(())
-                }
-                result => result,
-            }
-        });
+    let selected = IndexedCheckpoints::load(capacity, &mut [0; PAGE_SIZE], |offset, page| {
+        read_checkpoint(file, offset, page, &mut unreadable)
+    });
     selected.map_err(|error| {
-        if unsupported_fields(&error) { error } else { unreadable.unwrap_or(error) }
+        if unsupported_fields(&error) {
+            error
+        } else {
+            unreadable.unwrap_or(error)
+        }
     })
 }
 
@@ -417,11 +428,15 @@ fn verify_layout_with_attributes(
         let mut claims = BTreeMap::new();
         for (index, (checkpoint, namespace)) in checkpoints.iter().zip(&namespaces).enumerate() {
             let geometry = Geometry::new(DATA_START, checkpoint.capacity, checkpoint.sequence)?;
+            let address = Cell::new(attribute_roots[index]);
             attribute_page::verify_tree(
                 attribute_roots[index],
                 geometry,
                 (&mut pages, &mut values),
-                |offset, bytes| file.read_exact_at(bytes, offset),
+                |offset, bytes| {
+                    address.set(offset);
+                    file.read_exact_at(bytes, offset)
+                },
                 |inode| namespace.contains_key(&inode),
                 |range, record| {
                     let owner = record.map(|entry| {
@@ -442,9 +457,15 @@ fn verify_layout_with_attributes(
                     Ok(())
                 },
             ).map_err(|error: io::Error| {
-                io::Error::new(error.kind(), format!(
-                    "checkpoint sequence {}, attribute index: {error}", checkpoint.sequence
-                ))
+                if error.raw_os_error() == Some(libc::EIO) {
+                    extent_tree::IndexedReadIo::context(
+                        error, checkpoint.sequence, String::from("attribute index"), address.get(),
+                    )
+                } else {
+                    io::Error::new(error.kind(), format!(
+                        "checkpoint sequence {}, attribute index: {error}", checkpoint.sequence
+                    ))
+                }
             })?;
         }
         retained_only_bytes += claims.iter()
@@ -493,22 +514,57 @@ fn verify_layout_with_attributes(
     Ok((totals, usage))
 }
 
-fn check_attributes(file: &File, capacity: u64) -> io::Result<u8> {
-    let (current, previous, degraded) =
-        load_attribute_pair(capacity, &mut [0; PAGE_SIZE], |offset, page| {
-            file.read_exact_at(page, offset)
-        })?;
+fn verify_attributes(
+    file: &File,
+    current: AttributeCheckpoint,
+    previous: Option<AttributeCheckpoint>,
+) -> io::Result<(NamespaceTotals, extent_tree::AllocationUsage)> {
     let roots = previous.map_or([current.root, 0], |previous| [previous.root, current.root]);
     let retained = IndexedCheckpoints {
         current: current.base,
         previous: previous.map(|checkpoint| checkpoint.base),
-        degraded,
+        degraded: false,
     };
     let (totals, usage) =
         verify_layout_with_attributes(file, &retained, true, FileSelection::None, roots)?;
     verify_payloads(file, &retained, &usage)?;
+    Ok((totals, usage))
+}
+
+fn check_attributes(file: &File, capacity: u64) -> io::Result<u8> {
+    let mut unreadable = None;
+    let selected = load_attribute_pair(capacity, &mut [0; PAGE_SIZE], |offset, page| {
+        read_checkpoint(file, offset, page, &mut unreadable)
+    });
+    let (current, previous, degraded) = selected.map_err(|error| {
+        if unsupported_fields(&error) {
+            error
+        } else {
+            unreadable.unwrap_or(error)
+        }
+    })?;
+    let (totals, usage) = match verify_attributes(file, current, previous) {
+        Ok(verified) => verified,
+        Err(error) if previous.is_some() && recoverable(&error) => {
+            for checkpoint in Some(current).into_iter().chain(previous) {
+                match verify_attributes(file, checkpoint, None) {
+                    Ok(_) => {
+                        eprintln!(
+                            "fsck.compressfs: attribute checkpoint set failed verification ({error}); sequence {} verifies independently",
+                            checkpoint.base.sequence
+                        );
+                        return Ok(4);
+                    }
+                    Err(candidate_error) if recoverable(&candidate_error) => continue,
+                    Err(candidate_error) => return Err(candidate_error),
+                }
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
     if degraded {
-        eprintln!("fsck.compressfs: verified attribute-capable indexed sequence {}, alternate checkpoint invalid", current.base.sequence);
+        eprintln!("fsck.compressfs: verified attribute-capable indexed sequence {}, alternate checkpoint invalid or unreadable", current.base.sequence);
         Ok(4)
     } else {
         println!("Verified attribute-capable indexed sequence {}, {} inode(s), {} unique payload(s)",
@@ -1094,16 +1150,16 @@ mod tests {
         let value_offset = root + BLOCK;
         let data = [7; PAGE_SIZE];
         file.write_all_at(&data, value_offset).unwrap();
-        let write_leaf = |offset, name| {
+        let write_leaf = |address, offset, name| {
             let geometry = Geometry::new(DATA_START, capacity, 1).unwrap();
             let mut page = [0; PAGE_SIZE];
-            AttributeLeaf::encode(&mut page, root, geometry, &[Attribute {
+            AttributeLeaf::encode(&mut page, address, geometry, &[Attribute {
                 inode: 1, name,
                 value: Value::External { offset, len: 2048, checksum: crate::crc32(&data[..2048]) },
             }]).unwrap();
-            file.write_all_at(&page, root).unwrap();
+            file.write_all_at(&page, address).unwrap();
         };
-        write_leaf(value_offset, b"user.test");
+        write_leaf(root, value_offset, b"user.test");
         for sequence in 0..2 {
             let base = IndexedCheckpoint { sequence, ..base };
             AttributeCheckpoint { base, root }.encode(&mut page).unwrap();
@@ -1112,8 +1168,21 @@ mod tests {
         assert_eq!(check(&file, capacity).unwrap(), 0);
         file.write_all_at(&[0], value_offset).unwrap();
         assert!(check(&file, capacity).unwrap_err().to_string().contains("invalid attribute value checksum"));
-        write_leaf(DATA_START, b"user.test");
+        write_leaf(root, DATA_START, b"user.test");
         assert!(check(&file, capacity).unwrap_err().to_string().contains("overlaps"));
+        let alternate_root = value_offset + BLOCK;
+        let alternate_value = alternate_root + BLOCK;
+        file.write_all_at(&data, alternate_value).unwrap();
+        write_leaf(alternate_root, alternate_value, b"user.test");
+        let latest = IndexedCheckpoint { sequence: 1, ..base };
+        AttributeCheckpoint { base: latest, root: alternate_root }.encode(&mut page).unwrap();
+        file.write_all_at(&page, latest.slot_offset()).unwrap();
+        assert_eq!(check(&file, capacity).unwrap(), 4);
+        write_leaf(root, value_offset, b"user.test");
+        file.write_all_at(&data, value_offset).unwrap();
+        assert_eq!(check(&file, capacity).unwrap(), 0);
+        file.write_all_at(&[0], alternate_value).unwrap();
+        assert_eq!(check(&file, capacity).unwrap(), 4);
     }
 
     #[test]
