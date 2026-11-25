@@ -144,6 +144,7 @@ struct IndexedMount {
     space: PagedSpace,
     totals: Option<(u64, u64)>,
     orphans: IndexedOrphans,
+    orphan_numbers: KVVec<u64>,
     recompressible_offsets: Option<KVVec<u64>>,
     roots: u32,
     allocator: Option<(PagedClaims, PagedGaps)>,
@@ -184,13 +185,6 @@ impl IndexedMount {
         let result = run(self, &mut scratch);
         self.write_scratch = Some(scratch);
         result
-    }
-
-    fn orphan_numbers(&self) -> impl Iterator<Item = u64> + '_ {
-        self.inodes
-            .iter()
-            .filter(|inode| inode.links == 0)
-            .map(|inode| inode.record.number)
     }
 
     fn inode_index(&self, number: u64) -> Result<usize> {
@@ -238,13 +232,16 @@ impl IndexedMount {
         Ok(())
     }
 
-    fn verify_namespace(&mut self) -> Result {
+    fn verify_namespace(&mut self, writable: bool) -> Result {
         for index in 0..self.inodes.len() {
             let inode = &self.inodes[index];
             if inode.record.links != inode.links {
                 return Err(EUCLEAN);
             }
             if inode.links == 0 {
+                if writable {
+                    self.orphan_numbers.push(inode.record.number, GFP_KERNEL)?;
+                }
                 self.orphans.inodes += 1;
                 self.orphans.allocated_bytes = self
                     .orphans
@@ -748,6 +745,7 @@ fn load_namespace(
         space: PagedSpace::default(),
         totals: None,
         orphans: IndexedOrphans::default(),
+        orphan_numbers: KVVec::new(),
         recompressible_offsets: None,
         roots: 1,
         allocator: None,
@@ -839,7 +837,7 @@ fn load_namespace(
             Ok::<_, kernel::error::Error>(())
         },
     )?;
-    mount.verify_namespace()?;
+    mount.verify_namespace(writable)?;
     // One-block extents never enter the recompression scan. When orphan
     // membership is unchanged, a path edit affects only its own payload.
     let candidate_unchanged = extent_edits.iter().all(|edit| {
@@ -848,8 +846,7 @@ fn load_namespace(
     });
     let prior_candidates = verified_mount
         .filter(|previous| {
-            previous.orphans.inodes == mount.orphans.inodes
-                && (mount.orphans.inodes == 0 || previous.orphan_numbers().eq(mount.orphan_numbers()))
+            previous.orphan_numbers[..] == mount.orphan_numbers[..]
         })
         .and_then(|previous| previous.recompressible_offsets.as_ref());
     let rebuild_candidates = writable && prior_candidates.is_none();
@@ -3158,13 +3155,8 @@ unsafe extern "C" fn cfs_prepare_indexed_remove(
 unsafe extern "C" fn cfs_indexed_next_orphan(metadata: *const u8, after: u64) -> u64 {
     // SAFETY: The caller pins the mount and holds the snapshot lock.
     let mount = unsafe { &*metadata.cast::<IndexedMount>() };
-    let start = mount
-        .inodes
-        .partition_point(|inode| inode.record.number <= after);
-    mount.inodes[start..]
-        .iter()
-        .find(|inode| inode.record.links == 0)
-        .map_or(0, |inode| inode.record.number)
+    let next = mount.orphan_numbers.partition_point(|&number| number <= after);
+    mount.orphan_numbers.get(next).copied().unwrap_or(0)
 }
 
 #[no_mangle]

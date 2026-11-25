@@ -377,7 +377,8 @@ Indexed rename supports moving files and directories to vacant names
 and exchanging existing entries. It preserves inode identity and
 updates directory link counts across parents. Unlink preserves a
 zero-link inode while open descriptors use it. Eviction lets a
-worker retire its inode and extents, and writable mount retries
+worker retire its inode and extents. The worker searches the verified
+list of zero-link inodes by inode number. A writable mount retries
 retirement after a crash. Orphan retirement releases the snapshot lock
 while publishing its checkpoint so unrelated readers can proceed. A
 read-only remount drains the in-flight retirement and stops the worker
