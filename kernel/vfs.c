@@ -1081,18 +1081,29 @@ static void cfs_drain_writeback(struct cfs_sb *s)
 	}
 }
 
+static bool cfs_checkpoint_busy(struct cfs_sb *s)
+{
+	return s->private_checkpoint || (s->pending && !s->commit.frozen);
+}
+
+static void cfs_wait_checkpoint(struct cfs_sb *s, u32 generation)
+{
+	u64 start = ktime_get_ns();
+
+	wait_event(s->checkpoint_wait, READ_ONCE(s->checkpoint_generation) != generation);
+	atomic64_inc(&s->metrics[CFS_CHECKPOINT_SLOT_WAITS]);
+	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_CHECKPOINT_SLOT_WAIT_NS]);
+}
+
 /* Return with the snapshot lock held and no checkpoint publisher active. */
 static void cfs_lock_checkpoint(struct cfs_sb *s)
 {
 	down_write(&s->snapshot_lock);
-	while (s->private_checkpoint || (s->pending && !s->commit.frozen)) {
+	while (cfs_checkpoint_busy(s)) {
 		u32 generation = s->checkpoint_generation;
-		u64 start = ktime_get_ns();
 
 		up_write(&s->snapshot_lock);
-		wait_event(s->checkpoint_wait, READ_ONCE(s->checkpoint_generation) != generation);
-		atomic64_inc(&s->metrics[CFS_CHECKPOINT_SLOT_WAITS]);
-		atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_CHECKPOINT_SLOT_WAIT_NS]);
+		cfs_wait_checkpoint(s, generation);
 		down_write(&s->snapshot_lock);
 	}
 }
@@ -1251,9 +1262,16 @@ static int cfs_sync_fs(struct super_block *sb, int wait)
 
 	if (!wait || sb_rdonly(sb))
 		return 0;
-	cfs_lock_checkpoint(s);
+	down_read(&s->snapshot_lock);
+	while (cfs_checkpoint_busy(s)) {
+		u32 generation = s->checkpoint_generation;
+
+		up_read(&s->snapshot_lock);
+		cfs_wait_checkpoint(s, generation);
+		down_read(&s->snapshot_lock);
+	}
 	ret = s->commit.frozen ? -EIO : 0;
-	up_write(&s->snapshot_lock);
+	up_read(&s->snapshot_lock);
 	return ret;
 }
 

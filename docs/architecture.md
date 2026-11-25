@@ -670,7 +670,9 @@ recompression skips it.
 
 The worker pins the affected inode while a pending overlay exists. On a
 commit error it records the mapping error and retains the overlay until
-unmount. `sync_fs` drains pending work before the filesystem freeze reaches
+unmount. `sync_fs` checks checkpoint state under a shared snapshot lock
+and sleeps outside the lock while a publication is pending. It drains
+pending work before the filesystem freeze reaches
 the internal-writer barrier. Unmount drains and disables work before
 tearing down VFS state or releasing the block device. Synchronous flags
 and truncate use the same prepared transaction and commit in the caller.
