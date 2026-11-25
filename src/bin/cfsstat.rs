@@ -28,6 +28,7 @@ const USAGE: &str = "Usage: cfsstat PATH | cfsstat --summary PATH | cfsstat --io
                      cfsstat --check-space DATABASE MOUNTED-ID OFFLINE-ID";
 const SQLITE_READONLY: c_int = 0x01;
 const SQLITE_READWRITE_CREATE: c_int = 0x02 | 0x04;
+const SQLITE_FULL: c_int = 13;
 const SPACE: &CStr = c"system.compressfs.stats";
 const IO: &CStr = c"system.compressfs.io_stats";
 const INDEXED_FILE_SAMPLE: &str = "io_json='{}'
@@ -97,10 +98,15 @@ impl Database {
         }
         // SAFETY: SQLite owns the message for the live database handle.
         let message = unsafe { CStr::from_ptr(sqlite3_errmsg(self.0.as_ptr())) };
-        Err(io::Error::other(format!(
-            "SQLite error {code}: {}",
-            message.to_string_lossy()
-        )))
+        let kind = if code == SQLITE_FULL {
+            io::ErrorKind::StorageFull
+        } else {
+            io::ErrorKind::Other
+        };
+        Err(io::Error::new(
+            kind,
+            format!("SQLite error {code}: {}", message.to_string_lossy()),
+        ))
     }
 
     fn exec(&self, sql: &str) -> io::Result<()> {
@@ -432,6 +438,15 @@ fn save_samples<'a>(
 ) -> io::Result<()> {
     let captured_ns = i64::try_from(captured_ns)
         .map_err(|_| io::Error::other("sample timestamp exceeds SQLite integer range"))?;
+    let db = Database::open(&std::path::absolute(database)?, SQLITE_READWRITE_CREATE)?;
+    insert_samples(&db, captured_ns, samples)
+}
+
+fn insert_samples<'a>(
+    db: &Database,
+    captured_ns: i64,
+    samples: impl IntoIterator<Item = (&'a Path, &'a [u8], Option<&'a [u8]>)>,
+) -> io::Result<()> {
     let sql = format!(
         "PRAGMA busy_timeout=5000;
          PRAGMA trusted_schema=OFF;
@@ -464,9 +479,8 @@ fn save_samples<'a>(
          ) WHERE {OFFLINE_VOLUME_SAMPLE};
          "
     );
-    let db = Database::open(&std::path::absolute(database)?, SQLITE_READWRITE_CREATE)?;
     db.exec(&sql)?;
-    let mut insert = SampleInsert::prepare(&db)?;
+    let mut insert = SampleInsert::prepare(db)?;
     for (path, space, io_stats) in samples {
         let space = report_json(space, true)?;
         let io_json = io_stats.map(|report| report_json(report, false)).transpose()?;
@@ -1292,6 +1306,38 @@ mod tests {
         let mut after = Vec::new();
         write_history(&db, 0, None, None, &mut after).unwrap();
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn full_database_rolls_back_inventory_and_allows_retry() {
+        let scratch = scratch();
+        let database = scratch.0.join("full.sqlite");
+        let sample = b"version=1\n".as_slice();
+        let path = Path::new("/volume");
+        save_sample(&database, path, 1, sample, None).unwrap();
+        let mut before = Vec::new();
+        write_history(&database, 0, None, None, &mut before).unwrap();
+
+        let db = Database::open(&database, SQLITE_READWRITE_CREATE).unwrap();
+        // SQLite clamps the requested limit to the existing page count.
+        db.exec("PRAGMA max_page_count=1;").unwrap();
+        let oversized_path = "/".to_owned() + &"x".repeat(256 * 1024);
+        let error = insert_samples(
+            &db,
+            2,
+            [(path, sample, None), (Path::new(&oversized_path), sample, None)],
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        drop(db);
+
+        let mut after = Vec::new();
+        write_history(&database, 0, None, None, &mut after).unwrap();
+        assert_eq!(before, after);
+        save_samples(&database, 3, [(path, sample, None), (path, sample, None)]).unwrap();
+        after.clear();
+        write_history(&database, 1, None, None, &mut after).unwrap();
+        assert_eq!(std::str::from_utf8(&after).unwrap().lines().count(), 2);
     }
 
     #[test]
