@@ -4844,6 +4844,96 @@ static void partition_indexed_model(const char *device)
 	puts("VM: indexed I/O model matched after 96 mutations and four remounts");
 }
 
+enum {
+	APPEND_WRITERS = 4,
+	APPEND_RECORDS = 8,
+	APPEND_RECORD_SIZE = 512,
+	APPEND_START = CHUNK - 17,
+};
+
+static void verify_indexed_append(const char *path)
+{
+	unsigned int next[APPEND_WRITERS] = {};
+	unsigned char record[APPEND_RECORD_SIZE];
+	struct stat st;
+	off_t offset = APPEND_START;
+	int fd = open_file(path);
+
+	check(fstat(fd, &st) == 0 &&
+	      st.st_size == APPEND_START + APPEND_WRITERS * APPEND_RECORDS * APPEND_RECORD_SIZE,
+	      "indexed concurrent append preserves every record");
+	while (offset < st.st_size) {
+		check(pread(fd, record, sizeof(record), offset) == sizeof(record),
+		      "read indexed append record");
+		check(record[0] != 0, "indexed append leaves no gap between records");
+		unsigned int writer = (record[0] - 1) / APPEND_RECORDS;
+		unsigned int sequence = (record[0] - 1) % APPEND_RECORDS;
+
+		check(writer < APPEND_WRITERS && sequence == next[writer]++,
+		      "indexed append keeps each writer's records in order");
+		for (size_t i = 1; i < sizeof(record); i++)
+			check(record[i] == record[0], "indexed append does not interleave records");
+		offset += sizeof(record);
+	}
+	for (unsigned int writer = 0; writer < APPEND_WRITERS; writer++)
+		check(next[writer] == APPEND_RECORDS, "read all indexed records from each writer");
+	check(close(fd) == 0, "close indexed append reader");
+}
+
+static void partition_indexed_append(const char *device)
+{
+	const char *path = ROOT "/work/append-race";
+	pid_t children[APPEND_WRITERS];
+	int start[2];
+	int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+
+	check(fd >= 0 && ftruncate(fd, APPEND_START) == 0 && close(fd) == 0 &&
+	      pipe(start) == 0, "prepare indexed concurrent append");
+	for (unsigned int writer = 0; writer < APPEND_WRITERS; writer++) {
+		children[writer] = fork();
+		check(children[writer] >= 0, "fork indexed append writer");
+		if (children[writer] == 0) {
+			bool use_flag = writer % 2;
+			unsigned char record[APPEND_RECORD_SIZE];
+			struct iovec vectors[] = {
+				{ .iov_base = record, .iov_len = 113 },
+				{ .iov_base = record + 113, .iov_len = sizeof(record) - 113 },
+			};
+			char ready;
+
+			close(start[1]);
+			fd = open(path, O_WRONLY | (use_flag ? 0 : O_APPEND));
+			check(fd >= 0 && read(start[0], &ready, 1) == 1 && close(start[0]) == 0,
+			      "start indexed append writer");
+			for (unsigned int sequence = 0; sequence < APPEND_RECORDS; sequence++) {
+				memset(record, 1 + writer * APPEND_RECORDS + sequence, sizeof(record));
+				ssize_t written = use_flag ? pwritev2(fd, vectors, 2, 0, RWF_APPEND) :
+							     writev(fd, vectors, 2);
+
+				check(written == sizeof(record), "write complete indexed append record");
+			}
+			check((!use_flag || lseek(fd, 0, SEEK_CUR) == 0) &&
+			      fsync(fd) == 0 && close(fd) == 0,
+			      "sync indexed append and preserve positional descriptor offset");
+			_exit(0);
+		}
+	}
+	check(close(start[0]) == 0 && write(start[1], "go!!", APPEND_WRITERS) == APPEND_WRITERS &&
+	      close(start[1]) == 0, "release indexed append writers");
+	for (unsigned int writer = 0; writer < APPEND_WRITERS; writer++) {
+		int status;
+
+		check(waitpid(children[writer], &status, 0) == children[writer] &&
+		      WIFEXITED(status) && WEXITSTATUS(status) == 0, "join indexed append writer");
+	}
+	verify_indexed_append(path);
+	check(umount(ROOT) == 0 && mount(device, ROOT, "compressfs", 0, "pair_readahead") == 0,
+	      "remount indexed append file");
+	verify_indexed_append(path);
+	check(unlink(path) == 0, "remove indexed append fixture");
+	puts("VM: concurrent indexed O_APPEND and RWF_APPEND records survived remount");
+}
+
 enum { PARTITION_ARTIFACT_GENERATIONS = 8 };
 
 static void verify_partition_artifact(int fd, unsigned int generation)
@@ -5873,6 +5963,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	verify_partition_shared_directory(true);
 	partition_range_copy();
 	partition_indexed_model(device);
+	partition_indexed_append(device);
 	verify_partition_short_write();
 	partition_file_commands();
 	punch_indexed_fixture();
