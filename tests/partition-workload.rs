@@ -32,8 +32,13 @@ fn fill(buffer: &mut [u8], worker: usize, slot: usize, generation: usize) {
     }
 }
 
-fn worker(root: &Path, id: usize, slots: usize, rounds: usize, write: bool) -> io::Result<()> {
-    let path = root.join(format!("worker-{id}"));
+fn exercise_file(
+    path: &Path,
+    id: usize,
+    slots: usize,
+    rounds: usize,
+    write: bool,
+) -> io::Result<()> {
     let mut expected = vec![0; STRIDE];
     let mut actual = vec![0; STRIDE];
     if write {
@@ -41,7 +46,7 @@ fn worker(root: &Path, id: usize, slots: usize, rounds: usize, write: bool) -> i
             .read(true)
             .write(true)
             .create_new(true)
-            .open(&path)?;
+            .open(path)?;
         for slot in 0..slots {
             fill(&mut expected, id, slot, 0);
             file.write_all(&expected)?;
@@ -84,10 +89,44 @@ fn worker(root: &Path, id: usize, slots: usize, rounds: usize, write: bool) -> i
     Ok(())
 }
 
+fn worker(
+    root: &Path,
+    id: usize,
+    slots: usize,
+    rounds: usize,
+    files: usize,
+    write: bool,
+) -> io::Result<()> {
+    let path = root.join(format!("worker-{id}"));
+    if files == 1 {
+        return exercise_file(&path, id, slots, rounds, write);
+    }
+
+    if write {
+        fs::create_dir(&path)?;
+    }
+    for file in 0..files {
+        let final_path = path.join(format!("artifact-{file}"));
+        if write {
+            let staging = path.join(".staging");
+            exercise_file(&staging, id * files + file, slots, rounds, true)?;
+            fs::rename(staging, final_path)?;
+            File::open(&path)?.sync_all()?;
+        } else {
+            exercise_file(&final_path, id * files + file, slots, rounds, false)?;
+        }
+    }
+    let entries = fs::read_dir(&path)?.try_fold(0, |count, entry| entry.map(|_| count + 1))?;
+    if entries != files {
+        return Err(io::Error::other("unexpected number of artifact entries"));
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
-        io::Error::other("usage: partition-workload write|verify DIRECTORY [WORKERS SLOTS ROUNDS]")
+        io::Error::other("usage: partition-workload write|verify DIRECTORY [WORKERS SLOTS ROUNDS FILES_PER_WORKER]")
     };
     let mode = args.next().ok_or_else(usage)?;
     let write = match mode.to_str() {
@@ -97,7 +136,7 @@ fn main() -> io::Result<()> {
     };
     let directory = args.next().ok_or_else(usage)?;
     let root = Path::new(&directory);
-    let mut sizes: [usize; 3] = [4, 32, 4];
+    let mut sizes: [usize; 4] = [4, 32, 4, 1];
     for size in &mut sizes {
         if let Some(argument) = args.next() {
             *size = argument
@@ -107,10 +146,11 @@ fn main() -> io::Result<()> {
                 .ok_or_else(usage)?;
         }
     }
-    let [workers, slots, rounds] = sizes;
+    let [workers, slots, rounds, files] = sizes;
     let total = slots
         .checked_mul(STRIDE)
         .and_then(|bytes| bytes.checked_mul(workers))
+        .and_then(|bytes| bytes.checked_mul(files))
         .filter(|&bytes| bytes <= i64::MAX as usize)
         .ok_or_else(usage)?;
     if args.next().is_some() {
@@ -125,7 +165,7 @@ fn main() -> io::Result<()> {
         let jobs: Vec<_> = (0..workers)
             .map(|id| {
                 scope.spawn(move || {
-                    worker(root, id, slots, rounds, write)
+                    worker(root, id, slots, rounds, files, write)
                         .map_err(|err| io::Error::other(format!("worker-{id}: {err}")))
                 })
             })
@@ -142,7 +182,7 @@ fn main() -> io::Result<()> {
         File::open(parent.unwrap_or(Path::new(".")))?.sync_all()?;
     }
     println!(
-        "{{\"mode\":\"{}\",\"workers\":{workers},\"slots_per_worker\":{slots},\"overwrite_rounds\":{rounds},\"logical_final_bytes\":{total},\"elapsed_seconds\":{}}}",
+        "{{\"mode\":\"{}\",\"workers\":{workers},\"slots_per_file\":{slots},\"files_per_worker\":{files},\"overwrite_rounds\":{rounds},\"logical_final_bytes\":{total},\"elapsed_seconds\":{}}}",
         if write { "write" } else { "verify" },
         started.elapsed().as_secs_f64(),
     );

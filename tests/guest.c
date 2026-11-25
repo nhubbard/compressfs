@@ -8523,10 +8523,13 @@ static void verify_indexed_mkfs(void)
 	      "restore writes after the read-only lifecycle checks");
 	if (qualification) {
 		char *args[] = {"/partition-workload", "write", ROOT "/qualification", NULL};
+		char *artifacts[] = {"/partition-workload", "write", ROOT "/artifacts",
+				     "4", "2", "2", "24", NULL};
 
 		check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
 		      "mount the formatted partition for qualification");
 		run_partition_command(args);
+		run_partition_command(artifacts);
 		int root = open_file(ROOT);
 
 		check(report_metric(root, STATS_XATTR, "raw_extents") > 0 &&
@@ -8537,7 +8540,9 @@ static void verify_indexed_mkfs(void)
 		check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 		      "remount the qualification volume read-only");
 		args[1] = "verify";
+		artifacts[1] = "verify";
 		run_partition_command(args);
+		run_partition_command(artifacts);
 		check(umount(ROOT) == 0, "unmount the verified qualification volume");
 		puts("VM: partition qualification workload verified after remount");
 	}

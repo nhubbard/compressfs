@@ -83,14 +83,17 @@ randomly overwrites ranges across chunk boundaries, and syncs each round.
 It leaves the files available for verification and reports elapsed time
 and logical bytes as JSON. Run it on an equivalently configured baseline
 filesystem for comparison. Defaults retain about 16 MiB. Increase
-the optional positional arguments `WORKERS SLOTS ROUNDS` to exercise
-larger volumes or longer runs. For the disposable NVMe guest, run
+the optional positional arguments `WORKERS SLOTS ROUNDS FILES_PER_WORKER`
+to exercise larger volumes or longer runs. With multiple files per
+worker, each worker uses its own directory, syncs a staging file, then
+publishes it by rename and syncs the directory. For the disposable NVMe
+guest, run
 `VM_PARTITION_WORKLOAD=1 make vm-nvme-indexed-mkfs` or use the
 `vm-nvme-indexed-mkfs-4kn` target for 4 KiB logical sectors. Both
-guest runs use the default workload on a 64 MiB partition. The guest
-runs offline fsck before read-only verification. The host then compares
-the full MiB on each side of the partition and checks the extracted
-partition with fsck.
+guest runs use the default workload plus 96 separately published
+artifacts on a 64 MiB partition. The guest runs offline fsck before
+read-only verification. The host then compares the full MiB on each
+side of the partition and checks the extracted partition with fsck.
 
 The formatter accepts `--extended-format` for new indexed volumes.
 This selects checkpoint magic `CFSPG003` and requires updated kernel
