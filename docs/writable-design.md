@@ -46,6 +46,45 @@ this design. A v1 image keeps its read-only mount path.
   Reserve permanent space for the two checkpoint slots and a separate
   commit reserve sized for the worst-case metadata snapshot.
 
+## Persistent extended attributes and ACLs
+
+Indexed volumes currently expose generated accounting attributes. For
+persistent attributes, add an index rooted in the checkpoint and keyed
+by inode number and full attribute name. Store small values in the
+leaf and place larger values in separately checksummed blocks. Record
+the exact value length and validate every node, block range, and name
+before reading or allocating. Apply the Linux xattr name and value size
+limits at the VFS boundary and at decode time. Keep accounting names
+reserved and synthesize their values as before.
+
+Use an incompatible checkpoint field for the attribute index. The
+existing indexed loader rejects either intact slot with nonzero
+unknown fields, even if the peer would otherwise mount. That behavior
+must hold for both older modules and older offline tools. Use the
+existing copy-and-verify upgrade workflow to produce both slots in the
+new representation before enabling attribute mutations. Fault tests
+must also present the old reader with one new slot and one old slot.
+
+Attribute updates need the same copy-on-write publication and flush
+ordering as inode changes. Publish the new attribute root and the
+inode's ctime together. Claim variable-length value blocks as well as
+index pages in both retained roots. Keep attributes attached to the
+inode across rename, hard links, and unlink with a live descriptor.
+Release their claims when the orphan is finally removed. Extend
+fsck, space inspection, trim, repair, and salvage to check attribute
+ownership and preserve all values they can verify. A failed set or
+remove must leave the previous root and record readable.
+
+Implement Linux namespace permissions and create/replace semantics
+through VFS xattr handlers. POSIX ACLs build on that storage but
+require an atomic update of the stored ACL and the inode mode. Default
+ACL inheritance must publish the child's access ACL and mode with the
+new directory entry. Validate ACL encoding and use the kernel ACL
+permission and caching helpers. Exercise file creation, chmod,
+ownership changes, and restart with an ACL, including failure before
+checkpoint publication. Add archive and recursive-copy tests once
+attributes are persistent so those paths verify actual round trips.
+
 ## Buffered writes and writeback
 
 ### Preallocation and zero range
