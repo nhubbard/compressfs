@@ -19,6 +19,9 @@ signature notes in the [README](../README.md#mount-a-partition).
 The formatter checks logical sector compatibility and zeroed checkpoint
 slots under an exclusive device claim. Confirm the partition identity
 and intended contents separately before formatting.
+The emulated NVMe partition test uses the same attribute-enabled format
+and checks that a binary extended attribute survives a read-only remount
+on both 512-byte and 4 KiB logical sectors.
 
 ## Initial format
 

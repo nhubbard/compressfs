@@ -9016,6 +9016,8 @@ static void verify_indexed_mkfs(void)
 		0x82, 0x9e, 0x2b, 0x2f, 0xcb, 0xcd, 0x49, 0xd7,
 		0xa1, 0xdf, 0xbd, 0x49, 0x2d, 0xfb, 0x43, 0x20,
 	};
+	static const char attribute[] = "user.qualification";
+	static const char expected_attribute[] = {'a', 0, 'b'};
 	struct fsuuid2 uuid;
 	struct stat info;
 	struct statfs space;
@@ -9052,7 +9054,15 @@ static void verify_indexed_mkfs(void)
 	expect_native_mkfs(device, false, NULL, 1);
 	expect_native_mkfs(device, true, "00000000000000000000000000000000", 1);
 	expect_native_mkfs(device, true, "829e2b2f-cbcd-49d7-a1df-bd492dfb432-", 1);
-	expect_native_mkfs(device, true, "829e2b2f-cbcd-49d7-a1df-bd492dfb4320", 0);
+	if (qualification) {
+		char *format[] = {"/mkfs.compressfs", "--force", "--attribute-format",
+				  "--uuid", "829e2b2f-cbcd-49d7-a1df-bd492dfb4320",
+				  (char *)device, NULL};
+
+		expect_partition_command(format, 0);
+	} else {
+		expect_native_mkfs(device, true, "829e2b2f-cbcd-49d7-a1df-bd492dfb4320", 0);
+	}
 	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0 &&
 	      stat(ROOT, &info) == 0 && (info.st_mode & 0777) == 0755 &&
 	      info.st_uid == 0 && info.st_gid == 0 &&
@@ -9069,6 +9079,10 @@ static void verify_indexed_mkfs(void)
 	check(fd >= 0 && write(fd, "seed", 4) == 4 && fsync(fd) == 0 && close(fd) == 0 &&
 	      symlink("file", ROOT "/link") == 0,
 	      "create a file and symbolic link on the newly formatted volume");
+	if (qualification)
+		check(setxattr(ROOT "/file", attribute, expected_attribute,
+			       sizeof(expected_attribute), XATTR_CREATE) == 0,
+		      "set a binary attribute on the qualification partition");
 	check(umount(ROOT) == 0, "unmount the newly initialized volume");
 	expect_partition_command(preflight, 1);
 	expect_native_mkfs(device, true, NULL, 1);
@@ -9086,6 +9100,11 @@ static void verify_indexed_mkfs(void)
 	check(read(fd, target, sizeof(target)) == 4 && !memcmp(target, "seed", 4),
 	      "check the existing volume remained intact");
 	close(fd);
+	if (qualification)
+		check(getxattr(ROOT "/file", attribute, target, sizeof(target)) ==
+			      (ssize_t)sizeof(expected_attribute) &&
+		      !memcmp(target, expected_attribute, sizeof(expected_attribute)),
+		      "verify the binary attribute after read-only remount");
 	check(umount(ROOT) == 0, "unmount the checked mkfs volume");
 	read_only = 0;
 	check(ioctl(block, BLKROSET, &read_only) == 0 && close(block) == 0,
