@@ -569,6 +569,16 @@ pub(super) fn open_block_device(path: &Path, writable: bool) -> io::Result<(File
 
 pub(super) fn open_blank_format_device(path: &Path) -> io::Result<(File, u64)> {
     let (file, capacity) = open_block_device(path, true)?;
+    let mut sector_size: libc::c_int = 0;
+    // SAFETY: BLKSSZGET writes one int to the supplied storage.
+    if unsafe { libc::ioctl(file.as_raw_fd(), libc::_IO(0x12, 104), &mut sector_size) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if !matches!(sector_size, 512 | 1024 | 2048 | 4096) {
+        return Err(invalid(&format!(
+            "logical sector size {sector_size} is incompatible with 4096-byte CompressFS blocks"
+        )));
+    }
     let mut slots = [0; paged_checkpoint::DATA_START as usize];
     file.read_exact_at(&mut slots, 0)?;
     if slots.iter().any(|&byte| byte != 0) {
