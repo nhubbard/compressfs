@@ -198,7 +198,7 @@ pub(crate) fn verify_tree<E: From<Invalid>>(
     geometry: Geometry,
     scratch: (&mut [Page], Option<&mut [u8]>),
     read: impl Fn(u64, &mut [u8]) -> Result<(), E>,
-    inode_mode: impl Fn(Attribute<'_>) -> Result<u16, E>,
+    mut inode_mode: impl FnMut(Attribute<'_>) -> Result<u16, E>,
     mut claim: impl FnMut(Range<u64>, Option<Attribute<'_>>) -> Result<(), E>,
 ) -> Result<(), E> {
     let (pages, mut values) = scratch;

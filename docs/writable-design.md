@@ -144,8 +144,10 @@ mutation submits one metadata write window and one checkpoint window.
 Directory creation batches inherited ACLs with the inode and directory
 pages. Directory removal and orphan reaping batch attribute retirement
 with their other metadata changes.
-Extent path edits reuse verified attribute claims when the root, inode
-identities, and modes are unchanged.
+Extent path edits and namespace operations can reuse verified attribute
+claims when the root stays unchanged. A compact owner list checks that
+each attribute still belongs to an inode of the same type and that any
+access ACL still agrees with the inode mode.
 File writes preserve the attribute tree, and inode retirement removes
 its attribute records in the same checkpoint. The kernel refuses
 volumes with unsupported persistent attribute namespaces, including

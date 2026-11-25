@@ -141,6 +141,7 @@ struct IndexedMount {
     attribute_root: Option<u64>,
     enforce_acl: bool,
     attribute_allocations: KVVec<AttributeAllocation>,
+    attribute_owners: KVVec<AttributeOwner>,
     inodes: KVVec<MountedInode>,
     inode_height: u8,
     entries: KVVec<Name>,
@@ -789,6 +790,7 @@ fn load_namespace(
         attribute_root: None,
         enforce_acl: false,
         attribute_allocations: KVVec::new(),
+        attribute_owners: KVVec::new(),
         inodes: KVVec::new(),
         inode_height: 0,
         entries: KVVec::new(),
@@ -1139,6 +1141,12 @@ struct AttributeAllocation {
     checksum: u32,
 }
 
+struct AttributeOwner {
+    inode: u64,
+    kind: u16,
+    access_mode: Option<u16>,
+}
+
 // Distinguish external value blocks from all namespace and extent nodes.
 const ATTRIBUTE_VALUE_CLAIM: u32 = 4;
 
@@ -1169,6 +1177,7 @@ fn load_attribute_claims(
 
     let checkpoint = mount.checkpoint;
     let mut values = KVVec::new();
+    let mut owners = KVVec::<AttributeOwner>::new();
     if let Some(attribute_root) = attribute_root.filter(|&root| root != 0) {
         let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
         let mut scratch = Buffer::new(64 * 1024)?;
@@ -1192,7 +1201,18 @@ fn load_attribute_claims(
                     // metadata that can affect VFS or LSM permission decisions.
                     return Err(eopnotsupp());
                 }
-                mount.inode(entry.inode).map(|record| record.mode).map_err(|_| euclean())
+                let record = mount.inode(entry.inode).map_err(|_| euclean())?;
+                if owners.last().is_none_or(|owner| owner.inode != entry.inode) {
+                    owners.push(AttributeOwner {
+                        inode: entry.inode,
+                        kind: record.mode & 0o170000,
+                        access_mode: None,
+                    }, GFP_KERNEL)?;
+                }
+                if entry.name == b"system.posix_acl_access" {
+                    owners.last_mut().ok_or(euclean())?.access_mode = Some(record.mode & 0o777);
+                }
+                Ok(record.mode)
             },
             |range, owner| {
                 let before_end = claims.sorted.partition_point(|claim| claim.offset < range.end);
@@ -1228,6 +1248,7 @@ fn load_attribute_claims(
     mount.attribute_root = attribute_root;
     mount.enforce_acl = enforce_acl;
     mount.attribute_allocations = values;
+    mount.attribute_owners = owners;
     Ok(())
 }
 
@@ -1665,13 +1686,12 @@ unsafe fn validate_indexed_update(
         let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
         // The prior totals cover unchanged extent claims. A path edit supplies
         // the precise removal and insertion; other tree edits require a walk.
-        // An extent path edit keeps the same attribute tree and inode set.
-        // The incremental claim merge carries those allocations forward.
+        // A transaction with an unchanged attribute tree can carry its
+        // allocations forward in the incremental claim merge.
         let reuse_attributes = attribute_root.is_some_and(|root| root != 0)
             && attribute_root == mount.attribute_root
             && next.capacity == current.capacity
-            && next.directory_root == current.directory_root
-            && !extent_edits.is_empty();
+            && (next.extent_root == current.extent_root || !extent_edits.is_empty());
         let full_attribute_walk = !reuse_attributes && (mount.attribute_root.is_some_and(|root| root != 0)
             || attribute_root.is_some_and(|root| root != 0));
         let verified_mount = (!full_attribute_walk
@@ -1688,12 +1708,18 @@ unsafe fn validate_indexed_update(
         if reuse_attributes {
             // Check the assumptions that make the existing owners and ACL
             // mode validation applicable to the next checkpoint.
-            if updated.inodes.len() != mount.inodes.len()
-                || updated.inodes.iter().zip(&mount.inodes).any(|(new, old)| {
-                    new.record.number != old.record.number || new.record.mode != old.record.mode
-                })
-            {
-                return Err(euclean());
+            let mut inodes = updated.inodes.iter().peekable();
+            for owner in &mount.attribute_owners {
+                while inodes.peek().is_some_and(|inode| inode.record.number < owner.inode) {
+                    inodes.next();
+                }
+                let mode = inodes.next().filter(|inode| inode.record.number == owner.inode)
+                    .ok_or(euclean())?.record.mode;
+                if mode & 0o170000 != owner.kind
+                    || owner.access_mode.is_some_and(|bits| mode & 0o777 != bits)
+                {
+                    return Err(euclean());
+                }
             }
             updated.attribute_root = attribute_root;
             updated.enforce_acl = mount.enforce_acl;
@@ -1720,6 +1746,7 @@ fn apply_indexed_update(mount: &mut IndexedMount, mut updated: IndexedMount) {
     if updated.attribute_root == mount.attribute_root {
         // The immutable tree keeps the same external value owners.
         updated.attribute_allocations = core::mem::take(&mut mount.attribute_allocations);
+        updated.attribute_owners = core::mem::take(&mut mount.attribute_owners);
     }
     if updated.checkpoint.directory_root == mount.checkpoint.directory_root {
         // A staged update can validate an unchanged tree using borrowed
