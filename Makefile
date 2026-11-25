@@ -5,6 +5,7 @@ CARGO ?= cargo
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 SBINDIR ?= $(PREFIX)/sbin
+REQUIRE_MODULE_SIGNATURE ?= 0
 
 .PHONY: all module tools install-tools test vm-test vm-powercut vm-writeback-fault vm-io-trace vm-write-io-trace vm-read-fault vm-checkpoint-read-fault vm-paged-checkpoint-read-fault vm-payload-write-fault vm-punch-fault vm-reclaim-fault check clean
 all: tools module
@@ -47,6 +48,14 @@ check-install:
 		test "$$(modinfo -F alias "$$1")" = fs-compressfs; \
 		vermagic=$$(modinfo -F vermagic "$$1"); \
 		test "$${vermagic%% *}" = "$$release"; \
+	signer=$$(modinfo -F signer "$$1"); \
+	if [ -n "$$signer" ]; then \
+		printf 'Staged module signer: %s\n' "$$signer"; \
+	elif [ "$(REQUIRE_MODULE_SIGNATURE)" = 1 ]; then \
+		printf 'Staged module has no signature for %s\n' "$$release" >&2; exit 1; \
+	else \
+		printf 'Staged module is unsigned for %s\n' "$$release"; \
+	fi; \
 		test -x "$$work/stage/usr/sbin/mkfs.compressfs"; \
 		mkdir "$$work/input"; \
 		printf 'staged installation smoke test\n' > "$$work/input/sample"; \

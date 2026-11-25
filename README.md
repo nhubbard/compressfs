@@ -55,7 +55,10 @@ before deploying to a kernel that enforces signatures.
 Run `make check-install KDIR=...` to check a disposable staged install
 under `build/`. It verifies the module's alias and release and exercises
 the staged formatter, checker, and accounting collector on an image.
-Module signing and loading are separate deployment checks.
+It reports the signer or unsigned status. Set `REQUIRE_MODULE_SIGNATURE=1`
+for staged packages that require a signature. The check verifies the
+presence of a signature. The target kernel determines whether it trusts
+the signing key.
 
 The indexed format is ready for writable experiments on disposable
 partitions. The same filesystem driver mounts loop devices and direct
