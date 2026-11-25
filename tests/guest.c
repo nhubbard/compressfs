@@ -6082,6 +6082,30 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 		live[i] = report_metric(sample, STATS_XATTR, fields[i]);
 	snprintf(inode, sizeof(inode), "%llu", report_metric(sample, STATS_XATTR, "inode_number"));
 	check(close(sample) == 0, "close the accounting sample");
+	char *series[] = {"/cfsstat", "--record-series", "/series.sqlite", ROOT, "3", "10", NULL};
+
+	series[4] = "0";
+	expect_partition_command(series, 1);
+	check(access("/series.sqlite", F_OK) < 0 && errno == ENOENT,
+	      "invalid series arguments leave no database");
+	series[4] = "3";
+	uint64_t series_start = monotonic_ns();
+	run_partition_command(series);
+	check(monotonic_ns() - series_start >= 20000000,
+	      "three series samples wait through two intervals");
+	export_stats("/series.sqlite", "/series.jsonl", false);
+	FILE *series_history = fopen("/series.jsonl", "r");
+	char *series_row = NULL;
+	size_t row_capacity = 0;
+
+	check(series_history != NULL, "open the mounted series export");
+	for (unsigned int i = 0; i < 3; i++)
+		check(getline(&series_row, &row_capacity, series_history) > 0 &&
+		      strstr(series_row, "mount_id_hi") && strstr(series_row, "volume_uuid_hi"),
+		      "series row records mount and volume identity");
+	check(getline(&series_row, &row_capacity, series_history) < 0 &&
+	      feof(series_history) && fclose(series_history) == 0, "exactly three series samples");
+	free(series_row);
 	char *inventory[] = {"/cfsstat", "--record-inventory", "/inventory.sqlite", ROOT, NULL};
 
 	check(mkdir("/proc", 0755) == 0 && mount("proc", "/proc", "proc", 0, NULL) == 0,

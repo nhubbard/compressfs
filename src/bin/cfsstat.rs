@@ -11,11 +11,13 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     ptr::{self, NonNull},
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const USAGE: &str = "Usage: cfsstat PATH | cfsstat --summary PATH | cfsstat --io MOUNT-ROOT | \
                      cfsstat --record DATABASE MOUNT-ROOT | \
+                     cfsstat --record-series DATABASE MOUNT-ROOT COUNT INTERVAL-MS | \
                      cfsstat --record-file DATABASE FILE | \
                      cfsstat --record-inventory DATABASE MOUNT-ROOT | \
                      cfsstat --record-offline-file DATABASE SOURCE INODE | \
@@ -608,6 +610,22 @@ fn write_delta(database: &Path, from: i64, to: i64, output: &mut dyn Write) -> i
     )
 }
 
+fn record_mounted_sample(database: &Path, path: &Path, file_sample: bool) -> io::Result<()> {
+    let file = open_target(path.as_os_str())?;
+    if file_sample && !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    let (space, counters) = sample_reports(&file, file_sample)?;
+    let captured = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    drop(file);
+    save_sample(database, path, captured.as_nanos(), &space, counters.as_deref())
+}
+
 fn run() -> io::Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
@@ -616,25 +634,26 @@ fn run() -> io::Result<()> {
             Ok(())
         }
         [flag, db, path] if flag == "--record" || flag == "--record-file" => {
-            let file = open_target(path)?;
-            let file_sample = flag == "--record-file";
-            if file_sample && !file.metadata()?.is_file() {
-                return Err(io::Error::new(
+            record_mounted_sample(Path::new(db), Path::new(path), flag == "--record-file")
+        }
+        [flag, db, path, count, interval] if flag == "--record-series" => {
+            let positive = |value: &std::ffi::OsStr| {
+                value.to_str()?.parse::<u64>().ok().filter(|&number| number != 0)
+            };
+            let (count, interval) = positive(count).zip(positive(interval)).ok_or_else(|| {
+                io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "expected a regular file",
-                ));
+                    "count and interval must be positive integers",
+                )
+            })?;
+            let interval = Duration::from_millis(interval);
+            for sample in 0..count {
+                if sample != 0 {
+                    thread::sleep(interval);
+                }
+                record_mounted_sample(Path::new(db), Path::new(path), false)?;
             }
-            let (space, io_stats) = sample_reports(&file, file_sample)?;
-            let captured = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(io::Error::other)?;
-            save_sample(
-                Path::new(db),
-                Path::new(path),
-                captured.as_nanos(),
-                &space,
-                io_stats.as_deref(),
-            )
+            Ok(())
         }
         [flag, db, mount] if flag == "--record-inventory" => {
             let files = mounted_inventory(Path::new(mount))?;
@@ -753,6 +772,7 @@ fn run() -> io::Result<()> {
                 && path != "--summary"
                 && path != "--record"
                 && path != "--record-file"
+                && path != "--record-series"
                 && path != "--record-inventory"
                 && path != "--record-offline-file"
                 && path != "--record-offline-volume"

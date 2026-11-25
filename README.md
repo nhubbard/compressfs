@@ -552,8 +552,13 @@ and allocated bytes, along with its raw and Zstd extent counts. Use
 `fsck.compressfs -n SOURCE` to verify payload contents.
 
 Run `cfsstat --record history.sqlite /path/to/mount` to persist both
-reports in SQLite. Use `cfsstat --record-file history.sqlite PATH` to
-save a regular file’s compression accounting. File samples carry
+reports in SQLite. Use `cfsstat --record-series history.sqlite MOUNT-ROOT
+COUNT INTERVAL-MS` for a finite series. The first sample is immediate,
+and the interval starts after each saved sample. The collector opens the
+mount for each capture and commits each sample independently, so an error
+ends the series with earlier samples intact. Use
+`cfsstat --record-file history.sqlite PATH` to save a regular file’s
+compression accounting. File samples carry
 `file_path_hex` and an empty `io` object in the history export.
 `cfsstat --record-inventory history.sqlite MOUNT-ROOT` records linked
 regular files on a mounted indexed volume in one transaction. It keeps
