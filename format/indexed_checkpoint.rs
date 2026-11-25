@@ -60,12 +60,6 @@ fn checksum_valid(page: &[u8; PAGE_SIZE]) -> bool {
     u32::from_le_bytes(page[CRC..].try_into().unwrap()) == crc32(&page[..CRC])
 }
 
-pub(crate) fn has_unknown_fields(page: &[u8; PAGE_SIZE]) -> bool {
-    IndexedFormat::from_header(page).is_some()
-        && page[FIELDS_END..CRC].iter().any(|&byte| byte != 0)
-        && checksum_valid(page)
-}
-
 impl IndexedCheckpoint {
     pub fn slot_offset(&self) -> u64 {
         (self.sequence % 2) * PAGE_SIZE as u64
@@ -183,20 +177,18 @@ impl IndexedCheckpoints {
         scratch: &mut [u8; PAGE_SIZE],
         mut read: impl FnMut(u64, &mut [u8; PAGE_SIZE]) -> Result<(), E>,
     ) -> Result<Self, E> {
+        let decode = |page: &[u8; PAGE_SIZE], offset| match IndexedCheckpoint::decode(page, offset, device_capacity) {
+            Ok(checkpoint) => Ok(Some(checkpoint)),
+            Err(InvalidIndexedCheckpoint::Invalid) => Ok(None),
+            // Falling back would discard metadata that this reader cannot interpret.
+            Err(error @ InvalidIndexedCheckpoint::UnsupportedFields) => Err(E::from(error)),
+        };
         read(0, scratch)?;
-        if has_unknown_fields(scratch) {
-            return Err(InvalidIndexedCheckpoint::UnsupportedFields.into());
-        }
-        let left = IndexedCheckpoint::decode(scratch, 0, device_capacity).ok();
+        let left = decode(scratch, 0)?;
         let right_offset = PAGE_SIZE as u64;
         read(right_offset, scratch)?;
-        // A recognizable, intact checkpoint may require a newer implementation.
-        // Recovery from its peer would discard metadata that we cannot interpret.
-        if has_unknown_fields(scratch) {
-            return Err(InvalidIndexedCheckpoint::UnsupportedFields.into());
-        }
         let right_blank = scratch.iter().all(|&byte| byte == 0);
-        let right = IndexedCheckpoint::decode(scratch, right_offset, device_capacity).ok();
+        let right = decode(scratch, right_offset)?;
         match (left, right) {
             (Some(left), Some(right)) => {
                 let (previous, current) = if left.sequence < right.sequence {

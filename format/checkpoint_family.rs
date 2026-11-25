@@ -3,7 +3,7 @@
 use crate::{
     disk_v2,
     extent_wire::PAGE_SIZE,
-    indexed_checkpoint::{has_unknown_fields, IndexedCheckpoint, IndexedFormat},
+    indexed_checkpoint::{IndexedCheckpoint, IndexedFormat, InvalidIndexedCheckpoint},
     paged_wire,
 };
 
@@ -36,8 +36,10 @@ impl CheckpointFamily {
             Self::Indexed => {
                 // An intact newer indexed slot may reference metadata that
                 // any other family would treat as unallocated.
-                has_unknown_fields(page)
-                    || IndexedCheckpoint::decode(page, slot * PAGE_SIZE as u64, capacity).is_ok()
+                matches!(
+                    IndexedCheckpoint::decode(page, slot * PAGE_SIZE as u64, capacity),
+                    Ok(_) | Err(InvalidIndexedCheckpoint::UnsupportedFields)
+                )
             }
         }
     }
