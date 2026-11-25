@@ -865,7 +865,9 @@ if [[ "$mode" == --indexed-punch-power-cut ]]; then
   probe=indexed-punch
   case "$stage" in
     '')
-      if [[ "${VM_INDEXED_SYNC_DELAY:-0}" == 1 ]]; then
+      delay_probe=${VM_INDEXED_SYNC_DELAY:-0}
+      case "$delay_probe" in 0|1|freeze) ;; *) exit 2 ;; esac
+      if [[ "$delay_probe" != 0 ]]; then
         [[ "$operation" == write ]]
         cat > "$work/sync-delay.conf" <<'RULE'
 [inject-error]
@@ -875,7 +877,7 @@ delay-ns = "1000000000"
 once = "on"
 RULE
         attach_nvme "blkdebug:$work/sync-delay.conf:$drive"
-        cmdline+=" compressfs_indexed_sync_delay=1"
+        cmdline+=" compressfs_indexed_sync_delay=$delay_probe"
       else
         attach_nvme "$drive"
       fi
