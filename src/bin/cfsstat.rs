@@ -1295,6 +1295,58 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_collectors_publish_complete_inventory_batches() {
+        const COLLECTORS: usize = 4;
+        const BATCHES: usize = 8;
+
+        let scratch = scratch();
+        let database = scratch.0.join("concurrent.sqlite");
+        let ready = std::sync::Barrier::new(COLLECTORS);
+        std::thread::scope(|scope| {
+            for collector in 0..COLLECTORS {
+                let database = &database;
+                let ready = &ready;
+                scope.spawn(move || {
+                    ready.wait();
+                    for batch in 0..BATCHES {
+                        let capture = (collector * BATCHES + batch + 1) as u128;
+                        save_samples(
+                            database,
+                            capture,
+                            [
+                                (Path::new("/volume/first"), b"version=1\n".as_slice(), None),
+                                (Path::new("/volume/second"), b"version=1\n".as_slice(), None),
+                            ],
+                        )
+                        .unwrap();
+                    }
+                });
+            }
+        });
+
+        // A capture identifies one batch in this fixture. Check that every
+        // batch occupies two adjacent history IDs and preserves its row order.
+        let db = Database::open(&database, SQLITE_READONLY).unwrap();
+        let mut output = Vec::new();
+        write_query_rows(
+            &db,
+            "SELECT CASE WHEN count(*)=2 AND max(id)=min(id)+1
+                         AND min(mount_path)=CAST('/volume/first' AS BLOB)
+                         AND max(mount_path)=CAST('/volume/second' AS BLOB)
+                         AND min(id)=min(CASE WHEN mount_path=CAST('/volume/first' AS BLOB)
+                                              THEN id END)
+                    THEN captured_ns ELSE -1 END
+             FROM compressfs_samples_v1 GROUP BY captured_ns ORDER BY captured_ns;",
+            &mut output,
+        )
+        .unwrap();
+        let expected: String = (1..=COLLECTORS * BATCHES)
+            .map(|capture| format!("{capture}\n"))
+            .collect();
+        assert_eq!(output, expected.as_bytes());
+    }
+
+    #[test]
     fn volume_history_follows_uuid_across_mounts() {
         let scratch = scratch();
         let db = scratch.0.join("history.sqlite");
