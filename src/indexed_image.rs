@@ -747,7 +747,7 @@ fn edit_attributes(
     let geometry = Geometry::new(DATA_START, current.capacity, current.sequence)?;
     if let Some(checkpoint) = attribute_checkpoint.filter(|_| (updated.mode ^ inode.mode) & 0o777 != 0) {
         namespace_tree::walk_attributes(
-            checkpoint.root, geometry, number, &mut scratch,
+            checkpoint.root, geometry, number, Some(b"system.posix_acl_access"), &mut scratch,
             |offset, page| file.read_exact_at(page, offset),
             |offset, page| {
                 let leaf = crate::attribute_page::AttributeLeaf::decode(page, offset, geometry)

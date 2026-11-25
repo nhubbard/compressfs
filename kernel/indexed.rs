@@ -4074,13 +4074,23 @@ unsafe extern "C" fn cfs_indexed_xattr(
             3 => b"system.posix_acl_default",
             _ => return Err(EINVAL),
         };
+        let mut full_name = [0; super::attribute_page::NAME_MAX];
+        let name = if let Some(suffix) = requested {
+            let end = prefix.len().checked_add(suffix.len()).ok_or(EOVERFLOW)?;
+            let full_name = full_name.get_mut(..end).ok_or(enodata())?;
+            full_name[..prefix.len()].copy_from_slice(prefix);
+            full_name[prefix.len()..].copy_from_slice(suffix);
+            Some(&full_name[..])
+        } else {
+            None
+        };
         let mut count = 0usize;
-        namespace_tree::walk_attributes(root, geometry, inode, pages, |at, page| read(at, page),
+        namespace_tree::walk_attributes(root, geometry, inode, name, pages, |at, page| read(at, page),
             |at, page| {
                 let leaf = AttributeLeaf::decode(page, at, geometry).ok_or(euclean())?;
                 for entry in leaf.records().filter(|entry| entry.inode == inode) {
-                    if let Some(requested) = requested {
-                        if entry.name.strip_prefix(prefix) != Some(requested) {
+                    if let Some(name) = name {
+                        if entry.name != name {
                             continue;
                         }
                         found = true;

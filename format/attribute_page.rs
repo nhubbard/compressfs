@@ -592,6 +592,23 @@ mod tests {
             ]
         );
         assert!(walk(root, Index::Directory).is_err());
+        let selected = |name| {
+            let mut visited = Vec::new();
+            namespace_tree::walk_attributes(
+                root_address, geometry, 2, Some(name), &mut [[0; PAGE_SIZE]; 2],
+                |address, page| -> io::Result<()> {
+                    visited.push(address);
+                    *page = if address == root_address { root }
+                        else { leaves[usize::from(address == leaf_addresses[1])] };
+                    Ok(())
+                },
+                |_, _| Ok(()),
+            ).unwrap();
+            visited
+        };
+        assert_eq!(selected(b"user.b"), [root_address, leaf_addresses[1]]);
+        assert_eq!(selected(b"user.a"), [root_address, leaf_addresses[0]]);
+        assert_eq!(selected(b"user.0"), [root_address]);
 
         children[1].lower.name = b"user.c";
         Branch::encode(

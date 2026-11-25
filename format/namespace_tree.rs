@@ -250,7 +250,7 @@ pub(crate) fn walk_directory<E: From<Invalid>>(
         root,
         Index::Directory,
         geometry,
-        Some(parent),
+        Some(Selection::Number(parent)),
         scratch,
         read,
         |address, _, leaf| leaf.map_or(Ok(()), |page| visit(address, page)),
@@ -263,19 +263,29 @@ pub(crate) fn walk_attributes<E: From<Invalid>>(
     root: u64,
     geometry: Geometry,
     inode: u64,
+    name: Option<&[u8]>,
     scratch: &mut [Page],
     read: impl FnMut(u64, &mut Page) -> Result<(), E>,
     mut visit: impl FnMut(u64, &Page) -> Result<(), E>,
 ) -> Result<(), E> {
-    walk_selected(root, Index::Attribute, geometry, Some(inode), scratch, read,
+    let selection = name.map_or(Selection::Number(inode), |name| {
+        Selection::Exact(Key { number: inode, name })
+    });
+    walk_selected(root, Index::Attribute, geometry, Some(selection), scratch, read,
         |address, _, leaf| leaf.map_or(Ok(()), |page| visit(address, page)))
+}
+
+#[derive(Clone, Copy)]
+enum Selection<'a> {
+    Number(u64),
+    Exact(Key<'a>),
 }
 
 fn walk_selected<E: From<Invalid>>(
     root: u64,
     index: Index,
     geometry: Geometry,
-    parent: Option<u64>,
+    selection: Option<Selection<'_>>,
     scratch: &mut [Page],
     mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
     mut visit: impl FnMut(u64, u8, Option<&Page>) -> Result<(), E>,
@@ -284,7 +294,7 @@ fn walk_selected<E: From<Invalid>>(
         reference: Reference<'_>,
         index: Index,
         geometry: Geometry,
-        parent: Option<u64>,
+        selection: Option<Selection<'_>>,
         scratch: &mut [Page],
         read: &mut impl FnMut(u64, &mut Page) -> Result<(), E>,
         visit: &mut impl FnMut(u64, u8, Option<&Page>) -> Result<(), E>,
@@ -306,15 +316,25 @@ fn walk_selected<E: From<Invalid>>(
             let mut children = branch.children().peekable();
             while let Some(child) = children.next() {
                 let upper = children.peek().map(|next| next.lower).or(reference.upper);
-                if let Some(parent) = parent {
-                    if child.lower.number > parent {
-                        break;
+                match selection {
+                    Some(Selection::Exact(key)) => {
+                        if child.lower > key {
+                            break;
+                        }
+                        if upper.is_some_and(|upper| upper <= key) {
+                            continue;
+                        }
                     }
-                    // A child can contain earlier names of the same parent
-                    // as the next child's lower key.
-                    if upper.is_some_and(|upper| upper.number < parent) {
-                        continue;
+                    Some(Selection::Number(number)) => {
+                        if child.lower.number > number {
+                            break;
+                        }
+                        // The preceding child can contain earlier names of this inode.
+                        if upper.is_some_and(|upper| upper.number < number) {
+                            continue;
+                        }
                     }
+                    None => {}
                 }
                 descend(
                     Reference {
@@ -325,7 +345,7 @@ fn walk_selected<E: From<Invalid>>(
                     },
                     index,
                     geometry,
-                    parent,
+                    selection,
                     remaining,
                     read,
                     visit,
@@ -385,7 +405,7 @@ fn walk_selected<E: From<Invalid>>(
             },
             index,
             geometry,
-            parent,
+            selection,
             scratch,
             &mut read,
             &mut visit,
