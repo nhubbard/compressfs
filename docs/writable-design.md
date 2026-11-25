@@ -67,8 +67,10 @@ field is zero. The leaf checksum covers inline bytes. Inline values
 range from zero to 1,024 bytes. Larger values use a separate aligned
 allocation up to 65,536 bytes. Their checksum covers the exact value
 length, and allocation claims cover the block-rounded range.
-The codec is tested independently. Checkpoint roots and VFS operations
-still need to integrate it before a volume can store attributes.
+Read-only fsck verifies attribute-capable checkpoint pairs, including
+inode ownership, checksums, and allocation conflicts across retained
+checkpoints. Formatting, repair and salvage, and kernel mount support
+still need to integrate this format before it can be used on a volume.
 
 The attribute-capable header keeps the extended indexed magic and
 stores `CFSATTR1` at byte 72 followed by a little-endian 64-bit root at

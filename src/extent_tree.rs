@@ -262,7 +262,11 @@ impl AllocationUsage {
     }
 
     pub(crate) fn claim_namespace_page(&mut self, offset: u64) -> io::Result<()> {
-        let end = offset + PAGE_SIZE as u64;
+        self.claim_metadata_range(offset..offset + PAGE_SIZE as u64)
+    }
+
+    pub(crate) fn claim_metadata_range(&mut self, range: core::ops::Range<u64>) -> io::Result<()> {
+        let (offset, end) = (range.start, range.end);
         if self
             .occupied
             .range(..end)

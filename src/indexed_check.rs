@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 use crate::{
+    attribute_page::{self, Value},
     check::{verify_paged_payload, verify_paged_payload_bytes},
     directory_page::{DirectoryLeaf, DirectoryRecord},
     extent_tree::{self, PAGE_SIZE},
     extent_wire::{Geometry, PayloadTotals},
     format::{CHUNK, MAX_STORED},
     indexed_checkpoint::{
-        IndexedCheckpoint, IndexedCheckpoints, IndexedFormat, InvalidIndexedCheckpoint,
+        load_attribute_pair, IndexedCheckpoint, IndexedCheckpoints, IndexedFormat,
+        InvalidIndexedCheckpoint,
     },
     inode_page::{InodeLeaf, InodeRecord},
     namespace_tree::{self, Index},
@@ -19,13 +21,26 @@ fn malformed(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-impl From<InvalidIndexedCheckpoint> for io::Error {
-    fn from(error: InvalidIndexedCheckpoint) -> Self {
-        malformed(match error {
-            InvalidIndexedCheckpoint::Invalid => "invalid indexed checkpoint set",
-            InvalidIndexedCheckpoint::UnsupportedFields => "unsupported indexed checkpoint fields",
+impl std::fmt::Display for InvalidIndexedCheckpoint {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Invalid => "invalid indexed checkpoint set",
+            Self::UnsupportedFields => "unsupported indexed checkpoint fields",
         })
     }
+}
+
+impl std::error::Error for InvalidIndexedCheckpoint {}
+
+impl From<InvalidIndexedCheckpoint> for io::Error {
+    fn from(error: InvalidIndexedCheckpoint) -> Self {
+        io::Error::new(io::ErrorKind::InvalidData, error)
+    }
+}
+
+fn unsupported_fields(error: &io::Error) -> bool {
+    error.get_ref().and_then(|cause| cause.downcast_ref::<InvalidIndexedCheckpoint>())
+        == Some(&InvalidIndexedCheckpoint::UnsupportedFields)
 }
 
 struct InodeUsage {
@@ -219,7 +234,9 @@ fn load_readable(file: &File, capacity: u64) -> io::Result<IndexedCheckpoints> {
                 result => result,
             }
         });
-    selected.map_err(|error| unreadable.unwrap_or(error))
+    selected.map_err(|error| {
+        if unsupported_fields(&error) { error } else { unreadable.unwrap_or(error) }
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -253,9 +270,18 @@ pub(crate) fn verify(
     file: &File,
     retained: &IndexedCheckpoints,
 ) -> io::Result<(NamespaceTotals, extent_tree::AllocationUsage)> {
+    let (totals, usage) = verify_layout(file, retained)?;
+    verify_payloads(file, retained, &usage)?;
+    Ok((totals, usage))
+}
+
+fn verify_payloads(
+    file: &File,
+    retained: &IndexedCheckpoints,
+    usage: &extent_tree::AllocationUsage,
+) -> io::Result<()> {
     let mut decoded = vec![0; CHUNK];
     let mut decoder = crate::codec::Decoder::default();
-    let (totals, usage) = verify_layout(file, retained)?;
     let mut sequences = [retained.current.sequence; 2];
     if let Some(previous) = retained.previous {
         sequences[0] = previous.sequence;
@@ -264,8 +290,7 @@ pub(crate) fn verify(
         sequences,
         |offset, bytes| file.read_exact_at(bytes, offset),
         |extent, bytes| verify_paged_payload_bytes(extent, bytes, &mut decoded, &mut decoder),
-    )?;
-    Ok((totals, usage))
+    )
 }
 
 pub(crate) fn read_link_target(
@@ -299,6 +324,16 @@ fn verify_layout_with_link_targets(
     retained: &IndexedCheckpoints,
     verify_link_targets: bool,
     file_selection: FileSelection,
+) -> io::Result<(NamespaceTotals, extent_tree::AllocationUsage)> {
+    verify_layout_with_attributes(file, retained, verify_link_targets, file_selection, [0; 2])
+}
+
+fn verify_layout_with_attributes(
+    file: &File,
+    retained: &IndexedCheckpoints,
+    verify_link_targets: bool,
+    file_selection: FileSelection,
+    attribute_roots: [u64; 2],
 ) -> io::Result<(NamespaceTotals, extent_tree::AllocationUsage)> {
     let read = |offset, page: &mut [u8; PAGE_SIZE]| file.read_exact_at(page, offset);
     let checkpoints: Vec<_> = retained
@@ -369,12 +404,53 @@ fn verify_layout_with_link_targets(
         .values()
         .filter(|(_, sequence)| *sequence != retained.current.sequence)
         .count() as u64;
-    let retained_only_bytes = (retained_namespace_pages + usage.nodes
+    let mut retained_only_bytes = (retained_namespace_pages + usage.nodes
         - usage.nodes_per_root[current_index])
         * PAGE_SIZE as u64
         + (usage.payload_bytes - usage.payload_per_root[current_index].allocated);
     for address in metadata.into_keys() {
         usage.claim_namespace_page(address)?;
+    }
+    if attribute_roots != [0; 2] {
+        let mut pages = vec![[0; PAGE_SIZE]; usize::from(namespace_tree::MAX_LEVEL) + 1];
+        let mut values = vec![0; 64 * 1024];
+        let mut claims = BTreeMap::new();
+        for (index, (checkpoint, namespace)) in checkpoints.iter().zip(&namespaces).enumerate() {
+            let geometry = Geometry::new(DATA_START, checkpoint.capacity, checkpoint.sequence)?;
+            attribute_page::verify_tree(
+                attribute_roots[index],
+                geometry,
+                (&mut pages, &mut values),
+                |offset, bytes| file.read_exact_at(bytes, offset),
+                |inode| namespace.contains_key(&inode),
+                |range, record| {
+                    let owner = record.map(|entry| {
+                        let Value::External { len, checksum, .. } = entry.value else {
+                            unreachable!("attribute value claim requires an external record");
+                        };
+                        (entry.inode, entry.name.to_vec(), len, checksum)
+                    });
+                    if let Some((end, previous_owner, last_index)) = claims.get_mut(&range.start) {
+                        if *end != range.end || *previous_owner != owner || *last_index == index {
+                            return Err(malformed("conflicting attribute allocation ownership"));
+                        }
+                        *last_index = index;
+                    } else {
+                        usage.claim_metadata_range(range.clone())?;
+                        claims.insert(range.start, (range.end, owner, index));
+                    }
+                    Ok(())
+                },
+            ).map_err(|error: io::Error| {
+                io::Error::new(error.kind(), format!(
+                    "checkpoint sequence {}, attribute index: {error}", checkpoint.sequence
+                ))
+            })?;
+        }
+        retained_only_bytes += claims.iter()
+            .filter(|(_, (_, _, index))| *index != current_index)
+            .map(|(start, (end, _, _))| end - start)
+            .sum::<u64>();
     }
     for (checkpoint, namespace) in checkpoints.iter().zip(&namespaces) {
         if let Some(inode) = namespace
@@ -417,8 +493,37 @@ fn verify_layout_with_link_targets(
     Ok((totals, usage))
 }
 
+fn check_attributes(file: &File, capacity: u64) -> io::Result<u8> {
+    let (current, previous, degraded) =
+        load_attribute_pair(capacity, &mut [0; PAGE_SIZE], |offset, page| {
+            file.read_exact_at(page, offset)
+        })?;
+    let roots = previous.map_or([current.root, 0], |previous| [previous.root, current.root]);
+    let retained = IndexedCheckpoints {
+        current: current.base,
+        previous: previous.map(|checkpoint| checkpoint.base),
+        degraded,
+    };
+    let (totals, usage) =
+        verify_layout_with_attributes(file, &retained, true, FileSelection::None, roots)?;
+    verify_payloads(file, &retained, &usage)?;
+    if degraded {
+        eprintln!("fsck.compressfs: verified attribute-capable indexed sequence {}, alternate checkpoint invalid", current.base.sequence);
+        Ok(4)
+    } else {
+        println!("Verified attribute-capable indexed sequence {}, {} inode(s), {} unique payload(s)",
+            current.base.sequence, totals.inodes, usage.payloads);
+        Ok(0)
+    }
+}
+
 pub(crate) fn check(file: &File, capacity: u64) -> io::Result<u8> {
-    let retained = load_readable(file, capacity)?;
+    let retained = match load_readable(file, capacity) {
+        Err(error) if unsupported_fields(&error) => {
+            return check_attributes(file, capacity);
+        }
+        result => result?,
+    };
     let (totals, usage) = match verify(file, &retained) {
         Ok(verified) => verified,
         Err(error) if retained.previous.is_some() && recoverable(&error) => {
@@ -949,6 +1054,67 @@ pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fsck_verifies_attribute_allocations_across_retained_checkpoints() {
+        use crate::{
+            attribute_page::{Attribute, AttributeLeaf},
+            indexed_checkpoint::AttributeCheckpoint,
+        };
+        use std::fs::OpenOptions;
+
+        const BLOCK: u64 = PAGE_SIZE as u64;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("fsck-attributes-{}", std::process::id()));
+        let file = OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let capacity = 16 * BLOCK;
+        file.set_len(capacity).unwrap();
+        let base = IndexedCheckpoint {
+            format: IndexedFormat::Extended,
+            uuid: [1; 16],
+            capacity,
+            sequence: 0,
+            inode_root: DATA_START,
+            directory_root: 0,
+            extent_root: 0,
+            next_inode: 2,
+        };
+        let mut page = [0; PAGE_SIZE];
+        InodeLeaf::encode(
+            &mut page, DATA_START, DATA_START, capacity,
+            &[InodeRecord {
+                number: 1, size: 0, allocated: 0, uid: 0, gid: 0, links: 2,
+                mode: 0o040755, atime_ns: 0, mtime_ns: 0, ctime_ns: 0,
+            }],
+        ).unwrap();
+        file.write_all_at(&page, DATA_START).unwrap();
+        let root = DATA_START + BLOCK;
+        let value_offset = root + BLOCK;
+        let data = [7; PAGE_SIZE];
+        file.write_all_at(&data, value_offset).unwrap();
+        let write_leaf = |offset, name| {
+            let geometry = Geometry::new(DATA_START, capacity, 1).unwrap();
+            let mut page = [0; PAGE_SIZE];
+            AttributeLeaf::encode(&mut page, root, geometry, &[Attribute {
+                inode: 1, name,
+                value: Value::External { offset, len: 2048, checksum: crate::crc32(&data[..2048]) },
+            }]).unwrap();
+            file.write_all_at(&page, root).unwrap();
+        };
+        write_leaf(value_offset, b"user.test");
+        for sequence in 0..2 {
+            let base = IndexedCheckpoint { sequence, ..base };
+            AttributeCheckpoint { base, root }.encode(&mut page).unwrap();
+            file.write_all_at(&page, base.slot_offset()).unwrap();
+        }
+        assert_eq!(check(&file, capacity).unwrap(), 0);
+        file.write_all_at(&[0], value_offset).unwrap();
+        assert!(check(&file, capacity).unwrap_err().to_string().contains("invalid attribute value checksum"));
+        write_leaf(DATA_START, b"user.test");
+        assert!(check(&file, capacity).unwrap_err().to_string().contains("overlaps"));
+    }
 
     #[test]
     fn checks_deep_directory_ancestry_and_rejects_disconnected_cycles() {
