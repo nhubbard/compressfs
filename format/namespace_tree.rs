@@ -7,6 +7,7 @@ use super::{
     inode_page::InodeLeaf,
 };
 use crate::{
+    attribute_page::{self, AttributeLeaf},
     extent_wire::{Geometry, Invalid, Page, PAGE_SIZE},
     format::crc32,
 };
@@ -21,6 +22,8 @@ pub const MAX_LEVEL: u8 = 8;
 pub enum Index {
     Inode = 1,
     Directory = 2,
+    #[allow(dead_code, reason = "attribute checkpoint integration follows")]
+    Attribute = 3,
 }
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -76,6 +79,7 @@ fn valid_child(child: Child<'_>, index: Index, geometry: Geometry, address: u64)
                         .iter()
                         .any(|&byte| byte == 0 || byte == b'/')
             }
+            Index::Attribute => attribute_page::valid_name(child.lower.name),
         }
 }
 
@@ -341,6 +345,14 @@ fn walk_selected<E: From<Invalid>>(
                     .map_err(|_| Invalid("invalid directory index leaf"))?;
                     reference.validate(leaf.records().map(|entry| Key {
                         number: entry.parent,
+                        name: entry.name,
+                    }))?;
+                }
+                Index::Attribute => {
+                    let leaf = AttributeLeaf::decode(page, reference.address, geometry)
+                        .ok_or(Invalid("invalid attribute index leaf"))?;
+                    reference.validate(leaf.records().map(|entry| Key {
+                        number: entry.inode,
                         name: entry.name,
                     }))?;
                 }

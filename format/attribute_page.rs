@@ -4,8 +4,13 @@
 
 use crate::{
     extent_wire::{valid_offset, Geometry, Page, PAGE_SIZE},
+    slotted_leaf::{u16_at, SlottedLeaf},
+};
+
+#[cfg(test)]
+use crate::{
     format::crc32,
-    slotted_leaf::{u16_at, SlottedLeaf, CRC, HEADER, SLOT},
+    slotted_leaf::{CRC, HEADER, SLOT},
 };
 
 const MAGIC: &[u8; 8] = b"CFSXAT01";
@@ -37,18 +42,7 @@ impl<'a> Attribute<'a> {
     }
 
     fn valid(self, geometry: Geometry, leaf: u64) -> bool {
-        if self.inode == 0
-            || self.name.len() > NAME_MAX
-            || self.name.contains(&0)
-            || self.name.starts_with(b"system.compressfs.")
-            || ![b"user.".as_slice(), b"trusted.", b"security.", b"system."]
-                .into_iter()
-                .any(|prefix| {
-                    self.name
-                        .strip_prefix(prefix)
-                        .is_some_and(|suffix| !suffix.is_empty())
-                })
-        {
+        if self.inode == 0 || !valid_name(self.name) {
             return false;
         }
         match self.value {
@@ -72,6 +66,18 @@ impl<'a> Attribute<'a> {
                 Value::External { .. } => 0,
             }
     }
+}
+
+pub(crate) fn valid_name(name: &[u8]) -> bool {
+    name.len() <= NAME_MAX
+        && !name.contains(&0)
+        && !name.starts_with(b"system.compressfs.")
+        && [b"user.".as_slice(), b"trusted.", b"security.", b"system."]
+            .into_iter()
+            .any(|prefix| {
+                name.strip_prefix(prefix)
+                    .is_some_and(|suffix| !suffix.is_empty())
+            })
 }
 
 fn decode_record(bytes: &[u8]) -> Option<Attribute<'_>> {
@@ -120,6 +126,7 @@ impl<'a> AttributeLeaf<'a> {
             .map(|index| decode_record(self.0.row(index)).expect("validated attribute row"))
     }
 
+    #[cfg(test)]
     pub(crate) fn encode(
         page: &mut Page,
         address: u64,
@@ -212,6 +219,102 @@ mod tests {
         );
         page[24] ^= 1;
         assert!(AttributeLeaf::decode(&page, LEAF, geometry).is_none());
+    }
+
+    #[test]
+    fn attribute_tree_enforces_branch_bounds_and_index_type() {
+        use crate::namespace_tree::{self, Branch, Child, Index, Key};
+        use std::io;
+
+        let root_address = LEAF;
+        let leaf_addresses = [3 * BLOCK, 4 * BLOCK];
+        let geometry = Geometry::new(LEAF, 32 * BLOCK, 1).unwrap();
+        let attributes = [
+            Attribute {
+                inode: 2,
+                name: b"user.a",
+                value: Value::Inline(b"one"),
+            },
+            Attribute {
+                inode: 2,
+                name: b"user.b",
+                value: Value::Inline(b"two"),
+            },
+        ];
+        let mut children = [0, 1].map(|index| Child {
+            lower: Key {
+                number: attributes[index].inode,
+                name: attributes[index].name,
+            },
+            address: leaf_addresses[index],
+        });
+        let mut leaves = [[0; PAGE_SIZE]; 2];
+        for i in 0..2 {
+            AttributeLeaf::encode(
+                &mut leaves[i],
+                leaf_addresses[i],
+                geometry,
+                &attributes[i..=i],
+            )
+            .unwrap();
+        }
+        let mut root = [0; PAGE_SIZE];
+        Branch::encode(
+            &mut root,
+            Index::Attribute,
+            geometry,
+            root_address,
+            1,
+            &children,
+        )
+        .unwrap();
+        let walk = |root, index| {
+            let mut pages = Vec::new();
+            namespace_tree::walk(
+                root_address,
+                index,
+                geometry,
+                &mut [[0; PAGE_SIZE]; 2],
+                |at, page| -> io::Result<()> {
+                    *page = match at {
+                        at if at == root_address => root,
+                        at if at == leaf_addresses[0] => leaves[0],
+                        at if at == leaf_addresses[1] => leaves[1],
+                        _ => panic!("unexpected attribute page"),
+                    };
+                    Ok(())
+                },
+                |at, leaf| {
+                    pages.push((at, leaf.is_some()));
+                    Ok(())
+                },
+            )?;
+            Ok::<_, io::Error>(pages)
+        };
+        assert_eq!(
+            walk(root, Index::Attribute).unwrap(),
+            [
+                (root_address, false),
+                (leaf_addresses[0], true),
+                (leaf_addresses[1], true)
+            ]
+        );
+        assert!(walk(root, Index::Directory).is_err());
+
+        children[1].lower.name = b"user.c";
+        Branch::encode(
+            &mut root,
+            Index::Attribute,
+            geometry,
+            root_address,
+            1,
+            &children,
+        )
+        .unwrap();
+        assert!(walk(root, Index::Attribute)
+            .unwrap_err()
+            .to_string()
+            .contains("outside its key range"));
     }
 
     #[test]

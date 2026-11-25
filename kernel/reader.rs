@@ -50,6 +50,8 @@ mod zstd;
 mod zstd_frame;
 #[path = "../format/slotted_leaf.rs"]
 mod slotted_leaf;
+#[path = "../format/attribute_page.rs"]
+mod attribute_page;
 use disk_v2::{Checkpoint, Range, View};
 
 const MAX_BATCH_CHUNKS: usize = 8;
