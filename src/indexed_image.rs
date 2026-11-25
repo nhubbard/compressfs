@@ -6,7 +6,7 @@ use crate::{
     extent_wire::Geometry,
     format::{crc32, CHUNK, MAX_STORED},
     indexed_check,
-    indexed_checkpoint::{IndexedCheckpoint, IndexedCheckpoints, IndexedFormat},
+    indexed_checkpoint::{AttributeCheckpoint, IndexedCheckpoint, IndexedCheckpoints, IndexedFormat},
     inode_page::{InodeLeaf, InodeRecord, MAX_LINK_TARGET, MAX_RECORDS},
     invalid,
     namespace_tree::{self, Branch, Child, Index, Key, MAX_LEVEL},
@@ -31,7 +31,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed verify-checkpoint SOURCE [--previous]\n       mkcompressfs --indexed inspect-file SOURCE INODE [--previous]\n       mkcompressfs --indexed convert-copy SOURCE OUTPUT\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE] [--previous]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous] [--output FILE]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed readlink SOURCE INODE [--previous]\n       mkcompressfs --indexed stat SOURCE INODE [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed chown SOURCE INODE UID GID\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format|--attribute-format]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format|--attribute-format]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed verify-checkpoint SOURCE [--previous]\n       mkcompressfs --indexed inspect-file SOURCE INODE [--previous]\n       mkcompressfs --indexed convert-copy SOURCE OUTPUT\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE] [--previous]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous] [--output FILE]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed readlink SOURCE INODE [--previous]\n       mkcompressfs --indexed stat SOURCE INODE [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed chown SOURCE INODE UID GID\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
 
 struct Input {
     inode: InodeRecord,
@@ -1195,11 +1195,16 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     };
     let mut preserve_mtime = false;
     let mut disk_format = IndexedFormat::Classic;
+    let mut attributes = false;
     for option in options {
         match option.to_str() {
             Some("--preserve-mtime") if !preserve_mtime => preserve_mtime = true,
             Some("--extended-format") if disk_format == IndexedFormat::Classic => {
                 disk_format = IndexedFormat::Extended
+            }
+            Some("--attribute-format") if disk_format == IndexedFormat::Classic => {
+                disk_format = IndexedFormat::Extended;
+                attributes = true;
             }
             _ => return Err(invalid(USAGE)),
         }
@@ -1225,12 +1230,12 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             }
             publish(target, |image| {
                 image.set_len(capacity)?;
-                format(image, capacity, id, source, preserve_mtime, disk_format)
+                format(image, capacity, id, source, preserve_mtime, disk_format, attributes)
             })
         }
         Some("format-device") if capacity_or_force == "--force" => {
             let (device, capacity) = open_empty_format_device(target)?;
-            format(&device, capacity, id, source, preserve_mtime, disk_format)
+            format(&device, capacity, id, source, preserve_mtime, disk_format, attributes)
         }
         _ => Err(invalid(USAGE)),
     }
@@ -1277,7 +1282,7 @@ pub fn format_empty_device(device: &Path, id: [u8; 16]) -> io::Result<()> {
         source: None,
         target: None,
     });
-    write_image(&image, capacity, id, tree, IndexedFormat::Extended)
+    write_image(&image, capacity, id, tree, IndexedFormat::Extended, false)
 }
 
 fn format(
@@ -1287,6 +1292,7 @@ fn format(
     source: &Path,
     preserve_mtime: bool,
     disk_format: IndexedFormat,
+    attributes: bool,
 ) -> io::Result<()> {
     let mut tree = SourceTree {
         preserve_mtime,
@@ -1294,7 +1300,7 @@ fn format(
         ..SourceTree::default()
     };
     tree.collect(source)?;
-    write_image(image, capacity, id, tree, disk_format)
+    write_image(image, capacity, id, tree, disk_format, attributes)
 }
 
 fn write_image(
@@ -1303,6 +1309,7 @@ fn write_image(
     id: [u8; 16],
     mut tree: SourceTree,
     disk_format: IndexedFormat,
+    attributes: bool,
 ) -> io::Result<()> {
     let chunk_count = tree
         .inputs
@@ -1420,6 +1427,29 @@ fn write_image(
     checkpoint.encode(&mut page)?;
     indexed_check::verify(image, &expected)?;
     tree.verify_sources()?;
+    if attributes {
+        let first = AttributeCheckpoint { base: checkpoint, root: 0 };
+        let second = AttributeCheckpoint {
+            base: IndexedCheckpoint { sequence: 1, ..checkpoint },
+            ..first
+        };
+        for slot in [first, second] {
+            slot.encode(&mut page)?;
+            publish_slot(
+                slot.base.slot_offset(),
+                &page,
+                |offset, page| image.write_all_at(page, offset),
+                || image.sync_all(),
+            ).map_err(PublishFailure::into_error)?;
+        }
+        if indexed_check::load_attributes(image, capacity, true)? != (second, Some(first), false) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "formatted attribute checkpoint readback mismatch",
+            ));
+        }
+        return Ok(());
+    }
     publish_slot(
         0,
         &page,
@@ -1509,7 +1539,7 @@ mod tests {
         // Two slots, one extent leaf, one payload, and one inode leaf fit.
         // The directory leaf needs one more page.
         let capacity = 5 * PAGE_SIZE as u64;
-        let error = write_image(&output, capacity, [1; 16], tree, IndexedFormat::Classic)
+        let error = write_image(&output, capacity, [1; 16], tree, IndexedFormat::Classic, false)
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
         assert_eq!(output.metadata().unwrap().len(), 0);
@@ -1554,7 +1584,7 @@ mod tests {
             .unwrap();
         let capacity = 1024 * 1024;
         image.set_len(capacity).unwrap();
-        format(&image, capacity, [1; 16], &source, false, IndexedFormat::Classic).unwrap();
+        format(&image, capacity, [1; 16], &source, false, IndexedFormat::Classic, false).unwrap();
         let checkpoint = indexed_check::load(&image, capacity).unwrap().current;
         assert_eq!(find_inode(&image, checkpoint, 258).unwrap().size, 5);
         assert_eq!(find_inode(&image, checkpoint, 259).unwrap().size, 4);

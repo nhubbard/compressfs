@@ -70,9 +70,11 @@ length, and allocation claims cover the block-rounded range.
 Read-only fsck verifies attribute-capable checkpoint pairs, including
 inode ownership, checksums, and allocation conflicts across retained
 checkpoints. Repair can rebuild a damaged peer in place or publish a
-verified copy with the surviving attribute allocations. Formatting,
-salvage, and kernel mount support still need to integrate this format
-before it can be used on a volume.
+verified copy with the surviving attribute allocations. The indexed
+formatter's experimental `--attribute-format` option creates two
+attribute-capable checkpoints with empty attribute indexes. It imports
+the source tree using the existing extended-format importer. Source
+xattr import, salvage, and kernel mount support are pending.
 
 The attribute-capable header keeps the extended indexed magic and
 stores `CFSATTR1` at byte 72 followed by a little-endian 64-bit root at

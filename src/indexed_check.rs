@@ -531,7 +531,7 @@ fn verify_attributes(
     Ok((totals, usage))
 }
 
-fn load_attributes(
+pub(crate) fn load_attributes(
     file: &File,
     capacity: u64,
     strict: bool,

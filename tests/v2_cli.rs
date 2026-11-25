@@ -2449,6 +2449,31 @@ fn indexed_conversion_preserves_both_checkpoints_and_source() {
 }
 
 #[test]
+fn indexed_formatter_publishes_two_attribute_capable_checkpoints() {
+    let scratch = Scratch::create();
+    let source = scratch.0.join("tree");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("sample"), [42; 4096]).unwrap();
+    for image in ["first", "second"] {
+        let output = scratch.run_version("--indexed", &[
+            "format", image, "65536", "1bfb0449885b9ae2ce530fa87a304326",
+            "tree", "--attribute-format",
+        ]);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(scratch.fsck(&["-n", image]).status.code(), Some(0));
+    }
+    let bytes = fs::read(scratch.0.join("first")).unwrap();
+    assert_eq!(bytes, fs::read(scratch.0.join("second")).unwrap());
+    for offset in [0, 4096] {
+        assert_eq!(&bytes[offset + 72..offset + 80], b"CFSATTR1");
+        assert_eq!(&bytes[offset + 80..offset + 88], &[0; 8]);
+    }
+    let legacy = scratch.run_version("--indexed", &["inspect", "first"]);
+    assert!(!legacy.status.success());
+    assert!(String::from_utf8_lossy(&legacy.stderr).contains("unsupported indexed checkpoint fields"));
+}
+
+#[test]
 fn indexed_formatter_imports_links_only_in_the_extended_format() {
     use std::os::unix::{ffi::OsStrExt, fs::symlink};
     let target = b"../dangling\xff";
