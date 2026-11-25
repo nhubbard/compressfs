@@ -317,6 +317,9 @@ its compressed contents, and refusal of the offline check while mounted.
 ## Build an image
 
 Install a userspace Rust toolchain, Cargo, and the libzstd and SQLite development files.
+The Makefile defaults build and test scratch files to `build/scratch`.
+VMs use a separate disposable workspace under `build/` that the runner
+removes after each run.
 Inputs must be regular files and should stay stable while the image is built.
 The builder checks each input's identity, size, and modification and
 change timestamps before and after reading it. The indexed formatter also

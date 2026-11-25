@@ -149,8 +149,9 @@ mkdir -p "$(dirname "$log")" build
 : > "$log"
 work=$(mktemp -d "$PWD/build/vm.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
+export TMPDIR="$work"
 mkdir -p "$work/root/"{dev,mnt,fixtures}
-TMPDIR="$work" "$cc" -static -O2 -Wall -Wextra -Werror tests/guest.c -o "$work/root/init"
+"$cc" -static -O2 -Wall -Wextra -Werror tests/guest.c -o "$work/root/init"
 stage_module() {
   case "$1" in
     *.zst) zstd -qdc -- "$1" > "$2" ;;
@@ -362,7 +363,7 @@ elif [[ "$mode" == --indexed-format ]]; then
   make_nvme_partition 1
 elif [[ "$mode" == --indexed-mkfs ]]; then
   if [[ "${VM_PARTITION_WORKLOAD:-0}" == 1 ]]; then
-    TMPDIR="$work" "${WORKLOAD_RUSTC:-rustc}" --edition=2021 -O -D warnings tests/partition-workload.rs \
+    "${WORKLOAD_RUSTC:-rustc}" --edition=2021 -O -D warnings tests/partition-workload.rs \
       -o "$work/partition-workload"
     stage_tool "$work/partition-workload" /partition-workload
     stage_tool "${CFSSTAT:-target/release/cfsstat}" /cfsstat

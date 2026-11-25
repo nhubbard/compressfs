@@ -6,9 +6,15 @@ PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 SBINDIR ?= $(PREFIX)/sbin
 REQUIRE_MODULE_SIGNATURE ?= 0
+export TMPDIR ?= $(CURDIR)/build/scratch
 
 .PHONY: all module tools install-tools test vm-test vm-powercut vm-writeback-fault vm-io-trace vm-write-io-trace vm-read-fault vm-checkpoint-read-fault vm-paged-checkpoint-read-fault vm-payload-write-fault vm-punch-fault vm-reclaim-fault check clean
 all: tools module
+
+tools module test clean: | build/scratch
+
+build/scratch:
+	mkdir -p "$@"
 
 tools:
 	$(CARGO) build --release
