@@ -9527,8 +9527,11 @@ static void verify_indexed_attributes(void)
 		run_partition_command(format);
 		verify_attribute_enospc(nvme_devices[3]);
 	}
-	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
-	      "mount verified attribute volume");
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
+	      "mount attribute volume read-only with implicit allocation verification");
+	root = open_file(ROOT);
+	check(report_metric(root, STATS_XATTR, "free_data_bytes") > 0 && close(root) == 0,
+	      "implicitly verified read-only mount reports allocation totals");
 	fd = open_file(ROOT "/sample");
 	check(read(fd, contents, sizeof(contents)) == sizeof(contents) &&
 	      !memcmp(contents, "attribute volume", sizeof(contents)),
@@ -9549,14 +9552,14 @@ static void verify_indexed_attributes(void)
 	      flistxattr(fd, names, sizeof(expected_names) - 1) == -1 && errno == ERANGE,
 	      "list accounting and persistent attribute names");
 	check(close(fd) == 0 && umount(ROOT) == 0, "unmount attribute volume");
-	check(mount(bad_device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == -1 &&
+	check(mount(bad_device, ROOT, "compressfs", MS_RDONLY, NULL) == -1 &&
 	      errno == EUCLEAN, "reject damaged attribute values in both checkpoints");
 	if (!nvme)
-		check(mount("/dev/vdd", ROOT, "compressfs", MS_RDONLY, "verify_allocations") == -1 &&
+		check(mount("/dev/vdd", ROOT, "compressfs", MS_RDONLY, NULL) == -1 &&
 		      errno == EOPNOTSUPP &&
 		      mount("/dev/vdd", ROOT, "compressfs", 0, NULL) == -1 && errno == EOPNOTSUPP,
 		      "reject a volume with a security label the filesystem cannot enforce");
-	check(mount(acl_device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	check(mount(acl_device, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
 	      "mount persistent POSIX ACLs read-only");
 	fd = open_file(ROOT "/sample");
 	check(fgetxattr(fd, "system.posix_acl_access", value, sizeof(value)) == 44,

@@ -4176,9 +4176,11 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 					       &s->commit.degraded, &s->indexed_fallback_error);
 			if (!ret) {
 				s->commit.version = CFS_INDEXED_VERSION;
-				if (IS_ENABLED(CONFIG_FS_POSIX_ACL) &&
-				    cfs_indexed_has_attribute_index(s->metadata))
-					sb->s_flags |= SB_POSIXACL;
+				if (cfs_indexed_has_attribute_index(s->metadata)) {
+					verify = true;
+					if (IS_ENABLED(CONFIG_FS_POSIX_ACL))
+						sb->s_flags |= SB_POSIXACL;
+				}
 			}
 		}
 		if (ret == -EUCLEAN && probe_io_error)

@@ -92,7 +92,7 @@ checkpoint that creates a file or directory.
 Salvage copies preserve inline values and
 relocate verified external values. They report and omit damaged
 external values. Attribute-capable volumes mount
-with allocation verification, which is automatic for writable mounts.
+with mandatory allocation verification, including read-only mounts.
 Mount checks the attribute index and external values in each retained
 generation. On those mounts,
 `getxattr` and `listxattr` expose persistent `user.*` attributes on

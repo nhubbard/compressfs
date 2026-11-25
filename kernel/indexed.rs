@@ -1286,7 +1286,7 @@ unsafe extern "C" fn cfs_load_indexed(
         let mut current_attributes = None;
         let mut previous_attributes = None;
         let mut retained = match IndexedCheckpoints::load(capacity, slot, &mut read) {
-            Err(error) if error == eopnotsupp() && verify => {
+            Err(error) if error == eopnotsupp() => {
                 let (current, previous, degraded) =
                     load_attribute_pair(capacity, slot, &mut read)?;
                 current_attributes = Some(current.root);
@@ -1299,6 +1299,9 @@ unsafe extern "C" fn cfs_load_indexed(
             }
             selected => selected.map_err(|error| if read_error { EIO } else { error })?,
         };
+        // Attribute ownership must be verified before exposing xattrs or ACLs,
+        // including on a plain read-only mount.
+        let verify = verify || current_attributes.is_some();
         if writable && !verify {
             return Err(EROFS);
         }
