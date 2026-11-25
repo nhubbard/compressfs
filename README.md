@@ -141,8 +141,9 @@ host built for a newer CPU.
 To exercise a real Lean compiler on the disposable partition, set
 `VM_LEAN_TOOLCHAIN` to a Lean 4.33.1 toolchain directory and run
 `make vm-nvme-indexed-format` with `VM_MEMORY_MIB=1536`. Use a
-guest-compatible `GUEST_FSCK_RUNTIME` containing Lean's shared libraries
-and their dependencies alongside the partition tools' runtime. The guest
+guest-compatible `GUEST_FSCK_RUNTIME` containing the system libraries
+used by Lean and the partition tools. The runner stages Lean's own shared
+libraries directly from the toolchain. The guest
 adds 512 declarations to `tests/lean/Fixture.lean` inside the guest
 fixture, then compiles it into `.olean`, `.ilean`, and C files on
 CompressFS. The probe compares all three outputs byte for byte with a

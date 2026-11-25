@@ -128,18 +128,30 @@ stage_module "$module" "$work/root/compressfs.ko"
 
 stage_tool() {
   install -Dm755 -- "$1" "$work/root$2"
-  local interpreter libraries path source
+  local interpreter libraries path source normalized
+  local toolchain=${3:-} guest_prefix=${4:-}
+  local library_path="${GUEST_FSCK_RUNTIME:+$GUEST_FSCK_RUNTIME:}${LD_LIBRARY_PATH:-}"
   local -a paths
+  if [[ -n "$toolchain" ]]; then
+    library_path="$toolchain/lib/lean:$toolchain/lib${library_path:+:$library_path}"
+  fi
   # The host supplies a userspace runtime compatible with the guest CPU.
   interpreter=$(LC_ALL=C readelf -lW "$1" | sed -n 's/.*Requesting program interpreter: \([^]]*\)].*/\1/p')
   if [[ -n "$interpreter" ]]; then
-    libraries=$(LC_ALL=C LD_LIBRARY_PATH="${GUEST_FSCK_RUNTIME:+$GUEST_FSCK_RUNTIME:}${LD_LIBRARY_PATH:-}" ldd "$1")
+    libraries=$(LC_ALL=C LD_LIBRARY_PATH="$library_path" ldd "$1")
     if [[ "$libraries" == *"not found"* ]]; then
       printf '%s\n' "$libraries" >&2
       exit 1
     fi
     mapfile -t paths < <(awk '$2 == "=>" && $3 ~ /^\// {print $3}' <<< "$libraries")
     for path in "$interpreter" "${paths[@]}"; do
+      if [[ -n "$toolchain" ]]; then
+        normalized=$(realpath -ms -- "$path")
+        if [[ "$normalized" == "$toolchain/"* ]]; then
+          install -Dm755 -- "$normalized" "$work/root$guest_prefix/${normalized#"$toolchain/"}"
+          continue
+        fi
+      fi
       source=$path
       if [[ -n "${GUEST_FSCK_RUNTIME:-}" ]]; then
         source=$GUEST_FSCK_RUNTIME/${path##*/}
@@ -231,8 +243,9 @@ elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
   before_trim=$(stat -c %b "$work/powercut.cfs")
 elif [[ "$mode" == --indexed-format ]]; then
   if [[ -n "${VM_LEAN_TOOLCHAIN:-}" ]]; then
-    stage_tool "$VM_LEAN_TOOLCHAIN/bin/lean" /opt/lean/bin/lean
-    for file in "$VM_LEAN_TOOLCHAIN"/lib/lean/Init/Prelude.*; do
+    lean_toolchain=$(realpath -e -- "$VM_LEAN_TOOLCHAIN")
+    stage_tool "$lean_toolchain/bin/lean" /opt/lean/bin/lean "$lean_toolchain" /opt/lean
+    for file in "$lean_toolchain"/lib/lean/Init/Prelude.*; do
       install -Dm644 "$file" "$work/root/opt/lean/lib/lean/Init/${file##*/}"
     done
     install -Dm644 tests/lean/Fixture.lean "$work/root/fixtures/Fixture.lean"
