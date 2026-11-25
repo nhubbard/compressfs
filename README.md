@@ -97,6 +97,9 @@ guest runs use the default workload plus 96 separately published
 artifacts on a 64 MiB partition. The guest runs offline fsck before
 read-only verification. The host then compares the full MiB on each
 side of the partition and checks the extracted partition with fsck.
+Set `VM_PARTITION_NAMESPACE=1` alongside `VM_PARTITION_WORKLOAD=1`
+to publish and verify another 1,024 empty files across four directories.
+For a standalone namespace run, set `SLOTS` to zero.
 
 The formatter accepts `--extended-format` for new indexed volumes.
 This selects checkpoint magic `CFSPG003` and requires updated kernel

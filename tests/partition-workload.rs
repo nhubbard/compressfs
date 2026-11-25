@@ -233,20 +233,20 @@ fn main() -> io::Result<()> {
     let directory = args.next().ok_or_else(usage)?;
     let root = Path::new(&directory);
     let mut sizes: [usize; 4] = [4, 32, 4, 1];
-    for size in &mut sizes {
+    for (index, size) in sizes.iter_mut().enumerate() {
         if let Some(argument) = args.next() {
             *size = argument
                 .to_str()
                 .and_then(|value| value.parse().ok())
-                .filter(|&value| value > 0)
+                .filter(|&value| value > 0 || index == 1)
                 .ok_or_else(usage)?;
         }
     }
     let [workers, slots, rounds, files] = sizes;
-    let total = slots
-        .checked_mul(STRIDE)
-        .and_then(|bytes| bytes.checked_mul(workers))
-        .and_then(|bytes| bytes.checked_mul(files))
+    let total = workers
+        .checked_mul(files)
+        .and_then(|count| count.checked_mul(slots))
+        .and_then(|records| records.checked_mul(STRIDE))
         .filter(|&bytes| bytes <= i64::MAX as usize)
         .ok_or_else(usage)?;
     if args.next().is_some() {

@@ -1288,6 +1288,9 @@ if [[ "$mode" == --indexed-write-enospc ]]; then
   probe_marker=COMPRESSFS_INDEXED_WRITE_ENOSPC_PASS
 elif [[ "$mode" == --indexed-mkfs ]]; then
   cmdline+=" compressfs_io_probe=indexed-mkfs"
+  if [[ "${VM_PARTITION_WORKLOAD:-0}" == 1 && "${VM_PARTITION_NAMESPACE:-0}" == 1 ]]; then
+    cmdline+=" compressfs_qualification_namespace=1"
+  fi
   if [[ "${VM_PARTITION_WORKLOAD:-0}" == 1 && -n "${VM_LEAN_TOOLCHAIN:-}" ]]; then
     cmdline+=" compressfs_lean_builds=$lean_builds"
   fi

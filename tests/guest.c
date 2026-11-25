@@ -8600,11 +8600,16 @@ static void verify_indexed_mkfs(void)
 		char *args[] = {"/partition-workload", "write", ROOT "/qualification", NULL};
 		char *artifacts[] = {"/partition-workload", "write", ROOT "/artifacts",
 				     "4", "2", "2", "24", NULL};
+		char *namespace[] = {"/partition-workload", "write", ROOT "/namespace",
+				     "4", "0", "1", "256", NULL};
+		bool wide_namespace = getenv("compressfs_qualification_namespace") != NULL;
 
 		check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
 		      "mount the formatted partition for qualification");
 		run_partition_command(args);
 		run_partition_command(artifacts);
+		if (wide_namespace)
+			run_partition_command(namespace);
 		bool lean = access("/opt/lean/bin/lean", X_OK) == 0;
 
 		if (lean) {
@@ -8624,6 +8629,11 @@ static void verify_indexed_mkfs(void)
 		artifacts[1] = "verify";
 		run_partition_command(args);
 		run_partition_command(artifacts);
+		if (wide_namespace) {
+			namespace[1] = "verify";
+			run_partition_command(namespace);
+			puts("VM: 1024 separately published empty files verified after remount");
+		}
 		if (lean) {
 			compare_partition_lean_outputs();
 			consume_partition_lean();
