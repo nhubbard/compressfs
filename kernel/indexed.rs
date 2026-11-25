@@ -1892,6 +1892,7 @@ unsafe fn stage_indexed_extent<'a>(
     let mut obsolete_count = 0;
     let root = path.replace(
         extent,
+        extent_wire::EditGeneration::Successor,
         plan.metadata(),
         sibling,
         |offset, page| {

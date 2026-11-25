@@ -571,6 +571,7 @@ pub fn replace_extent(
     )?
     .replace(
         replacement,
+        crate::extent_wire::EditGeneration::Successor,
         metadata,
         &mut [0; PAGE_SIZE],
         read,
@@ -1025,6 +1026,7 @@ mod tests {
         let new = path
             .replace(
                 replacement,
+                crate::extent_wire::EditGeneration::Successor,
                 &metadata,
                 &mut sibling,
                 |_, _| -> io::Result<()> { panic!("prepared split reread its cached parent") },
@@ -1051,6 +1053,83 @@ mod tests {
             Some(replacement)
         );
         verify_retained_allocations((root, 0), (new, 1), block, capacity, read).unwrap();
+    }
+
+    #[test]
+    fn successive_private_extent_edits_share_one_successor_generation() {
+        use crate::extent_wire::EditGeneration::{Staged, Successor};
+
+        let block = PAGE_SIZE as u64;
+        let capacity = 16 * block;
+        let old_root = 2 * block;
+        let first_key = (1, 0);
+        let second_key = (1, 1);
+        let mut disk = BTreeMap::from([(old_root, page(old_root, 0, &[(first_key, 3 * block)]))]);
+
+        let mut edit = |root, sequence, key, generation, payload, metadata, mode| {
+            let mut scratch = [0; PAGE_SIZE];
+            let mut sibling = [0; PAGE_SIZE];
+            let mut output = BTreeMap::new();
+            let read = |offset, dest: &mut Page| -> io::Result<()> {
+                *dest = disk[&offset];
+                Ok(())
+            };
+            let path = crate::extent_wire::update_path(
+                root, Geometry::new(block, capacity, sequence)?, key, true,
+                &mut scratch, &mut [], read,
+            )?;
+            let extent = Extent {
+                offset: payload,
+                generation,
+                stored: 1,
+                logical: 1,
+                visible: 1,
+                codec: 0,
+                crc: 0,
+            };
+            let result = path.replace(
+                extent, mode, &[metadata], &mut sibling, read,
+                |offset, bytes| {
+                    output.insert(offset, *bytes);
+                    Ok::<_, io::Error>(())
+                },
+                |_| {},
+            );
+            if result.is_err() {
+                assert!(output.is_empty());
+            }
+            let root = result?;
+            disk.extend(output);
+            Ok::<_, io::Error>(root)
+        };
+
+        assert!(edit(old_root, 0, first_key, 1, old_root, 5 * block, Successor).is_err());
+        assert!(edit(old_root, 0, first_key, 1, 3 * block, 5 * block, Successor).is_err());
+        assert!(edit(old_root, 0, first_key, 1, 4 * block, 3 * block, Successor).is_err());
+        let private = edit(old_root, 0, first_key, 1, 4 * block, 5 * block, Successor).unwrap();
+        assert!(edit(private, 1, second_key, 1, 6 * block, 7 * block, Successor).is_err());
+        let final_root = edit(private, 1, second_key, 1, 6 * block, 7 * block, Staged).unwrap();
+
+        let read = |offset, dest: &mut Page| -> io::Result<()> {
+            *dest = disk[&offset];
+            Ok(())
+        };
+        for (root, sequence, key, expected) in [
+            (old_root, 0, first_key, Some((3 * block, 0))),
+            (old_root, 0, second_key, None),
+            (private, 1, first_key, Some((4 * block, 1))),
+            (private, 1, second_key, None),
+            (final_root, 1, first_key, Some((4 * block, 1))),
+            (final_root, 1, second_key, Some((6 * block, 1))),
+        ] {
+            assert_eq!(
+                lookup(root, block, capacity, sequence, key, read)
+                    .unwrap()
+                    .map(|extent| (extent.offset, extent.generation)),
+                expected,
+            );
+        }
+        verify_retained_allocations((old_root, 0), (final_root, 1), block, capacity, read).unwrap();
     }
 
     #[test]

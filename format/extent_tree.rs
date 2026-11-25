@@ -552,6 +552,14 @@ pub(crate) enum ReplaceError {
 
 pub(crate) const MAX_UPDATE_PAGES: usize = 2 * (MAX_LEVEL as usize + 1);
 
+/// Extent generation to write relative to the root being edited.
+pub(crate) enum EditGeneration {
+    Successor,
+    /// The input root is already private to the successor being built.
+    #[allow(dead_code, reason = "used when composing staged edits")]
+    Staged,
+}
+
 pub(crate) struct UpdatePath<'a> {
     page: &'a mut Page,
     ancestor_pages: &'a mut [Page],
@@ -673,6 +681,7 @@ impl UpdatePath<'_> {
     pub(crate) fn replace<E: From<Invalid> + From<ReplaceError>>(
         self,
         replacement: Extent,
+        generation: EditGeneration,
         metadata: &[u64],
         sibling: &mut Page,
         mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
@@ -695,14 +704,15 @@ impl UpdatePath<'_> {
         if metadata.len() > MAX_UPDATE_PAGES {
             return Err(Invalid("too many replacement metadata pages").into());
         }
-        let sequence = geometry
-            .sequence
-            .checked_add(1)
-            .ok_or(Invalid("paged checkpoint sequence exhausted"))?;
+        let sequence = match generation {
+            EditGeneration::Successor => geometry
+                .sequence
+                .checked_add(1)
+                .ok_or(Invalid("extent checkpoint sequence exhausted"))?,
+            EditGeneration::Staged => geometry.sequence,
+        };
         if replacement.generation != sequence {
-            return Err(
-                Invalid("replacement extent generation does not match next checkpoint").into(),
-            );
+            return Err(Invalid("replacement extent generation does not match edit").into());
         }
         let mut row = [0; LEAF_ROW];
         put_extent(&mut row, target, replacement);
@@ -720,13 +730,23 @@ impl UpdatePath<'_> {
         if metadata.len() < required {
             return Err(ReplaceError::NoSpace.into());
         }
-        if root != 0
-            && (metadata.contains(&leaf.offset)
-                || parents[..depth]
-                    .iter()
-                    .any(|(node, _)| metadata.contains(&node.offset)))
-        {
-            return Err(Invalid("replacement reservation overlaps the old path").into());
+        if root != 0 {
+            let payload = replacement.offset..payload_end;
+            let mut path = core::iter::once(leaf.offset)
+                .chain(parents[..depth].iter().map(|(node, _)| node.offset));
+            if path.any(|address| metadata.contains(&address) || payload.contains(&address)) {
+                return Err(Invalid("replacement reservation overlaps the old path").into());
+            }
+            if let Some(previous) = old {
+                let previous_end = previous.offset
+                    + u64::from(previous.stored).next_multiple_of(PAGE_SIZE as u64);
+                let previous_payload = previous.offset..previous_end;
+                if (payload.start < previous_payload.end && previous_payload.start < payload.end)
+                    || metadata.iter().any(|address| previous_payload.contains(address))
+                {
+                    return Err(Invalid("replacement reservation overlaps the old payload").into());
+                }
+            }
         }
 
         if root != 0 {

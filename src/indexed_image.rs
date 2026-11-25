@@ -778,6 +778,7 @@ fn recompress(source: &Path, number: u64, chunk: u32, level: i32) -> io::Result<
     };
     let extent_root = path.replace(
         replacement,
+        crate::extent_wire::EditGeneration::Successor,
         plan.metadata(),
         &mut [0; PAGE_SIZE],
         read,

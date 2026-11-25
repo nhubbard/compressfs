@@ -1009,7 +1009,7 @@ unsafe fn publish_paged_extent(
     let mut segments = [WriteSegment::new(plan.payload, payload); extent_wire::MAX_UPDATE_PAGES + 1];
     let mut count = 1;
     let extent_root = path.replace(
-        replacement, plan.metadata(), sibling,
+        replacement, extent_wire::EditGeneration::Successor, plan.metadata(), sibling,
         |offset, page| {
             // SAFETY: The caller keeps the live device pinned and page writable.
             kernel::error::to_result(unsafe {
