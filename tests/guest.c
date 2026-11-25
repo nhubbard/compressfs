@@ -1545,6 +1545,38 @@ static void expect_format_device_at(const char *device, const char *format,
 	      WEXITSTATUS(status) == expected, "device formatter exit status");
 }
 
+static void verify_undersized_format_device(void)
+{
+	int output[2], status;
+	char error[256];
+	const char *image = "/fixtures/format-device";
+
+	check(truncate(image, 4096) == 0, "shrink the blank loop fixture to one checkpoint");
+	int loop = attach("format-device", 1);
+
+	check(pipe(output) == 0, "capture undersized formatter diagnostic");
+	pid_t child = fork();
+
+	check(child >= 0, "fork undersized device preflight");
+	if (!child) {
+		close(output[0]);
+		if (dup2(output[1], STDERR_FILENO) < 0)
+			_exit(127);
+		close(output[1]);
+		execl("/mkfs.compressfs", "mkfs.compressfs", "--check", LOOP, NULL);
+		_exit(127);
+	}
+	close(output[1]);
+	FILE *stream = fdopen(output[0], "r");
+
+	check(stream && fgets(error, sizeof(error), stream) &&
+	      strstr(error, "no storage space"), "preflight reports insufficient checkpoint capacity");
+	check(fclose(stream) == 0 && waitpid(child, &status, 0) == child &&
+	      WIFEXITED(status) && WEXITSTATUS(status) == 1, "undersized device preflight fails");
+	detach(loop);
+	check(truncate(image, 2 * 1024 * 1024) == 0, "restore the blank loop fixture capacity");
+}
+
 static void expect_format_device(int expected)
 {
 	expect_format_device_at(LOOP, "--v3", "sample", NULL, NULL, expected);
@@ -1592,6 +1624,7 @@ static void verify_block_format(void)
 	unsigned long long mounted[sizeof(fields) / sizeof(fields[0])];
 	char offline[1024];
 	char live_report[1024];
+	verify_undersized_format_device();
 	int loop = attach("format-device", 1);
 	struct statfs space;
 	int fd;

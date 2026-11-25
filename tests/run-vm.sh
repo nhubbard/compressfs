@@ -582,6 +582,7 @@ else
   if [[ "${GUEST_FSCK:-0}" == 1 ]]; then
     stage_tool "$fsck" /fsck.compressfs
     stage_tool "$mkfs" /mkcompressfs
+    stage_tool "${MKFS_HELPER:-target/release/mkfs-compressfs}" /mkfs.compressfs
     truncate -s 2M "$work/root/fixtures/format-device"
     stage_tool "${CFSSTAT:-target/release/cfsstat}" /cfsstat
   fi
