@@ -864,7 +864,22 @@ if [[ "$mode" == --indexed-punch-power-cut ]]; then
   clean_cmdline=$cmdline
   probe=indexed-punch
   case "$stage" in
-    '') attach_nvme "$drive" ;;
+    '')
+      if [[ "${VM_INDEXED_SYNC_DELAY:-0}" == 1 ]]; then
+        [[ "$operation" == write ]]
+        cat > "$work/sync-delay.conf" <<'RULE'
+[inject-error]
+event = "flush_to_disk"
+errno = "0"
+delay-ns = "1000000000"
+once = "on"
+RULE
+        attach_nvme "blkdebug:$work/sync-delay.conf:$drive"
+        cmdline+=" compressfs_indexed_sync_delay=1"
+      else
+        attach_nvme "$drive"
+      fi
+      ;;
     preflush|final)
       cat > "$work/punch-blkdebug.conf" <<'RULE'
 [inject-error]

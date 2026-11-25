@@ -573,6 +573,7 @@ fn write_delta(database: &Path, from: i64, to: i64, output: &mut dyn Write) -> i
                 | "mount_id_hi"
                 | "mount_id_lo"
                 | "sequence"
+                | "checkpoint_slot_busy"
                 | "read_workspaces"
                 | "max_folio_order"
                 | "encode_workspace_bytes"
@@ -1148,8 +1149,8 @@ mod tests {
             )
             .unwrap();
         };
-        sample(1, b"version=1\nmount_id_hi=18446744073709551615\nmount_id_lo=8\nread_bytes=1\nencode_workspace_bytes=8192\nsequence=2\n");
-        sample(2, b"version=1\nmount_id_hi=18446744073709551615\nmount_id_lo=8\nread_bytes=18446744073709551615\nencode_workspace_bytes=4096\nsequence=5\n");
+        sample(1, b"version=1\nmount_id_hi=18446744073709551615\nmount_id_lo=8\nread_bytes=1\ncheckpoint_slot_busy=1\nencode_workspace_bytes=8192\nsequence=2\n");
+        sample(2, b"version=1\nmount_id_hi=18446744073709551615\nmount_id_lo=8\nread_bytes=18446744073709551615\ncheckpoint_slot_busy=0\nencode_workspace_bytes=4096\nsequence=5\n");
         sample(
             3,
             b"version=1\nmount_id_hi=18446744073709551615\nmount_id_lo=9\nread_bytes=2\n",

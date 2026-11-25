@@ -3616,7 +3616,7 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_SNAPSHOT_READ_WAIT_NS] = "snapshot_read_wait_ns",
 	};
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
-	char header[192];
+	char header[224];
 	size_t len;
 	int ret = -ERANGE;
 
@@ -3625,9 +3625,10 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 	down_read(&s->snapshot_lock);
 	len = scnprintf(header, sizeof(header),
 			"version=1\nmount_id_hi=%llu\nmount_id_lo=%llu\n"
-			"sequence=%llu\n"
+			"sequence=%llu\ncheckpoint_slot_busy=%u\n"
 			"read_workspaces=%u\nmax_folio_order=%u\nread_iter_bytes=%llu\n",
 			s->mount_id[0], s->mount_id[1], s->commit.sequence,
+			cfs_checkpoint_busy(s),
 			s->read_workspaces, s->max_folio_order,
 			(u64)percpu_counter_sum(&s->read_iter_bytes));
 	if (buffer) {

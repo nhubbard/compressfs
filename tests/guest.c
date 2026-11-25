@@ -6561,6 +6561,38 @@ static void verify_recovered_indexed_overwrite(void)
 	puts("COMPRESSFS_INDEXED_OVERWRITE_RECOVERED");
 }
 
+static ssize_t indexed_write_during_syncfs(int fd, int root)
+{
+	unsigned long long waits = io_metric(root, "checkpoint_slot_waits");
+	pid_t child = fork();
+	int status;
+
+	check(child >= 0, "fork the delayed indexed writer");
+	if (child == 0) {
+		check(pwrite(fd, "new-data", 8, 2 * CHUNK - 4) == 8, "publish the delayed write");
+		_exit(0);
+	}
+	for (unsigned int attempt = 0; attempt < 400 &&
+	     !io_metric(root, "checkpoint_slot_busy"); attempt++)
+		usleep(5000);
+	check(io_metric(root, "checkpoint_slot_busy") == 1 &&
+	      report_metric(root, STATS_XATTR, "sequence") == 0,
+	      "observe the old checkpoint while the writer owns the slot");
+	int clean = open_file(ROOT "/tail");
+	char byte;
+
+	check(pread(clean, &byte, 1, 0) == 1 && byte == 'D' && close(clean) == 0,
+	      "read an unrelated inode while the checkpoint slot is held");
+	check(syncfs(root) == 0 && io_metric(root, "checkpoint_slot_waits") > waits &&
+	      !io_metric(root, "checkpoint_slot_busy") &&
+	      report_metric(root, STATS_XATTR, "sequence") == 1,
+	      "syncfs waits for and observes indexed publication");
+	check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+	      WEXITSTATUS(status) == 0, "join the delayed indexed writer");
+	puts("VM: syncfs waited for delayed indexed publication");
+	return 8;
+}
+
 static void indexed_punch_powercut(bool fault, bool final)
 {
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed punch devtmpfs");
@@ -6575,7 +6607,9 @@ static void indexed_punch_powercut(bool fault, bool final)
 	bool write_fault = getenv("compressfs_indexed_fault_write") != NULL;
 
 	check(fd >= 0, "open indexed punch power-cut file");
-	ssize_t operation = write_fault ? pwrite(fd, "new-data", 8, 2 * CHUNK - 4) :
+	ssize_t operation = getenv("compressfs_indexed_sync_delay") ?
+		indexed_write_during_syncfs(fd, root) :
+		write_fault ? pwrite(fd, "new-data", 8, 2 * CHUNK - 4) :
 		fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, CHUNK - 4, CHUNK + 8);
 	int error = errno;
 

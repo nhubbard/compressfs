@@ -671,7 +671,9 @@ recompression skips it.
 The worker pins the affected inode while a pending overlay exists. On a
 commit error it records the mapping error and retains the overlay until
 unmount. `sync_fs` checks checkpoint state under a shared snapshot lock
-and sleeps outside the lock while a publication is pending. It drains
+and sleeps outside the lock while a publication is pending. The
+`checkpoint_slot_busy` I/O field exposes this state, including discard
+reservations. SQLite saves it in samples and excludes it from counter deltas. It drains
 pending work before the filesystem freeze reaches
 the internal-writer barrier. Unmount drains and disables work before
 tearing down VFS state or releasing the block device. Synchronous flags
