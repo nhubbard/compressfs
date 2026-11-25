@@ -907,6 +907,7 @@ fn put_key(row: &mut [u8], key: Key) {
 #[derive(Clone, Copy)]
 pub(crate) struct Reservation {
     pub(crate) payload: u64,
+    payload_bytes: u64,
     pages: [u64; MAX_UPDATE_PAGES],
     count: usize,
 }
@@ -944,6 +945,7 @@ impl Reservation {
                 if let Some(payload) = payload {
                     return Some(Self {
                         payload,
+                        payload_bytes,
                         pages,
                         count,
                     });
@@ -951,6 +953,10 @@ impl Reservation {
             }
         }
         None
+    }
+
+    pub(crate) fn payload_range(&self) -> core::ops::Range<u64> {
+        self.payload..self.payload + self.payload_bytes
     }
 
     pub(crate) fn metadata(&self) -> &[u64] {

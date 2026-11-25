@@ -1748,7 +1748,7 @@ unsafe fn stage_indexed_chunk(
         .flat_map(|range| range.step_by(PAGE))
         .filter(|address| {
             !plan.metadata().contains(address)
-                && !(plan.payload..plan.payload + blocks).contains(address)
+                && !plan.payload_range().contains(address)
         });
     let mut inode_reservations = KVVec::new();
     let reserve = || -> Result<u64> {
@@ -1879,9 +1879,8 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
                         kept += 1;
                     }
                     reservations.truncate(kept);
-                    let payload = next.edit.payload;
                     let reserve = (|| -> Result {
-                        reservations.push(payload.offset..payload.end(), GFP_KERNEL)?;
+                        reservations.push(next.edit.reservation.payload_range(), GFP_KERNEL)?;
                         for &address in next.edit.reservation.metadata() {
                             reservations.push(address..address + PAGE as u64, GFP_KERNEL)?;
                         }
@@ -2143,7 +2142,12 @@ unsafe fn stage_indexed_extent<'a>(
     payload: &'a [u8],
     inode_pages: usize,
 ) -> Result<(u64, IndexedExtentEdit, IndexedWriteBatch<'a>)> {
-    extent.offset = plan.payload;
+    let range = plan.payload_range();
+    let reserved = range.end - range.start;
+    if reserved != payload.len() as u64 || reserved != super::disk_v2::blocks(u64::from(extent.stored)) {
+        return Err(EUCLEAN);
+    }
+    extent.offset = range.start;
     let mut batch = IndexedWriteBatch::new(plan.metadata().len() + inode_pages, Some((plan.payload, payload)))?;
     let old = path.old();
     let key = path.target();
@@ -2940,7 +2944,7 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
         let mut free = mount.free_offsets()?.filter(|offset| {
             extent_edit.as_ref().is_none_or(|edit| {
                 let plan = &edit.reservation;
-                *offset != plan.payload && !plan.metadata().contains(offset)
+                !plan.payload_range().contains(offset) && !plan.metadata().contains(offset)
             })
         });
         // SAFETY: The snapshot lock serializes reservations and the iterator
@@ -3732,7 +3736,7 @@ unsafe extern "C" fn cfs_recompress_prepare_indexed(
             .flat_map(|range| range.step_by(PAGE))
             .filter(|address| {
                 !plan.metadata().contains(address)
-                    && !(plan.payload..plan.payload + bytes).contains(address)
+                    && !plan.payload_range().contains(address)
             });
         let inode_root = edit_inode_tree(
             mount,

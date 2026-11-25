@@ -736,6 +736,7 @@ mod tests {
         let gaps = || [4096..8192, 12288..24576, 32768..36864];
         let plan = crate::extent_wire::Reservation::plan(gaps(), 12288, 2).unwrap();
         assert_eq!(plan.payload, 12288);
+        assert_eq!(plan.payload_range(), 12288..24576);
         assert_eq!(plan.metadata(), &[4096, 32768]);
         assert!(crate::extent_wire::Reservation::plan(gaps(), 12288, 3).is_none());
         assert!(crate::extent_wire::Reservation::plan(gaps(), 16384, 1).is_none());
