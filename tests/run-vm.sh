@@ -660,6 +660,10 @@ if [[ "$mode" == --indexed-salvage ]]; then
   ) 2>&1 | tee "$log.decode-cache"
   rg -q '^COMPRESSFS_INDEXED_DECODE_CACHE_PASS[[:space:]]*$' "$log.decode-cache"
   rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log.decode-cache"
+  # Both failures use fsck exit status 8. Check that each injected
+  # condition reached its intended error path before the successful retry.
+  rg -q '^fsck\.compressfs: .*\(os error 16\)[[:space:]]*$' "$log.decode-cache"
+  rg -q '^fsck\.compressfs: .*\(os error 28\)[[:space:]]*$' "$log.decode-cache"
   if rg -n "$faults" "$log.decode-cache"; then exit 1; fi
   [[ "$before" == "$(sha256sum "$work/damaged.cfs")" ]]
 fi
