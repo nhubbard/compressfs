@@ -9379,6 +9379,58 @@ static void verify_indexed_attribute_fault(bool final, bool recovered, bool cut,
 	     "COMPRESSFS_INDEXED_ATTRIBUTE_FAULT_PASS");
 }
 
+static void exercise_attribute_tools(void)
+{
+	int fd = open(ROOT "/child/artifact", O_CREAT | O_EXCL | O_WRONLY, 0640);
+	char *copy[] = {"/bin/cp", "-a", ROOT "/child", ROOT "/copied", NULL};
+	char *archive[] = {"/bin/tar", "--acls", "--xattrs", "--xattrs-include=user.*",
+			   "-C", ROOT, "-cf", "/metadata.tar", "child", NULL};
+	char *extract[] = {"/bin/tar", "--acls", "--xattrs", "--xattrs-include=user.*",
+			   "-C", ROOT "/extracted", "-xf", "/metadata.tar", NULL};
+
+	check(fd >= 0 && write(fd, "payload", 7) == 7 &&
+	      fsetxattr(fd, "user.binary", "a\0b", 3, 0) == 0 && close(fd) == 0 &&
+	      link(ROOT "/child/artifact", ROOT "/child/alias") == 0,
+	      "prepare data, xattr, ACL and hard-link fixtures");
+	run_partition_command(copy);
+	run_partition_command(archive);
+	check(mkdir(ROOT "/extracted", 0700) == 0, "create archive extraction directory");
+	run_partition_command(extract);
+}
+
+static void verify_attribute_tools(void)
+{
+	const char *files[] = {ROOT "/child/artifact", ROOT "/copied/artifact",
+			       ROOT "/extracted/child/artifact"};
+	const char *aliases[] = {ROOT "/child/alias", ROOT "/copied/alias",
+				 ROOT "/extracted/child/alias"};
+	const char *directories[] = {ROOT "/child", ROOT "/copied", ROOT "/extracted/child"};
+	char access[64], default_acl[64], value[64];
+	ssize_t access_size = getxattr(files[0], "system.posix_acl_access", access, sizeof(access));
+	ssize_t default_size = getxattr(directories[0], "system.posix_acl_default",
+					default_acl, sizeof(default_acl));
+
+	check(access_size == 44 && default_size == 44, "read source ACLs after remount");
+	for (size_t i = 1; i < sizeof(files) / sizeof(files[0]); i++) {
+		struct stat file, alias;
+		int fd = open_file(files[i]);
+
+		check(fstat(fd, &file) == 0 && stat(aliases[i], &alias) == 0 &&
+		      (file.st_mode & 0777) == 0640 && file.st_nlink == 2 &&
+		      file.st_ino == alias.st_ino &&
+		      read(fd, value, sizeof(value)) == 7 && !memcmp(value, "payload", 7),
+		      "copy and archive preserve file mode, hard links and data");
+		check(fgetxattr(fd, "user.binary", value, sizeof(value)) == 3 &&
+		      !memcmp(value, "a\0b", 3) &&
+		      fgetxattr(fd, "system.posix_acl_access", value, sizeof(value)) == access_size &&
+		      !memcmp(value, access, access_size) && close(fd) == 0 &&
+		      getxattr(directories[i], "system.posix_acl_default", value, sizeof(value)) == default_size &&
+		      !memcmp(value, default_acl, default_size),
+		      "copy and archive preserve binary xattr and both ACL types");
+	}
+	puts("VM: cp and tar preserve indexed data and metadata after remount");
+}
+
 static void verify_indexed_attributes(void)
 {
 	char contents[16];
@@ -9476,6 +9528,9 @@ static void verify_indexed_attributes(void)
 	check(fsetxattr(fd, "system.posix_acl_access", value, 44, 0) == 0 &&
 	      fstat(fd, &inherited) == 0 && (inherited.st_mode & 0777) == 0600 &&
 	      close(fd) == 0, "publish access ACL mask and inode permissions together");
+	bool attribute_tools = getenv("compressfs_attribute_tools") != NULL;
+	if (attribute_tools)
+		exercise_attribute_tools();
 	check(umount(ROOT) == 0 &&
 	      mount("/dev/vdc", ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0 &&
 	      stat(ROOT "/sample", &inherited) == 0 && (inherited.st_mode & 0777) == 0600 &&
@@ -9484,8 +9539,11 @@ static void verify_indexed_attributes(void)
 	      getxattr(ROOT "/inherited", "system.posix_acl_access", value, sizeof(value)) == 44 &&
 	      value[30] == 0 &&
 	      stat(ROOT "/inherited", &inherited) == 0 && (inherited.st_mode & 0777) == 0600 &&
-	      getxattr(ROOT "/child", "system.posix_acl_default", value, sizeof(value)) == 44 &&
-	      umount(ROOT) == 0, "inherited ACLs survive remount");
+	      getxattr(ROOT "/child", "system.posix_acl_default", value, sizeof(value)) == 44,
+	      "inherited ACLs survive remount");
+	if (attribute_tools)
+		verify_attribute_tools();
+	check(umount(ROOT) == 0, "unmount verified ACL volume");
 	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
 	      "mount writable attribute volume");
 	fd = open(ROOT "/sample", O_RDWR);

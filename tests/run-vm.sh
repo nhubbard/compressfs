@@ -367,6 +367,15 @@ elif [[ "$mode" == --indexed-attributes ]]; then
   attribute_fault=${VM_ATTRIBUTE_FAULT:-none}
   if [[ "$attribute_fault" == none ]]; then
     stage_tool "$cfsstat" /cfsstat
+    if [[ "${VM_ATTRIBUTE_TOOLS:-0}" == 1 ]]; then
+      for tool in cp tar; do
+        if [[ -n "${GUEST_PARTITION_TOOLS:-}" ]]; then
+          stage_tool "$GUEST_PARTITION_TOOLS/$tool" "/bin/$tool"
+        else
+          stage_tool "$(command -v "$tool")" "/bin/$tool"
+        fi
+      done
+    fi
   fi
   mkdir "$work/tree"
   printf 'attribute volume' > "$work/tree/sample"
@@ -1423,6 +1432,9 @@ elif [[ "$mode" == --indexed-attributes ]]; then
   case "$attribute_fault" in
     none)
       cmdline+=" compressfs_io_probe=indexed-attributes"
+      if [[ "${VM_ATTRIBUTE_TOOLS:-0}" == 1 ]]; then
+        cmdline+=" compressfs_attribute_tools=1"
+      fi
       probe_marker=COMPRESSFS_INDEXED_ATTRIBUTES_PASS
       ;;
     cut|acl-cut)

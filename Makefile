@@ -260,6 +260,10 @@ vm-indexed-attributes: tools module
 	VM_ATTRIBUTE_FAULT=final VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-attributes}-final.log" ./tests/run-vm.sh --indexed-attributes
 	VM_ATTRIBUTE_FAULT=cut VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-attributes}-cut.log" ./tests/run-vm.sh --indexed-attributes
 
+.PHONY: vm-indexed-attribute-tools
+vm-indexed-attribute-tools: tools module
+	VM_ATTRIBUTE_FAULT=none VM_ATTRIBUTE_TOOLS=1 VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-attribute-tools}.log" ./tests/run-vm.sh --indexed-attributes
+
 .PHONY: vm-indexed-acl-recovery
 vm-indexed-acl-recovery: tools module
 	VM_ATTRIBUTE_FAULT=acl-preflush VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-acl}-preflush.log" ./tests/run-vm.sh --indexed-attributes

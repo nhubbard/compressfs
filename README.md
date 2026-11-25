@@ -70,11 +70,12 @@ partitions. The same filesystem driver mounts loop devices and direct
 partitions through the kernel block layer. An image file and a loop device
 are optional.
 
-Use regular files and directories for these experiments. General-purpose
-extended attributes, POSIX ACLs, and shared writable
-mappings are outside the current compatibility envelope. Recursive copies
-and archives involving those features can fail to preserve the source
-tree. Keep the original data on a mature filesystem while evaluating
+Use regular files and directories for these experiments. Indexed volumes
+created with `--attribute-format` support `user.*`, `trusted.*`, and
+POSIX ACLs. The VM suite verifies that recursive copies and archives
+preserve file data, hard links, user attributes, and ACLs. Persistent
+security labels and shared writable mappings are pending. Keep the
+original data on a mature filesystem while evaluating
 CompressFS. Physical-drive qualification and validation at the scale of
 the Lean workload are still pending. [Physical NVMe qualification runbook](docs/nvme-qualification.md)
 

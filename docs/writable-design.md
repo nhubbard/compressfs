@@ -171,6 +171,12 @@ mask and inode mode in the same checkpoint.
 chmod and separately kills QEMU after successful chmod and fsync.
 Offline fsck and a fresh guest verify that the ACL mask, inode mode,
 and ctime come from the same recovered generation.
+`make vm-indexed-attribute-tools` uses GNU `cp -a` and tar with ACL
+and xattr preservation enabled. It verifies both copies after remount,
+including hard-link identity, file bytes, a binary user xattr, access
+ACLs, and directory default ACLs. It accepts the same
+`GUEST_PARTITION_TOOLS` and `GUEST_FSCK_RUNTIME` settings as the
+partition workflow.
 
 ## Buffered writes and writeback
 
