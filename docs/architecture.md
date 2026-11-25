@@ -507,7 +507,7 @@ a volume sample.
   growth. Comparing it with encoding attempts shows how often the
   worker reused the workspace.
 - `encode_simple_successes` and `encode_simple_ns` count successfully
-  encoded Rust RLE frames and their encoder time, including foreground
+  encoded Rust literal/RLE frames and their encoder time, including foreground
   writes and background recompression. Publication has separate counters.
 - `encode_attempts`, `encode_input_bytes`, and `encode_ns` cover
   background Zstd encoding, including attempts that produce no committed
@@ -579,8 +579,10 @@ The offline checker decodes through libzstd. The kernel's
 `kernel/zstd.rs` wrapper owns a reusable decoder workspace and exposes
 bounded Rust slice operations. `kernel/zstd_glue.c` calls Linux's
 Zstd API with a workspace borrowed from Rust. Rust encodes uniform
-chunks and chunks with up to four long runs as Zstd RLE frames without
-scratch allocation. Mixed runs must each contain at least 32 bytes.
+chunks and chunks with long runs and small literal patches without
+scratch allocation. In a mixed chunk it represents runs of at least
+32 bytes as RLE blocks and groups shorter runs into literal blocks.
+The simple frame must save bytes and fit in one 4 KiB allocation block.
 Other chunks use the Linux encoder. The background worker owns one encoder
 workspace, allocates it on the first encode that needs it, grows it
 when the level or input requires more space, and reuses it until unmount.

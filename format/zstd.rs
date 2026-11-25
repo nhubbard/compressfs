@@ -18,9 +18,9 @@ fn little_endian(field: &[u8]) -> u64 {
     u64::from_le_bytes(bytes)
 }
 
-/// Encode one single-segment, dictionary-free RLE frame if it saves bytes.
+/// Encode a dictionary-free frame using literal and run-length blocks.
 #[allow(dead_code, reason = "used by the native kernel encoder")]
-pub(crate) fn encode_rle(mut input: &[u8]) -> Option<([u8; 25], usize)> {
+pub(crate) fn encode_simple(input: &[u8], output: &mut [u8]) -> Option<usize> {
     let size = input.len();
     let (descriptor, size_len, encoded_size) = match size {
         11..=255 => (0x20, 1, size),
@@ -28,28 +28,43 @@ pub(crate) fn encode_rle(mut input: &[u8]) -> Option<([u8; 25], usize)> {
         65792..=CHUNK => (0xa0, 4, size),
         _ => return None,
     };
-    let mut block_at = 5 + size_len;
-    let mut frame = [0; 25];
-    frame[..5].copy_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, descriptor]);
-    frame[5..block_at].copy_from_slice(&(encoded_size as u32).to_le_bytes()[..size_len]);
-    while let Some((&byte, rest)) = input.split_first() {
-        let output = frame.get_mut(block_at..block_at + 4)?;
-        let run = rest
-            .iter()
-            .position(|&other| other != byte)
-            .map_or(input.len(), |end| end + 1);
-        input = &input[run..];
-        // Leave short mixed runs to the general encoder, where matches can
-        // also span transitions. A uniform chunk needs just one block.
-        if run < 32 && run != size {
+    // Limit the fast path to one allocation block, and require a size win.
+    let limit = output.len().min(crate::disk_v2::BLOCK as usize).min(size - 1);
+    let output = &mut output[..limit];
+    let header = output.get_mut(..5 + size_len)?;
+    header[..5].copy_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, descriptor]);
+    header[5..].copy_from_slice(&(encoded_size as u32).to_le_bytes()[..size_len]);
+
+    let mut input_at = 0;
+    let mut literal_at = 0;
+    let mut block_at = header.len();
+    for run in input.chunk_by(|a, b| a == b) {
+        let end = input_at + run.len();
+        if run.len() >= 32 || run.len() == size {
+            if literal_at < input_at {
+                block_at += put_simple_block(&mut output[block_at..], &input[literal_at..input_at], false, false)?;
+            }
+            block_at += put_simple_block(&mut output[block_at..], run, true, end == size)?;
+            literal_at = end;
+        } else if end - literal_at + 3 > output.len() - block_at {
             return None;
         }
-        let block = ((run as u32) << 3) | 2 | u32::from(input.is_empty());
-        output[..3].copy_from_slice(&block.to_le_bytes()[..3]);
-        output[3] = byte;
-        block_at += output.len();
+        input_at = end;
     }
-    (block_at < size).then_some((frame, block_at))
+    if literal_at < size {
+        block_at += put_simple_block(&mut output[block_at..], &input[literal_at..], false, true)?;
+    }
+    Some(block_at)
+}
+
+#[allow(dead_code, reason = "used by the native kernel encoder")]
+fn put_simple_block(output: &mut [u8], data: &[u8], rle: bool, last: bool) -> Option<usize> {
+    let physical = if rle { &data[..1] } else { data };
+    let output = output.get_mut(..3 + physical.len())?;
+    let header = ((data.len() as u32) << 3) | (u32::from(rle) << 1) | u32::from(last);
+    output[..3].copy_from_slice(&header.to_le_bytes()[..3]);
+    output[3..].copy_from_slice(physical);
+    Some(output.len())
 }
 
 /// Check that the extent is exactly one dictionary-free frame with a known,

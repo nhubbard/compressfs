@@ -3226,9 +3226,12 @@ static void verify_paged(void)
 	check(fd >= 0 && posix_fadvise(fd, CHUNK - 4096, 8192, POSIX_FADV_WILLNEED) == 0 &&
 	      io_metric(root, "readahead_pairs") == 1,
 	      "paged writable readahead submits a pair");
+	unsigned long long simple = io_metric(root, "encode_simple_successes");
+
 	check(pwrite(fd, "R", 1, CHUNK) == 1 && fsync(fd) == 0 &&
-	      pread(fd, cross, 1, CHUNK) == 1 && cross[0] == 'R',
-	      "paged overwrite replaces prefetched bytes");
+	      io_metric(root, "encode_simple_successes") == simple + 1 &&
+	      pread(fd, cross, 2, CHUNK) == 2 && !memcmp(cross, "RB", 2),
+	      "paged overwrite stores a literal patch and a run in a native frame");
 	close(root);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount paired paged writer");
@@ -3613,9 +3616,15 @@ static void verify_paged(void)
 	check(pread(fd, cross, 2, CHUNK / 4 - 1) == 2 && !memcmp(cross, "ZY", 2),
 	      "read across the boundary between encoded runs");
 	close(root);
+	/* Alternating bytes are compressible by Zstd matches but cannot fit
+	 * into one allocation block as literals.
+	 */
+	for (size_t i = 0; i < 8192; i++)
+		chunk[i] = i % 2 ? 'A' : 'Q';
+	memcpy(chunk + 8192 - 4, "ZXYZ", 4);
+	check(pwrite(fd, chunk, 8192, CHUNK - 8192) == 8192 && fsync(fd) == 0,
+	      "patch a paged compressed chunk with alternating bytes");
 	free(chunk);
-	check(pwrite(fd, "XY", 2, CHUNK - 3) == 2 && fsync(fd) == 0,
-	      "patch bytes near the end of a paged compressed chunk");
 	root = open_file(ROOT);
 	check(io_metric(root, "encode_attempts") == 2 &&
 	      io_metric(root, "encode_simple_successes") == 1 &&

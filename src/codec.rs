@@ -189,28 +189,33 @@ mod tests {
     }
 
     #[test]
-    fn native_rle_frames_decode_with_libzstd() {
-        for size in [11, 255, 256, 65791, 65792, crate::format::CHUNK] {
-            let input = vec![b'R'; size];
-            let (frame, length) = zstd_frame::encode_rle(&input).unwrap();
-            assert!(length < size);
-            let mut output = vec![0; size];
+    fn native_literal_and_rle_frames_decode_with_libzstd() {
+        let mut frame = [0; 4096];
+        let mut roundtrip = |input: &[u8]| {
+            let length = zstd_frame::encode_simple(input, &mut frame).unwrap();
+            assert!(length < input.len());
+            let mut output = vec![0; input.len()];
             decode(&frame[..length], &mut output).unwrap();
             assert_eq!(output, input);
+            length
+        };
+        for size in [11, 255, 256, 65791, 65792, crate::format::CHUNK] {
+            roundtrip(&vec![b'R'; size]);
         }
-        assert!(zstd_frame::encode_rle(&[0; 10]).is_none());
-        assert!(zstd_frame::encode_rle(b"aaaaaaaaaaaaab").is_none());
-        let input: Vec<_> = (1..=4)
+        let mut input: Vec<_> = (1..=5)
             .flat_map(|byte| std::iter::repeat_n(byte, 8192))
             .collect();
-        let (frame, length) = zstd_frame::encode_rle(&input).unwrap();
-        assert_eq!(length, 23);
-        let mut output = vec![0; input.len()];
-        decode(&frame[..length], &mut output).unwrap();
-        assert_eq!(output, input);
-        let mut five_runs = input;
-        five_runs.extend([5; 32]);
-        assert!(zstd_frame::encode_rle(&five_runs).is_none());
+        assert_eq!(roundtrip(&input), 27);
+        input[0] = 99;
+        input[16382..16388].copy_from_slice(b"middle");
+        input.extend_from_slice(b"tail");
+        roundtrip(&input);
+
+        assert!(zstd_frame::encode_simple(&[0; 10], &mut frame).is_none());
+        assert!(zstd_frame::encode_simple(b"aaaaaaaaaaaaab", &mut frame).is_none());
+        let literals: Vec<_> = (0..8192).map(|index| (index % 251) as u8).collect();
+        assert!(zstd_frame::encode_simple(&literals, &mut frame).is_none());
+        assert!(zstd_frame::encode_simple(&input, &mut frame[..10]).is_none());
     }
 
     #[test]

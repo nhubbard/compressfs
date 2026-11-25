@@ -104,11 +104,7 @@ impl Encoder {
         if src.is_empty() || src.len() > crate::format::CHUNK || !matches!(level, 10 | 19) {
             return Ok((0, false));
         }
-        if let Some((frame, stored)) = zstd_frame::encode_rle(src) {
-            let Some(output) = dst.get_mut(..stored) else {
-                return Ok((0, false));
-            };
-            output.copy_from_slice(&frame[..stored]);
+        if let Some(stored) = zstd_frame::encode_simple(src, dst) {
             return Ok((stored, true));
         }
         // SAFETY: The capacity query takes validated scalar parameters.
