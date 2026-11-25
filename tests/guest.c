@@ -8651,8 +8651,17 @@ static void verify_indexed_wide(void)
 	      report_metric(root, STATS_XATTR, "mapped_bytes") == mapped + (compressed ? 1 : 2),
 	      "grow an existing extent and replace its cached accounting");
 	if (!compressed) {
+		unsigned long long sequence = report_metric(root, STATS_XATTR, "sequence");
+
+		validation = io_metric(root, "indexed_validation_ns");
+		start = monotonic_ns();
 		check(fchmod(fd, 0600) == 0 &&
-		      pwrite(fd, "W", 1, midpoint) == 1 && fsync(fd) == 0 &&
+		      report_metric(root, STATS_XATTR, "sequence") == sequence + 1,
+		      "publish the wide indexed mode change exactly once");
+		printf("VM: indexed wide chmod took %llu ms, validation %llu ms\n",
+		       (unsigned long long)((monotonic_ns() - start) / 1000000),
+		       (io_metric(root, "indexed_validation_ns") - validation) / 1000000);
+		check(pwrite(fd, "W", 1, midpoint) == 1 && fsync(fd) == 0 &&
 		      report_metric(root, STATS_XATTR, "raw_extents") == expected_raw &&
 		      report_metric(root, STATS_XATTR, "mapped_bytes") == mapped + 2,
 		      "replace an interior extent without changing allocation counts");

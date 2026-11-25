@@ -177,6 +177,10 @@ took 171–685 ms and 156 ms for mkdir and rename. On the 700 GB fixture,
 the updated run took 1,612 ms versus 833 ms in the baseline run. The
 1 MiB batch took 445 ms in both 700 GB runs. These samples leave a
 repeatable wall-time improvement unverified.
+The attribute-only path also copies unchanged claim runs. In two baseline
+and two updated runs of the million-extent 4 KiB fixture, chmod validation
+took 93–103 ms before and 71–88 ms after. All four runs verified the mode
+after remount and passed offline fsck.
 Reusing runs of verified
 extent claims reduced mkdir plus rename from 313 ms to 224 ms in
 one QEMU comparison on the million-extent fixture.

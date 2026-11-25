@@ -511,7 +511,7 @@ struct IndexedExtentEdit {
     payload: PagedClaim,
 }
 
-fn merge_verified_extent_claims(
+fn merge_verified_claims(
     edits: &[IndexedExtentEdit],
     previous: &PagedClaims,
     previous_inode_pages: &[PagedClaim],
@@ -982,7 +982,7 @@ fn load_namespace(
             let prior_claims = verified_extents.ok_or(EUCLEAN)?;
             // SAFETY: The clock takes no arguments and sb remains pinned for validation.
             let started = unsafe { super::cfs_measure_start() };
-            let staged = merge_verified_extent_claims(
+            let staged = merge_verified_claims(
                 extent_edits,
                 prior_claims,
                 &previous.inode_pages,
@@ -1333,10 +1333,6 @@ unsafe fn prepare_indexed_attrs(
             return Err(EUCLEAN);
         }
         sort_paged_claims(&mut inode_pages);
-        let unchanged = current_claims
-            .sorted
-            .iter()
-            .filter(|claim| claim.node_kind() != Index::Inode as u32);
         let mut claims = PagedClaims {
             sorted: KVVec::with_capacity(
                 current_claims.sorted.len().checked_add(inode_pages.len()).ok_or(EOVERFLOW)?,
@@ -1344,9 +1340,17 @@ unsafe fn prepare_indexed_attrs(
             )?,
             payload: current_claims.payload,
         };
-        for claim in merge_indexed_claims(inode_pages.iter(), unchanged) {
-            claims.sorted.push(*claim, GFP_KERNEL)?;
-        }
+        merge_verified_claims(
+            &[],
+            current_claims,
+            &mount.inode_pages,
+            &[],
+            &inode_pages,
+            |run| {
+                claims.sorted.extend_from_slice(run, GFP_KERNEL)?;
+                Ok(())
+            },
+        )?;
         // SAFETY: The device is pinned for checkpoint validation.
         let (space, gaps) =
             unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity) }?;

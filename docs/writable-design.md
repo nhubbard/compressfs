@@ -417,7 +417,9 @@ writer reacquires the lock before installing the replacement roots or
 recording a publication failure. The VFS directory locks still serialize
 lookups and mutations of the affected directories. Attribute updates
 that fit the existing inode record layout validate only the replacement
-inode tree and reuse verified extent claims.
+inode tree and reuse verified extent claims. The allocator locates the
+old inode pages in the verified map and copies unchanged claims in runs,
+including directory pages.
 
 A writable indexed mount can opt into the cold-data worker with
 `recompress=SECONDS`. With free space for a contiguous raw payload and
