@@ -801,6 +801,7 @@ fn write_delta(database: &Path, from: i64, to: i64, output: &mut dyn Write) -> i
         ("read_window", "read_ns", "read_windows"),
         ("write_window", "write_ns", "write_windows"),
         ("flush", "flush_ns", "flush_calls"),
+        ("discard", "discard_ns", "discard_calls"),
         ("payload_crc", "payload_crc_ns", "payload_crc_calls"),
         ("encode", "encode_ns", "encode_attempts"),
         ("decode", "decode_ns", "decode_attempts"),
@@ -1539,8 +1540,8 @@ mod tests {
         let scratch = scratch();
         let db = scratch.0.join("timings.sqlite");
         for (timestamp, counters) in [
-            (1, "read_ns=10\nread_windows=1\nflush_ns=2\nflush_calls=1\nwrite_ns=3\n"),
-            (2, "read_ns=40\nread_windows=3\nflush_ns=2\nflush_calls=1\nwrite_ns=4\n"),
+            (1, "read_ns=10\nread_windows=1\nflush_ns=2\nflush_calls=1\nwrite_ns=3\ndiscard_ns=5\ndiscard_calls=1\n"),
+            (2, "read_ns=40\nread_windows=3\nflush_ns=2\nflush_calls=1\nwrite_ns=4\ndiscard_ns=26\ndiscard_calls=4\n"),
         ] {
             let io = format!("version=1\nmount_id_hi=1\nmount_id_lo=2\n{counters}");
             save_sample(&db, Path::new("/volume"), timestamp, b"version=1\n", Some(io.as_bytes())).unwrap();
@@ -1548,7 +1549,7 @@ mod tests {
         let mut result = Vec::new();
         write_delta(&db, 1, 2, &mut result).unwrap();
         assert!(std::str::from_utf8(&result).unwrap().contains(
-            r#""mean_operation_ns":{"read_window":"15"}"#,
+            r#""mean_operation_ns":{"read_window":"15","discard":"7"}"#,
         ));
     }
 

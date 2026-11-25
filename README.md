@@ -765,8 +765,8 @@ bytes to returned read bytes or committed indexed write bytes.
 A value of 10,000 is one backing byte per user byte. Ratios are omitted
 when the user-byte increment is zero.
 `mean_operation_ns` divides the cumulative time increase by the operation
-count increase for timed stages such as backing read windows, encode,
-decode, and checkpoint validation. Fields require both counters and a
+count increase for timed stages such as backing read windows, discard,
+encode, decode, and checkpoint validation. Fields require both counters and a
 nonzero operation count.
 
 ## Offline filesystem checks
