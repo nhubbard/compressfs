@@ -74,6 +74,12 @@ if [[ "$sustained_mib" != 0 ]]; then
     exit 2
   fi
 fi
+sustained_passes=${VM_INDEXED_SUSTAINED_PASSES:-2}
+if [[ ! "$sustained_passes" =~ ^[1-9][0-9]{0,2}$ ]] ||
+   (( sustained_passes < 2 || sustained_passes > 255 || (sustained_mib == 0 && sustained_passes != 2) )); then
+  printf 'VM_INDEXED_SUSTAINED_PASSES requires a sustained workload and a pass count from 2 to 255\n' >&2
+  exit 2
+fi
 sustained_pressure=${VM_INDEXED_SUSTAINED_PRESSURE:-0}
 case "$sustained_pressure" in
   0) sustained_headroom=72 ;;
@@ -1299,7 +1305,7 @@ elif [[ "$mode" == --concurrent ]]; then
 elif [[ "$mode" == --concurrent-rw ]]; then
   cmdline+=" compressfs_io_probe=concurrent-rw"
   if [[ "$concurrent_format" == indexed ]]; then
-    cmdline+=" compressfs_concurrent_indexed=1 compressfs_sustained_mib=$sustained_mib"
+    cmdline+=" compressfs_concurrent_indexed=1 compressfs_sustained_mib=$sustained_mib compressfs_sustained_passes=$sustained_passes"
     if (( sustained_pressure )); then cmdline+=" compressfs_sustained_pressure=1"; fi
   fi
   probe_marker=COMPRESSFS_CONCURRENT_NVME_PASS
@@ -1373,12 +1379,13 @@ fi
 if (( sustained_mib )); then
   inode=$("$mkfs" --indexed ls "$work/powercut.cfs" | awk -F '\t' '$2 == "writer" {print $1}')
   [[ "$inode" =~ ^[1-9][0-9]*$ ]]
-  python3 - "$mkfs" "$work/powercut.cfs" "$inode" "$sustained_mib" "$sustained_pressure" <<'PYTHON' | tee -a "$log"
+  python3 - "$mkfs" "$work/powercut.cfs" "$inode" "$sustained_mib" "$sustained_pressure" "$sustained_passes" <<'PYTHON' | tee -a "$log"
 import struct
 import subprocess
 import sys
 
-mkfs, source, inode, mib, pressure = sys.argv[1:]
+mkfs, source, inode, mib, pressure, passes = sys.argv[1:]
+passes = int(passes)
 pressure = pressure == "1"
 mib = int(mib)
 batch_size = 1024 * 1024
@@ -1391,15 +1398,15 @@ if pressure:
         state ^= state >> 17
         state ^= (state << 5) & 0xffffffff
         struct.pack_into("<I", chunk, offset, state)
-    templates = {value: chunk * (batch_size // len(chunk)) for value in (1, 2)}
+    templates = {value: chunk * (batch_size // len(chunk)) for value in (passes - 1, passes)}
 else:
-    templates = {value: bytes([value]) * batch_size for value in (1, 2)}
+    templates = {value: bytes([value]) * batch_size for value in (passes - 1, passes)}
 for previous in (False, True):
     label = "previous" if previous else "current"
     with subprocess.Popen(command + (["--previous"] if previous else []),
                           stdout=subprocess.PIPE) as reader:
         for batch in range(mib):
-            value = 1 if previous and batch == mib - 1 else 2
+            value = passes - 1 if previous and batch == mib - 1 else passes
             expected = bytearray(templates[value])
             for offset in range(0, batch_size, 4096):
                 sector = (batch * batch_size + offset) // 4096

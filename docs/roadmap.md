@@ -72,20 +72,23 @@ targets and references whose extent does not fit its inode.
 Run `VM_INDEXED_SUSTAINED_MIB=256 VM_TIMEOUT=300 make vm-nvme-indexed-concurrent-rw`
 to select a fully mapped write workload in place of the mixed-reader probe. The
 guest grows a file to the requested size, overwrites it in a second pass,
-and calls fsync after every MiB in each pass. After each pass it mounts
+and calls fsync after every MiB in each pass. Set
+`VM_INDEXED_SUSTAINED_PASSES` to run additional overwrite passes. After each pass it mounts
 read-only and compares every byte with a pattern that identifies the
 pass and logical sector. It also checks the file size and mapped bytes.
 The host runs fsck and streams the whole file from each retained
 checkpoint through the offline reader. The previous generation must
-still contain the first-pass data in the final MiB, while the current
-generation contains second-pass data throughout. The volume grows
+still contain the preceding pass's data in the final MiB, while the
+current generation contains the final pass's data throughout. The volume grows
 with the requested size, which can be set from 1 to 4096 MiB.
 This measures indexed commit costs on QEMU with a fixed sync cadence
 and deterministic data. Set `VM_INDEXED_SUSTAINED_PRESSURE=1` to use
 deterministic incompressible chunks and a device only 8 MiB larger
 than the writer file. The guest checks that the file occupies its full
 logical size on disk and that fewer than 8 MiB remain allocatable after
-each pass. The offline reader still compares both generations. A
+each pass. Repeated overwrites must leave the same amount of space
+allocatable as the first overwrite. The offline reader still compares
+both generations. A
 1 GiB QEMU run passed growth, overwrite, remount, and verification of
 sequences 2047 and 2048. The overwrite left 4,354,048 bytes allocatable
 on a 1,032 MiB emulated NVMe device. Set

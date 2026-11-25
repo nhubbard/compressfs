@@ -7106,6 +7106,9 @@ static void fill_sustained_batch(unsigned char *buffer, size_t bytes,
 static void sustained_nvme_writes(const char *device, unsigned long mib)
 {
 	const size_t batch = 1024 * 1024;
+	const char *pass_option = getenv("compressfs_sustained_passes");
+	unsigned long passes = pass_option ? strtoul(pass_option, NULL, 10) : 2;
+	unsigned long long overwrite_free = 0;
 	bool pressure = getenv("compressfs_sustained_pressure") != NULL;
 	const uint64_t length = (uint64_t)mib * batch;
 	unsigned char *expected = malloc(batch);
@@ -7113,6 +7116,7 @@ static void sustained_nvme_writes(const char *device, unsigned long mib)
 
 	unsigned char *noise = pressure ? malloc(CHUNK) : NULL;
 
+	check(passes >= 2 && passes <= 255, "validate sustained pass count");
 	check(expected && actual && (!pressure || noise), "allocate sustained NVMe I/O buffers");
 	if (noise) {
 		uint32_t state = 0x6d2b79f5;
@@ -7126,7 +7130,7 @@ static void sustained_nvme_writes(const char *device, unsigned long mib)
 			memcpy(noise + offset, &encoded, sizeof(encoded));
 		}
 	}
-	for (unsigned int pass = 1; pass <= 2; pass++) {
+	for (unsigned int pass = 1; pass <= passes; pass++) {
 		uint64_t start, elapsed;
 		unsigned long long sequence, commits;
 		struct stat st;
@@ -7157,6 +7161,10 @@ static void sustained_nvme_writes(const char *device, unsigned long mib)
 			check(report_metric(fd, STATS_XATTR, "allocated_bytes") == length &&
 			      free_bytes > 0 && free_bytes < 8 * batch,
 			      "reach low free space with fully allocated raw data");
+			if (pass == 2)
+				overwrite_free = free_bytes;
+			if (pass > 2)
+				check(free_bytes == overwrite_free, "checkpoint rotation preserves allocatable space");
 			printf("VM: indexed NVMe pressure pass %u left %llu allocatable bytes\n",
 			       pass, free_bytes);
 		}
