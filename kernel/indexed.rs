@@ -105,7 +105,6 @@ unsafe extern "C" fn cfs_find_indexed_trim_range(
     0
 }
 
-#[derive(Clone, Copy)]
 struct Name {
     leaf: u64,
     parent: u64,
@@ -114,7 +113,6 @@ struct Name {
     len: usize,
 }
 
-#[derive(Clone, Copy)]
 struct DirectoryBranch {
     first_entry: usize,
     address: u64,
@@ -204,9 +202,9 @@ impl IndexedMount {
         &self.names[entry.start..entry.start + entry.len]
     }
 
-    fn add_entry(&mut self, leaf: u64, entry: DirectoryRecord<'_>) -> Result {
-        let parent = self.inode_index(entry.parent)?;
-        let target = self.inode_index(entry.inode)?;
+    fn account_directory_link(&mut self, parent: u64, target: u64) -> Result {
+        let parent = self.inode_index(parent)?;
+        let target = self.inode_index(target)?;
         if !directory(self.inodes[parent].record) {
             return Err(EUCLEAN);
         }
@@ -218,6 +216,11 @@ impl IndexedMount {
         } else {
             self.inodes[target].links = self.inodes[target].links.checked_add(1).ok_or(EUCLEAN)?;
         }
+        Ok(())
+    }
+
+    fn add_entry(&mut self, leaf: u64, entry: DirectoryRecord<'_>) -> Result {
+        self.account_directory_link(entry.parent, entry.inode)?;
         let start = self.names.len();
         self.names.extend_from_slice(entry.name, GFP_KERNEL)?;
         self.entries.push(
@@ -831,9 +834,6 @@ fn load_namespace(
         // The directory root is immutable and the prior snapshot verified
         // every page. Check its links against the new inode table as usual.
         claims.sorted.extend_from_slice(&previous.directory_pages, GFP_KERNEL)?;
-        for (branches, old) in mount.directory_branches.iter_mut().zip(&previous.directory_branches) {
-            branches.extend_from_slice(old, GFP_KERNEL)?;
-        }
         if mount.inodes.len() == previous.inodes.len()
             && mount.inodes.iter().zip(&previous.inodes).all(|(new, old)| {
                 new.record.number == old.record.number
@@ -847,15 +847,9 @@ fn load_namespace(
                 new.links = old.links;
                 new.rooted = old.rooted;
             }
-            mount.entries.extend_from_slice(&previous.entries, GFP_KERNEL)?;
-            mount.names.extend_from_slice(&previous.names, GFP_KERNEL)?;
         } else {
             for entry in &previous.entries {
-                mount.add_entry(entry.leaf, DirectoryRecord {
-                    parent: entry.parent,
-                    name: previous.label(entry),
-                    inode: entry.inode,
-                })?;
+                mount.account_directory_link(entry.parent, entry.inode)?;
             }
         }
     } else {
@@ -1499,6 +1493,13 @@ unsafe fn validate_indexed_update(
 }
 
 fn apply_indexed_update(mount: &mut IndexedMount, mut updated: IndexedMount) {
+    if updated.checkpoint.directory_root == mount.checkpoint.directory_root {
+        // A staged update can validate an unchanged tree using borrowed
+        // entries. Move their storage only after the checkpoint is durable.
+        updated.entries = core::mem::take(&mut mount.entries);
+        updated.names = core::mem::take(&mut mount.names);
+        core::mem::swap(&mut updated.directory_branches, &mut mount.directory_branches);
+    }
     updated.encoder = core::mem::take(&mut mount.encoder);
     updated.encode_output = mount.encode_output.take();
     updated.write_scratch = mount.write_scratch.take();
