@@ -8213,7 +8213,13 @@ static void indexed_checkpoint_read_fault(bool newest_unreadable)
 	puts("COMPRESSFS_INDEXED_CHECKPOINT_READ_FAULT_PASS");
 }
 
-static void indexed_payload_replacement_fault(bool punch)
+enum indexed_fault_update {
+	INDEXED_FAULT_OVERWRITE,
+	INDEXED_FAULT_PUNCH,
+	INDEXED_FAULT_TRUNCATE,
+};
+
+static void indexed_payload_replacement_fault(enum indexed_fault_update update)
 {
 	enum { PUNCH = FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE };
 	static const unsigned char replacement[] = "indexed replacement data";
@@ -8230,17 +8236,31 @@ static void indexed_payload_replacement_fault(bool punch)
 	int root = open_file(ROOT);
 
 	check(fd >= 0, "open the unreadable file for update");
-	ssize_t partial = punch ? fallocate(fd, PUNCH, 0, 1) : pwrite(fd, "X", 1, 0);
+	ssize_t partial = update == INDEXED_FAULT_OVERWRITE ? pwrite(fd, "X", 1, 0) :
+		fallocate(fd, PUNCH, 0, 1);
 
 	check(partial < 0 && errno == EIO &&
 	      report_metric(root, STATS_XATTR, "sequence") == 1,
 	      "partial update cannot preserve unreadable bytes");
 	unsigned long long failures = io_metric(root, "read_errors");
 
-	ssize_t complete = punch ? fallocate(fd, PUNCH, 0, sizeof(zeros)) :
-		pwrite(fd, replacement, sizeof(zeros), 0);
+	ssize_t complete, expected = 0;
+	switch (update) {
+	case INDEXED_FAULT_OVERWRITE:
+		complete = pwrite(fd, replacement, sizeof(zeros), 0);
+		expected = sizeof(zeros);
+		break;
+	case INDEXED_FAULT_PUNCH:
+		complete = fallocate(fd, PUNCH, 0, sizeof(zeros));
+		break;
+	case INDEXED_FAULT_TRUNCATE:
+		complete = ftruncate(fd, 0);
+		break;
+	default:
+		abort();
+	}
 
-	check(complete == (punch ? 0 : (ssize_t)sizeof(zeros)) && fsync(fd) == 0 && io_metric(root, "read_errors") == failures &&
+	check(complete == expected && fsync(fd) == 0 && io_metric(root, "read_errors") == failures &&
 	      report_metric(root, STATS_XATTR, "sequence") == 2,
 	      "replace the entire unreadable extent without another device error");
 	check(close(fd) == 0 && close(root) == 0 && umount(ROOT) == 0,
@@ -8248,13 +8268,24 @@ static void indexed_payload_replacement_fault(bool punch)
 	expect_offline_check(device, "-n", NULL, 4);
 	expect_offline_check(device, "--repair-in-place", NULL, 1);
 	expect_offline_check(device, "-n", NULL, 0);
+	if (update == INDEXED_FAULT_TRUNCATE) {
+		struct stat info;
+
+		check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
+		      "mount the repaired truncated file for extension");
+		fd = open(ROOT "/sample", O_RDWR);
+		check(fd >= 0 && fstat(fd, &info) == 0 && info.st_size == 0 &&
+		      ftruncate(fd, sizeof(zeros)) == 0 && fsync(fd) == 0 &&
+		      close(fd) == 0 && umount(ROOT) == 0,
+		      "extend the repaired empty file without bringing back the old extent");
+	}
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "mount the recovered indexed overwrite");
 	fd = open_file(ROOT "/sample");
-	check_window(fd, punch ? zeros : replacement, sizeof(zeros), 0, sizeof(zeros));
-	if (punch)
+	check_window(fd, update == INDEXED_FAULT_OVERWRITE ? replacement : zeros, sizeof(zeros), 0, sizeof(zeros));
+	if (update != INDEXED_FAULT_OVERWRITE)
 		check(lseek(fd, 0, SEEK_DATA) < 0 && errno == ENXIO,
-		      "the punched extent remains a hole after remount");
+		      "the discarded extent remains a hole after remount");
 	check(close(fd) == 0 && umount(ROOT) == 0, "verify the replacement survived remount");
 	puts("COMPRESSFS_INDEXED_CHECKPOINT_READ_FAULT_PASS");
 }
@@ -9666,9 +9697,11 @@ int main(void)
 		else if (probe && (!strcmp(probe, "trim") || !strcmp(probe, "fitrim")))
 			nvme_trim_probe(!strcmp(probe, "fitrim"));
 		else if (probe && !strcmp(probe, "indexed-checkpoint-error-payload-overwrite"))
-			indexed_payload_replacement_fault(false);
+			indexed_payload_replacement_fault(INDEXED_FAULT_OVERWRITE);
 		else if (probe && !strcmp(probe, "indexed-checkpoint-error-payload-punch"))
-			indexed_payload_replacement_fault(true);
+			indexed_payload_replacement_fault(INDEXED_FAULT_PUNCH);
+		else if (probe && !strcmp(probe, "indexed-checkpoint-error-payload-truncate"))
+			indexed_payload_replacement_fault(INDEXED_FAULT_TRUNCATE);
 		else if (probe && (!strcmp(probe, "indexed-checkpoint-error-payload") ||
 				   !strcmp(probe, "indexed-checkpoint-error-inode") ||
 				   !strcmp(probe, "indexed-checkpoint-error-extent") ||

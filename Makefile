@@ -236,6 +236,7 @@ vm-indexed-checkpoint-read-fault: tools module
 	VM_INDEXED_FAULT_SLOT=directory VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-checkpoint-read-fault}-directory.log" ./tests/run-vm.sh --indexed-checkpoint-read-fault
 	VM_INDEXED_FAULT_SLOT=payload-overwrite VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-checkpoint-read-fault}-payload-overwrite.log" ./tests/run-vm.sh --indexed-checkpoint-read-fault
 	VM_INDEXED_FAULT_SLOT=payload-punch VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-checkpoint-read-fault}-payload-punch.log" ./tests/run-vm.sh --indexed-checkpoint-read-fault
+	VM_INDEXED_FAULT_SLOT=payload-truncate VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-checkpoint-read-fault}-payload-truncate.log" ./tests/run-vm.sh --indexed-checkpoint-read-fault
 
 .PHONY: vm-paged-older-root-read-fault
 vm-paged-older-root-read-fault: override export GUEST_FSCK := 1
