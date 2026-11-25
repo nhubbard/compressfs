@@ -100,7 +100,7 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
                         return crate::indexed_check::check(&file, capacity);
                     }
                     Repair::Copy(output) if &magic == paged_checkpoint::MAGIC => {
-                        return repair_paged_copy(&file, capacity, output);
+                        return repair_paged(&file, capacity, Some(output));
                     }
                     Repair::Copy(output) if IndexedFormat::from_header(&magic).is_some() => {
                         return crate::indexed_check::repair(&file, capacity, Some(output));
@@ -169,8 +169,9 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     if family == Some(CheckpointFamily::Paged) {
         return match repair {
             Repair::Check => check_paged(&file, capacity),
-            Repair::Copy(output) => repair_paged_copy(&file, capacity, output),
-            _ => Err(invalid("paged images support only copy repair")),
+            Repair::Copy(output) => repair_paged(&file, capacity, Some(output)),
+            Repair::InPlace => repair_paged(&file, capacity, None),
+            Repair::Salvage(_) => Err(invalid("paged images do not support salvage repair")),
         };
     }
     writable::check_image(&file, capacity, repair)
@@ -285,15 +286,31 @@ pub(super) fn publish_paged_copy(
     })
 }
 
-fn repair_paged_copy(file: &File, capacity: u64, output: &Path) -> io::Result<u8> {
+fn repair_paged(file: &File, capacity: u64, output: Option<&Path>) -> io::Result<u8> {
     use paged_checkpoint::{Checkpoint, CheckpointSet};
-    let (checkpoints, unreadable) =
-        CheckpointSet::open_for_recovery(capacity, |offset, page| {
-            file.read_exact_at(page, offset)
-        })?;
-    if let Some(slot) = unreadable {
-        eprintln!("fsck.compressfs: paged checkpoint slot {slot} could not be read");
-    }
+    let checkpoints = if output.is_some() {
+        let (checkpoints, unreadable) =
+            CheckpointSet::open_for_recovery(capacity, |offset, page| {
+                file.read_exact_at(page, offset)
+            })?;
+        if let Some(slot) = unreadable {
+            eprintln!("fsck.compressfs: paged checkpoint slot {slot} could not be read");
+        }
+        checkpoints
+    } else {
+        CheckpointSet::open(capacity, |offset, page| {
+            file.read_exact_at(page, offset)?;
+            if let Ok(checkpoint) = Checkpoint::decode(page, offset / PAGE_SIZE as u64, u64::MAX) {
+                if checkpoint.capacity > capacity {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "paged checkpoint extends beyond the backing device; restore its size before in-place repair",
+                    ));
+                }
+            }
+            Ok(())
+        })?
+    };
     if !checkpoints.degraded() {
         match verify_paged(file, &checkpoints) {
             Ok(_) => return Err(invalid("paged checkpoints and payloads are healthy")),
@@ -310,17 +327,36 @@ fn repair_paged_copy(file: &File, capacity: u64, output: &Path) -> io::Result<u8
         extent_pages: None,
         ..selected
     };
-    publish_paged_copy(
-        file,
-        &CheckpointSet::single(selected),
-        output,
-        Some(selected),
-        latest,
-    )?;
-    println!(
-        "Published a repaired paged copy from sequence {}",
-        selected.sequence
-    );
+    if let Some(output) = output {
+        publish_paged_copy(
+            file,
+            &CheckpointSet::single(selected),
+            output,
+            Some(selected),
+            latest,
+        )?;
+        println!(
+            "Published a repaired paged copy from sequence {}",
+            selected.sequence
+        );
+    } else {
+        // The exclusive source open pins the device. The verified slot and
+        // all of its allocations remain intact through both ordered flushes.
+        paged_checkpoint::publish_checkpoint(
+            &latest,
+            |offset, page| file.write_all_at(page, offset),
+            || file.sync_all(),
+        )?;
+        let reopened = CheckpointSet::open(capacity, |offset, page| file.read_exact_at(page, offset))?;
+        if reopened.degraded()
+            || reopened.current() != &latest
+            || reopened.previous() != Some(&selected)
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "paged repair readback mismatch"));
+        }
+        verify_paged(file, &reopened)?;
+        println!("Repaired paged checkpoints from sequence {}", selected.sequence);
+    }
     Ok(1)
 }
 

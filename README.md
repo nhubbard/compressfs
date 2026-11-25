@@ -621,7 +621,11 @@ paged, or indexed volumes.
 When `-n` verifies a surviving paged checkpoint after a slot read error,
 it reports the surviving sequence and unreadable slot and returns status 8.
 `--repair-in-place SOURCE` rebuilds redundancy directly on an unmounted
-block device or detached image. It supports v2 through v4 and indexed volumes.
+block device or detached image. It supports v2 through v4, paged, and
+indexed volumes. Paged in-place repair requires both checkpoint slots
+to be readable and refuses a checksum-valid checkpoint whose recorded
+capacity exceeds the backing device. Copy repair can use a surviving
+checkpoint when its peer returns a read error.
 `--salvage-copy OUTPUT SOURCE` can preserve readable data and replace
 damaged regular-file extents with holes in a new image. On indexed
 volumes, it selects a structurally readable checkpoint and preserves

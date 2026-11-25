@@ -3647,7 +3647,9 @@ static void verify_paged(void)
 	check(umount(ROOT) == 0, "unmount paged image with damaged older root");
 	detach(loop);
 
-	loop = attach("paged-bad-root", 0);
+	bool check_paged_repair = getenv("compressfs_fsck") != NULL;
+
+	loop = attach("paged-bad-root", check_paged_repair);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
 	      "paged mount falls back from invalid newest root page");
 	fd = open_file(ROOT "/sample");
@@ -3661,7 +3663,22 @@ static void verify_paged(void)
 	check(pread(fd, cross, sizeof(cross), 84 * CHUNK) == 7 &&
 	      !memcmp(cross, "raw-end", 7), "read payload through the surviving paged root");
 	close(fd);
+	if (check_paged_repair)
+		expect_fsck_status("--repair-in-place", 8);
 	check(umount(ROOT) == 0, "unmount paged fallback");
+	if (check_paged_repair) {
+		expect_fsck_status("--repair-in-place", 1);
+		expect_fsck_status("-n", 0);
+		check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
+		      "mount repaired paged device writable");
+		fd = open_file(ROOT "/sample");
+		check(report_metric(fd, STATS_XATTR, "sequence") == 1 &&
+		      pread(fd, cross, sizeof(cross), 84 * CHUNK) == 7 &&
+		      !memcmp(cross, "raw-end", 7), "read restored paged checkpoint after in-place repair");
+		close(fd);
+		check(umount(ROOT) == 0, "unmount repaired paged device");
+		puts("VM: paged in-place repair verified on a disposable block device");
+	}
 	detach(loop);
 	loop = attach("paged-no-root", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, NULL) < 0 && errno == EUCLEAN,

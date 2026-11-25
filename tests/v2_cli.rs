@@ -904,6 +904,24 @@ fn fsck_checks_paged_checkpoints_and_payloads() {
     assert!(String::from_utf8_lossy(&recovered.stdout).contains("from sequence 0"));
     assert_eq!(scratch.fsck(&["-n", "recovered"]).status.code(), Some(0));
     assert_eq!(fs::read(scratch.0.join("paged")).unwrap(), bytes_before);
+    let repaired = scratch.fsck(&["--repair-in-place", "paged"]);
+    assert_eq!(repaired.status.code(), Some(1), "{repaired:?}");
+    let after = fs::read(scratch.0.join("paged")).unwrap();
+    assert_eq!(&after[..PAGE_SIZE], &bytes_before[..PAGE_SIZE]);
+    assert_eq!(&after[2 * PAGE_SIZE..], &bytes_before[2 * PAGE_SIZE..]);
+    assert_eq!(scratch.fsck(&["-n", "paged"]).status.code(), Some(0));
+
+    let oversized = Checkpoint {
+        capacity: capacity + PAGE_SIZE as u64,
+        ..checkpoint
+    };
+    file.write_all_at(&oversized.encode().unwrap(), PAGE_SIZE as u64).unwrap();
+    let truncated = fs::read(scratch.0.join("paged")).unwrap();
+    let refused = scratch.fsck(&["--repair-in-place", "paged"]);
+    assert_eq!(refused.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("restore its size"));
+    assert_eq!(fs::read(scratch.0.join("paged")).unwrap(), truncated);
+
     file.write_all_at(&checkpoint.encode().unwrap(), PAGE_SIZE as u64)
         .unwrap();
     assert_eq!(
@@ -924,6 +942,11 @@ fn fsck_checks_paged_checkpoints_and_payloads() {
     let degraded = scratch.fsck(&["-n", "paged"]);
     assert_eq!(degraded.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&degraded.stderr).contains("alternate checkpoint invalid"));
+    let before = fs::read(scratch.0.join("paged")).unwrap();
+    assert_eq!(scratch.fsck(&["--repair-in-place", "paged"]).status.code(), Some(1));
+    let after = fs::read(scratch.0.join("paged")).unwrap();
+    assert_eq!(&after[PAGE_SIZE..], &before[PAGE_SIZE..]);
+    assert_eq!(scratch.fsck(&["-n", "paged"]).status.code(), Some(0));
     file.write_all_at(b"y", payload_offset).unwrap();
     let damaged = scratch.fsck(&["-n", "paged"]);
     assert_eq!(damaged.status.code(), Some(4));
@@ -936,6 +959,9 @@ fn fsck_checks_paged_checkpoints_and_payloads() {
         Some(4)
     );
     assert!(!scratch.0.join("unrecoverable").exists());
+    let before = fs::read(scratch.0.join("paged")).unwrap();
+    assert_eq!(scratch.fsck(&["--repair-in-place", "paged"]).status.code(), Some(4));
+    assert_eq!(fs::read(scratch.0.join("paged")).unwrap(), before);
 }
 
 #[test]
