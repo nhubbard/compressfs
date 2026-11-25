@@ -9585,7 +9585,8 @@ int main(void)
 		else if (probe && (!strcmp(probe, "trim") || !strcmp(probe, "fitrim")))
 			nvme_trim_probe(!strcmp(probe, "fitrim"));
 		else if (probe && (!strcmp(probe, "indexed-checkpoint-error-payload") ||
-				   !strcmp(probe, "indexed-checkpoint-error-inode")))
+				   !strcmp(probe, "indexed-checkpoint-error-inode") ||
+				   !strcmp(probe, "indexed-checkpoint-error-extent")))
 			indexed_extent_or_inode_read_fault();
 		else if (probe && !strcmp(probe, "indexed-checkpoint-error-0"))
 			indexed_checkpoint_read_fault(false);

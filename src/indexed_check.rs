@@ -327,6 +327,7 @@ fn verify_layout_with_link_targets(
     let mut usage = extent_tree::verify_root_allocations(
         &roots,
         DATA_START,
+        true,
         read,
         |index, (number, chunk), extent| {
             let inode = namespaces[index]

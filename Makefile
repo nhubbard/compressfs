@@ -232,6 +232,7 @@ vm-indexed-checkpoint-read-fault: tools module
 	VM_INDEXED_FAULT_SLOT=1 VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-checkpoint-read-fault}-1.log" ./tests/run-vm.sh --indexed-checkpoint-read-fault
 	VM_INDEXED_FAULT_SLOT=payload VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-checkpoint-read-fault}-payload.log" ./tests/run-vm.sh --indexed-checkpoint-read-fault
 	VM_INDEXED_FAULT_SLOT=inode VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-checkpoint-read-fault}-inode.log" ./tests/run-vm.sh --indexed-checkpoint-read-fault
+	VM_INDEXED_FAULT_SLOT=extent VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-checkpoint-read-fault}-extent.log" ./tests/run-vm.sh --indexed-checkpoint-read-fault
 
 .PHONY: vm-paged-older-root-read-fault
 vm-paged-older-root-read-fault: override export GUEST_FSCK := 1

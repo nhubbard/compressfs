@@ -133,6 +133,7 @@ pub fn verify_allocations(
     verify_root_allocations(
         &[(root, sequence, capacity)],
         start,
+        false,
         read,
         |_, _, _| Ok(()),
         |_| Ok(()),
@@ -155,6 +156,7 @@ pub fn verify_retained_allocations(
     verify_root_allocations(
         &[(older.0, older.1, capacity), (newer.0, newer.1, capacity)],
         start,
+        false,
         read,
         |_, _, _| Ok(()),
         |_| Ok(()),
@@ -327,6 +329,7 @@ fn payload_error(error: io::Error, sequence: u64, (inode, chunk): Key, offset: u
 pub(crate) fn verify_root_allocations(
     roots: &[(u64, u64, u64)],
     start: u64,
+    contextualize_reads: bool,
     mut read: impl FnMut(u64, &mut Page) -> io::Result<()>,
     mut verify_record: impl FnMut(usize, Key, Extent) -> io::Result<()>,
     mut verify_payload: impl FnMut(Extent) -> io::Result<()>,
@@ -337,7 +340,15 @@ pub(crate) fn verify_root_allocations(
         walk_items(
             root,
             Geometry::new(start, capacity, sequence)?,
-            &mut read,
+            |offset, page| {
+                read(offset, page).map_err(|error| {
+                    if contextualize_reads && error.raw_os_error() == Some(libc::EIO) {
+                        IndexedReadIo::context(error, sequence, "extent index".into(), offset)
+                    } else {
+                        error
+                    }
+                })
+            },
             |item| {
                 let (offset, length, payload) = match item {
                     Item::Node(offset) => {
@@ -1397,6 +1408,7 @@ mod tests {
         let mut usage = verify_root_allocations(
             &[(4096, 7, 24576)],
             4096,
+            false,
             |_, dest| {
                 *dest = root;
                 Ok(())
@@ -1419,6 +1431,7 @@ mod tests {
         let usage = verify_root_allocations(
             &[(4096, 7, 24576), (8192, 8, 24576)],
             4096,
+            false,
             |offset, dest| {
                 *dest = match offset {
                     4096 => older,

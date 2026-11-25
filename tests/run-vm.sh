@@ -479,7 +479,8 @@ elif [[ "$mode" == --indexed-checkpoint-read-fault ]]; then
   mkdir "$work/tree"
   printf 'indexed recovery payload' > "$work/tree/sample"
   capacity=65536
-  if [[ "${VM_INDEXED_FAULT_SLOT:-0}" == payload || "${VM_INDEXED_FAULT_SLOT:-0}" == inode ]]; then
+  if [[ "${VM_INDEXED_FAULT_SLOT:-0}" == payload || "${VM_INDEXED_FAULT_SLOT:-0}" == inode ||
+        "${VM_INDEXED_FAULT_SLOT:-0}" == extent ]]; then
     capacity=4194304
   fi
   "$mkfs" --indexed format "$work/powercut.cfs" "$capacity" 829e2b2fcbcd49d7a1dfbd492dfb4320 "$work/tree"
@@ -1330,7 +1331,7 @@ elif [[ "$mode" == --v4-limit ]]; then
   probe_marker=COMPRESSFS_V4_LIMIT_PASS
 elif [[ "$mode" == --indexed-checkpoint-read-fault ]]; then
   slot=${VM_INDEXED_FAULT_SLOT:-0}
-  if [[ "$slot" == payload || "$slot" == inode ]]; then
+  if [[ "$slot" == payload || "$slot" == inode || "$slot" == extent ]]; then
     fault_offset=$(python3 - "$work/powercut.cfs" "$slot" <<'INDEXED_READ_FAULT'
 import struct
 import sys
@@ -1340,15 +1341,16 @@ block = 4096
 with open(sys.argv[1], "r+b") as image:
     image.seek(block)
     checkpoint = bytearray(image.read(block))
-    if sys.argv[2] == "inode":
+    if sys.argv[2] in ("inode", "extent"):
         address = 2 * 1024 * 1024
-        image.seek(struct.unpack_from("<Q", checkpoint, 40)[0])
+        root_field = 40 if sys.argv[2] == "inode" else 56
+        image.seek(struct.unpack_from("<Q", checkpoint, root_field)[0])
         page = bytearray(image.read(block))
         struct.pack_into("<Q", page, 8, address)
         struct.pack_into("<I", page, block - 4, zlib.crc32(page[:-4]))
         image.seek(address)
         image.write(page)
-        struct.pack_into("<Q", checkpoint, 40, address)
+        struct.pack_into("<Q", checkpoint, root_field, address)
         struct.pack_into("<I", checkpoint, block - 4, zlib.crc32(checkpoint[:-4]))
         image.seek(block)
         image.write(checkpoint)
@@ -1384,7 +1386,7 @@ INDEXED_READ_FAULT
     "$fsck" -n "$work/powercut.cfs"
     fault_sector=$((fault_offset / 512))
     location="inode 2, chunk 0"
-    if [[ "$slot" == inode ]]; then location="inode index"; fi
+    if [[ "$slot" != payload ]]; then location="$slot index"; fi
     probe_diagnostic="checkpoint sequence 1, $location, byte offset $fault_offset: Input/output error"
   else
     [[ "$slot" == 0 || "$slot" == 1 ]]
@@ -1512,7 +1514,7 @@ if [[ "$mode" == --indexed-checkpoint-read-fault ]]; then
   rg -Fq "$probe_diagnostic" "$log"
   case "$slot" in
     0|1) rg -Fq "mounted degraded indexed checkpoint sequence $((1 - slot)), peer verification error -5" "$log" ;;
-    inode|payload) "$fsck" -n "$work/powercut.cfs" | tee -a "$log" ;;
+    inode|extent|payload) "$fsck" -n "$work/powercut.cfs" | tee -a "$log" ;;
   esac
 fi
 if [[ "$mode" == --paged-checkpoint-read-fault ]]; then
