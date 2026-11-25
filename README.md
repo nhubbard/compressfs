@@ -118,7 +118,9 @@ filesystem. A deterministic I/O model compares file size, EOF, and
 shared read mappings with an in-memory reference after 96 writes,
 truncates, and hole punches, including four remounts. Four concurrent
 append writers mix `O_APPEND` and `RWF_APPEND` across a chunk boundary.
-The suite checks every record before and after remount. A synthetic
+The suite checks every record before and after remount. It also verifies
+that OFD byte-range locks and flock follow an inode across hard link,
+rename, and unlink, and release when the owning descriptor closes. A synthetic
 build-artifact test repeatedly writes and syncs
 a multi-chunk temporary file, renames it over the published artifact,
 and syncs the directory. Open readers verify every byte of the replaced

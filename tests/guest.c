@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -4934,6 +4935,35 @@ static void partition_indexed_append(const char *device)
 	puts("VM: concurrent indexed O_APPEND and RWF_APPEND records survived remount");
 }
 
+static void partition_indexed_file_locks(void)
+{
+	const char *original = ROOT "/work/locked";
+	const char *alias = ROOT "/work/locked-alias";
+	const char *renamed = ROOT "/work/locked-renamed";
+	struct flock range = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_len = 4096 };
+	struct stat before, after;
+	int owner = open(original, O_CREAT | O_EXCL | O_RDWR, 0600);
+
+	check(owner >= 0 && fstat(owner, &before) == 0 &&
+	      fcntl(owner, F_OFD_SETLK, &range) == 0 &&
+	      flock(owner, LOCK_EX | LOCK_NB) == 0, "lock a new indexed inode");
+	check(link(original, alias) == 0 && rename(alias, renamed) == 0 &&
+	      unlink(original) == 0, "rename an indexed hard link and remove the original name");
+	int contender = open(renamed, O_RDWR);
+
+	check(contender >= 0 && fstat(contender, &after) == 0 &&
+	      after.st_ino == before.st_ino && after.st_nlink == 1,
+	      "reopen the same locked inode through its remaining name");
+	check(fcntl(contender, F_OFD_SETLK, &range) < 0 && errno == EAGAIN,
+	      "indexed OFD lock survives the namespace changes");
+	check(flock(contender, LOCK_EX | LOCK_NB) < 0 && errno == EWOULDBLOCK,
+	      "indexed flock survives the namespace changes");
+	check(close(owner) == 0 && fcntl(contender, F_OFD_SETLK, &range) == 0 &&
+	      flock(contender, LOCK_EX | LOCK_NB) == 0,
+	      "closing the owning file description releases both locks");
+	check(close(contender) == 0 && unlink(renamed) == 0, "remove the lock fixture");
+}
+
 enum { PARTITION_ARTIFACT_GENERATIONS = 8 };
 
 static void verify_partition_artifact(int fd, unsigned int generation)
@@ -6049,6 +6079,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	partition_range_copy();
 	partition_indexed_model(device);
 	partition_indexed_append(device);
+	partition_indexed_file_locks();
 	partition_indexed_trim_race(device);
 	verify_partition_short_write();
 	partition_file_commands();
