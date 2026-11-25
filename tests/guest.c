@@ -9060,6 +9060,31 @@ static void verify_namespace_directory_cookies(void)
 	puts("VM: indexed directory cookies resume without missing or duplicating files");
 }
 
+static void inspect_vfio_partition(void)
+{
+	const char *partition = "/dev/nvme0n1p2";
+	int read_only = 1;
+	uint64_t capacity = 0;
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "VFIO devtmpfs");
+	const char *disk = probe_device();
+	int fd = open_file(disk);
+	check(!strcmp(disk, "/dev/nvme0n1") &&
+	      ioctl(fd, BLKROSET, &read_only) == 0 && close(fd) == 0,
+	      "make the passed-through namespace read-only in the guest");
+	fd = open_file(partition);
+	check(ioctl(fd, BLKGETSIZE64, &capacity) == 0 &&
+	      capacity == 64ULL * 1024 * 1024 * 1024 &&
+	      ioctl(fd, BLKROSET, &read_only) == 0 && close(fd) == 0,
+	      "confirm the 64 GiB test partition and make it read-only");
+	expect_offline_check(partition, "-n", NULL, 0);
+	load("/compressfs.ko", "");
+	check(mount(partition, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "mount the physical CompressFS partition read-only");
+	check(umount(ROOT) == 0, "unmount the physical CompressFS partition");
+	puts("COMPRESSFS_VFIO_INSPECT_PASS");
+}
+
 static void verify_indexed_mkfs(void)
 {
 	static const unsigned char expected_uuid[] = {
@@ -10563,6 +10588,8 @@ int main(void)
 			indexed_symlink_powercut(SYMLINK_RECOVER_NEW);
 		else if (probe && !strcmp(probe, "indexed-format"))
 			indexed_format_device(false, false);
+		else if (probe && !strcmp(probe, "vfio-inspect"))
+			inspect_vfio_partition();
 		else if (probe && !strcmp(probe, "indexed-partition-recovered"))
 			indexed_format_device(true, false);
 		else if (probe && !strcmp(probe, "indexed-partition-in-place"))
