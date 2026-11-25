@@ -450,6 +450,26 @@ pub(crate) fn check(file: &File, capacity: u64) -> io::Result<u8> {
     }
 }
 
+pub(crate) fn verify_checkpoint(file: &File, capacity: u64, previous: bool) -> io::Result<()> {
+    let retained = load(file, capacity)?;
+    if retained.degraded {
+        return Err(malformed("indexed checkpoint slots are degraded; use fsck to identify a survivor"));
+    }
+    let checkpoint = if previous {
+        retained.previous.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "no previous indexed checkpoint")
+        })?
+    } else {
+        retained.current
+    };
+    let (totals, usage) = verify(file, &surviving(checkpoint))?;
+    println!(
+        "Verified indexed sequence {}, {} inode(s), {} unique payload(s)",
+        checkpoint.sequence, totals.inodes, usage.payloads,
+    );
+    Ok(())
+}
+
 pub(crate) fn recoverable(error: &io::Error) -> bool {
     matches!(
         error.kind(),

@@ -183,6 +183,10 @@ count, size, allocated bytes, and nanosecond timestamps. Add
 `--previous` to audit the same inode in the retained checkpoint.
 `mkcompressfs --indexed ls SOURCE [PARENT_INODE] --previous` lists the
 names in that checkpoint. Omit the parent inode to list its root.
+Use `mkcompressfs --indexed verify-checkpoint SOURCE [--previous]` to
+verify the selected checkpoint's metadata and payloads. Use
+`fsck.compressfs -n SOURCE` for the full check, including allocation
+conflicts between checkpoints or recovery from a damaged slot.
 
 The partition test uses `modinfo`, `depmod`, and a guest-compatible
 `modprobe` to exercise automatic module loading. It requires guest

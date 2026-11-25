@@ -31,7 +31,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed inspect-file SOURCE INODE\n       mkcompressfs --indexed convert-copy SOURCE OUTPUT\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE] [--previous]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous] [--output FILE]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed readlink SOURCE INODE [--previous]\n       mkcompressfs --indexed stat SOURCE INODE [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed chown SOURCE INODE UID GID\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed verify-checkpoint SOURCE [--previous]\n       mkcompressfs --indexed inspect-file SOURCE INODE\n       mkcompressfs --indexed convert-copy SOURCE OUTPUT\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE] [--previous]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous] [--output FILE]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed readlink SOURCE INODE [--previous]\n       mkcompressfs --indexed stat SOURCE INODE [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed chown SOURCE INODE UID GID\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
 
 struct Input {
     inode: InodeRecord,
@@ -1011,6 +1011,15 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         return Ok(());
     }
     if let [command, target, options @ ..] = args.as_slice() {
+        if command == "verify-checkpoint" {
+            let previous = match options {
+                [] => false,
+                [flag] if flag == "--previous" => true,
+                _ => return Err(invalid(USAGE)),
+            };
+            let (file, capacity) = crate::check::open_source(Path::new(target), false)?;
+            return indexed_check::verify_checkpoint(&file, capacity, previous);
+        }
         if command == "ls" {
             let (parent, previous) = match options {
                 [] => (1, false),

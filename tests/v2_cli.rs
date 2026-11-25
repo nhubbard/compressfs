@@ -1925,6 +1925,17 @@ fn fsck_checks_indexed_namespace_and_extents_together() {
     image
         .write_all_at(&[frame_byte[0] ^ 1], replacement.offset)
         .unwrap();
+    let verified = run(&["verify-checkpoint", "indexed"]);
+    assert!(!verified.status.success() && verified.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&verified.stderr).contains("payload checksum mismatch"));
+    let damaged_previous = run(&["verify-checkpoint", "indexed", "--previous"]);
+    assert!(!damaged_previous.status.success() && damaged_previous.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&damaged_previous.stderr).contains("sequence 0, inode 4"));
+    image.write_all_at(b"x", payload + 8192).unwrap();
+    let previous = run(&["verify-checkpoint", "indexed", "--previous"]);
+    assert!(previous.status.success(), "{:?}", previous.stderr);
+    assert!(String::from_utf8_lossy(&previous.stdout).starts_with("Verified indexed sequence 0,"));
+    image.write_all_at(b"y", payload + 8192).unwrap();
     let damaged = run(&["read-chunk", "indexed", "3", "0"]);
     assert!(damaged.status.success(), "{:?}", damaged.stderr);
     assert_eq!(damaged.stdout, raw.stdout);
