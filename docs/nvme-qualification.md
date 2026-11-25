@@ -66,8 +66,18 @@ trap 'if [ "$mounted" = 1 ]; then umount "$mount_path"; fi' EXIT
 {
     git rev-parse HEAD
     git status --porcelain
-    uname -r
-    modinfo -F vermagic compressfs
+    release=$(uname -r)
+    printf '%s\n' "$release"
+    module=$(modinfo -k "$release" -n compressfs)
+    sha256sum -- "$module"
+    vermagic=$(modinfo -F vermagic "$module")
+    printf '%s\n' "$vermagic"
+    if [ "${vermagic%% *}" != "$release" ]; then
+        printf 'Module vermagic does not match running kernel %s\n' "$release" >&2
+        exit 1
+    fi
+    signer=$(modinfo -F signer "$module")
+    printf 'Module signer: %s\n' "${signer:-unsigned}"
     printf '%s\n' 'write mount: pair_readahead' 'verify mount: ro,verify_allocations,pair_readahead' 'workload arguments: 4 32 4 24'
     parent=$(lsblk --noheadings --nodeps --output PKNAME -- "$DEVICE")
     test -n "$parent"
@@ -139,8 +149,10 @@ Divide `backing_per_user_bps.indexed_write` from
 the write delta by 10,000 to report write amplification as a ratio.
 Each fsck writes a separate log, and
 any failure stops the qualification. The environment log captures the
-installed module vermagic and partition details. It includes controller identifying
-fields from the parent device. Record the loaded module build if it
+installed module path, SHA-256, vermagic, signer, and partition details.
+A kernel release mismatch stops the run before mounting. The log also
+includes controller identifying fields from the parent device.
+Record the loaded module build if it
 differs from the installed one. Retain any kernel I/O errors
 or warnings from the test interval.
 
