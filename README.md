@@ -177,6 +177,10 @@ Mounted `chmod` updates the inode change time even when the mode
 already matches. The offline `mkcompressfs --indexed chmod` maintenance
 command edits permissions while preserving the recorded timestamps and
 skips checkpoint publication when the permissions already match.
+Use `mkcompressfs --indexed stat SOURCE INODE` to inspect the stored
+inode type and permissions as an octal mode, numeric ownership, link
+count, size, allocated bytes, and nanosecond timestamps. Add
+`--previous` to audit the same inode in the retained checkpoint.
 
 The partition test uses `modinfo`, `depmod`, and a guest-compatible
 `modprobe` to exercise automatic module loading. It requires guest

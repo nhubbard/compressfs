@@ -2351,6 +2351,20 @@ fn indexed_formatter_imports_links_only_in_the_extended_format() {
     assert_eq!(updated, compressfs::inode_page::InodeRecord {
         uid: 12345, gid: 23456, ..original
     });
+    for (sequence, record) in [(0, original), (1, updated)] {
+        let mut args = vec!["stat", "ownership", "2"];
+        if sequence == 0 {
+            args.push("--previous");
+        }
+        let result = run(&args);
+        assert!(result.status.success(), "{:?}", result.stderr);
+        assert_eq!(String::from_utf8(result.stdout).unwrap(), format!(
+            "sequence={sequence}\ninode_number=2\nmode=120777\nuid={}\ngid={}\nlinks=2\nsize={}\nallocated_bytes=4096\natime_ns={}\nmtime_ns={}\nctime_ns={}\n",
+            record.uid, record.gid, target.len(), record.atime_ns, record.mtime_ns, record.ctime_ns,
+        ));
+    }
+    let missing = run(&["stat", "ownership", "999"]);
+    assert!(!missing.status.success() && missing.stdout.is_empty());
     assert_eq!(run(&["readlink", "ownership", "2"]).stdout, target);
     assert!(run(&change).status.success());
     assert_eq!(fs::read(&ownership).unwrap(), after);

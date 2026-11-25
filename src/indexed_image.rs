@@ -31,7 +31,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed inspect-file SOURCE INODE\n       mkcompressfs --indexed convert-copy SOURCE OUTPUT\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous] [--output FILE]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed readlink SOURCE INODE [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed chown SOURCE INODE UID GID\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed inspect-file SOURCE INODE\n       mkcompressfs --indexed convert-copy SOURCE OUTPUT\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous] [--output FILE]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed readlink SOURCE INODE [--previous]\n       mkcompressfs --indexed stat SOURCE INODE [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed chown SOURCE INODE UID GID\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
 
 struct Input {
     inode: InodeRecord,
@@ -556,6 +556,18 @@ fn read_checkpoints(
     }
 }
 
+fn stat_inode(source: &Path, number: u64, previous: bool) -> io::Result<()> {
+    let (file, capacity) = crate::check::open_source(source, false)?;
+    let checkpoint = select_read_checkpoint(&file, capacity, previous)?;
+    let inode = find_inode(&file, checkpoint, number)?;
+    writeln!(
+        io::stdout().lock(),
+        "sequence={}\ninode_number={}\nmode={:06o}\nuid={}\ngid={}\nlinks={}\nsize={}\nallocated_bytes={}\natime_ns={}\nmtime_ns={}\nctime_ns={}",
+        checkpoint.sequence, inode.number, inode.mode, inode.uid, inode.gid,
+        inode.links, inode.size, inode.allocated, inode.atime_ns, inode.mtime_ns, inode.ctime_ns,
+    )
+}
+
 fn read_link(source: &Path, number: u64, previous: bool) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(source, false)?;
     let checkpoint = select_read_checkpoint(&file, capacity, previous)?;
@@ -1011,13 +1023,18 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         }
     }
     if let [command, target, inode, options @ ..] = args.as_slice() {
-        if command == "readlink" {
+        if command == "readlink" || command == "stat" {
             let previous = match options {
                 [] => false,
                 [flag] if flag == "--previous" => true,
                 _ => return Err(invalid(USAGE)),
             };
-            return read_link(Path::new(target), number(inode)?, previous);
+            let (source, inode) = (Path::new(target), number(inode)?);
+            return if command == "stat" {
+                stat_inode(source, inode, previous)
+            } else {
+                read_link(source, inode, previous)
+            };
         }
     }
     if let [command, target, force] = args.as_slice() {
