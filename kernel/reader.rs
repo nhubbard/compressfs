@@ -487,9 +487,17 @@ unsafe extern "C" fn cfs_seek_paged(
     data: bool,
 ) -> i64 {
     // SAFETY: The file pins the mount and the caller holds the snapshot lock.
-    let checkpoint = unsafe { &(*state.cast::<PagedMount>()).index.retained.current };
+    let index = unsafe { &(*state.cast::<PagedMount>()).index };
+    let checkpoint = &index.retained.current;
     let result = (|| -> Result<u64> {
         let inode = checkpoint.inode.ok_or(ENXIO)?;
+        if offset >= inode.size {
+            return Err(ENXIO);
+        }
+        // Unverified mounts leave the mapped total at zero.
+        if index.current_claims.payload.mapped == inode.size {
+            return Ok(if data { offset } else { inode.size });
+        }
         let geometry = extent_wire::Geometry::new(
             paged_wire::DATA_START, checkpoint.capacity, checkpoint.sequence,
         )?;
@@ -1503,6 +1511,8 @@ unsafe extern "C" fn cfs_load_paged(
             )?;
             if writable {
                 current_claims = current;
+            } else {
+                current_claims.payload = current.payload;
             }
             Some(space)
         };

@@ -3168,6 +3168,14 @@ static void verify_paged(void)
 	verify_compression_attribute(fd, true);
 	verify_extent_attribute(fd, 85);
 	verify_paged_fiemap(fd);
+	root = open_file(ROOT);
+	unsigned long long verified_reads = io_metric(root, "read_windows");
+
+	check(lseek(fd, 83 * CHUNK + 1, SEEK_DATA) == 83 * CHUNK + 1 &&
+	      lseek(fd, 0, SEEK_HOLE) == 84 * CHUNK + 7 &&
+	      io_metric(root, "read_windows") == verified_reads,
+	      "verified dense paged seeks need no extent-tree reads");
+	close(root);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount verified read-only paged image");
 	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations,pair_readahead") == 0,
