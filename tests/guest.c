@@ -8954,8 +8954,18 @@ static void verify_indexed_mkfs(void)
 		FILE *report;
 
 		run_partition_command(mounted_sample);
+		int root = open_file(ROOT);
+		unsigned long long committed = io_metric(root, "indexed_write_committed_bytes");
+		/* Four workers write 32 records five times, then 24 two-record
+		 * artifacts three times. Every record spans CHUNK + 13 bytes.
+		 */
+		unsigned long long workload_bytes = (4ULL * 32 * 5 + 4ULL * 24 * 2 * 3) *
+						    (CHUNK + 13);
+
 		run_partition_command(args);
 		run_partition_command(artifacts);
+		check(io_metric(root, "indexed_write_committed_bytes") - committed == workload_bytes &&
+		      close(root) == 0, "partition workloads accounted for every committed byte");
 		if (wide_namespace)
 			run_partition_command(namespace);
 		bool lean = access("/opt/lean/bin/lean", X_OK) == 0;
@@ -8964,7 +8974,7 @@ static void verify_indexed_mkfs(void)
 			check(mkdir(ROOT "/work", 0755) == 0, "prepare the Lean partition workspace");
 			verify_partition_lean();
 		}
-		int root = open_file(ROOT);
+		root = open_file(ROOT);
 
 		if (wide_namespace) {
 			unsigned long long reads = io_metric(root, "indexed_directory_page_reads");
