@@ -83,14 +83,14 @@ impl AttributeCheckpoint {
         if !checksum_valid(page) {
             return Err(InvalidIndexedCheckpoint::Invalid);
         }
-        let base = IndexedCheckpoint::decode_base(page, offset, device_capacity)?;
+        IndexedFormat::from_header(page).ok_or(InvalidIndexedCheckpoint::Invalid)?;
         if &page[FIELDS_END..ATTRIBUTE_ROOT] != ATTRIBUTE_TAG
             || page[ATTRIBUTE_END..CRC].iter().any(|&byte| byte != 0)
         {
             return Err(InvalidIndexedCheckpoint::UnsupportedFields);
         }
         let checkpoint = Self {
-            base,
+            base: IndexedCheckpoint::decode_base(page, offset, device_capacity)?,
             root: u64_at(page, ATTRIBUTE_ROOT),
         };
         checkpoint.validate()?;
@@ -252,47 +252,72 @@ impl IndexedCheckpoints {
     pub fn load<E: From<InvalidIndexedCheckpoint>>(
         device_capacity: u64,
         scratch: &mut [u8; PAGE_SIZE],
-        mut read: impl FnMut(u64, &mut [u8; PAGE_SIZE]) -> Result<(), E>,
+        read: impl FnMut(u64, &mut [u8; PAGE_SIZE]) -> Result<(), E>,
     ) -> Result<Self, E> {
-        let decode = |page: &[u8; PAGE_SIZE], offset| match IndexedCheckpoint::decode(
-            page,
-            offset,
-            device_capacity,
-        ) {
-            Ok(checkpoint) => Ok(Some(checkpoint)),
-            Err(InvalidIndexedCheckpoint::Invalid) => Ok(None),
-            // Falling back would discard metadata that this reader cannot interpret.
-            Err(error @ InvalidIndexedCheckpoint::UnsupportedFields) => Err(E::from(error)),
-        };
-        read(0, scratch)?;
-        let left = decode(scratch, 0)?;
-        let right_offset = PAGE_SIZE as u64;
-        read(right_offset, scratch)?;
-        let right_blank = scratch.iter().all(|&byte| byte == 0);
-        let right = decode(scratch, right_offset)?;
-        match (left, right) {
-            (Some(left), Some(right)) => {
-                let (previous, current) = if left.sequence < right.sequence {
-                    (left, right)
-                } else {
-                    (right, left)
-                };
-                if !current.follows(previous) {
-                    return Err(InvalidIndexedCheckpoint::Invalid.into());
-                }
-                Ok(Self {
-                    current,
-                    previous: Some(previous),
-                    degraded: false,
-                })
+        let (current, previous, degraded) = load_pair(
+            scratch,
+            read,
+            |page, offset| IndexedCheckpoint::decode(page, offset, device_capacity),
+            |checkpoint| checkpoint,
+        )?;
+        Ok(Self {
+            current,
+            previous,
+            degraded,
+        })
+    }
+}
+
+/// Select attribute-capable slots without allowing a legacy peer to
+/// participate in recovery. The offline upgrade writes a separate volume.
+#[allow(dead_code, reason = "used once callers validate attribute allocations")]
+pub(crate) fn load_attribute_pair<E: From<InvalidIndexedCheckpoint>>(
+    device_capacity: u64,
+    scratch: &mut [u8; PAGE_SIZE],
+    read: impl FnMut(u64, &mut [u8; PAGE_SIZE]) -> Result<(), E>,
+) -> Result<(AttributeCheckpoint, Option<AttributeCheckpoint>, bool), E> {
+    load_pair(
+        scratch,
+        read,
+        |page, offset| AttributeCheckpoint::decode(page, offset, device_capacity),
+        |checkpoint| checkpoint.base,
+    )
+}
+
+fn load_pair<T: Copy, E: From<InvalidIndexedCheckpoint>>(
+    scratch: &mut [u8; PAGE_SIZE],
+    mut read: impl FnMut(u64, &mut [u8; PAGE_SIZE]) -> Result<(), E>,
+    decode: impl Fn(&[u8; PAGE_SIZE], u64) -> Result<T, InvalidIndexedCheckpoint>,
+    base: impl Fn(T) -> IndexedCheckpoint,
+) -> Result<(T, Option<T>, bool), E> {
+    let decode_slot = |page: &[u8; PAGE_SIZE], offset| match decode(page, offset) {
+        Ok(checkpoint) => Ok(Some(checkpoint)),
+        Err(InvalidIndexedCheckpoint::Invalid) => Ok(None),
+        // Falling back would discard metadata that this reader cannot interpret.
+        Err(error @ InvalidIndexedCheckpoint::UnsupportedFields) => Err(E::from(error)),
+    };
+    read(0, scratch)?;
+    let left = decode_slot(scratch, 0)?;
+    let right_offset = PAGE_SIZE as u64;
+    read(right_offset, scratch)?;
+    let right_blank = scratch.iter().all(|&byte| byte == 0);
+    let right = decode_slot(scratch, right_offset)?;
+    match (left, right) {
+        (Some(left), Some(right)) => {
+            let (previous, current) = if base(left).sequence < base(right).sequence {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            if !base(current).follows(base(previous)) {
+                return Err(InvalidIndexedCheckpoint::Invalid.into());
             }
-            (Some(current), None) | (None, Some(current)) => Ok(Self {
-                current,
-                previous: None,
-                degraded: current.sequence != 0 || !right_blank,
-            }),
-            (None, None) => Err(InvalidIndexedCheckpoint::Invalid.into()),
+            Ok((current, Some(previous), false))
         }
+        (Some(current), None) | (None, Some(current)) => {
+            Ok((current, None, base(current).sequence != 0 || !right_blank))
+        }
+        (None, None) => Err(InvalidIndexedCheckpoint::Invalid.into()),
     }
 }
 
@@ -316,6 +341,50 @@ mod tests {
             *page = pages[(offset / PAGE_SIZE as u64) as usize];
             Ok(())
         })
+    }
+
+    #[test]
+    fn attribute_pair_keeps_roots_with_their_generations() {
+        let first = AttributeCheckpoint {
+            base: IndexedCheckpoint {
+                format: IndexedFormat::Extended,
+                ..FIRST
+            },
+            root: 0,
+        };
+        let next = AttributeCheckpoint {
+            base: IndexedCheckpoint {
+                sequence: 1,
+                ..first.base
+            },
+            root: 3 * PAGE_SIZE as u64,
+        };
+        let mut pages = [[0; PAGE_SIZE]; 2];
+        let select = |pages: &[[u8; PAGE_SIZE]; 2]| {
+            load_attribute_pair(FIRST.capacity, &mut [0; PAGE_SIZE], |offset, page| {
+                *page = pages[(offset / PAGE_SIZE as u64) as usize];
+                Ok::<_, InvalidIndexedCheckpoint>(())
+            })
+        };
+        first.encode(&mut pages[0]).unwrap();
+        next.encode(&mut pages[1]).unwrap();
+        assert_eq!(select(&pages), Ok((next, Some(first), false)));
+        pages[1][ATTRIBUTE_ROOT] ^= 1;
+        assert_eq!(select(&pages), Ok((first, None, true)));
+        next.encode(&mut pages[1]).unwrap();
+        pages[0][CRC] ^= 1;
+        assert_eq!(select(&pages), Ok((next, None, true)));
+        first.base.encode(&mut pages[0]).unwrap();
+        assert_eq!(
+            select(&pages),
+            Err(InvalidIndexedCheckpoint::UnsupportedFields)
+        );
+        first.encode(&mut pages[0]).unwrap();
+        next.base.encode(&mut pages[1]).unwrap();
+        assert_eq!(
+            select(&pages),
+            Err(InvalidIndexedCheckpoint::UnsupportedFields)
+        );
     }
 
     #[test]
