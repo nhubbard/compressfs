@@ -699,6 +699,7 @@ fn load_namespace(
     extent_edit: Option<&IndexedExtentEdit>,
     count_claims: bool,
     pages: &mut [extent_wire::Page],
+    claim_buffer: Option<&mut KVVec<PagedClaim>>,
 ) -> Result<(IndexedMount, PagedClaims)> {
     let mut claims = PagedClaims::default();
     let mut mount = IndexedMount {
@@ -836,9 +837,22 @@ fn load_namespace(
                 .ok_or(EOVERFLOW)?;
             // SAFETY: The clock takes no arguments and sb remains pinned for validation.
             let started = unsafe { super::cfs_measure_start() };
-            let reserved = KVVec::with_capacity(capacity, GFP_KERNEL);
+            let mut reused = false;
+            let reserved = if let Some(buffer) = claim_buffer {
+                // Two alternating buffers can cover the entire private batch.
+                // Allow for worst-case splits without growing them mid-batch.
+                let headroom = super::MAX_BATCH_CHUNKS * (extent_wire::MAX_UPDATE_PAGES + 1);
+                if buffer.capacity() >= capacity {
+                    reused = true;
+                    Ok(core::mem::take(buffer))
+                } else {
+                    KVVec::with_capacity(capacity.checked_add(headroom).ok_or(EOVERFLOW)?, GFP_KERNEL)
+                }
+            } else {
+                KVVec::with_capacity(capacity, GFP_KERNEL)
+            };
             // SAFETY: Validation owns a live superblock for metric accounting.
-            unsafe { super::cfs_account_indexed_claims(sb, started, true) };
+            unsafe { super::cfs_account_indexed_claims(sb, started, true, reused) };
             claims.sorted = reserved?;
         }
         if let Some(previous) = verified_mount {
@@ -931,7 +945,7 @@ fn load_namespace(
                 record_claims,
             );
             // SAFETY: Validation owns a live superblock for metric accounting.
-            unsafe { super::cfs_account_indexed_claims(sb, started, false) };
+            unsafe { super::cfs_account_indexed_claims(sb, started, false, false) };
             staged?;
         } else if let Some(verified) = verified_extents {
             let extents = verified.sorted.iter().filter(|claim| claim.node_kind() == 0);
@@ -1015,12 +1029,12 @@ unsafe extern "C" fn cfs_load_indexed(
         }
         let recoverable = |error| !writable && (error == EUCLEAN || error == EIO);
         let (mut mount, claims) = match load_namespace(
-            sb, retained.current, verify, writable, None, None, true, pages,
+            sb, retained.current, verify, writable, None, None, true, pages, None,
         ) {
             Ok(loaded) => loaded,
             Err(error) if recoverable(error) => {
                 let previous = retained.previous.take().ok_or(error)?;
-                let loaded = load_namespace(sb, previous, verify, false, None, None, true, pages)?;
+                let loaded = load_namespace(sb, previous, verify, false, None, None, true, pages, None)?;
                 retained.current = previous;
                 retained.degraded = true;
                 loaded
@@ -1031,7 +1045,7 @@ unsafe extern "C" fn cfs_load_indexed(
         let previous = if verify {
             match retained
                 .previous
-                .map(|previous| load_namespace(sb, previous, true, false, None, None, true, pages))
+                .map(|previous| load_namespace(sb, previous, true, false, None, None, true, pages, None))
                 .transpose()
             {
                 Ok(previous) => previous,
@@ -1332,7 +1346,7 @@ unsafe fn finish_indexed(
     failure_stage: *mut u32,
 ) -> Result {
     // SAFETY: C pins the device and serializes validation and publication.
-    let updated = unsafe { validate_indexed_update(sb, mount, next, extent_edit, scratch, None)? };
+    let updated = unsafe { validate_indexed_update(sb, mount, next, extent_edit, scratch, None, None)? };
     unsafe { publish_indexed_checkpoint(sb, mount.checkpoint, next, scratch, failure_stage)? };
     apply_indexed_update(mount, updated);
     Ok(())
@@ -1346,6 +1360,7 @@ unsafe fn validate_indexed_update(
     extent_edit: Option<&IndexedExtentEdit>,
     scratch: &mut Buffer,
     retained: Option<&PagedClaims>,
+    claim_buffer: Option<&mut KVVec<PagedClaim>>,
 ) -> Result<IndexedMount> {
     let current = mount.checkpoint;
     let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
@@ -1361,7 +1376,7 @@ unsafe fn validate_indexed_update(
         let (mut updated, claims) =
             load_namespace(
                 sb, next, true, true, verified_mount,
-                extent_edit, false, pages,
+                extent_edit, false, pages, claim_buffer,
             )?;
         // SAFETY: The device is pinned for checkpoint validation.
         let (space, gaps) =
@@ -1730,10 +1745,13 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
                     now_ns, defer_raw, None,
                 )?
             };
+            let mut claim_buffer = KVVec::new();
+            let batching = accepted < input.len();
             // SAFETY: C pins the device and serializes the live transaction.
             let mut updated = unsafe {
                 validate_indexed_update(
                     state.sb, mount, chunk.checkpoint, Some(&chunk.edit), scratch, None,
+                    batching.then_some(&mut claim_buffer),
                 )?
             };
             let mut deferred_bytes = chunk.deferred_bytes;
@@ -1762,13 +1780,16 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
                 let validated = unsafe {
                     validate_indexed_update(
                         state.sb, &updated, next.checkpoint, Some(&next.edit), scratch,
-                        Some(published_claims),
+                        Some(published_claims), Some(&mut claim_buffer),
                     )
                 };
                 let Ok(mut validated) = validated else { break };
                 if validated.recompressible_offsets.is_none() {
                     validated.recompressible_offsets = updated.recompressible_offsets.take();
                 }
+                let (mut claims, _) = updated.allocator.take().ok_or(EUCLEAN)?;
+                claims.sorted.truncate(0);
+                claim_buffer = claims.sorted;
                 updated = validated;
                 deferred_chunks += usize::from(next.deferred_bytes != 0);
                 deferred_bytes += next.deferred_bytes;

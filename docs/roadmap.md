@@ -110,7 +110,11 @@ then compare every byte after remount. On a permuted fixture with
 1,048,577 extents and 1 GiB of QEMU guest RAM, the batch and fsync took
 2,915 ms. Eight validations consumed 2,870 ms, and checkpoint I/O
 consumed 5 ms. This measures the cost of rebuilding the allocation
-claims for each private edit on a wide volume.
+claims for each private edit on a wide volume. Alternating two temporary
+claim buffers reduces allocations during an eight-edit batch from eight
+to two. The million-extent probe recorded six reuses, with 204 ms spent
+on claim reservation in that run. Batch wall time still varied across
+runs, and all eight validations remained on the write path.
 Use `VM_INDEXED_WIDE_EXTENTS` to increase the number of mapped
 chunks. For example, 1048577 extents exercise writes beyond 128 GiB.
 With 1,048,577 permuted sparse extents and a 1 GiB QEMU guest, the

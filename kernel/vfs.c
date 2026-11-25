@@ -87,6 +87,7 @@ enum cfs_metric {
 	CFS_INDEXED_VALIDATION_NS,
 	CFS_INDEXED_RETAINED_MERGE_NS,
 	CFS_INDEXED_CLAIM_RESERVE_NS,
+	CFS_INDEXED_CLAIM_BUFFER_REUSES,
 	CFS_INDEXED_CLAIM_STAGE_NS,
 	CFS_INDEXED_SORT_COMPACT,
 	CFS_INDEXED_SORT_PACKED,
@@ -839,12 +840,14 @@ void cfs_account_indexed_retained_merge(struct super_block *sb, u64 start)
 	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_INDEXED_RETAINED_MERGE_NS]);
 }
 
-void cfs_account_indexed_claims(struct super_block *sb, u64 start, bool reserve)
+void cfs_account_indexed_claims(struct super_block *sb, u64 start, bool reserve, bool reused)
 {
 	struct cfs_sb *s = sb->s_fs_info;
 
 	atomic64_add(ktime_get_ns() - start,
 		     &s->metrics[reserve ? CFS_INDEXED_CLAIM_RESERVE_NS : CFS_INDEXED_CLAIM_STAGE_NS]);
+	if (reused)
+		atomic64_inc(&s->metrics[CFS_INDEXED_CLAIM_BUFFER_REUSES]);
 }
 
 void cfs_account_indexed_sort(struct super_block *sb, bool compact, bool packed)
@@ -3399,6 +3402,7 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_INDEXED_VALIDATION_NS] = "indexed_validation_ns",
 		[CFS_INDEXED_RETAINED_MERGE_NS] = "indexed_retained_merge_ns",
 		[CFS_INDEXED_CLAIM_RESERVE_NS] = "indexed_claim_reserve_ns",
+		[CFS_INDEXED_CLAIM_BUFFER_REUSES] = "indexed_claim_buffer_reuses",
 		[CFS_INDEXED_CLAIM_STAGE_NS] = "indexed_claim_stage_ns",
 		[CFS_INDEXED_SORT_COMPACT] = "indexed_sort_compact",
 		[CFS_INDEXED_SORT_PACKED] = "indexed_sort_packed",
