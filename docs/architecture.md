@@ -452,7 +452,8 @@ a volume sample.
   allocations until reclamation.
 - `recompress_busy` counts worker attempts deferred by a blocked write
   gate, snapshot contention, staged writes, foreground reads or mutation, or renewed
-  file activity before publication. `recompress_no_space` counts attempts
+  file activity before publication. Demand folio fills register foreground
+  activity even when a mapped read fault bypasses the read iterator. `recompress_no_space` counts attempts
   blocked by the free-space reserve or a failed extent allocation.
   `recompress_errors` counts operational failures while selecting, encoding,
   or publishing candidates, including metadata-only reclamation.

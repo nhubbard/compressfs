@@ -1385,19 +1385,26 @@ static int cfs_read_folio(struct file *file, struct folio *folio)
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	const u8 *data = NULL;
 	struct cfs_read_workspace *workspace;
+	bool track = READ_ONCE(s->last_touch) != NULL;
 	ssize_t len;
 
+	/* Demand faults can enter here without passing through read_iter. */
+	if (track)
+		atomic_inc(&s->foreground);
 	cfs_note_access(inode);
 	workspace = cfs_begin_read(s, inode, folio_pos(folio), false);
 	if (IS_ERR(workspace)) {
-		folio_unlock(folio);
-		return PTR_ERR(workspace);
+		len = PTR_ERR(workspace);
+		goto unlock;
 	}
 	len = cfs_read_span_locked(s, &workspace->state, inode, folio_pos(folio), folio_size(folio), &data);
 	if (len >= 0)
 		cfs_fill_folio(s, folio, data, len);
 	cfs_end_read(s, workspace);
+unlock:
 	folio_unlock(folio);
+	if (track)
+		atomic_dec(&s->foreground);
 	return len < 0 ? len : 0;
 }
 
