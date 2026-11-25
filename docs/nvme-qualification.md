@@ -29,6 +29,7 @@ results directory for each run.
 (
 set -eu
 test -b "$DEVICE"
+DEVICE=$(realpath -e -- "$DEVICE")
 test "$(lsblk --noheadings --nodeps --output TYPE -- "$DEVICE")" = part
 test -d "$MOUNT"
 test -d "$RESULTS"
@@ -45,6 +46,19 @@ if mountpoint -q -- "$mount_path"; then
 fi
 mounted=0
 trap 'if [ "$mounted" = 1 ]; then umount "$mount_path"; fi' EXIT
+
+{
+    git rev-parse HEAD
+    git status --porcelain
+    uname -r
+    modinfo -F vermagic compressfs
+    printf '%s\n' 'write mount: pair_readahead' 'verify mount: ro,verify_allocations,pair_readahead' 'workload arguments: 4 32 4 24'
+    parent=$(lsblk --noheadings --nodeps --output PKNAME -- "$DEVICE")
+    test -n "$parent"
+    lsblk --json --nodeps --output PATH,MODEL,SERIAL,REV,TRAN -- "/dev/$parent"
+    lsblk --json --output NAME,PATH,TYPE,MAJ:MIN,PKNAME,PARTUUID,LOG-SEC,PHY-SEC,SIZE,MODEL,SERIAL,REV,TRAN -- "$(realpath -e -- "$DEVICE")"
+} > "$results_path/environment.log" 2>&1
+RESULTS=$results_path
 
 rustc --edition=2021 -O tests/partition-workload.rs -o "$RESULTS/partition-workload"
 target/release/mkfs-compressfs --check "$DEVICE"
@@ -83,14 +97,21 @@ The two I/O delta files cover the write and post-remount verification
 phases independently. Divide `backing_per_user_bps.indexed_write` from
 the write delta by 10,000 to report write amplification as a ratio.
 Each fsck writes a separate log, and
-either failure stops the qualification. Retain any kernel I/O errors
+either failure stops the qualification. The environment log captures the
+installed module vermagic and partition details. It includes controller identifying
+fields from the parent device. Record the loaded module build if it
+differs from the installed one. Retain any kernel I/O errors
 or warnings from the test interval.
 
 ## Performance comparison
 
-Run the same workload twice with the NVMe and mount conditions recorded.
-For the second CompressFS pass, use `no_pair_readahead`, a fresh scratch
-directory, and the same write and verification arguments. Collect
+Reuse the verified files for the paired and unpaired read comparison.
+Unmount between passes and mount the same volume read-only with
+`verify_allocations`, changing only `pair_readahead` to
+`no_pair_readahead` for the unpaired pass. Run the same
+`partition-workload verify` command against the existing scratch
+directory after each mount. Repeat in reverse order and record device
+cache conditions for each pass. Collect
 `cfsstat --io` before and after each timed phase. Pairing affects read
 submission, so compare post-remount verification separately from the
 write phase, which includes immediate read-back and sync calls.
