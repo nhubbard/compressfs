@@ -840,14 +840,12 @@ void cfs_account_indexed_retained_merge(struct super_block *sb, u64 start)
 	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_INDEXED_RETAINED_MERGE_NS]);
 }
 
-void cfs_account_indexed_claims(struct super_block *sb, u64 start, bool reserve, bool reused)
+void cfs_account_indexed_claims(struct super_block *sb, u64 start, bool reserve)
 {
 	struct cfs_sb *s = sb->s_fs_info;
 
 	atomic64_add(ktime_get_ns() - start,
 		     &s->metrics[reserve ? CFS_INDEXED_CLAIM_RESERVE_NS : CFS_INDEXED_CLAIM_STAGE_NS]);
-	if (reused)
-		atomic64_inc(&s->metrics[CFS_INDEXED_CLAIM_BUFFER_REUSES]);
 }
 
 void cfs_account_indexed_sort(struct super_block *sb, bool compact, bool packed)

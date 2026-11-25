@@ -8051,7 +8051,6 @@ static void verify_indexed_wide(void)
 	if (batch) {
 		unsigned long long sequence = report_metric(root, STATS_XATTR, "sequence");
 		unsigned long long calls = io_metric(root, "indexed_validation_calls");
-		unsigned long long reuses = io_metric(root, "indexed_claim_buffer_reuses");
 
 		batch_data = malloc(batch_size);
 		check(batch_data != NULL, "allocate the wide indexed batch");
@@ -8064,14 +8063,14 @@ static void verify_indexed_wide(void)
 		check(pwrite(fd, batch_data, batch_size, batch_start) == (ssize_t)batch_size &&
 		      fsync(fd) == 0, "append and sync a full batch on the wide indexed volume");
 		uint64_t elapsed = monotonic_ns() - start;
-		check(report_metric(root, STATS_XATTR, "sequence") == sequence + 1,
-		      "publish the wide batch in one checkpoint");
-		printf("VM: indexed wide batch took %llu ms, %llu validations in %llu ms, claim reservation %llu ms, %llu buffer reuses, checkpoint I/O %llu ms\n",
+		check(report_metric(root, STATS_XATTR, "sequence") == sequence + 1 &&
+		      io_metric(root, "indexed_validation_calls") == calls + 1,
+		      "validate and publish the wide batch once");
+		printf("VM: indexed wide batch took %llu ms, %llu validations in %llu ms, claim reservation %llu ms, checkpoint I/O %llu ms\n",
 		       (unsigned long long)elapsed / 1000000,
 		       io_metric(root, "indexed_validation_calls") - calls,
 		       (io_metric(root, "indexed_validation_ns") - validation) / 1000000,
 		       (io_metric(root, "indexed_claim_reserve_ns") - reserve) / 1000000,
-		       io_metric(root, "indexed_claim_buffer_reuses") - reuses,
 		       (io_metric(root, "checkpoint_io_ns") - checkpoint_io) / 1000000);
 	}
 	close(root);

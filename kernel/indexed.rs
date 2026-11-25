@@ -728,7 +728,6 @@ fn load_namespace(
     extent_edits: &[IndexedExtentEdit],
     count_claims: bool,
     pages: &mut [extent_wire::Page],
-    claim_buffer: Option<&mut KVVec<PagedClaim>>,
 ) -> Result<(IndexedMount, PagedClaims)> {
     let mut claims = PagedClaims::default();
     let mut mount = IndexedMount {
@@ -866,22 +865,9 @@ fn load_namespace(
                 .ok_or(EOVERFLOW)?;
             // SAFETY: The clock takes no arguments and sb remains pinned for validation.
             let started = unsafe { super::cfs_measure_start() };
-            let mut reused = false;
-            let reserved = if let Some(buffer) = claim_buffer {
-                // Two alternating buffers can cover the entire private batch.
-                // Allow for worst-case splits without growing them mid-batch.
-                let headroom = super::MAX_BATCH_CHUNKS * (extent_wire::MAX_UPDATE_PAGES + 1);
-                if buffer.capacity() >= capacity {
-                    reused = true;
-                    Ok(core::mem::take(buffer))
-                } else {
-                    KVVec::with_capacity(capacity.checked_add(headroom).ok_or(EOVERFLOW)?, GFP_KERNEL)
-                }
-            } else {
-                KVVec::with_capacity(capacity, GFP_KERNEL)
-            };
+            let reserved = KVVec::with_capacity(capacity, GFP_KERNEL);
             // SAFETY: Validation owns a live superblock for metric accounting.
-            unsafe { super::cfs_account_indexed_claims(sb, started, true, reused) };
+            unsafe { super::cfs_account_indexed_claims(sb, started, true) };
             claims.sorted = reserved?;
         }
         if let Some(previous) = verified_mount {
@@ -975,7 +961,7 @@ fn load_namespace(
                 record_claims,
             );
             // SAFETY: Validation owns a live superblock for metric accounting.
-            unsafe { super::cfs_account_indexed_claims(sb, started, false, false) };
+            unsafe { super::cfs_account_indexed_claims(sb, started, false) };
             staged?;
         } else if let Some(verified) = verified_extents {
             let extents = verified.sorted.iter().filter(|claim| claim.node_kind() == 0);
@@ -1059,12 +1045,12 @@ unsafe extern "C" fn cfs_load_indexed(
         }
         let recoverable = |error| !writable && (error == EUCLEAN || error == EIO);
         let (mut mount, claims) = match load_namespace(
-            sb, retained.current, verify, writable, None, &[], true, pages, None,
+            sb, retained.current, verify, writable, None, &[], true, pages,
         ) {
             Ok(loaded) => loaded,
             Err(error) if recoverable(error) => {
                 let previous = retained.previous.take().ok_or(error)?;
-                let loaded = load_namespace(sb, previous, verify, false, None, &[], true, pages, None)?;
+                let loaded = load_namespace(sb, previous, verify, false, None, &[], true, pages)?;
                 retained.current = previous;
                 retained.degraded = true;
                 loaded
@@ -1075,7 +1061,7 @@ unsafe extern "C" fn cfs_load_indexed(
         let previous = if verify {
             match retained
                 .previous
-                .map(|previous| load_namespace(sb, previous, true, false, None, &[], true, pages, None))
+                .map(|previous| load_namespace(sb, previous, true, false, None, &[], true, pages))
                 .transpose()
             {
                 Ok(previous) => previous,
@@ -1376,7 +1362,7 @@ unsafe fn finish_indexed(
     failure_stage: *mut u32,
 ) -> Result {
     // SAFETY: C pins the device and serializes validation and publication.
-    let updated = unsafe { validate_indexed_update(sb, mount, next, extent_edit.map_or(&[], core::slice::from_ref), scratch, None, None)? };
+    let updated = unsafe { validate_indexed_update(sb, mount, next, extent_edit.map_or(&[], core::slice::from_ref), scratch)? };
     unsafe { publish_indexed_checkpoint(sb, mount.checkpoint, next, scratch, failure_stage)? };
     apply_indexed_update(mount, updated);
     Ok(())
@@ -1389,8 +1375,6 @@ unsafe fn validate_indexed_update(
     next: IndexedCheckpoint,
     extent_edits: &[IndexedExtentEdit],
     scratch: &mut Buffer,
-    retained: Option<&PagedClaims>,
-    claim_buffer: Option<&mut KVVec<PagedClaim>>,
 ) -> Result<IndexedMount> {
     let current = mount.checkpoint;
     let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
@@ -1406,11 +1390,11 @@ unsafe fn validate_indexed_update(
         let (mut updated, claims) =
             load_namespace(
                 sb, next, true, true, verified_mount,
-                extent_edits, false, pages, claim_buffer,
+                extent_edits, false, pages,
             )?;
         // SAFETY: The device is pinned for checkpoint validation.
         let (space, gaps) =
-            unsafe { verify_retained_claims(sb, &claims, retained.unwrap_or(current_claims), next.capacity) }?;
+            unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity) }?;
         updated.space = space;
         updated.allocator = Some((claims, gaps));
         updated.update_totals();
@@ -1491,30 +1475,32 @@ struct IndexedWrite {
     deferred_bytes: usize,
 }
 
-// Both maps are sorted disjoint free ranges. A private update may reuse
-// space from earlier private roots, provided neither published root owns it.
+// Reservations are sorted and drawn from the published free ranges. Pin
+// the last complete private root until the next edit has been fully staged.
 fn indexed_write_gaps<'a>(
-    current: &'a PagedGaps,
-    published: Option<&'a PagedGaps>,
+    published: &'a PagedGaps,
+    reservations: &'a [core::ops::Range<u64>],
 ) -> impl Iterator<Item = core::ops::Range<u64>> + 'a {
-    let mut current = current.iter().peekable();
-    let mut published = published.map(|gaps| gaps.iter().peekable());
+    let mut gaps = published.iter().cloned();
+    let mut gap = gaps.next();
+    let mut reserved = reservations.iter().peekable();
     core::iter::from_fn(move || {
-        let Some(published) = &mut published else {
-            return current.next().cloned();
-        };
         loop {
-            let a = *current.peek()?;
-            let b = *published.peek()?;
-            let intersection = a.start.max(b.start)..a.end.min(b.end);
-            if a.end <= b.end {
-                current.next();
-            }
-            if b.end <= a.end {
-                published.next();
-            }
-            if !intersection.is_empty() {
-                return Some(intersection);
+            let current = gap.as_mut()?;
+            if current.is_empty() {
+                gap = gaps.next();
+            } else if let Some(next) = reserved.peek().filter(|next| next.start < current.end) {
+                let next = next.start..next.end;
+                reserved.next();
+                let start = current.start;
+                current.start = current.start.max(next.end);
+                if start < next.start {
+                    return Some(start..next.start);
+                }
+            } else {
+                let result = gap.take();
+                gap = gaps.next();
+                return result;
             }
         }
     })
@@ -1526,6 +1512,7 @@ struct StagedIndexedChunk {
     size: u64,
     allocated: u64,
     deferred_bytes: usize,
+    inode_reservations: KVVec<core::ops::Range<u64>>,
 }
 
 // SAFETY: The caller pins the device and serializes access to the mount and
@@ -1539,7 +1526,9 @@ unsafe fn stage_indexed_chunk(
     input: &[u8],
     now_ns: i64,
     defer_raw: bool,
-    published_gaps: Option<&PagedGaps>,
+    previous: Option<&StagedIndexedChunk>,
+    reservations: &[core::ops::Range<u64>],
+    track_inode_pages: bool,
 ) -> Result<StagedIndexedChunk> {
     use super::{disk_v2, kernel_crc32};
     const CHUNK: usize = format::CHUNK;
@@ -1550,9 +1539,13 @@ unsafe fn stage_indexed_chunk(
         return Err(EINVAL);
     }
     let sb = state.sb;
-    let current = mount.checkpoint;
+    let current = previous.map_or(mount.checkpoint, |chunk| chunk.checkpoint);
     let mounted_inode = &mount.inodes[mount.inode_index(number)?];
-    let inode = mounted_inode.record;
+    let mut inode = mounted_inode.record;
+    if let Some(chunk) = previous {
+        inode.size = chunk.size;
+        inode.allocated = chunk.allocated;
+    }
     let fits_timestamps = mounted_inode.fits_timestamps;
     if directory(inode) {
         return Err(EINVAL);
@@ -1561,7 +1554,7 @@ unsafe fn stage_indexed_chunk(
         .checked_add(length as u64)
         .filter(|&end| end <= disk_v2::MAX_SIZE)
         .ok_or(EFBIG)?;
-    let (sequence, generation) = if published_gaps.is_some() {
+    let (sequence, generation) = if previous.is_some() {
         (current.sequence, extent_wire::EditGeneration::Staged)
     } else {
         (
@@ -1612,7 +1605,7 @@ unsafe fn stage_indexed_chunk(
     };
     let raw_bytes = disk_v2::blocks(visible as u64);
     let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
-    let free_gaps = || indexed_write_gaps(gaps, published_gaps);
+    let free_gaps = || indexed_write_gaps(gaps, reservations);
     // A normal update copies exactly one page per inode level.
     // Legacy repacking always changes at least the leaf containing this inode.
     let inode_pages = if fits_timestamps { u64::from(mount.inode_height) } else { 1 };
@@ -1625,9 +1618,9 @@ unsafe fn stage_indexed_chunk(
         && fits_timestamps
         && required_blocks <= mount.space.free_bytes / PAGE as u64
         && mount.space.largest_free_range >= raw_bytes;
-    let defer = allow_raw && if published_gaps.is_some() {
-        // Draft space can include blocks pinned by the older published root.
-        // Check both a contiguous payload and room for both metadata paths.
+    let defer = allow_raw && if !reservations.is_empty() {
+        // Check the remainder after all private allocations, including both
+        // metadata paths, and preserve a full raw-chunk reserve.
         let mut blocks = 0;
         let mut contiguous = false;
         free_gaps().any(|gap| {
@@ -1696,29 +1689,37 @@ unsafe fn stage_indexed_chunk(
             !plan.metadata().contains(address)
                 && !(plan.payload..plan.payload + blocks).contains(address)
         });
-    let inode_root = edit_inode_tree(
-        mount,
-        geometry,
-        number,
-        true,
-        |inode| {
-            inode.size = size;
-            inode.allocated = total;
-            inode.mtime_ns = now_ns;
-            inode.ctime_ns = now_ns;
-        },
-        scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
-        read,
-        || free.next().ok_or(ENOSPC),
-        |offset, page| {
-            if fits_timestamps {
-                batch.push(offset, page)
-            } else {
-                // SAFETY: The legacy repack can write arbitrarily many reserved pages.
-                unsafe { super::write_blocks(sb, offset, page) }
-            }
-        },
-    )?;
+    let mut inode_reservations = KVVec::new();
+    let reserve = || -> Result<u64> {
+        let address = free.next().ok_or(ENOSPC)?;
+        if track_inode_pages {
+            inode_reservations.push(address..address + PAGE as u64, GFP_KERNEL)?;
+        }
+        Ok(address)
+    };
+    let update = |inode: &mut InodeRecord| {
+        inode.size = size;
+        inode.allocated = total;
+        inode.mtime_ns = now_ns;
+        inode.ctime_ns = now_ns;
+    };
+    let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
+    let put = |offset, page: &extent_wire::Page| {
+        if fits_timestamps {
+            batch.push(offset, page)
+        } else {
+            // SAFETY: Legacy repacking can write arbitrarily many reserved pages.
+            unsafe { super::write_blocks(sb, offset, page) }
+        }
+    };
+    let inode_root = if previous.is_some() {
+        // If the published leaf used the legacy format, the first edit
+        // already repacked the target leaf with writable timestamps.
+        namespace_tree::update_inode(current.inode_root, geometry, number, update, pages, read, reserve, put)?
+            .ok_or(ENXIO)?
+    } else {
+        edit_inode_tree(mount, geometry, number, true, update, pages, read, reserve, put)?
+    };
     // SAFETY: The payload stays live and all writes use reserved free pages.
     unsafe { batch.submit(sb)? };
     let next = IndexedCheckpoint {
@@ -1733,6 +1734,7 @@ unsafe fn stage_indexed_chunk(
         size,
         allocated: total,
         deferred_bytes: if defer { visible } else { 0 },
+        inode_reservations,
     })
 }
 
@@ -1767,82 +1769,79 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
         WALK_PAGES.max(2 + usize::from(extent_wire::MAX_LEVEL)),
         |mount, scratch| -> Result {
             let current = mount.checkpoint;
-            let mut accepted = input.len().min(format::CHUNK - within);
-            // SAFETY: The snapshot lock pins both published generations and their allocator.
-            let mut chunk = unsafe {
-                stage_indexed_chunk(
-                    mount, scratch, state, number, offset, &input[..accepted],
-                    now_ns, defer_raw, None,
-                )?
-            };
-            let mut claim_buffer = KVVec::new();
-            let batching = accepted < input.len();
-            let mut edits = if batching {
-                KVVec::with_capacity(super::MAX_BATCH_CHUNKS, GFP_KERNEL)?
-            } else {
-                KVVec::new()
-            };
-            if batching {
-                edits.push(chunk.edit, GFP_KERNEL)?;
-            }
-            // SAFETY: C pins the device and serializes the live transaction.
-            let mut updated = unsafe {
-                validate_indexed_update(
-                    state.sb, mount, chunk.checkpoint, core::slice::from_ref(&chunk.edit), scratch, None,
-                    batching.then_some(&mut claim_buffer),
-                )?
-            };
-            let mut deferred_bytes = chunk.deferred_bytes;
-            let mut deferred_chunks = usize::from(deferred_bytes != 0);
-            let (published_claims, published_gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
+            let mut accepted = 0;
+            let mut last = None;
+            let mut edits = KVVec::with_capacity(
+                (within + input.len()).div_ceil(format::CHUNK), GFP_KERNEL,
+            )?;
+            let mut reservations = KVVec::new();
+            let fits_timestamps = mount.inodes[mount.inode_index(number)?].fits_timestamps;
+            let mut deferred_bytes = 0;
+            let mut deferred_chunks = 0;
             while accepted < input.len() {
-                let size = (input.len() - accepted).min(format::CHUNK);
                 let next_offset = offset + accepted as u64;
-                // Reuse the encoder without moving the live allocator or checkpoint.
-                core::mem::swap(&mut updated.encoder, &mut mount.encoder);
-                core::mem::swap(&mut updated.encode_output, &mut mount.encode_output);
-                // SAFETY: The private root's free ranges are intersected with the
-                // published free ranges during every allocation.
+                let within_chunk = (next_offset % format::CHUNK as u64) as usize;
+                let size = (input.len() - accepted).min(format::CHUNK - within_chunk);
+                let more = accepted + size < input.len();
+                // SAFETY: The snapshot lock pins both published generations.
+                // Every allocation excludes the complete private prefix.
                 let next = unsafe {
                     stage_indexed_chunk(
-                        &mut updated, scratch, state, number, next_offset,
-                        &input[accepted..accepted + size], now_ns,
-                        defer_raw, Some(published_gaps),
+                        mount, scratch, state, number, next_offset,
+                        &input[accepted..accepted + size], now_ns, defer_raw,
+                        last.as_ref(), &reservations, more,
                     )
                 };
-                core::mem::swap(&mut updated.encoder, &mut mount.encoder);
-                core::mem::swap(&mut updated.encode_output, &mut mount.encode_output);
-                let Ok(next) = next else { break };
-                if edits.push(next.edit, GFP_KERNEL).is_err() {
-                    break;
-                }
-                let final_edit = accepted + size == input.len();
-                let (base, changes) = if final_edit {
-                    (&*mount, &edits[..])
-                } else {
-                    (&updated, core::slice::from_ref(&next.edit))
+                let next = match next {
+                    Ok(next) => next,
+                    Err(_) if last.is_some() => break,
+                    Err(error) => return Err(error),
                 };
-                // SAFETY: The draft and both published roots stay pinned. The
-                // final validation combines all edits against the published root.
-                let validated = unsafe {
-                    validate_indexed_update(
-                        state.sb, base, next.checkpoint, changes, scratch,
-                        Some(published_claims), Some(&mut claim_buffer),
-                    )
-                };
-                let Ok(mut validated) = validated else { break };
-                if validated.recompressible_offsets.is_none() {
-                    validated.recompressible_offsets = updated.recompressible_offsets.take();
-                }
-                let (mut claims, _) = updated.allocator.take().ok_or(EUCLEAN)?;
-                claims.sorted.truncate(0);
-                claim_buffer = claims.sorted;
-                updated = validated;
+                edits.push(next.edit, GFP_KERNEL)?;
                 deferred_chunks += usize::from(next.deferred_bytes != 0);
                 deferred_bytes += next.deferred_bytes;
-                chunk = next;
                 accepted += size;
+                if more {
+                    // The replacement is complete. Its obsolete extent pages
+                    // and previous timestamp-capable inode path can be reused.
+                    let obsolete = &next.edit.obsolete[..next.edit.obsolete_count];
+                    let mut kept = 0;
+                    for index in 0..reservations.len() {
+                        let range: &core::ops::Range<u64> = &reservations[index];
+                        let obsolete_inode = fits_timestamps && last.as_ref().is_some_and(|previous| {
+                            previous.inode_reservations.contains(range)
+                        });
+                        if obsolete_inode || obsolete.contains(&range.start) {
+                            continue;
+                        }
+                        reservations[kept] = range.clone();
+                        kept += 1;
+                    }
+                    reservations.truncate(kept);
+                    let payload = next.edit.payload;
+                    let reserve = (|| -> Result {
+                        reservations.push(payload.offset..payload.end(), GFP_KERNEL)?;
+                        for &address in next.edit.reservation.metadata() {
+                            reservations.push(address..address + PAGE as u64, GFP_KERNEL)?;
+                        }
+                        reservations.extend_from_slice(&next.inode_reservations, GFP_KERNEL)?;
+                        reservations.sort_unstable_by_key(|range| range.start);
+                        Ok(())
+                    })();
+                    if reserve.is_err() {
+                        last = Some(next);
+                        break;
+                    }
+                }
+                last = Some(next);
             }
+            let chunk = last.ok_or(EUCLEAN)?;
+            // SAFETY: Every edit was built from the published root or the
+            // preceding private root. The full allocation map is checked
+            // against the published predecessor before any slot is written.
+            let updated = unsafe {
+                validate_indexed_update(state.sb, mount, chunk.checkpoint, &edits, scratch)?
+            };
             let staged = KBox::new(IndexedWrite {
                 current,
                 updated,

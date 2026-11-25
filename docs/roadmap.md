@@ -81,9 +81,9 @@ This measures indexed commit costs on QEMU with a fixed sync cadence
 and deterministic data.
 The original 256 MiB QEMU run published 2,048 checkpoints per pass.
 The indexed writer now stages up to eight chunks and publishes 256
-checkpoints per pass on the same workload. Each edit still validates
-its private root and updates the inode and extent paths. The validation
-cost at high extent counts remains a target for batching.
+checkpoints per pass on the same workload. Each edit updates private
+inode and extent paths. The batch validates the combined changes once
+before publishing.
 The partition suite checks a faulting `writev` that first crosses a
 chunk boundary. It verifies the exact byte count, file position,
 `EFAULT` with zero progress, and durable prefix after remount. The
@@ -109,16 +109,14 @@ Set `VM_INDEXED_WIDE_BATCH=1` to append eight chunks with one checkpoint,
 then compare every byte after remount. On a permuted fixture with
 1,048,577 extents and 1 GiB of QEMU guest RAM, the batch and fsync took
 2,915 ms. Eight validations consumed 2,870 ms, and checkpoint I/O
-consumed 5 ms. This measures the cost of rebuilding the allocation
-claims for each private edit on a wide volume. Alternating two temporary
-claim buffers reduces allocations during an eight-edit batch from eight
-to two. The million-extent probe recorded six reuses, with 204 ms spent
-on claim reservation in that run. The final validation of a complete
-batch folds all extent edits against the published predecessor. It
-cancels superseded private claims before rebuilding the retained map.
-Earlier validations still supply the allocator for each draft and keep
-a validated prefix available on short writes. Batch wall time varied
-across runs.
+consumed 5 ms. The writer now stages edits using a small reservation
+list backed by the published free ranges. It keeps the latest complete
+private root available until the next edit succeeds, then releases its
+superseded private paths. The final validation folds all extent edits
+against the published predecessor, including when it publishes a short
+prefix. On the same million-extent workload, one run recorded 478 ms
+overall and 447 ms in the single validation. The byte comparison and
+offline fsck passed. Wall time varied across runs.
 Use `VM_INDEXED_WIDE_EXTENTS` to increase the number of mapped
 chunks. For example, 1048577 extents exercise writes beyond 128 GiB.
 With 1,048,577 permuted sparse extents and a 1 GiB QEMU guest, the

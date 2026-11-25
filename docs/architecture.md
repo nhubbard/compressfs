@@ -374,13 +374,13 @@ a volume sample.
 - `indexed_retained_merge_ns` is the part of `indexed_validation_ns` spent
   reconciling staged claims with the retained checkpoint and rebuilding
   the free-space ranges. It covers indexed write and attribute publication.
-- `indexed_claim_buffer_reuses` counts private validations that reuse
-  an emptied claim buffer from the same write batch.
+- `indexed_claim_buffer_reuses` is retained for existing accounting
+  consumers. It stays at zero with one validation per write batch.
 - `indexed_claim_reserve_ns` measures reservation of the staged claim map
   when namespace validation reuses a verified snapshot. The separate
   attribute-only fast path is outside this counter.
   `indexed_claim_stage_ns` measures construction of that map for a
-  single-extent edit, including any recompression candidate scan. Both
+  write or recompression edit, including any recompression candidate scan. Both
   counters are separate parts of `indexed_validation_ns`.
 - `indexed_sort_compact` counts large disordered claim maps sorted using
   compact scratch records. `indexed_sort_packed` counts the subset that
