@@ -72,8 +72,10 @@ after unmounting and remounting the volume. Use the same worker, slot, and
 round settings in both commands.
 
 ```sh
-python3 tests/partition-workload.py write /mnt/compressfs/qualification
-python3 tests/partition-workload.py verify /mnt/compressfs/qualification
+mkdir -p build
+rustc --edition=2021 -O tests/partition-workload.rs -o build/partition-workload
+build/partition-workload write /mnt/compressfs/qualification
+build/partition-workload verify /mnt/compressfs/qualification
 ```
 
 The workload mixes deterministic compressible and high-entropy data,
@@ -81,8 +83,12 @@ randomly overwrites ranges across chunk boundaries, and syncs each round.
 It leaves the files available for verification and reports elapsed time
 and logical bytes as JSON. Run it on an equivalently configured baseline
 filesystem for comparison. Defaults retain about 16 MiB. Increase
-`--workers`, `--slots`, and `--rounds` to exercise larger volumes or
-longer runs.
+the optional positional arguments `WORKERS SLOTS ROUNDS` to exercise
+larger volumes or longer runs. For the disposable NVMe guest, run
+`VM_PARTITION_WORKLOAD=1 make vm-nvme-indexed-mkfs` or use the
+`vm-nvme-indexed-mkfs-4kn` target for 4 KiB logical sectors. Both
+guest runs use two workers, two slots each, and three overwrite rounds
+on the 1 MiB fixture, then run offline fsck before read-only verification.
 
 The formatter accepts `--extended-format` for new indexed volumes.
 This selects checkpoint magic `CFSPG003` and requires updated kernel

@@ -8510,6 +8510,22 @@ static void verify_indexed_mkfs(void)
 	read_only = 0;
 	check(ioctl(block, BLKROSET, &read_only) == 0 && close(block) == 0,
 	      "restore writes after the read-only lifecycle checks");
+	if (access("/partition-workload", X_OK) == 0) {
+		char *args[] = {"/partition-workload", "write", ROOT "/qualification",
+				"2", "2", "3", NULL};
+
+		check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
+		      "mount the formatted namespace for partition qualification");
+		run_partition_command(args);
+		check(umount(ROOT) == 0, "unmount after the qualification writes");
+		expect_offline_check(device, "-n", NULL, 0);
+		check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+		      "remount the qualification volume read-only");
+		args[1] = "verify";
+		run_partition_command(args);
+		check(umount(ROOT) == 0, "unmount the verified qualification volume");
+		puts("VM: partition qualification workload verified after remount");
+	}
 	puts("COMPRESSFS_INDEXED_MKFS_PASS");
 }
 

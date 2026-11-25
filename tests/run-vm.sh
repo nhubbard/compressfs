@@ -339,6 +339,11 @@ with open(sys.argv[1], "r+b") as disk:
 PARTITION
   dd if="$work/powercut.cfs" of="$work/mbr" bs=512 count=1 status=none
 elif [[ "$mode" == --indexed-mkfs ]]; then
+  if [[ "${VM_PARTITION_WORKLOAD:-0}" == 1 ]]; then
+    TMPDIR="$work" "${WORKLOAD_RUSTC:-rustc}" --edition=2021 -O -D warnings tests/partition-workload.rs \
+      -o "$work/partition-workload"
+    stage_tool "$work/partition-workload" /partition-workload
+  fi
   stage_tool "${MKFS_HELPER:-target/release/mkfs-compressfs}" /mkfs.compressfs
   stage_tool "$fsck" /fsck.compressfs
   truncate -s 1048576 "$work/powercut.cfs"
