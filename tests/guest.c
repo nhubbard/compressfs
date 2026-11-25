@@ -8237,6 +8237,23 @@ static void indexed_checkpoint_contents_read_fault(bool metadata_fault)
 		check_window(sample, payload, sizeof(payload) - 1, 0, sizeof(payload) - 1);
 		check(close(sample) == 0 && close(root) == 0 && umount(ROOT) == 0,
 		      "unmount the degraded indexed checkpoint before offline repair");
+	} else {
+		check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+		      "mount valid indexed metadata despite the latent payload fault");
+		int root = open_file(ROOT);
+		int sample = open_file(ROOT "/sample");
+		char byte = 'X';
+
+		for (int attempt = 0; attempt < 2; attempt++)
+			check(pread(sample, &byte, 1, 0) < 0 && errno == EIO && byte == 'X',
+			      "failed payload reads return EIO without exposing data");
+		check(report_metric(root, STATS_XATTR, "sequence") == 1 &&
+		      report_metric(root, STATS_XATTR, "checkpoint_roots") == 2 &&
+		      !report_metric(root, STATS_XATTR, "checkpoint_fallback_error") &&
+		      io_metric(root, "read_errors") > 0,
+		      "report the payload error without changing the mounted generation");
+		check(close(sample) == 0 && close(root) == 0 && umount(ROOT) == 0,
+		      "unmount the indexed payload fault before offline repair");
 	}
 
 	expect_offline_check(device, "-n", NULL, 4);
