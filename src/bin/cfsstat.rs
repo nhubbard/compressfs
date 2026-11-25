@@ -24,7 +24,8 @@ const USAGE: &str = "Usage: cfsstat PATH | cfsstat --summary PATH | cfsstat --io
                      cfsstat --record-offline-volume DATABASE SOURCE | \
                      cfsstat --record-offline-inventory DATABASE SOURCE | \
                      cfsstat --history DATABASE [--after-id ID] [--limit COUNT] [--file UUID:INODE | --volume UUID] | \
-                     cfsstat --delta DATABASE FROM-ID TO-ID";
+                     cfsstat --delta DATABASE FROM-ID TO-ID | \
+                     cfsstat --check-space DATABASE MOUNTED-ID OFFLINE-ID";
 const SQLITE_READONLY: c_int = 0x01;
 const SQLITE_READWRITE_CREATE: c_int = 0x02 | 0x04;
 const SPACE: &CStr = c"system.compressfs.stats";
@@ -516,7 +517,7 @@ fn file_identity(value: &str) -> Option<HistoryFilter> {
     (inode >= 2).then_some(HistoryFilter::File(uuid, inode))
 }
 
-fn read_delta_metrics(
+fn read_sample_metrics(
     db: &Database,
     column: &str,
     from: i64,
@@ -550,10 +551,47 @@ fn read_delta_metrics(
     Ok(counters)
 }
 
+fn check_indexed_space(database: &Path, mounted: i64, offline: i64) -> io::Result<()> {
+    let db = Database::open(&std::path::absolute(database)?, SQLITE_READONLY)?;
+    db.exec("PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF; BEGIN;")?;
+    let [live, disk] = read_sample_metrics(&db, "space_json", mounted, offline)?;
+    let [live_io, _] = read_sample_metrics(&db, "io_json", mounted, offline)?;
+    if [&live, &disk].into_iter().any(|sample| {
+        sample.get("version") != Some(&1)
+            || sample.get("format") != Some(&6)
+            || sample.get("checkpoint_degraded") != Some(&0)
+    }) || live_io.get("version") != Some(&1)
+        || live.contains_key("offline")
+        || disk.get("offline") != Some(&1)
+        || disk.get("inode_number") != Some(&1)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "space check requires a healthy mounted indexed volume sample followed by an offline volume sample",
+        ));
+    }
+    for key in [
+        "volume_uuid_hi", "volume_uuid_lo", "sequence", "checkpoint_roots",
+        "filesystem_bytes", "backing_device_bytes", "inodes", "orphan_inodes",
+        "orphan_allocated_bytes", "mapped_bytes", "stored_bytes", "allocated_bytes",
+        "raw_extents", "zstd_extents", "retained_only_bytes", "retained_metadata_bytes",
+        "retained_payload_bytes", "metadata_allocated_bytes", "checkpoint_slot_bytes",
+        "free_data_bytes", "free_data_ranges", "largest_free_data_range_bytes",
+    ] {
+        if live.get(key).is_none() || live.get(key) != disk.get(key) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("space metric {key} differs: mounted {:?}, offline {:?}", live.get(key), disk.get(key)),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn write_delta(database: &Path, from: i64, to: i64, output: &mut dyn Write) -> io::Result<()> {
     let db = Database::open(&std::path::absolute(database)?, SQLITE_READONLY)?;
     db.exec("PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF; BEGIN;")?;
-    let [earlier, later] = read_delta_metrics(&db, "io_json", from, to)?;
+    let [earlier, later] = read_sample_metrics(&db, "io_json", from, to)?;
     if earlier.get("version") != Some(&1)
         || later.get("version") != Some(&1)
         || ["mount_id_hi", "mount_id_lo"]
@@ -613,7 +651,7 @@ fn write_delta(database: &Path, from: i64, to: i64, output: &mut dyn Write) -> i
     if !ratios.is_empty() {
         ratios = format!(",\"backing_per_user_bps\":{{{ratios}}}");
     }
-    let [before, after] = read_delta_metrics(&db, "space_json", from, to)?;
+    let [before, after] = read_sample_metrics(&db, "space_json", from, to)?;
     let mut space = String::new();
     for key in [
         "logical_bytes",
@@ -745,13 +783,17 @@ fn run() -> io::Result<()> {
                 None,
             )
         }
-        [flag, db, from, to] if flag == "--delta" => {
+        [flag, db, from, to] if flag == "--delta" || flag == "--check-space" => {
             let id = |value: &std::ffi::OsStr| {
                 value.to_str().and_then(|value| value.parse::<i64>().ok())
             };
             match id(from).zip(id(to)) {
                 Some((from, to)) if from > 0 && from < to => {
-                    write_delta(Path::new(db), from, to, &mut io::stdout().lock())
+                    if flag == "--check-space" {
+                        check_indexed_space(Path::new(db), from, to)
+                    } else {
+                        write_delta(Path::new(db), from, to, &mut io::stdout().lock())
+                    }
                 }
                 _ => Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
             }

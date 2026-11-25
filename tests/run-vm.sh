@@ -365,9 +365,9 @@ elif [[ "$mode" == --indexed-mkfs ]]; then
     TMPDIR="$work" "${WORKLOAD_RUSTC:-rustc}" --edition=2021 -O -D warnings tests/partition-workload.rs \
       -o "$work/partition-workload"
     stage_tool "$work/partition-workload" /partition-workload
+    stage_tool "${CFSSTAT:-target/release/cfsstat}" /cfsstat
     if [[ -n "${VM_LEAN_TOOLCHAIN:-}" ]]; then
       stage_partition_lean 4096
-      stage_tool "${CFSSTAT:-target/release/cfsstat}" /cfsstat
     fi
   fi
   stage_tool "${MKFS_HELPER:-target/release/mkfs-compressfs}" /mkfs.compressfs

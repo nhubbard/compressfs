@@ -34,6 +34,7 @@ target/release/cfsstat --record "$RESULTS/history.sqlite" "$MOUNT"
 umount "$MOUNT"
 target/release/fsck-compressfs -n "$DEVICE"
 target/release/cfsstat --record-offline-volume "$RESULTS/history.sqlite" "$DEVICE"
+target/release/cfsstat --check-space "$RESULTS/history.sqlite" 2 3
 target/release/cfsstat --history "$RESULTS/history.sqlite" > "$RESULTS/history.jsonl"
 mount -t compressfs -o ro,verify_allocations,pair_readahead "$DEVICE" "$MOUNT"
 "$RESULTS/partition-workload" verify "$MOUNT/qualification" 4 32 4 24 > "$RESULTS/verify.json"
@@ -43,8 +44,9 @@ target/release/fsck-compressfs -n "$DEVICE"
 
 The workload leaves about 384 MiB of logical file data. It syncs file
 contents and directories and compares each byte against a deterministic
-reference after remount. Compare the last mounted sample with the
-offline sample for the same volume UUID and checkpoint sequence.
+reference after remount. The space check compares the last mounted
+sample with the offline sample for the same volume UUID and checkpoint
+sequence. It checks allocation, retention, and free-space counters.
 Check the two fsck exit statuses and retain any kernel I/O errors or
 warnings from the test interval.
 

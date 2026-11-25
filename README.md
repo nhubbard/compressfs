@@ -668,6 +668,9 @@ and the checkpoint sequence and inode number. Use
 `cfsstat --record-offline-volume history.sqlite SOURCE` to capture
 volume totals from an unmounted indexed filesystem. Offline samples
 include compression savings from metadata and an empty I/O report.
+Use `cfsstat --check-space DATABASE MOUNTED-ID OFFLINE-ID` to verify
+that two healthy indexed volume samples describe the same checkpoint
+and agree on allocations, retained space, and free space.
 `cfsstat --record-offline-inventory history.sqlite SOURCE` verifies the
 indexed layout once and records one sample per linked regular inode in
 a single SQLite transaction. Hard links share a sample. The inventory

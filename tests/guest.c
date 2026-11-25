@@ -8678,6 +8678,14 @@ static void verify_indexed_mkfs(void)
 
 		check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
 		      "mount the formatted partition for qualification");
+		char *mounted_sample[] = {"/cfsstat", "--record", "/qualification.sqlite", ROOT, NULL};
+		char *offline_sample[] = {"/cfsstat", "--record-offline-volume", "/qualification.sqlite",
+					(char *)device, NULL};
+		char *compare_space[] = {"/cfsstat", "--check-space", "/qualification.sqlite",
+				       "2", "3", NULL};
+
+
+		run_partition_command(mounted_sample);
 		run_partition_command(args);
 		run_partition_command(artifacts);
 		if (wide_namespace)
@@ -8693,8 +8701,14 @@ static void verify_indexed_mkfs(void)
 		check(report_metric(root, STATS_XATTR, "raw_extents") > 0 &&
 		      report_metric(root, STATS_XATTR, "zstd_extents") > 0 && close(root) == 0,
 		      "qualification committed both raw and compressed extents");
+		run_partition_command(mounted_sample);
 		check(umount(ROOT) == 0, "unmount after the qualification writes");
 		expect_offline_check(device, "-n", NULL, 0);
+		run_partition_command(offline_sample);
+		run_partition_command(compare_space);
+		compare_space[3] = "1";
+		expect_partition_command(compare_space, 1);
+		puts("VM: stored indexed allocation reports agree only for matching checkpoints");
 		check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 		      "remount the qualification volume read-only");
 		args[1] = "verify";
