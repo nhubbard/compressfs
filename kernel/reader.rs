@@ -1738,10 +1738,16 @@ fn prefetch_extent_pair(
     }
     let chunk = u32::try_from(offset / CHUNK as u64).ok()?;
     let next = chunk.checked_add(1)?;
+    let next_offset = u64::from(next) * CHUNK as u64;
+    if next_offset >= size {
+        return None;
+    }
     let first = lookup(chunk)?;
+    if first.visible as usize != CHUNK {
+        return None;
+    }
     let second = lookup(next)?;
-    if first.visible as usize != CHUNK
-        || u64::from(next) * CHUNK as u64 + u64::from(second.visible) > size
+    if next_offset + u64::from(second.visible) > size
         || first.offset + disk_v2::blocks(u64::from(first.stored)) != second.offset
     {
         return None;
