@@ -472,6 +472,9 @@ and maximum latency. `make vm-nvme-fitrim-4kn` runs the fixed-table
 and paged variants on 4 KiB logical sectors. Both are in `make check-full`.
 The indexed partition suites also race FITRIM against synced overwrites,
 check both checkpoints offline, and verify the final bytes after remount.
+Set `VM_INDEXED_TRIM_FAULT=1` in either indexed partition suite to inject
+a discard failure, then verify that a new write can publish and survive
+remount. [QEMU block fault options](https://raw.githubusercontent.com/qemu/qemu/master/qapi/block-core.json)
 
 Run `make check-full` with the same kernel settings to run the complete
 guest regression matrix. It includes the block-device tools, injected

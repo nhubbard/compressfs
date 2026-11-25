@@ -96,6 +96,11 @@ case "$sustained_pressure" in
     sustained_headroom=8 ;;
   *) printf 'VM_INDEXED_SUSTAINED_PRESSURE must be 0 or 1\n' >&2; exit 2 ;;
 esac
+indexed_trim_fault=${VM_INDEXED_TRIM_FAULT:-0}
+case "$indexed_trim_fault:$mode" in
+  0:*|1:--indexed-format) ;;
+  *) printf 'VM_INDEXED_TRIM_FAULT must be 0 or 1 and requires the indexed partition probe\n' >&2; exit 2 ;;
+esac
 nvme_sector=${VM_NVME_LOGICAL_SECTOR:-512}
 case "$nvme_sector:$mode:$concurrent_format" in
   512:*|4096:--indexed-format:*|4096:--indexed-mkfs:*|4096:--indexed-salvage:*|4096:--indexed-wide:*|4096:--indexed-write-enospc:*|4096:--indexed-power-cut:*|4096:--indexed-punch-power-cut:*|4096:--paged-power-cut:*|4096:--fitrim:*|4096:--paged-fitrim:*|4096:--concurrent-rw:indexed) ;;
@@ -582,7 +587,20 @@ fi
 faults='COMPRESSFS_VM_FAIL|BUG:|Oops:|WARNING:|Kernel panic|general protection fault|KASAN:|UBSAN:'
 if [[ "$mode" == --indexed-format ]]; then
   drive=$work/powercut.cfs
-  attach_nvme "$drive"
+  backing=$drive
+  if (( indexed_trim_fault )); then
+    # blkdebug uses 512-byte sectors. Target the partition's last block.
+    cat > "$work/trim-blkdebug.conf" <<'RULE'
+[inject-error]
+event = "none"
+iotype = "discard"
+sector = "4088"
+errno = "5"
+RULE
+    backing=blkdebug:$work/trim-blkdebug.conf:$drive
+    cmdline+=" compressfs_indexed_trim_fault=1"
+  fi
+  attach_nvme "$backing"
   if [[ -n "${VM_LEAN_TOOLCHAIN:-}" ]]; then
     cmdline+=" compressfs_lean_builds=$lean_builds"
   fi
@@ -600,6 +618,10 @@ if [[ "$mode" == --indexed-format ]]; then
   cmp <(printf 'guard') <(dd if="$drive" bs=4096 skip=512 count=1 status=none | head -c 5)
   dd if="$drive" of="$work/partition.cfs" bs=1M skip=1 count=1 status=none
   "$fsck" -n "$work/partition.cfs" | tee -a "$log"
+  if (( indexed_trim_fault )); then
+    rg -q '^COMPRESSFS_INDEXED_TRIM_FAULT_PASS[[:space:]]*$' "$log"
+    exit
+  fi
   "$mkfs" --indexed inspect "$work/partition.cfs" | tee "$work/partition-report" | tee -a "$log"
   rg -qx 'filesystem_bytes=1048576' "$work/partition-report"
   rg -qx 'checkpoint_roots=2' "$work/partition-report"

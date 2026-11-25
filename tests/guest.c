@@ -5945,6 +5945,29 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	      !memcmp(aligned, "stale", 5), "read stale indexed free block before FITRIM");
 	check(ioctl(root_fd, FITRIM, &protected) == 0 && !protected.len,
 	      "indexed FITRIM skips checkpoint and live metadata");
+	if (getenv("compressfs_indexed_trim_fault")) {
+		check(ioctl(root_fd, FITRIM, &stale) < 0 && (errno == EIO || errno == ENODATA) &&
+		      io_metric(root_fd, "discard_errors") == 1 &&
+		      !io_metric(root_fd, "discard_bytes") &&
+		      !report_metric(root_fd, STATS_XATTR, "frozen") &&
+		      pread(raw, aligned, 4096, stale.start) == 4096 &&
+		      !memcmp(aligned, "stale", 5),
+		      "failed indexed discard leaves data and the checkpoint intact");
+		free(aligned);
+		close(raw);
+		int probe = open(ROOT "/trim-fault", O_CREAT | O_EXCL | O_WRONLY, 0600);
+
+		check(probe >= 0 && write(probe, "safe", 4) == 4 && fsync(probe) == 0 &&
+		      close(probe) == 0 && close(root_fd) == 0 && umount(ROOT) == 0,
+		      "publish and sync a new file after failed discard");
+		check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+		      "remount the indexed volume after a discard failure");
+		probe = open_file(ROOT "/trim-fault");
+		check_window(probe, (const unsigned char *)"safe", 4, 0, 4);
+		check(close(probe) == 0 && umount(ROOT) == 0, "unmount after checking the post-discard write");
+		puts("COMPRESSFS_INDEXED_TRIM_FAULT_PASS");
+		return;
+	}
 	check(ioctl(root_fd, FITRIM, &stale) == 0 && stale.len == 4096 &&
 	      io_metric(root_fd, "discard_bytes") == 4096 &&
 	      pread(raw, aligned, 4096, stale.start) == 4096 &&
