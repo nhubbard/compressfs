@@ -14,9 +14,9 @@ use crate::slotted_leaf::{CRC, HEADER, SLOT};
 
 const MAGIC: &[u8; 8] = b"CFSXAT01";
 const PREFIX: usize = 28;
-const NAME_MAX: usize = 255;
-const INLINE_MAX: usize = 1024;
-const VALUE_MAX: usize = 64 * 1024;
+pub(crate) const NAME_MAX: usize = 255;
+pub(crate) const INLINE_MAX: usize = 1024;
+pub(crate) const VALUE_MAX: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Value<'a> {

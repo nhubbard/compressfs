@@ -3748,6 +3748,50 @@ static int cfs_get_user_xattr(const struct xattr_handler *handler, struct dentry
 	return ret;
 }
 
+static int cfs_set_user_xattr(const struct xattr_handler *handler, struct mnt_idmap *idmap,
+			      struct dentry *dentry, struct inode *inode, const char *name,
+			      const void *value, size_t size, int flags)
+{
+	struct cfs_sb *s = inode->i_sb->s_fs_info;
+	struct timespec64 ctime = current_time(inode);
+	u64 ctime_ns;
+	u32 failure_stage = 0;
+	struct cfs_indexed_update *prepared;
+	unsigned int nofs;
+	int ret;
+
+	if (s->commit.version != CFS_INDEXED_VERSION)
+		return -EOPNOTSUPP;
+	if ((flags & (XATTR_CREATE | XATTR_REPLACE)) == (XATTR_CREATE | XATTR_REPLACE))
+		return -EINVAL;
+	if (!cfs_indexed_timestamp_ns(ctime, &ctime_ns))
+		return -EOVERFLOW;
+
+	nofs = memalloc_nofs_save();
+	cfs_lock_checkpoint(s);
+	if (s->remounting_ro || sb_rdonly(inode->i_sb))
+		ret = -EROFS;
+	else if (s->commit.frozen)
+		ret = -EIO;
+	else
+		ret = cfs_prepare_indexed_user_xattr(inode->i_sb, s->metadata, inode->i_ino,
+						    name, strlen(name), value, size,
+						    flags & XATTR_CREATE, flags & XATTR_REPLACE,
+						    (s64)ctime_ns, &prepared);
+	if (!ret)
+		ret = cfs_publish_indexed_update(s, prepared, &failure_stage);
+	if (!ret) {
+		s->commit.sequence++;
+		inode_set_ctime_to_ts(inode, ctime);
+	} else if (failure_stage) {
+		cfs_checkpoint_failed(s, ret, failure_stage);
+		mapping_set_error(inode->i_mapping, ret);
+	}
+	up_write(&s->snapshot_lock);
+	memalloc_nofs_restore(nofs);
+	return ret;
+}
+
 /* Generic listing handles the fixed accounting names. The index lists user names. */
 static bool cfs_hide_user_handler(struct dentry *dentry)
 {
@@ -3758,6 +3802,7 @@ static const struct xattr_handler cfs_user_xattr = {
 	.prefix = XATTR_USER_PREFIX,
 	.list = cfs_hide_user_handler,
 	.get = cfs_get_user_xattr,
+	.set = cfs_set_user_xattr,
 };
 
 static ssize_t cfs_indexed_listxattr(struct dentry *dentry, char *buffer, size_t size)

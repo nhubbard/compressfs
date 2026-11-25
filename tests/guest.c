@@ -9320,6 +9320,7 @@ static void verify_indexed_attributes(void)
 	const char expected_names[] = "system.compressfs.stats\0user.fixture\0user.inline";
 	const char *device = "/dev/vda";
 	int fd, root;
+	struct stat before, after;
 
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "attribute devtmpfs");
 	load("/compressfs.ko", "");
@@ -9354,6 +9355,36 @@ static void verify_indexed_attributes(void)
 	check(fd >= 0 && pwrite(fd, "!", 1, 16) == 1 && fsync(fd) == 0 &&
 	      fgetxattr(fd, "user.fixture", value, sizeof(value)) == sizeof(value),
 	      "ordinary writes preserve seeded attributes");
+	check(fstat(fd, &before) == 0, "read ctime before xattr update");
+	usleep(2000);
+	check(fsetxattr(fd, "user.empty", "", 0, XATTR_CREATE) == 0 &&
+	      fstat(fd, &after) == 0 &&
+	      (after.st_ctim.tv_sec != before.st_ctim.tv_sec ||
+	       after.st_ctim.tv_nsec != before.st_ctim.tv_nsec) &&
+	      fgetxattr(fd, "user.empty", value, sizeof(value)) == 0,
+	      "create an empty attribute and update ctime");
+	check(fsetxattr(fd, "user.empty", "bad", 3, XATTR_CREATE) == -1 && errno == EEXIST &&
+	      fsetxattr(fd, "user.absent", "bad", 3, XATTR_REPLACE) == -1 && errno == ENODATA,
+	      "honor xattr create and replace flags");
+	memset(value, 'Z', sizeof(value));
+	check(fsetxattr(fd, "user.fixture", value, sizeof(value), XATTR_REPLACE) == 0 &&
+	      fremovexattr(fd, "user.empty") == 0 &&
+	      fremovexattr(fd, "user.empty") == -1 && errno == ENODATA,
+	      "replace an external value and remove an empty attribute");
+	check(fsync(fd) == 0 && close(fd) == 0 && close(root) == 0 && umount(ROOT) == 0 &&
+	      mount(device, ROOT, "compressfs", 0, NULL) == 0,
+	      "remount after xattr mutation");
+	fd = open_file(ROOT "/sample");
+	root = open_file(ROOT);
+	check(fgetxattr(fd, "user.fixture", value, sizeof(value)) == sizeof(value) &&
+	      fgetxattr(fd, "user.empty", NULL, 0) == -1 && errno == ENODATA &&
+	      fstat(fd, &before) == 0 &&
+	      (before.st_ctim.tv_sec > after.st_ctim.tv_sec ||
+	       (before.st_ctim.tv_sec == after.st_ctim.tv_sec &&
+	        before.st_ctim.tv_nsec >= after.st_ctim.tv_nsec)),
+	      "reopen the replacement attribute, removal, and updated ctime");
+	for (size_t i = 0; i < sizeof(value); i++)
+		check(value[i] == 'Z', "persist replacement bytes");
 	check(link(ROOT "/sample", ROOT "/alias") == 0 &&
 	      rename(ROOT "/sample", ROOT "/moved") == 0 &&
 	      unlink(ROOT "/alias") == 0 && unlink(ROOT "/moved") == 0 &&

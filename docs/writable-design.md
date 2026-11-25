@@ -79,11 +79,13 @@ with allocation verification, which is automatic for writable mounts.
 Mount checks the attribute index and external values in each retained
 generation. On those mounts,
 `getxattr` and `listxattr` expose persistent `user.*` attributes on
-regular files and directories alongside the accounting names. File
-writes preserve the attribute tree. Inode retirement removes its
-attribute records in the same checkpoint. Adding and changing
-attributes through the VFS and access to other persistent namespaces
-are pending.
+regular files and directories alongside the accounting names. Writable
+mounts also support setting, replacing, and removing `user.*` attributes.
+Each mutation rebuilds the index and publishes its root with the
+inode's ctime. Unchanged external values retain their existing blocks.
+File writes preserve the attribute tree, and inode retirement removes
+its attribute records in the same checkpoint. Access to other
+persistent namespaces is pending.
 
 The attribute-capable header keeps the extended indexed magic and
 stores `CFSATTR1` at byte 72 followed by a little-endian 64-bit root at
