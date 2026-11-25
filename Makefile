@@ -95,9 +95,13 @@ vm-nvme-indexed-salvage: tools module
 vm-nvme-indexed-salvage-4kn: tools module
 	VM_NVME_LOGICAL_SECTOR=4096 VM_LOG="$${VM_LOG:-build/vm-nvme-indexed-salvage-4kn.log}" ./tests/run-vm.sh --nvme-indexed-salvage
 
-.PHONY: vm-nvme-indexed-write-enospc
+.PHONY: vm-nvme-indexed-write-enospc vm-nvme-indexed-write-enospc-4kn
 vm-nvme-indexed-write-enospc: tools module
 	VM_LOG="$${VM_LOG:-build/vm-nvme-indexed-write-enospc.log}" ./tests/run-vm.sh --nvme-indexed-write-enospc
+
+vm-nvme-indexed-write-enospc-4kn: tools module
+	VM_NVME_LOGICAL_SECTOR=4096 VM_INDEXED_ENOSPC_COLD=0 VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme-indexed-write-enospc-4kn}-short.log" ./tests/run-vm.sh --nvme-indexed-write-enospc
+	VM_NVME_LOGICAL_SECTOR=4096 VM_INDEXED_ENOSPC_COLD=1 VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme-indexed-write-enospc-4kn}-cold.log" ./tests/run-vm.sh --nvme-indexed-write-enospc
 
 .PHONY: vm-nvme-indexed-wide
 vm-nvme-indexed-wide: tools module
@@ -198,7 +202,7 @@ check-full: test vm-fsck-block vm-powercut vm-writeback-fault vm-flush-fault vm-
 	vm-io-trace vm-write-io-trace vm-read-fault vm-checkpoint-read-fault vm-paged-checkpoint-read-fault vm-paged-flush-fault vm-paged-namespace-fault vm-paged-slot-fault vm-paged-batch-fault \
 	vm-paged-older-root-read-fault vm-indexed-checkpoint-read-fault vm-paged-truncate-batch-fault vm-payload-write-fault vm-punch-fault vm-reclaim-fault vm-v4-limit \
 	vm-orphan-recovery-fault vm-create-fault vm-rename-fault \
-	vm-nvme vm-nvme-indexed-mkfs vm-nvme-indexed-mkfs-4kn vm-nvme-indexed-salvage vm-nvme-indexed-salvage-4kn vm-nvme-indexed-wide vm-nvme-indexed-write-enospc vm-nvme-indexed-format vm-nvme-indexed-format-4kn \
+	vm-nvme vm-nvme-indexed-mkfs vm-nvme-indexed-mkfs-4kn vm-nvme-indexed-salvage vm-nvme-indexed-salvage-4kn vm-nvme-indexed-wide vm-nvme-indexed-write-enospc vm-nvme-indexed-write-enospc-4kn vm-nvme-indexed-format vm-nvme-indexed-format-4kn \
 	vm-nvme-indexed-powercut vm-nvme-indexed-punch-powercut vm-nvme-indexed-punch-flush-fault vm-nvme-indexed-write-flush-fault vm-nvme-indexed-unlink-powercut vm-nvme-indexed-tmpfile-powercut vm-nvme-indexed-symlink-powercut \
 	vm-nvme-paged-powercut vm-nvme-paged-unlink-powercut vm-nvme-paged-flush-fault vm-nvme-concurrent vm-nvme-wide vm-nvme-concurrent-rw vm-nvme-indexed-concurrent-rw vm-nvme-indexed-mixed-truncate vm-nvme-trim vm-nvme-fitrim vm-nvme-paged-fitrim
 

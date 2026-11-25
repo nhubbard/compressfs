@@ -150,6 +150,8 @@ With `VM_INDEXED_ENOSPC_COLD=1`, it starts with 99 free blocks and
 writes two full chunks. A correct batch defers the first chunk and
 compresses the second inline to preserve the raw-allocation reserve.
 The probe checks deferral accounting and both chunks after remount.
+The full regression matrix runs both fixtures on 4 KiB logical sectors
+with `make vm-nvme-indexed-write-enospc-4kn`.
 Draft allocations exclude ranges owned by either published checkpoint
 and the current private root. The writer can publish a shorter staged
 prefix if a later edit fails. The indexed NVMe flush-fault suite writes
