@@ -3754,86 +3754,122 @@ unsafe extern "C" fn cfs_prepare_indexed_xattr(
     ctime_ns: i64,
     prepared: *mut *mut IndexedUpdate,
 ) -> i32 {
-    use super::attribute_page::{self, Attribute, Value};
-
-    // SAFETY: C holds the exclusive snapshot lock and owns all input and output storage.
+    // SAFETY: C holds the exclusive snapshot lock and owns the input and output.
     let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
-    let result = mount.with_write_scratch(WALK_PAGES, |mount, scratch| -> Result {
-        let root = mount.attribute_root.ok_or(eopnotsupp())?;
-        mount.inode(inode)?;
-        let mut full_name = [0; attribute_page::NAME_MAX];
+    let result = (|| -> Result {
+        let mut full_name = [0; super::attribute_page::NAME_MAX];
         let prefix = xattr_prefix(trusted);
-        let name_end = prefix.len().checked_add(name_len).ok_or(EOVERFLOW)?;
-        let full_name = full_name.get_mut(..name_end).ok_or(ERANGE)?;
+        let end = prefix.len().checked_add(name_len).ok_or(EOVERFLOW)?;
+        let full_name = full_name.get_mut(..end).ok_or(ERANGE)?;
         full_name[..prefix.len()].copy_from_slice(prefix);
         // SAFETY: The VFS name is live and contains the specified number of suffix bytes.
         full_name[prefix.len()..].copy_from_slice(unsafe { slice::from_raw_parts(name, name_len) });
-        if !attribute_page::valid_name(full_name) || len > attribute_page::VALUE_MAX {
+        // SAFETY: C pins a nonnull input for len bytes throughout preparation.
+        let value = (!input.is_null()).then(|| unsafe { slice::from_raw_parts(input, len) });
+        let edit = AttributeEdit { name: full_name, value, create, replace, ctime_ns, mode: None };
+        mount.with_write_scratch(WALK_PAGES, |mount, scratch| {
+            // SAFETY: C pins the device, serializes the transaction, and owns the output.
+            unsafe { stage_attribute_edit(sb, mount, inode, edit, scratch, prepared) }
+        })
+    })();
+    result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+struct AttributeEdit<'a> {
+    name: &'a [u8],
+    value: Option<&'a [u8]>,
+    create: bool,
+    replace: bool,
+    ctime_ns: i64,
+    /// Effective permissions returned by the VFS ACL helper.
+    mode: Option<u16>,
+}
+
+// SAFETY: The caller pins sb, serializes the transaction, and lends an exclusive output slot.
+unsafe fn stage_attribute_edit(
+    sb: *mut c_void,
+    mount: &mut IndexedMount,
+    inode: u64,
+    edit: AttributeEdit<'_>,
+    scratch: &mut Buffer,
+    prepared: *mut *mut IndexedUpdate,
+) -> Result {
+    use super::attribute_page::{self, Attribute, Value};
+
+    let root = mount.attribute_root.ok_or(eopnotsupp())?;
+    let old_mode = mount.inode(inode)?.mode;
+    let mode = edit.mode.map_or(old_mode, |mode| (old_mode & 0o170000) | (mode & 0o7777));
+    if !attribute_page::valid_name(edit.name) {
+        return Err(EINVAL);
+    }
+    if let Some(value) = edit.value {
+        if value.len() > attribute_page::VALUE_MAX || !attribute_page::valid_acl(edit.name, mode, value) {
             return Err(EINVAL);
         }
-        let current = mount.checkpoint;
-        let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
-        let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
-        let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
-        let mut rows = AttributeRows::default();
-        let mut found = false;
-        rows.load(sb, root, geometry, pages, |entry| {
-            let matches = entry.key() == (inode, full_name.as_ref());
-            found |= matches;
-            !matches
-        })?;
-        if create && found {
-            return Err(EEXIST);
-        }
-        if (replace || input.is_null()) && !found {
-            return Err(ENODATA);
-        }
+    }
+    let current = mount.checkpoint;
+    let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
+    let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+    let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
+    let mut rows = AttributeRows::default();
+    let mut found = false;
+    rows.load(sb, root, geometry, pages, |entry| {
+        let matches = entry.key() == (inode, edit.name);
+        found |= matches;
+        !matches
+    })?;
+    if edit.create && found {
+        return Err(EEXIST);
+    }
+    if (edit.replace || edit.value.is_none()) && !found {
+        return Err(ENODATA);
+    }
 
-        let mut external = 0..0;
-        if !input.is_null() {
-            // SAFETY: C pins the nonnull input for len bytes throughout preparation.
-            let bytes = unsafe { slice::from_raw_parts(input, len) };
-            let value = if len <= attribute_page::INLINE_MAX {
-                Value::Inline(bytes)
-            } else {
-                let blocks = super::disk_v2::blocks(len as u64);
-                let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
-                let offset = gaps.iter().find(|range| range.end - range.start >= blocks)
-                    .ok_or(ENOSPC)?.start;
-                external = offset..offset + blocks;
-                let mut padded = Buffer::new(blocks as usize)?;
-                padded.bytes_mut()[..len].copy_from_slice(bytes);
-                // SAFETY: The gap is unclaimed by both retained roots and the snapshot is locked.
-                unsafe { super::write_blocks(sb, offset, padded.bytes())? };
-                Value::External { offset, len: len as u32, checksum: super::kernel_crc32(bytes) }
-            };
-            rows.push(Attribute { inode, name: full_name, value })?;
-        }
-        let mut records = rows.records()?;
-        records.sort_unstable_by(|a, b| a.key().cmp(&b.key()));
-        let mut offsets = mount.free_offsets()?.filter(|offset| !external.contains(offset));
-        let mut reserve = || offsets.next().ok_or(ENOSPC);
-        let mut put = |offset, page: &extent_wire::Page| {
-            // SAFETY: The device is pinned and the allocator returned a private block.
-            unsafe { super::write_blocks(sb, offset, page) }
+    let mut external = 0..0;
+    if let Some(bytes) = edit.value {
+        let len = bytes.len();
+        let value = if len <= attribute_page::INLINE_MAX {
+            Value::Inline(bytes)
+        } else {
+            let blocks = super::disk_v2::blocks(len as u64);
+            let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
+            let offset = gaps.iter().find(|range| range.end - range.start >= blocks)
+                .ok_or(ENOSPC)?.start;
+            external = offset..offset + blocks;
+            let mut padded = Buffer::new(blocks as usize)?;
+            padded.bytes_mut()[..len].copy_from_slice(bytes);
+            // SAFETY: The gap is unclaimed by both retained roots and the snapshot is locked.
+            unsafe { super::write_blocks(sb, offset, padded.bytes())? };
+            Value::External { offset, len: len as u32, checksum: super::kernel_crc32(bytes) }
         };
-        let root = pack_attributes(
-            geometry, &records, pages.first_mut().ok_or(euclean())?, &mut reserve, &mut put,
-        )?;
-        let inode_root = edit_inode_tree(
-            mount, geometry, inode, true, |record| record.ctime_ns = ctime_ns, pages,
-            |offset, page| {
-                // SAFETY: The current checkpoint pins the inode pages during the read.
-                kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
-            },
-            &mut reserve, &mut put,
-        )?;
-        drop(offsets);
-        let next = IndexedCheckpoint { sequence, inode_root, ..current };
-        // SAFETY: C keeps the snapshot locked and the device pinned through validation.
-        unsafe { prepare_indexed_root_update(sb, mount, next, Some(root), &[], scratch, prepared) }
-    });
-    result.map_or_else(|error| error.to_errno(), |()| 0)
+        rows.push(Attribute { inode, name: edit.name, value })?;
+    }
+    let mut records = rows.records()?;
+    records.sort_unstable_by(|a, b| a.key().cmp(&b.key()));
+    let mut offsets = mount.free_offsets()?.filter(|offset| !external.contains(offset));
+    let mut reserve = || offsets.next().ok_or(ENOSPC);
+    let mut put = |offset, page: &extent_wire::Page| {
+        // SAFETY: The device is pinned and the allocator returned a private block.
+        unsafe { super::write_blocks(sb, offset, page) }
+    };
+    let root = pack_attributes(
+        geometry, &records, pages.first_mut().ok_or(euclean())?, &mut reserve, &mut put,
+    )?;
+    let inode_root = edit_inode_tree(
+        mount, geometry, inode, true, |record| {
+            record.mode = mode;
+            record.ctime_ns = edit.ctime_ns;
+        }, pages,
+        |offset, page| {
+            // SAFETY: The current checkpoint pins the inode pages during the read.
+            kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
+        },
+        &mut reserve, &mut put,
+    )?;
+    drop(offsets);
+    let next = IndexedCheckpoint { sequence, inode_root, ..current };
+    // SAFETY: C keeps the snapshot locked and the device pinned through validation.
+    unsafe { prepare_indexed_root_update(sb, mount, next, Some(root), &[], scratch, prepared) }
 }
 
 #[no_mangle]
