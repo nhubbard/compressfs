@@ -8936,6 +8936,11 @@ static void verify_indexed_write_enospc(void)
 	check(io_metric(root, "indexed_write_commits") == 1 &&
 	      io_metric(root, "indexed_write_committed_bytes") == 4,
 	      "indexed counters include only the accepted ENOSPC prefix");
+	unsigned long long payload_checks = io_metric(root, "payload_crc_calls");
+
+	check(pwrite(fd, "X", 1, 0) < 0 && errno == ENOSPC &&
+	      io_metric(root, "payload_crc_calls") == payload_checks,
+	      "an impossible partial overwrite never reads the old payload");
 	close(root);
 	close(fd);
 	check(umount(ROOT) == 0 &&

@@ -1645,6 +1645,14 @@ unsafe fn stage_indexed_chunk(
     }) {
         return Err(EUCLEAN);
     }
+    // A normal update copies exactly one page per inode level.
+    // Legacy repacking always changes at least the leaf containing this inode.
+    let inode_pages = if fits_timestamps { u64::from(mount.inode_height) } else { 1 };
+    let metadata_pages = path.required() as u64 + inode_pages;
+    let free_blocks = mount.space.free_bytes / PAGE as u64;
+    if free_blocks <= metadata_pages {
+        return Err(ENOSPC);
+    }
     let mut merged;
     let data = if within == 0 && length >= old_visible {
         input
@@ -1663,14 +1671,6 @@ unsafe fn stage_indexed_chunk(
     let raw_bytes = disk_v2::blocks(visible as u64);
     let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
     let free_gaps = || indexed_write_gaps(gaps, reservations);
-    // A normal update copies exactly one page per inode level.
-    // Legacy repacking always changes at least the leaf containing this inode.
-    let inode_pages = if fits_timestamps { u64::from(mount.inode_height) } else { 1 };
-    let metadata_pages = path.required() as u64 + inode_pages;
-    let free_blocks = mount.space.free_bytes / PAGE as u64;
-    if free_blocks <= metadata_pages {
-        return Err(ENOSPC);
-    }
     let raw_blocks = raw_bytes / PAGE as u64;
     let reserve_blocks = (CHUNK / PAGE + 1) as u64;
     let required_blocks = raw_blocks + metadata_pages + reserve_blocks;
