@@ -1146,17 +1146,19 @@ fn load_mount_namespace(
     attribute_root: Option<u64>,
     verify: bool,
     writable: bool,
+    enforce_acl: bool,
     pages: &mut [extent_wire::Page],
 ) -> Result<(IndexedMount, PagedClaims)> {
     let (mut mount, mut claims) =
         load_namespace(sb, checkpoint, verify, writable, None, &[], true, None, pages)?;
-    load_attribute_claims(sb, attribute_root, &mut mount, &mut claims, pages)?;
+    load_attribute_claims(sb, attribute_root, enforce_acl, &mut mount, &mut claims, pages)?;
     Ok((mount, claims))
 }
 
 fn load_attribute_claims(
     sb: *mut c_void,
     attribute_root: Option<u64>,
+    enforce_acl: bool,
     mount: &mut IndexedMount,
     claims: &mut PagedClaims,
     pages: &mut [extent_wire::Page],
@@ -1180,8 +1182,8 @@ fn load_attribute_claims(
                 })
             },
             |entry| {
-                if attribute_page::is_acl(entry.name) {
-                    // Interpreting ACLs requires VFS permission and inheritance support.
+                if !enforce_acl && attribute_page::is_acl(entry.name) {
+                    // Writable ACLs require atomic updates and inheritance.
                     return Err(eopnotsupp());
                 }
                 mount.inode(entry.inode).map(|record| record.mode).map_err(|_| euclean())
@@ -1246,6 +1248,7 @@ unsafe extern "C" fn cfs_load_indexed(
     capacity: u64,
     writable: bool,
     verify: bool,
+    enforce_acl: bool,
     metadata: *mut *mut u8,
     length: *mut usize,
     info: *mut MountInfo,
@@ -1302,12 +1305,12 @@ unsafe extern "C" fn cfs_load_indexed(
         };
         let recoverable = |error| !writable && (error == euclean() || error == EIO);
         let (mut mount, claims) = match load_mount_namespace(
-            sb, retained.current, current_attributes, verify, writable, pages,
+            sb, retained.current, current_attributes, verify, writable, enforce_acl, pages,
         ) {
             Ok(loaded) => loaded,
             Err(error) if recoverable(error) => {
                 let previous = retained.previous.take().ok_or(error)?;
-                let loaded = load_mount_namespace(sb, previous, previous_attributes, verify, false, pages)?;
+                let loaded = load_mount_namespace(sb, previous, previous_attributes, verify, false, enforce_acl, pages)?;
                 retained.current = previous;
                 retained.degraded = true;
                 fallback = error.to_errno();
@@ -1319,7 +1322,7 @@ unsafe extern "C" fn cfs_load_indexed(
         let previous = if verify {
             match retained
                 .previous
-                .map(|previous| load_mount_namespace(sb, previous, previous_attributes, true, false, pages))
+                .map(|previous| load_mount_namespace(sb, previous, previous_attributes, true, false, enforce_acl, pages))
                 .transpose()
             {
                 Ok(previous) => previous,
@@ -1650,7 +1653,7 @@ unsafe fn validate_indexed_update(
                 sb, next, true, true, verified_mount,
                 tracked_edits, false, Some(&mut claim_cache), pages,
             )?;
-        load_attribute_claims(sb, attribute_root, &mut updated, &mut claims, pages)?;
+        load_attribute_claims(sb, attribute_root, false, &mut updated, &mut claims, pages)?;
         verify_retained_attribute_values(&updated.attribute_allocations, &mount.attribute_allocations)?;
         // SAFETY: The device is pinned for checkpoint validation.
         let (space, gaps) =
@@ -3718,6 +3721,12 @@ unsafe extern "C" fn cfs_prepare_reap_indexed(
 }
 
 #[no_mangle]
+unsafe extern "C" fn cfs_indexed_has_attribute_index(metadata: *const u8) -> bool {
+    // SAFETY: The caller pins the indexed snapshot for the query.
+    unsafe { &*metadata.cast::<IndexedMount>() }.attribute_root.is_some()
+}
+
+#[no_mangle]
 unsafe extern "C" fn cfs_indexed_is_compressed(bytes: *const u8, number: u64) -> bool {
     // SAFETY: The caller pins the verified snapshot for the lookup.
     let mount = unsafe { &*bytes.cast::<IndexedMount>() };
@@ -3834,7 +3843,7 @@ unsafe extern "C" fn cfs_indexed_xattr(
     inode: u64,
     name: *const u8,
     name_len: usize,
-    trusted: bool,
+    namespace: u8,
     output: *mut u8,
     capacity: usize,
 ) -> i32 {
@@ -3868,13 +3877,20 @@ unsafe extern "C" fn cfs_indexed_xattr(
         let list_user = requested.is_none()
             && mount.inode(inode).is_ok_and(|record| matches!(record.mode & 0o170000, 0o100000 | 0o040000));
         let mut found = false;
+        let prefix: &[u8] = match namespace {
+            0 => b"user.",
+            1 => b"trusted.",
+            2 => b"system.posix_acl_access",
+            3 => b"system.posix_acl_default",
+            _ => return Err(EINVAL),
+        };
         let mut count = 0usize;
         namespace_tree::walk_attributes(root, geometry, inode, pages, |at, page| read(at, page),
             |at, page| {
                 let leaf = AttributeLeaf::decode(page, at, geometry).ok_or(euclean())?;
                 for entry in leaf.records().filter(|entry| entry.inode == inode) {
                     if let Some(requested) = requested {
-                        if entry.name.strip_prefix(xattr_prefix(trusted)) != Some(requested) {
+                        if entry.name.strip_prefix(prefix) != Some(requested) {
                             continue;
                         }
                         found = true;
@@ -3900,7 +3916,8 @@ unsafe extern "C" fn cfs_indexed_xattr(
                         };
                     } else {
                         if !(list_user && entry.name.starts_with(b"user.")
-                            || trusted && entry.name.starts_with(b"trusted."))
+                            || namespace == 1 && entry.name.starts_with(b"trusted.")
+                            || super::attribute_page::is_acl(entry.name))
                         {
                             continue;
                         }

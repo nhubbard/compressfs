@@ -415,6 +415,40 @@ ATTRIBUTES
   "$fsck" -n "$work/powercut.cfs"
   cp --sparse=always "$work/powercut.cfs" "$work/bad-attributes.cfs"
   printf 'Y' | dd of="$work/bad-attributes.cfs" bs=4096 seek=254 conv=notrunc status=none
+  if [[ "${VM_ATTRIBUTE_FAULT:-none}" == none ]]; then
+    chmod 0640 "$work/tree/sample"
+    "$mkfs" --indexed format "$work/acl.cfs" 1048576 \
+      829e2b2fcbcd49d7a1dfbd492dfb4321 "$work/tree" --attribute-format
+    python3 - "$work/acl.cfs" <<'ACL'
+import struct
+import sys
+import zlib
+
+block = 4096
+address = 253 * block
+name = b"system.posix_acl_access"
+value = struct.pack("<I", 2) + b"".join(
+    struct.pack("<HHI", tag, perm, uid & 0xffffffff)
+    for tag, perm, uid in ((1, 6, -1), (2, 4, 1234), (4, 0, -1), (16, 4, -1), (32, 0, -1))
+)
+leaf = bytearray(block)
+struct.pack_into("<8sQH", leaf, 0, b"CFSXAT01", address, 1)
+struct.pack_into("<HQQIIH", leaf, 32, 34, 2, 0, len(value), 0, len(name))
+leaf[62:62 + len(name) + len(value)] = name + value
+struct.pack_into("<I", leaf, block - 4, zlib.crc32(leaf[:-4]))
+with open(sys.argv[1], "r+b") as image:
+    for offset in (0, block):
+        image.seek(offset)
+        slot = bytearray(image.read(block))
+        struct.pack_into("<Q", slot, 80, address)
+        struct.pack_into("<I", slot, block - 4, zlib.crc32(slot[:-4]))
+        image.seek(offset)
+        image.write(slot)
+    image.seek(address)
+    image.write(leaf)
+ACL
+    "$fsck" -n "$work/acl.cfs"
+  fi
 elif [[ "$mode" == --indexed-format ]]; then
   if [[ -n "${VM_LEAN_TOOLCHAIN:-}" ]]; then
     stage_partition_lean 512
@@ -1431,6 +1465,7 @@ RULE
   qemu_args+=(-drive "if=virtio,index=0,format=raw,cache=writeback,werror=report,file=$drive")
   if [[ "$attribute_fault" == none ]]; then
     qemu_args+=(-drive "if=virtio,index=1,format=raw,file=$work/bad-attributes.cfs")
+    qemu_args+=(-drive "if=virtio,index=2,format=raw,file=$work/acl.cfs")
   fi
 elif [[ "$mode" == --indexed-salvage ]]; then
   cmdline+=" compressfs_io_probe=indexed-salvage"

@@ -23,6 +23,7 @@
 #include <linux/mutex.h>
 #include <linux/overflow.h>
 #include <linux/pagemap.h>
+#include <linux/posix_acl_xattr.h>
 #include <linux/percpu_counter.h>
 #include <linux/random.h>
 #include <linux/rwsem.h>
@@ -1850,6 +1851,9 @@ static int cfs_fileattr_get(struct dentry *dentry, struct file_kattr *fa)
 static int cfs_fiemap(struct inode *inode, struct fiemap_extent_info *info,
 			   u64 start, u64 length);
 
+#ifdef CONFIG_FS_POSIX_ACL
+static struct posix_acl *cfs_indexed_get_inode_acl(struct inode *inode, int type, bool rcu);
+#endif
 static ssize_t cfs_indexed_listxattr(struct dentry *dentry, char *buffer, size_t size);
 
 static const struct inode_operations cfs_rw_iops = {
@@ -2057,6 +2061,9 @@ static const struct inode_operations cfs_indexed_file_iops = {
 	.fileattr_get = cfs_fileattr_get,
 	.setattr = cfs_indexed_setattr,
 	.listxattr = cfs_indexed_listxattr,
+#ifdef CONFIG_FS_POSIX_ACL
+	.get_inode_acl = cfs_indexed_get_inode_acl,
+#endif
 };
 
 static const struct inode_operations cfs_indexed_symlink_iops = {
@@ -3175,6 +3182,9 @@ static const struct inode_operations cfs_indexed_dir_iops = {
 	.link = cfs_indexed_link,
 	.symlink = cfs_indexed_symlink,
 	.tmpfile = cfs_indexed_tmpfile,
+#ifdef CONFIG_FS_POSIX_ACL
+	.get_inode_acl = cfs_indexed_get_inode_acl,
+#endif
 };
 
 static int cfs_discard_range(struct cfs_sb *s, u64 offset, u64 length)
@@ -3733,6 +3743,48 @@ static const struct xattr_handler cfs_io_stats_xattr = {
 	.get = cfs_get_io_stats,
 };
 
+#ifdef CONFIG_FS_POSIX_ACL
+static struct posix_acl *cfs_indexed_get_inode_acl(struct inode *inode, int type, bool rcu)
+{
+	struct cfs_sb *s = inode->i_sb->s_fs_info;
+	struct posix_acl *acl;
+	void *value;
+	int space, length;
+	u8 namespace;
+
+	if (rcu)
+		return ERR_PTR(-ECHILD);
+	if (type == ACL_TYPE_ACCESS)
+		namespace = 2;
+	else if (type == ACL_TYPE_DEFAULT)
+		namespace = 3;
+	else
+		return ERR_PTR(-EINVAL);
+
+	down_read(&s->snapshot_lock);
+	space = cfs_indexed_xattr(inode->i_sb, s->metadata, inode->i_ino,
+				  "", 0, namespace, NULL, 0);
+	if (space == -ENODATA || space == -EOPNOTSUPP) {
+		acl = NULL;
+	} else if (space <= 0) {
+		acl = ERR_PTR(space ? space : -EUCLEAN);
+	} else {
+		value = kvmalloc(space, GFP_NOFS);
+		if (!value) {
+			acl = ERR_PTR(-ENOMEM);
+		} else {
+			length = cfs_indexed_xattr(inode->i_sb, s->metadata, inode->i_ino,
+						   "", 0, namespace, value, space);
+			acl = length == space ? posix_acl_from_xattr(i_user_ns(inode), value, length) :
+				ERR_PTR(length < 0 ? length : -EUCLEAN);
+			kvfree(value);
+		}
+	}
+	up_read(&s->snapshot_lock);
+	return acl;
+}
+#endif
+
 static int cfs_get_indexed_xattr(const struct xattr_handler *handler, struct dentry *dentry,
 			      struct inode *inode, const char *name, void *buffer, size_t size)
 {
@@ -3941,11 +3993,16 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		if ((ret == -EUCLEAN || (ret == -EIO && sb_rdonly(sb))) &&
 		    size >= 3 * CFS_BLOCK) {
 			ret = cfs_load_indexed(sb, size, !sb_rdonly(sb), verify,
+					       IS_ENABLED(CONFIG_FS_POSIX_ACL) && sb_rdonly(sb),
 					       &s->metadata, &s->length,
 					       &s->info, s->commit.uuid, &s->commit.sequence,
 					       &s->commit.degraded, &s->indexed_fallback_error);
-			if (!ret)
+			if (!ret) {
 				s->commit.version = CFS_INDEXED_VERSION;
+				if (IS_ENABLED(CONFIG_FS_POSIX_ACL) && sb_rdonly(sb) &&
+				    cfs_indexed_has_attribute_index(s->metadata))
+					sb->s_flags |= SB_POSIXACL;
+			}
 		}
 		if (ret == -EUCLEAN && probe_io_error)
 			ret = -EIO;

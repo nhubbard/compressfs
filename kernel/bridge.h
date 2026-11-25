@@ -40,7 +40,7 @@ struct cfs_mount_info {
 	size_t name_max;
 };
 
-int cfs_load_indexed(struct super_block *sb, u64 capacity, bool writable, bool verify,
+int cfs_load_indexed(struct super_block *sb, u64 capacity, bool writable, bool verify, bool enforce_acl,
 		     u8 **metadata, size_t *length, struct cfs_mount_info *info,
 		     u8 *uuid, u64 *sequence, bool *degraded, int *fallback_error);
 void cfs_drop_indexed(u8 *metadata);
@@ -321,12 +321,13 @@ struct cfs_indexed_report {
 	bool extended_format;
 };
 
+bool cfs_indexed_has_attribute_index(const u8 *state);
 int cfs_prepare_indexed_xattr(struct super_block *sb, u8 *state, u64 inode,
 				  const u8 *name, size_t name_len, bool trusted, const u8 *value, size_t size,
 				  bool create, bool replace, s64 ctime_ns,
 				  struct cfs_indexed_update **prepared);
 int cfs_indexed_xattr(struct super_block *sb, const u8 *state, u64 inode,
-			  const u8 *name, size_t name_len, bool trusted, u8 *output, size_t capacity);
+			  const u8 *name, size_t name_len, u8 namespace, u8 *output, size_t capacity);
 int cfs_indexed_totals(const u8 *state, u64 number, u64 *logical, u64 *allocated,
 		       struct cfs_paged_space *space, struct cfs_indexed_report *report);
 s64 cfs_seek_paged(struct super_block *sb, const u8 *state, u64 offset, bool data);

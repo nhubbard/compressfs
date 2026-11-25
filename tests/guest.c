@@ -9404,6 +9404,28 @@ static void verify_indexed_attributes(void)
 	check(close(fd) == 0 && umount(ROOT) == 0, "unmount attribute volume");
 	check(mount("/dev/vdb", ROOT, "compressfs", MS_RDONLY, "verify_allocations") == -1 &&
 	      errno == EUCLEAN, "reject damaged attribute values in both checkpoints");
+	check(mount("/dev/vdc", ROOT, "compressfs", 0, NULL) == -1 && errno == EOPNOTSUPP,
+	      "refuse writable mount with persistent POSIX ACLs");
+	check(mount("/dev/vdc", ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "mount persistent POSIX ACLs read-only");
+	fd = open_file(ROOT "/sample");
+	check(fgetxattr(fd, "system.posix_acl_access", value, sizeof(value)) == 44,
+	      "read access ACL through Linux VFS");
+	check(close(fd) == 0, "close ACL sample");
+	for (uid_t uid = 1234; uid <= 1235; uid++) {
+		pid_t reader = fork();
+		int result;
+		check(reader >= 0, "fork ACL reader");
+		if (!reader) {
+			if (setgroups(0, NULL) || setgid(2345) || setuid(uid))
+				_exit(1);
+			int file = open(ROOT "/sample", O_RDONLY);
+			_exit(uid == 1234 ? file < 0 : file >= 0 || errno != EACCES);
+		}
+		check(waitpid(reader, &result, 0) == reader && WIFEXITED(result) &&
+		      !WEXITSTATUS(result), "enforce named-user ACL during path permission check");
+	}
+	check(umount(ROOT) == 0, "unmount POSIX ACL volume");
 	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
 	      "mount writable attribute volume");
 	fd = open(ROOT "/sample", O_RDWR);

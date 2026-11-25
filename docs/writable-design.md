@@ -157,9 +157,11 @@ attributes are persistent so those paths verify actual round trips.
 
 Offline verification checks the Linux POSIX ACL version, entry order,
 permission bits, and inode type. Access ACLs must agree with the inode's
-permission bits, including the group-class mask. The kernel refuses
-volumes containing these ACL records until VFS enforcement and
-inheritance are implemented.
+permission bits, including the group-class mask. With kernel POSIX ACL
+support enabled, read-only mounts enforce access ACLs through Linux VFS
+and expose stored ACLs through its ACL interface. Writable mounts with
+ACL records require atomic updates and default ACL inheritance before
+they can be enabled.
 
 ## Buffered writes and writeback
 
