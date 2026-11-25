@@ -66,6 +66,24 @@ tree. Keep the original data on a mature filesystem while evaluating
 CompressFS. Physical-drive qualification and validation at the scale of
 the Lean workload are still pending.
 
+For an integrity workload on an already mounted disposable volume, point
+the following commands at a fresh scratch directory. Run the verification
+after unmounting and remounting the volume. Use the same worker, slot, and
+round settings in both commands.
+
+```sh
+python3 tests/partition-workload.py write /mnt/compressfs/qualification
+python3 tests/partition-workload.py verify /mnt/compressfs/qualification
+```
+
+The workload mixes deterministic compressible and high-entropy data,
+randomly overwrites ranges across chunk boundaries, and syncs each round.
+It leaves the files available for verification and reports elapsed time
+and logical bytes as JSON. Run it on an equivalently configured baseline
+filesystem for comparison. Defaults retain about 16 MiB. Increase
+`--workers`, `--slots`, and `--rounds` to exercise larger volumes or
+longer runs.
+
 The formatter accepts `--extended-format` for new indexed volumes.
 This selects checkpoint magic `CFSPG003` and requires updated kernel
 and offline tools. Formatting imports symbolic links, and writable
