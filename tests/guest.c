@@ -5142,6 +5142,8 @@ static void verify_indexed_cold_write(const char *device)
 	      strstr(line, "\"indexed_raw_deferrals\":\"1\"") &&
 	      strstr(line, "\"indexed_write_commits\":\"1\"") &&
 	      strstr(line, "\"indexed_write_committed_bytes\":\"131072\"") &&
+	      strstr(line, "\"backing_per_user_bps\":{") &&
+	      strstr(line, "\"indexed_write\":\"") &&
 	      strstr(line, "\"encode_simple_successes\":\"1\"") &&
 	      strstr(line, "\"recompress_reclaims\":\"1\""),
 	      "SQLite samples give exact cold recompression counter deltas");

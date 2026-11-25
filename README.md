@@ -602,7 +602,11 @@ between samples that share both `mount_id_hi` and `mount_id_lo` in
 from the same mount and emits their I/O and compression counter
 increments as decimal strings in JSON. It skips workspace sizes and
 other non-counters, and rejects samples from different mounts or an
-interval in which a counter decreased.
+interval in which a counter decreased. When both samples provide the
+necessary counters, `backing_per_user_bps` reports the ratio of backing
+bytes to returned read bytes or committed indexed write bytes.
+A value of 10,000 is one backing byte per user byte. Ratios are omitted
+when the user-byte increment is zero.
 
 ## Offline filesystem checks
 

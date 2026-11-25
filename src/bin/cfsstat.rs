@@ -515,8 +515,6 @@ fn file_identity(value: &str) -> Option<HistoryFilter> {
 }
 
 fn write_delta(database: &Path, from: i64, to: i64, output: &mut dyn Write) -> io::Result<()> {
-    use std::collections::BTreeMap;
-
     let db = Database::open(&std::path::absolute(database)?, SQLITE_READONLY)?;
     db.exec("PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF;")?;
     let mut rows = Vec::new();
@@ -556,7 +554,7 @@ fn write_delta(database: &Path, from: i64, to: i64, output: &mut dyn Write) -> i
             "delta requires two volume samples from the same mount",
         ));
     }
-    let mut delta = String::new();
+    let mut increments = BTreeMap::new();
     for (key, before) in earlier {
         if matches!(
             key,
@@ -577,12 +575,35 @@ fn write_delta(database: &Path, from: i64, to: i64, output: &mut dyn Write) -> i
                     format!("I/O counter {key} decreased"),
                 )
             })?;
-            writeln!(delta, "{key}={increment}").unwrap();
+            increments.insert(key, increment);
         }
+    }
+    let mut delta = String::new();
+    for (key, increment) in &increments {
+        writeln!(delta, "{key}={increment}").unwrap();
+    }
+    let mut ratios = String::new();
+    for (name, backing, user) in [
+        ("read", "read_bytes", "read_iter_bytes"),
+        ("indexed_write", "write_bytes", "indexed_write_committed_bytes"),
+    ] {
+        let Some((&backing, &user)) = increments.get(backing).zip(increments.get(user)) else {
+            continue;
+        };
+        if user != 0 {
+            if !ratios.is_empty() {
+                ratios.push(',');
+            }
+            let ratio = u128::from(backing) * 10_000 / u128::from(user);
+            write!(ratios, "\"{name}\":\"{ratio}\"").unwrap();
+        }
+    }
+    if !ratios.is_empty() {
+        ratios = format!(",\"backing_per_user_bps\":{{{ratios}}}");
     }
     writeln!(
         output,
-        "{{\"from_id\":\"{from}\",\"to_id\":\"{to}\",\"io_delta\":{}}}",
+        "{{\"from_id\":\"{from}\",\"to_id\":\"{to}\",\"io_delta\":{}{ratios}}}",
         report_json(delta.as_bytes(), false)?
     )
 }
@@ -1089,6 +1110,30 @@ mod tests {
             assert!(write_delta(&db, 1, to, &mut result).is_err());
             assert!(result.is_empty());
         }
+    }
+
+    #[test]
+    fn delta_reports_backing_ratios_for_nonzero_user_bytes() {
+        let scratch = scratch();
+        let db = scratch.0.join("ratios.sqlite");
+        for (timestamp, counters) in [
+            (1, "read_bytes=0\nread_iter_bytes=0\nwrite_bytes=0\nindexed_write_committed_bytes=0\n"),
+            (2, "read_bytes=18446744073709551615\nread_iter_bytes=1\nwrite_bytes=4506\nindexed_write_committed_bytes=4096\n"),
+            (3, "read_bytes=18446744073709551615\nread_iter_bytes=4097\nwrite_bytes=4506\nindexed_write_committed_bytes=4096\n"),
+        ] {
+            let io = format!("version=1\nmount_id_hi=1\nmount_id_lo=2\n{counters}");
+            save_sample(&db, Path::new("/volume"), timestamp, b"version=1\n", Some(io.as_bytes())).unwrap();
+        }
+        let mut result = Vec::new();
+        write_delta(&db, 1, 2, &mut result).unwrap();
+        assert!(std::str::from_utf8(&result).unwrap().contains(
+            r#""backing_per_user_bps":{"read":"184467440737095516150000","indexed_write":"11000"}"#,
+        ));
+        result.clear();
+        write_delta(&db, 2, 3, &mut result).unwrap();
+        assert!(std::str::from_utf8(&result).unwrap().contains(
+            r#""backing_per_user_bps":{"read":"0"}"#,
+        ));
     }
 
     #[test]
