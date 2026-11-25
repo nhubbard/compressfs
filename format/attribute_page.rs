@@ -3,10 +3,12 @@
 //! Indexed extended-attribute leaves ordered by inode and full attribute name.
 
 use crate::{
-    extent_wire::{valid_offset, Geometry, Page, PAGE_SIZE},
+    extent_wire::{valid_offset, Geometry, Invalid, Page, PAGE_SIZE},
     format::crc32,
+    namespace_tree::{self, Index},
     slotted_leaf::{u16_at, SlottedLeaf},
 };
+use core::ops::Range;
 
 #[cfg(test)]
 use crate::slotted_leaf::{CRC, HEADER, SLOT};
@@ -29,7 +31,7 @@ pub(crate) enum Value<'a> {
 
 impl Value<'_> {
     /// The entire physical range to claim, including the last block's padding.
-    pub(crate) fn external_range(self, geometry: Geometry) -> Option<core::ops::Range<u64>> {
+    pub(crate) fn external_range(self, geometry: Geometry) -> Option<Range<u64>> {
         let Self::External { offset, len, .. } = self else {
             return None;
         };
@@ -44,7 +46,6 @@ impl Value<'_> {
     }
 
     /// Verify bytes from a complete allocation and return only the logical value.
-    #[allow(dead_code)] // Used once checkpoint validation consumes this index.
     pub(crate) fn verify_external(self, geometry: Geometry, bytes: &[u8]) -> Option<&[u8]> {
         let Self::External { len, checksum, .. } = self else {
             return None;
@@ -132,6 +133,58 @@ fn decode_record(bytes: &[u8]) -> Option<Attribute<'_>> {
 
 pub(crate) struct AttributeLeaf<'a>(SlottedLeaf<'a>);
 
+/// Validate an attribute index reachable from one checkpoint. The caller
+/// must reject incompatible claims against all reachable allocations.
+/// The optional record identifies the owner of an external value allocation.
+#[allow(dead_code, reason = "used once callers validate attribute checkpoints")]
+pub(crate) fn verify_tree<E: From<Invalid>>(
+    root: u64,
+    geometry: Geometry,
+    scratch: (&mut [Page], &mut [u8]),
+    read: impl Fn(u64, &mut [u8]) -> Result<(), E>,
+    inode_exists: impl Fn(u64) -> bool,
+    mut claim: impl FnMut(Range<u64>, Option<Attribute<'_>>) -> Result<(), E>,
+) -> Result<(), E> {
+    let (pages, values) = scratch;
+    namespace_tree::walk(
+        root,
+        Index::Attribute,
+        geometry,
+        pages,
+        |offset, page| read(offset, page),
+        |address, page| {
+            claim(address..address + PAGE_SIZE as u64, None)?;
+            let Some(page) = page else {
+                return Ok(());
+            };
+            let leaf = AttributeLeaf::decode(page, address, geometry)
+                .ok_or(Invalid("invalid attribute index leaf"))?;
+            for record in leaf.records() {
+                if !inode_exists(record.inode) {
+                    return Err(Invalid("attribute points to a missing inode").into());
+                }
+                if let Value::External { .. } = record.value {
+                    let range = record
+                        .value
+                        .external_range(geometry)
+                        .ok_or(Invalid("invalid attribute value allocation"))?;
+                    let offset = range.start;
+                    let bytes = values
+                        .get_mut(..(range.end - offset) as usize)
+                        .ok_or(Invalid("attribute value scratch buffer too small"))?;
+                    claim(range, Some(record))?;
+                    read(offset, bytes)?;
+                    record
+                        .value
+                        .verify_external(geometry, bytes)
+                        .ok_or(Invalid("invalid attribute value checksum"))?;
+                }
+            }
+            Ok(())
+        },
+    )
+}
+
 impl<'a> AttributeLeaf<'a> {
     pub(crate) fn decode(page: &'a Page, address: u64, geometry: Geometry) -> Option<Self> {
         let mut previous = None;
@@ -209,6 +262,77 @@ mod tests {
     const LEAF: u64 = 2 * BLOCK;
 
     #[test]
+    fn attribute_tree_checks_ownership_before_reading_external_bytes() {
+        use core::cell::Cell;
+        use std::io;
+
+        let geometry = Geometry::new(LEAF, 32 * BLOCK, 1).unwrap();
+        let offset = 3 * BLOCK;
+        let payload = [7; 2 * PAGE_SIZE];
+        let len = PAGE_SIZE + 1;
+        let record = Attribute {
+            inode: 2,
+            name: b"user.external",
+            value: Value::External {
+                offset,
+                len: len as u32,
+                checksum: crc32(&payload[..len]),
+            },
+        };
+        let mut leaf = [0; PAGE_SIZE];
+        AttributeLeaf::encode(&mut leaf, LEAF, geometry, &[record]).unwrap();
+        let verify = |exists: bool, overlap: bool, damaged: bool| {
+            let value_claimed = Cell::new(false);
+            let mut claims = Vec::new();
+            verify_tree(
+                LEAF,
+                geometry,
+                (&mut [[0; PAGE_SIZE]], &mut [0; 2 * PAGE_SIZE]),
+                |at, bytes| -> io::Result<()> {
+                    if at == LEAF {
+                        bytes.copy_from_slice(&leaf);
+                    } else {
+                        assert_eq!(at, offset);
+                        assert!(exists && !overlap && value_claimed.get());
+                        bytes.copy_from_slice(&payload);
+                        if damaged {
+                            bytes[len - 1] ^= 1;
+                        }
+                    }
+                    Ok(())
+                },
+                |inode| exists && inode == record.inode,
+                |range, owner| {
+                    if owner.is_some() {
+                        if overlap {
+                            return Err(Invalid("conflicting attribute value allocation").into());
+                        }
+                        assert_eq!(owner, Some(record));
+                        value_claimed.set(true);
+                    }
+                    claims.push(range);
+                    Ok(())
+                },
+            )?;
+            Ok::<_, io::Error>(claims)
+        };
+        assert_eq!(
+            verify(true, false, false).unwrap(),
+            [LEAF..offset, offset..offset + 2 * BLOCK]
+        );
+        for (exists, overlap, damaged, error) in [
+            (false, false, false, "missing inode"),
+            (true, true, false, "conflicting attribute value allocation"),
+            (true, false, true, "invalid attribute value checksum"),
+        ] {
+            assert!(verify(exists, overlap, damaged)
+                .unwrap_err()
+                .to_string()
+                .contains(error));
+        }
+    }
+
+    #[test]
     fn external_value_claims_padding_and_checks_only_logical_bytes() {
         let geometry = Geometry::new(LEAF, 32 * BLOCK, 1).unwrap();
         let offset = 30 * BLOCK;
@@ -225,7 +349,9 @@ mod tests {
             value.verify_external(geometry, &allocation),
             Some(&allocation[..len])
         );
-        assert!(value.verify_external(geometry, &allocation[..len]).is_none());
+        assert!(value
+            .verify_external(geometry, &allocation[..len])
+            .is_none());
         allocation[len - 1] ^= 1;
         assert!(value.verify_external(geometry, &allocation).is_none());
     }
