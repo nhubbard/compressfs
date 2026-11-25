@@ -5636,8 +5636,15 @@ static void punch_indexed_fixture(void)
 	      pread(fd, edge, sizeof(edge), 0) == sizeof(edge) &&
 	      !memcmp(edge, "AAAA\0\0\0\0", sizeof(edge)),
 	      "indexed punch within one chunk zeros only the requested bytes");
-	check(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 2 * CHUNK, 4) == 0 &&
-	      fsync(fd) == 0, "indexed punch removes a fully covered short extent before EOF");
+	int root = open_file(ROOT);
+	unsigned long long sequence = report_metric(root, STATS_XATTR, "sequence");
+
+	check(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 2 * CHUNK + 8, CHUNK) == 0 &&
+	      report_metric(root, STATS_XATTR, "sequence") == sequence,
+	      "indexed punch beyond EOF succeeds without publishing a checkpoint");
+	close(root);
+	check(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 2 * CHUNK, CHUNK) == 0 &&
+	      fsync(fd) == 0, "indexed punch spanning EOF removes the covered short extent");
 	close(fd);
 	free(data);
 	verify_indexed_punched_file();
