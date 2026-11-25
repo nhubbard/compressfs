@@ -758,7 +758,8 @@ in logical, mapped, stored, and allocated bytes, with retained and orphan
 allocations reported separately. Available space is also tracked in
 `space_delta` when both samples carry those fields. It skips workspace sizes and
 other non-counters, and rejects samples from different mounts or an
-interval in which a counter decreased. When both samples provide the
+interval in which a counter decreased. It also rejects pairs recorded out
+of capture order or with a decreasing checkpoint sequence. When both samples provide the
 necessary counters, `backing_per_user_bps` reports the ratio of backing
 bytes to returned read bytes or committed indexed write bytes.
 A value of 10,000 is one backing byte per user byte. Ratios are omitted

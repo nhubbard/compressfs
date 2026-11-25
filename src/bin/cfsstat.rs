@@ -718,6 +718,25 @@ fn write_delta(database: &Path, from: i64, to: i64, output: &mut dyn Write) -> i
     let db = Database::open(&std::path::absolute(database)?, SQLITE_READONLY)?;
     db.exec("PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF; BEGIN;")?;
     let [earlier, later] = read_sample_metrics(&db, "io_json", from, to)?;
+    let mut capture_order = Vec::new();
+    write_query_rows(
+        &db,
+        &format!(
+            "SELECT 1 FROM compressfs_samples_v1 AS earlier, compressfs_samples_v1 AS later
+             WHERE earlier.id={from} AND later.id={to}
+               AND earlier.captured_ns <= later.captured_ns"
+        ),
+        &mut capture_order,
+    )?;
+    if capture_order.is_empty()
+        || earlier.get("sequence").zip(later.get("sequence"))
+            .is_some_and(|(before, after)| before > after)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "delta samples are out of capture or checkpoint order",
+        ));
+    }
     if earlier.get("version") != Some(&1)
         || later.get("version") != Some(&1)
         || ["mount_id_hi", "mount_id_lo"]
@@ -1472,6 +1491,23 @@ mod tests {
             assert!(write_delta(&db, 1, to, &mut result).is_err());
             assert!(result.is_empty());
         }
+    }
+
+    #[test]
+    fn delta_rejects_out_of_order_captures_and_checkpoints() {
+        let scratch = scratch();
+        let db = scratch.0.join("order.sqlite");
+        for (captured_ns, sequence) in [(20, 4), (10, 4), (30, 3), (40, 4)] {
+            let counters = format!("version=1\nmount_id_hi=1\nmount_id_lo=2\nsequence={sequence}\n");
+            save_sample(&db, Path::new("/volume"), captured_ns, b"version=1\n", Some(counters.as_bytes())).unwrap();
+        }
+        let mut output = Vec::new();
+        for to in [2, 3] {
+            assert_eq!(write_delta(&db, 1, to, &mut output).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert!(output.is_empty());
+        }
+        write_delta(&db, 1, 4, &mut output).unwrap();
+        assert!(!output.is_empty());
     }
 
     #[test]
