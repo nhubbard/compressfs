@@ -323,65 +323,57 @@ pub(crate) fn seek<E: From<Invalid>>(
     size: u64,
     mut offset: u64,
     data: bool,
-    page: &mut Page,
-    mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+    scratch: &mut [Page],
+    read: impl FnMut(u64, &mut Page) -> Result<(), E>,
 ) -> Result<Option<u64>, E> {
     if offset >= size {
         return Ok(None);
     }
-    if root == 0 {
-        return Ok((!data).then_some(offset));
-    }
-    let mut target = (inode, (offset / CHUNK as u64) as u32);
-    loop {
-        let mut reference = NodeRef {
-            offset: root,
-            ..NodeRef::default()
-        };
-        let leaf = loop {
-            let node = read_node(page, reference, geometry, &mut read)?;
-            if node.level == 0 {
-                break node;
+    let first = (inode, (offset / CHUNK as u64) as u32);
+    let mut found = None;
+    walk_range_until(
+        root,
+        geometry,
+        Some((first, (inode, u32::MAX))),
+        scratch,
+        read,
+        |step| {
+            let WalkStep::Decoded(node) = step else { return Ok(false) };
+            if node.level != 0 {
+                return Ok(false);
             }
-            let mut children = node.children(reference.upper);
-            let Some(first) = children.next() else {
-                return Err(Invalid("missing extent child").into());
-            };
-            reference = children
-                .take_while(|child| child.lower <= Some(target))
-                .last()
-                .unwrap_or(first);
-        };
-        for row in leaf.rows().filter(|row| key(row) >= target) {
-            let key = key(row);
-            if key.0 != inode {
-                return Ok((!data).then_some(offset));
-            }
-            let value = decode_extent(row);
-            let base = u64::from(key.1) * CHUNK as u64;
-            let end = base + u64::from(value.visible);
-            if end > size {
-                return Err(Invalid("paged extent lies outside its inode").into());
-            }
-            if data {
-                if offset < end {
-                    return Ok(Some(offset.max(base)));
+            for row in node.rows().filter(|row| key(row) >= first) {
+                let key = key(row);
+                if key.0 != inode {
+                    break;
                 }
-            } else {
-                if offset < base || offset >= end {
-                    return Ok(Some(offset));
+                let value = decode_extent(row);
+                let base = u64::from(key.1) * CHUNK as u64;
+                let end = base + u64::from(value.visible);
+                if end > size {
+                    return Err(Invalid("paged extent lies outside its inode").into());
                 }
-                offset = end;
-                if value.visible < CHUNK as u32 || offset == size {
-                    return Ok(Some(offset));
+                if data {
+                    if offset < end {
+                        found = Some(offset.max(base));
+                        return Ok(true);
+                    }
+                } else {
+                    if offset < base || offset >= end {
+                        found = Some(offset);
+                        return Ok(true);
+                    }
+                    offset = end;
+                    if value.visible < CHUNK as u32 || offset == size {
+                        found = Some(offset);
+                        return Ok(true);
+                    }
                 }
             }
-        }
-        let Some(next) = reference.upper.filter(|key| key.0 == inode) else {
-            return Ok((!data).then_some(offset));
-        };
-        target = next;
-    }
+            Ok(false)
+        },
+    )?;
+    Ok(found.or_else(|| (!data).then_some(offset)))
 }
 
 /// A physical allocation referenced by a tree.
@@ -493,8 +485,23 @@ fn walk_range<E: From<Invalid>>(
     geometry: Geometry,
     bounds: Option<(Key, Key)>,
     scratch: &mut [Page],
-    mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+    read: impl FnMut(u64, &mut Page) -> Result<(), E>,
     mut visit: impl FnMut(WalkStep<'_, '_>) -> Result<(), E>,
+) -> Result<(), E> {
+    walk_range_until(root, geometry, bounds, scratch, read, |step| {
+        visit(step)?;
+        Ok(false)
+    })
+}
+
+// The visitor returns true once it has found what it needs.
+fn walk_range_until<E: From<Invalid>>(
+    root: u64,
+    geometry: Geometry,
+    bounds: Option<(Key, Key)>,
+    scratch: &mut [Page],
+    mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+    mut visit: impl FnMut(WalkStep<'_, '_>) -> Result<bool, E>,
 ) -> Result<(), E> {
     fn descend<E: From<Invalid>>(
         reference: NodeRef,
@@ -502,29 +509,35 @@ fn walk_range<E: From<Invalid>>(
         bounds: Option<(Key, Key)>,
         scratch: &mut [Page],
         read: &mut impl FnMut(u64, &mut Page) -> Result<(), E>,
-        visit: &mut impl FnMut(WalkStep<'_, '_>) -> Result<(), E>,
-    ) -> Result<(), E> {
+        visit: &mut impl FnMut(WalkStep<'_, '_>) -> Result<bool, E>,
+    ) -> Result<bool, E> {
         if bounds.is_some_and(|(first, last)| {
             reference.lower.is_some_and(|key| key > last)
                 || reference.upper.is_some_and(|key| key <= first)
         }) {
-            return Ok(());
+            return Ok(false);
         }
         if !geometry.contains_page(reference.offset) {
             return Err(Invalid("extent node outside volume").into());
         }
-        visit(WalkStep::Address(reference.offset))?;
+        if visit(WalkStep::Address(reference.offset))? {
+            return Ok(true);
+        }
         let (page, remaining) = scratch
             .split_first_mut()
             .ok_or(Invalid("extent walk scratch exhausted"))?;
         let node = read_node(page, reference, geometry, read)?;
-        visit(WalkStep::Decoded(&node))?;
+        if visit(WalkStep::Decoded(&node))? {
+            return Ok(true);
+        }
         if node.level != 0 {
             for child in node.children(reference.upper) {
-                descend(child, geometry, bounds, remaining, read, visit)?;
+                if descend(child, geometry, bounds, remaining, read, visit)? {
+                    return Ok(true);
+                }
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     if root != 0 {

@@ -504,9 +504,10 @@ unsafe fn seek_extent_tree(
     sb: *mut c_void, root: u64, geometry: extent_wire::Geometry, inode: u64,
     size: u64, offset: u64, data: bool,
 ) -> Result<u64> {
-    let mut scratch = Buffer::new(extent_wire::PAGE_SIZE)?;
-    let page = scratch.bytes_mut().try_into().map_err(|_| euclean())?;
-    extent_wire::seek(root, geometry, inode, size, offset, data, page, |offset, page| {
+    const PAGE: usize = extent_wire::PAGE_SIZE;
+    let mut scratch = Buffer::new(PAGE * (extent_wire::MAX_LEVEL as usize + 1))?;
+    let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
+    extent_wire::seek(root, geometry, inode, size, offset, data, pages, |offset, page| {
         // SAFETY: The caller pins sb and this lookup exclusively lends the page.
         kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), page.len()) })
     })?.ok_or(ENXIO)

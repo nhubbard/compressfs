@@ -932,17 +932,21 @@ mod tests {
         let next = page(12288, 0, &[((5, 10), 20480)]);
         let next_offset = 10 * crate::format::CHUNK as u64;
         let seek = |offset, data| {
-            crate::extent_wire::seek(
+            let mut root_reads = 0;
+            let found = crate::extent_wire::seek(
                 4096,
                 Geometry::new(4096, 24576, 1).unwrap(),
                 5,
                 next_offset + 1,
                 offset,
                 data,
-                &mut [0; PAGE_SIZE],
+                &mut [[0; PAGE_SIZE]; 2],
                 |offset, dest| -> io::Result<()> {
                     *dest = match offset {
-                        4096 => root,
+                        4096 => {
+                            root_reads += 1;
+                            root
+                        }
                         8192 => first,
                         12288 => next,
                         _ => panic!("unexpected node address"),
@@ -950,7 +954,9 @@ mod tests {
                     Ok(())
                 },
             )
-            .unwrap()
+            .unwrap();
+            assert!(root_reads <= 1);
+            found
         };
         assert_eq!(seek(0, false), Some(1));
         assert_eq!(seek(1, true), Some(next_offset));
