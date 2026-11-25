@@ -284,6 +284,27 @@ fn fsck_identifies_a_truncated_checkpoint_area() {
 }
 
 #[test]
+fn fsck_reports_invalid_v1_metadata_without_a_checkpoint_signature() {
+    let scratch = Scratch::create();
+    let mut damaged = [0; 8192];
+    damaged[..8].copy_from_slice(b"CFSZSTD\0");
+    let source = scratch.0.join("damaged");
+    fs::write(&source, damaged).unwrap();
+
+    for args in [
+        &["-n", "damaged"][..],
+        &["--repair-in-place", "damaged"],
+        &["--repair-copy", "recovered", "damaged"],
+    ] {
+        let output = scratch.fsck(args);
+        assert_eq!(output.status.code(), Some(4), "{:?}", output.stderr);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("invalid v1 metadata"));
+    }
+    assert_eq!(fs::read(source).unwrap(), damaged);
+    assert!(!scratch.0.join("recovered").exists());
+}
+
+#[test]
 fn fsck_refuses_to_repair_conflicting_checkpoint_families() {
     let scratch = Scratch::create();
     let id = "1bfb0449885b9ae2ce530fa87a304326";

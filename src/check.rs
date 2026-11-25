@@ -125,7 +125,7 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         Err(error) if error.raw_os_error() == Some(libc::EIO) => false,
         Err(error) => return Err(error),
     };
-    if primary_readable && &header[..format::MAGIC.len()] == format::MAGIC {
+    let v1_error = if primary_readable && header.starts_with(format::MAGIC) {
         match load_v1(&file, &header, capacity) {
             Ok(metadata) => {
                 if !matches!(repair, Repair::Check) {
@@ -133,17 +133,20 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
                 }
                 return check_v1_payloads(&file, &metadata, capacity);
             }
-            // A damaged slot zero can still leave a valid v2 slot one.
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => {}
+            // An apparent v1 header can also be a corrupted checkpoint slot.
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => Some(e),
             Err(e) => return Err(e),
         }
-    }
+    } else {
+        None
+    };
     let first = primary_readable
         .then(|| CheckpointFamily::recognize(&header))
         .flatten();
     let mut alternate = [0; 8];
-    let second = file
-        .read_exact_at(&mut alternate, PAGE_SIZE as u64)
+    let alternate_read = file.read_exact_at(&mut alternate, PAGE_SIZE as u64);
+    let second = alternate_read
+        .as_ref()
         .ok()
         .and_then(|()| CheckpointFamily::recognize(&alternate));
     let checkpoint_bytes = 2 * PAGE_SIZE as u64;
@@ -188,6 +191,12 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     }
     if !primary_readable && !repair.can_read_degraded() {
         return Err(io::Error::from_raw_os_error(libc::EIO));
+    }
+    if let (None, Some(error)) = (family, v1_error) {
+        return match alternate_read {
+            Err(read_error) if read_error.kind() != io::ErrorKind::UnexpectedEof => Err(read_error),
+            _ => Err(error),
+        };
     }
     writable::check_image(&file, capacity, repair)
 }
