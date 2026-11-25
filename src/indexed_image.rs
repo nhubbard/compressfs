@@ -305,7 +305,7 @@ fn directory_groups<'a, 'b>(
     })
 }
 
-fn namespace_pages(inodes: usize, entries: &[DirectoryRecord<'_>]) -> io::Result<u64> {
+pub(crate) fn namespace_pages(inodes: usize, entries: &[DirectoryRecord<'_>]) -> io::Result<u64> {
     let inode_leaves = inodes.div_ceil(MAX_RECORDS);
     let inode_children = (0..inode_leaves)
         .map(|_| Child { lower: Key { number: 1, name: &[] }, address: 0 })

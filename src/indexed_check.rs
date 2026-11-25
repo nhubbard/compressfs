@@ -856,9 +856,20 @@ pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> i
         if damage.is_empty() {
             return Err(crate::invalid("no damaged indexed payloads to salvage"));
         }
+        for (number, _, _, symlink, _) in &damage {
+            if *symlink {
+                inodes.remove(number);
+            }
+        }
+        entries.retain(|entry| inodes.contains_key(&entry.inode));
+        entries.sort_unstable_by(|a, b| (a.parent, a.name).cmp(&(b.parent, b.name)));
+        let namespace_bytes = crate::indexed_image::namespace_pages(inodes.len(), &entries)?
+            .checked_mul(PAGE_SIZE as u64)
+            .ok_or(io::ErrorKind::StorageFull)?;
+        let namespace_limit = capacity.checked_sub(namespace_bytes).ok_or(io::ErrorKind::StorageFull)?;
         let extent_end = offset
             .checked_add(extent_tree::pages_for_records(records.len() as u64) * PAGE_SIZE as u64)
-            .filter(|&end| end <= capacity)
+            .filter(|&end| end <= namespace_limit)
             .ok_or(io::ErrorKind::StorageFull)?;
         let extent_root = extent_tree::build(
             offset,
@@ -869,13 +880,6 @@ pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> i
             records,
             |offset, page| destination.write_all_at(page, offset),
         )?;
-        for (number, _, _, symlink, _) in &damage {
-            if *symlink {
-                inodes.remove(number);
-            }
-        }
-        entries.retain(|entry| inodes.contains_key(&entry.inode));
-        entries.sort_unstable_by(|a, b| (a.parent, a.name).cmp(&(b.parent, b.name)));
         let inodes: Vec<_> = inodes.values().map(|inode| inode.record).collect();
         let mut page = [0; PAGE_SIZE];
         let (inode_root, directory_root) = crate::indexed_image::write_namespace(
