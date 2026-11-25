@@ -425,6 +425,12 @@ allocation map before checking the unique payloads in physical offset order.
 This makes the payload pass sequential on this fixture even though its
 extent-tree keys resolve to permuted offsets.
 
+A CachyOS 7.3.5 rerun at `f0a5603` verified 5,340,577 payloads before
+boot and 5,340,587 after the guest edits. The remount validated both
+retained roots. The guest also counted all initial mappings through
+FIEMAP and handled dense sparse-seek queries without reading extent
+nodes. The fixture was removed after the successful check.
+
 The filesystem is a client of the Linux block layer. Backing reads
 submit up to 64 adjacent 4 KiB buffer heads. Aligned write windows can
 submit up to 64 blocks spanning multiple payloads.
@@ -770,6 +776,10 @@ isolate checksum cost.
   pairing on and off. The regression checks that pairing adds no
   requests and logs both counts. The indexed partition trace separately
   requires that two adjacent payload reads merge into one request.
+  On the 4 KiB indexed fixture, pairing also reduces the filesystem's
+  read windows from four to three. The two chunks share a metadata lookup,
+  and both extent records are reused when the folios are filled. The
+  second record is checked against the active checkpoint before reuse.
 - Evaluate direct multi-page bios and bounded in-flight chunks against the
   existing plugged read batches. Preserve buffer-cache coherence and use
   multiple bios for parallelism when the underlying queue can use them. Keep sleeping decode
