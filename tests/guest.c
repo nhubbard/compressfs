@@ -9158,17 +9158,26 @@ static void verify_indexed_write_enospc(void)
 	}
 	char *chmod_command[] = {"/mkcompressfs", "--indexed", "chmod",
 				 (char *)device, "2", "600", NULL};
+	char *chown_command[] = {"/mkcompressfs", "--indexed", "chown",
+				 (char *)device, "2", "1234", "2345", NULL};
 
 	run_partition_command(chmod_command);
 	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "mount the chmod-only checkpoint pair");
 	int metadata_root = open_file(ROOT);
 
+	expect_partition_command(chown_command, 1);
 	check(report_metric(metadata_root, STATS_XATTR, "retained_metadata_bytes") == 4096 &&
 	      report_metric(metadata_root, STATS_XATTR, "retained_payload_bytes") == 0 &&
 	      report_metric(metadata_root, STATS_XATTR, "free_data_bytes") == 8192 &&
 	      close(metadata_root) == 0 && umount(ROOT) == 0,
 	      "only the old inode leaf pins space after chmod");
+	run_partition_command(chown_command);
+	expect_offline_check(device, "-n", NULL, 0);
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0 &&
+	      stat(ROOT "/sample", &info) == 0 && info.st_uid == 1234 && info.st_gid == 2345 &&
+	      (info.st_mode & 0777) == 0600 && umount(ROOT) == 0,
+	      "mount the offline ownership update with the existing permissions");
 	expect_device_maintenance_format(device, "reclaim", "--indexed", NULL, 0);
 	expect_offline_check(device, "-n", NULL, 0);
 	check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
@@ -9220,6 +9229,7 @@ static void verify_indexed_write_enospc(void)
 	      "remount the indexed ENOSPC recovery");
 	fd = open_file(ROOT "/sample");
 	check(fstat(fd, &info) == 0 && info.st_size == CHUNK + 4 &&
+	      info.st_uid == 1234 && info.st_gid == 2345 &&
 	      pread(fd, data, sizeof(data), CHUNK - 4) == sizeof(data) &&
 	      !memcmp(data, "headtail", sizeof(data)) &&
 	      close(fd) == 0 && umount(ROOT) == 0,
