@@ -468,7 +468,8 @@ supports hole punching. `make vm-nvme-fitrim` verifies the same backing
 space recovery through the mounted filesystem’s `FITRIM` ioctl. It also
 measures `write` plus `fsync` without and then with concurrent discard,
 and verifies the final write after remount. Both passes report median
-and maximum latency.
+and maximum latency. `make vm-nvme-fitrim-4kn` runs the fixed-table
+and paged variants on 4 KiB logical sectors. Both are in `make check-full`.
 
 Run `make check-full` with the same kernel settings to run the complete
 guest regression matrix. It includes the block-device tools, injected
