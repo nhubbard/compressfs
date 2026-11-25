@@ -2032,32 +2032,31 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 	else if (s->commit.frozen)
 		ret = -EIO;
 	else if (indexed) {
+		struct cfs_indexed_update *prepared;
 		s64 now_ns;
 
 		now = current_time(inode);
 		now_ns = timespec64_to_ns(&now);
 		if (input) {
-			struct cfs_indexed_write *prepared;
-
 			ret = cfs_prepare_write_indexed(&s->read, s->metadata, inode->i_ino, offset,
 						input, len, now_ns, s->cold_seconds != 0,
 						&logical, &allocated, &written, &prepared);
-			if (!ret) {
-				/* Readers can keep using the old roots during slot publication. */
-				WRITE_ONCE(s->private_checkpoint, true);
-				up_write(&s->snapshot_lock);
-				ret = cfs_publish_write_indexed(inode->i_sb, prepared, &failure_stage);
-				down_write(&s->snapshot_lock);
-				cfs_apply_write_indexed(inode->i_sb, s->metadata, prepared,
-							&s->info.free_blocks, !ret);
-				WRITE_ONCE(s->private_checkpoint, false);
-				cfs_checkpoint_slot_released(s);
-			}
 		} else {
 			logical = punch_end ? old_size : offset;
-			ret = cfs_resize_indexed(&s->read, s->metadata, inode->i_ino, offset,
-						   punch_end,
-						   now_ns, &s->info.free_blocks, &allocated, &failure_stage);
+			ret = cfs_prepare_resize_indexed(&s->read, s->metadata, inode->i_ino,
+							 offset, punch_end, now_ns, &allocated,
+							 &prepared);
+		}
+		if (!ret) {
+			/* Readers can keep using the old roots during slot publication. */
+			WRITE_ONCE(s->private_checkpoint, true);
+			up_write(&s->snapshot_lock);
+			ret = cfs_publish_update_indexed(inode->i_sb, prepared, &failure_stage);
+			down_write(&s->snapshot_lock);
+			cfs_apply_update_indexed(inode->i_sb, s->metadata, prepared,
+						 &s->info.free_blocks, !ret);
+			WRITE_ONCE(s->private_checkpoint, false);
+			cfs_checkpoint_slot_released(s);
 		}
 	} else if (input) {
 		u64 reserve = s->info.chunk_size / CFS_BLOCK + 1;

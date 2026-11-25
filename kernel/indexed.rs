@@ -1481,7 +1481,7 @@ unsafe fn publish_indexed_checkpoint(
     Ok(())
 }
 
-struct IndexedWrite {
+struct IndexedUpdate {
     current: IndexedCheckpoint,
     updated: IndexedMount,
     slot: Buffer,
@@ -1765,7 +1765,7 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
     logical: *mut u64,
     allocated: *mut u64,
     written: *mut usize,
-    prepared: *mut *mut IndexedWrite,
+    prepared: *mut *mut IndexedUpdate,
 ) -> i32 {
     let within = (offset % format::CHUNK as u64) as usize;
     if length == 0 || length > super::MAX_BATCH_CHUNKS * format::CHUNK - within {
@@ -1856,7 +1856,7 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
             let updated = unsafe {
                 validate_indexed_update(state.sb, mount, chunk.checkpoint, &edits, scratch)?
             };
-            let staged = KBox::new(IndexedWrite {
+            let staged = KBox::new(IndexedUpdate {
                 current,
                 updated,
                 slot: Buffer::new(PAGE)?,
@@ -1877,9 +1877,9 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_publish_write_indexed(
+unsafe extern "C" fn cfs_publish_update_indexed(
     sb: *mut c_void,
-    prepared: *mut IndexedWrite,
+    prepared: *mut IndexedUpdate,
     failure_stage: *mut u32,
 ) -> i32 {
     // SAFETY: C owns the detached job and has reserved the publication slot.
@@ -1891,17 +1891,17 @@ unsafe extern "C" fn cfs_publish_write_indexed(
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_apply_write_indexed(
+unsafe extern "C" fn cfs_apply_update_indexed(
     sb: *mut c_void,
     metadata: *mut u8,
-    prepared: *mut IndexedWrite,
+    prepared: *mut IndexedUpdate,
     free_blocks: *mut u64,
     published: bool,
 ) {
     // SAFETY: C transfers its owned job back exactly once.
     let staged = unsafe { KBox::from_raw(prepared) };
     if published {
-        let IndexedWrite { updated, deferred_chunks, deferred_bytes, .. } = KBox::into_inner(staged);
+        let IndexedUpdate { updated, deferred_chunks, deferred_bytes, .. } = KBox::into_inner(staged);
         // SAFETY: The exclusive lock has been reacquired and pins the live mount.
         let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
         apply_indexed_update(mount, updated);
@@ -2107,16 +2107,15 @@ unsafe fn stage_indexed_extent<'a>(
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_resize_indexed(
+unsafe extern "C" fn cfs_prepare_resize_indexed(
     state: *mut ReadState,
     metadata: *mut u8,
     number: u64,
     offset: u64,
     punch_end: u64,
     now_ns: i64,
-    free_blocks: *mut u64,
     allocated: *mut u64,
-    failure_stage: *mut u32,
+    prepared: *mut *mut IndexedUpdate,
 ) -> i32 {
     if offset > crate::disk_v2::MAX_SIZE {
         return EFBIG.to_errno();
@@ -2262,14 +2261,19 @@ unsafe extern "C" fn cfs_resize_indexed(
             extent_root,
             ..current
         };
-        // SAFETY: C pins sb and the transaction is serialized.
-        unsafe {
-            finish_indexed(sb, mount, next, None, scratch, failure_stage)?;
-        }
-        // SAFETY: C lends distinct writable output slots.
+        // SAFETY: C pins the device and holds the current snapshot exclusively.
+        let updated = unsafe { validate_indexed_update(sb, mount, next, &[], scratch)? };
+        let staged = KBox::new(IndexedUpdate {
+            current,
+            updated,
+            slot: Buffer::new(PAGE)?,
+            deferred_chunks: 0,
+            deferred_bytes: 0,
+        }, GFP_KERNEL)?;
+        // SAFETY: C lends distinct writable outputs and takes ownership of staged.
         unsafe {
             allocated.write(total);
-            free_blocks.write(mount.space.free_bytes / PAGE as u64);
+            prepared.write(KBox::into_raw(staged));
         }
         Ok(())
     });
