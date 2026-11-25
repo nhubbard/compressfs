@@ -197,10 +197,10 @@ fn report_json(report: &[u8], with_savings: bool) -> io::Result<String> {
     Ok(object)
 }
 
-fn sequence(report: &[u8]) -> Option<&[u8]> {
+fn report_field<'a>(report: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
     report
         .split(|&byte| byte == b'\n')
-        .find_map(|line| line.strip_prefix(b"sequence="))
+        .find_map(|line| line.strip_prefix(prefix))
 }
 
 fn sample_reports(file: &File, file_sample: bool) -> io::Result<(Vec<u8>, Option<Vec<u8>>)> {
@@ -216,7 +216,7 @@ fn sample_volume_reports(
 ) -> io::Result<(Vec<u8>, Vec<u8>)> {
     for _ in 0..8 {
         let space = read(SPACE)?;
-        let committed = sequence(&space).ok_or_else(|| {
+        let committed = report_field(&space, b"sequence=").ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 "accounting has no checkpoint sequence",
@@ -225,17 +225,26 @@ fn sample_volume_reports(
         let counters = read(IO)?;
         // Older modules omit the sequence in the counter report. Bracket
         // their counter read with committed accounting reads instead.
-        let matches = match sequence(&counters) {
-            Some(current) => committed == current,
-            None => Some(committed) == sequence(&read(SPACE)?),
+        let legacy_space;
+        let identity = if report_field(&counters, b"sequence=").is_some() {
+            &counters
+        } else {
+            legacy_space = read(SPACE)?;
+            &legacy_space
         };
+        let matches = report_field(identity, b"sequence=") == Some(committed)
+            && [b"mount_id_hi=".as_slice(), b"mount_id_lo="].iter().all(|prefix| {
+                // Older accounting reports can omit mount identity.
+                report_field(&space, prefix).zip(report_field(identity, prefix))
+                    .is_none_or(|(before, after)| before == after)
+            });
         if matches {
             return Ok((space, counters));
         }
     }
     Err(io::Error::new(
         io::ErrorKind::WouldBlock,
-        "checkpoint changed during each accounting sample",
+        "mount or checkpoint changed during each accounting sample",
     ))
 }
 
@@ -967,6 +976,18 @@ mod tests {
             assert_eq!(counters, expected_io);
             assert!(reads.next().is_none());
         }
+    }
+
+    #[test]
+    fn volume_collection_rejects_counters_from_another_mount_at_the_same_sequence() {
+        let first = b"sequence=1\nmount_id_hi=4\nmount_id_lo=5\n";
+        let second = b"sequence=1\nmount_id_hi=4\nmount_id_lo=6\n";
+        let mut samples = [first, second, second, second].into_iter();
+        let (space, counters) = sample_volume_reports(|_| Ok(samples.next().unwrap().to_vec()))
+            .unwrap();
+        assert_eq!(space, second);
+        assert_eq!(counters, second);
+        assert!(samples.next().is_none());
     }
 
     #[test]
