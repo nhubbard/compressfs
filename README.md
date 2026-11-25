@@ -188,7 +188,8 @@ Use `-o ro,verify_allocations` to request the same allocation walk on a
 read-only mount.
 
 Run `mkfs.compressfs --check "$DEVICE"` to verify the exclusive device
-claim, blank checkpoint slots, and capacity without writing to the device.
+claim, device write policy, blank checkpoint slots, and capacity without
+writing to the device.
 The check needs the same access as formatting and releases its claim on
 exit. Formatting checks eligibility again.
 

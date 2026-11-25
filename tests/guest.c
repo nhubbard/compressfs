@@ -8282,6 +8282,15 @@ static void verify_indexed_mkfs(void)
 	char *preflight[] = {"/mkfs.compressfs", "--check", (char *)device, NULL};
 
 	expect_partition_command(preflight, 0);
+	int read_only = 1;
+
+	fd = open_file(device);
+	check(ioctl(fd, BLKROSET, &read_only) == 0, "mark the blank NVMe namespace read-only");
+	expect_partition_command(preflight, 1);
+	expect_native_mkfs(device, true, NULL, 1);
+	read_only = 0;
+	check(ioctl(fd, BLKROSET, &read_only) == 0 && close(fd) == 0,
+	      "restore writes to the disposable NVMe namespace");
 	expect_partition_command(preflight, 0);
 	expect_native_mkfs(device, false, NULL, 1);
 	expect_native_mkfs(device, true, "00000000000000000000000000000000", 1);

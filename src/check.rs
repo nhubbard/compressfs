@@ -10,6 +10,7 @@ use std::{
     os::unix::{
         ffi::OsStrExt,
         fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt},
+        io::AsRawFd,
     },
     path::Path,
 };
@@ -551,6 +552,16 @@ pub(super) fn open_block_device(path: &Path, writable: bool) -> io::Result<(File
     let opened = file.metadata()?;
     if !opened.file_type().is_block_device() || opened.rdev() != expected.rdev() {
         return Err(invalid("block device changed while opening"));
+    }
+    if writable {
+        let mut read_only: libc::c_int = 0;
+        // SAFETY: BLKROGET writes one int to the supplied storage.
+        if unsafe { libc::ioctl(file.as_raw_fd(), libc::_IO(0x12, 94), &mut read_only) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if read_only != 0 {
+            return Err(io::Error::from_raw_os_error(libc::EROFS));
+        }
     }
     let capacity = file.seek(SeekFrom::End(0))?;
     Ok((file, capacity))

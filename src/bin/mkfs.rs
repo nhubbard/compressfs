@@ -19,7 +19,7 @@ fn run() -> io::Result<()> {
         }
         [check, device] if check == "--check" => {
             let bytes = compressfs::check_empty_format_device(Path::new(device))?;
-            println!("Blank device with {bytes} bytes available for an empty CompressFS volume");
+            println!("Device has {bytes} bytes and zeroed CompressFS checkpoint slots");
             return Ok(());
         }
         [force, device] if force == "--force" => (device, random_uuid()?),
