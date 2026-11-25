@@ -576,15 +576,22 @@ fn merge_verified_claims(
     let removed = &mut removed[..removed_count];
     sort_paged_claims(added);
     removed.sort_unstable();
-    let mut pending = merge_indexed_claims(namespace.iter(), added.iter()).peekable();
-    let namespace = merge_indexed_claims(previous_inode_pages.iter(), previous_directory_pages.iter());
-    let mut skipped = KVVec::with_capacity(
-        previous_inode_pages.len() + previous_directory_pages.len() + removed.len(), GFP_KERNEL,
-    )?;
+    let old_namespace = merge_indexed_claims(previous_inode_pages.iter(), previous_directory_pages.iter());
+    let mut new_namespace = namespace.iter().peekable();
+    let mut new_pages = KVVec::new();
+    let mut skipped = KVVec::new();
     let mut cursor = 0;
-    for claim in namespace {
-        // Both namespace streams are physically ordered. Consecutive pages
-        // often occupy consecutive claims, so check the next claim first.
+    for claim in old_namespace {
+        while let Some(next) = new_namespace.next_if(|next| next.offset < claim.offset) {
+            new_pages.push(next, GFP_KERNEL)?;
+        }
+        if let Some(shared) = new_namespace.next_if(|next| next.offset == claim.offset) {
+            if shared != claim {
+                return Err(EUCLEAN);
+            }
+            // An unchanged namespace claim stays in the copied prior runs.
+            continue;
+        }
         let remaining = prior.get(cursor..).ok_or(EUCLEAN)?;
         let index = if remaining.first().is_some_and(|entry| entry.offset == claim.offset) {
             cursor
@@ -598,6 +605,10 @@ fn merge_verified_claims(
         skipped.push(index, GFP_KERNEL)?;
         cursor = index + 1;
     }
+    for claim in new_namespace {
+        new_pages.push(claim, GFP_KERNEL)?;
+    }
+    let mut pending = merge_indexed_claims(new_pages.iter().copied(), added.iter()).peekable();
     skipped.extend_from_slice(removed, GFP_KERNEL)?;
     skipped.sort_unstable();
     let mut start = 0;
