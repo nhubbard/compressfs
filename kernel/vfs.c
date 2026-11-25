@@ -2111,7 +2111,7 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 						    (offset + len - 1) >> PAGE_SHIFT);
 	else if (indexed && punch_end)
 		ret = invalidate_inode_pages2_range(inode->i_mapping, offset >> PAGE_SHIFT,
-						    (min_t(u64, punch_end, old_size) - 1) >> PAGE_SHIFT);
+						    (punch_end - 1) >> PAGE_SHIFT);
 	else if (indexed && offset > old_size)
 		/* Read folios already zero the portion beyond the previous EOF. */
 		ret = 0;
@@ -2261,6 +2261,7 @@ static long cfs_fallocate(struct file *file, int mode, loff_t offset, loff_t len
 {
 	struct inode *inode = file_inode(file);
 	int ret = 0;
+	loff_t size, end;
 
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 
@@ -2269,12 +2270,15 @@ static long cfs_fallocate(struct file *file, int mode, loff_t offset, loff_t len
 		return -EOPNOTSUPP;
 
 	inode_lock(inode);
-	if (offset < i_size_read(inode)) {
+	size = i_size_read(inode);
+	if (offset < size) {
+		/* A keep-size punch cannot affect bytes beyond EOF. */
+		end = min(offset + length, size);
 		ret = file_remove_privs(file);
 		if (!ret && s->commit.version == CFS_INDEXED_VERSION) {
-			ret = cfs_paged_update(inode, offset, NULL, 0, offset + length);
+			ret = cfs_paged_update(inode, offset, NULL, 0, end);
 		} else if (!ret) {
-			ret = cfs_update_inode(inode, offset, NULL, 0, offset + length, false);
+			ret = cfs_update_inode(inode, offset, NULL, 0, end, false);
 		}
 	}
 	inode_unlock(inode);

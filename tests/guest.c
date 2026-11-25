@@ -4081,6 +4081,9 @@ static void verify_unaligned_punch(void)
 	memset(payload + start, 0, end - start);
 	check(fallocate(fd, mode, end + 6, 19) == 0, "punch interior of one chunk");
 	memset(payload + end + 6, 0, 19);
+	check(fallocate(fd, mode, 3 * CHUNK - 13, CHUNK) == 0,
+	      "punch spanning the end of file");
+	memset(payload + 3 * CHUNK - 13, 0, 13);
 	check(fstat(fd, &st) == 0 && st.st_size == 3 * CHUNK, "partial punch keeps size");
 	check(lseek(fd, 0, SEEK_HOLE) == start &&
 	      lseek(fd, start, SEEK_DATA) == 2 * CHUNK, "partial punch reports representable holes");
@@ -4092,6 +4095,7 @@ static void verify_unaligned_punch(void)
 	fd = open_file(ROOT "/sample");
 	check_window(fd, payload, 3 * CHUNK, start - 16, 64);
 	check_window(fd, payload, 3 * CHUNK, end - 16, 64);
+	check_window(fd, payload, 3 * CHUNK, 3 * CHUNK - 32, 32);
 	close(fd);
 	neighbor = open_file(ROOT "/before");
 	check_window(neighbor, (const unsigned char *)"before", 6, 0, 6);
