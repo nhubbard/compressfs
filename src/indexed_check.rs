@@ -875,12 +875,13 @@ pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> i
             }
         }
         entries.retain(|entry| inodes.contains_key(&entry.inode));
+        entries.sort_unstable_by(|a, b| (a.parent, a.name).cmp(&(b.parent, b.name)));
         let inodes: Vec<_> = inodes.values().map(|inode| inode.record).collect();
         let mut page = [0; PAGE_SIZE];
         let (inode_root, directory_root) = crate::indexed_image::write_namespace(
             destination,
             &inodes,
-            &mut entries,
+            &entries,
             &Cell::new(extent_end),
             capacity,
             &mut page,

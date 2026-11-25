@@ -262,14 +262,9 @@ fn reserve_page(offset: &Cell<u64>, capacity: u64) -> io::Result<u64> {
 }
 
 fn build_branches(
-    image: &File,
-    page: &mut [u8; PAGE_SIZE],
-    offset: &Cell<u64>,
-    capacity: u64,
-    index: Index,
     mut children: Vec<Child<'_>>,
+    mut put: impl FnMut(u8, &[Child<'_>]) -> io::Result<u64>,
 ) -> io::Result<u64> {
-    let geometry = Geometry::new(DATA_START, capacity, 0)?;
     for level in 1..=MAX_LEVEL {
         if children.len() <= 1 {
             return Ok(children.first().map_or(0, |child| child.address));
@@ -278,10 +273,11 @@ fn build_branches(
         let mut remaining = children.as_slice();
         while !remaining.is_empty() {
             let count = Branch::fit(remaining);
+            if count == 0 {
+                return Err(invalid("indexed namespace key does not fit in a branch"));
+            }
             let (group, rest) = remaining.split_at(count);
-            let address = reserve_page(offset, capacity)?;
-            Branch::encode(page, index, geometry, address, level, group)?;
-            image.write_all_at(page, address)?;
+            let address = put(level, group)?;
             branches.push(Child {
                 lower: group[0].lower,
                 address,
@@ -296,14 +292,55 @@ fn build_branches(
     Err(invalid("indexed namespace exceeds maximum tree level"))
 }
 
+fn directory_groups<'a, 'b>(
+    mut entries: &'a [DirectoryRecord<'b>],
+) -> impl Iterator<Item = &'a [DirectoryRecord<'b>]> {
+    std::iter::from_fn(move || {
+        if entries.is_empty() {
+            return None;
+        }
+        let (group, rest) = entries.split_at(DirectoryLeaf::fit(entries).max(1));
+        entries = rest;
+        Some(group)
+    })
+}
+
+fn namespace_pages(inodes: usize, entries: &[DirectoryRecord<'_>]) -> io::Result<u64> {
+    let inode_leaves = inodes.div_ceil(MAX_RECORDS);
+    let inode_children = (0..inode_leaves)
+        .map(|_| Child { lower: Key { number: 1, name: &[] }, address: 0 })
+        .collect();
+    let directory_children: Vec<_> = directory_groups(entries)
+        .map(|group| Child {
+            lower: Key { number: group[0].parent, name: group[0].name },
+            address: 0,
+        })
+        .collect();
+    let mut count = (inode_leaves + directory_children.len()) as u64;
+    let mut count_branch = |_: u8, _: &[Child<'_>]| {
+        count += 1;
+        Ok(0)
+    };
+    build_branches(inode_children, &mut count_branch)?;
+    build_branches(directory_children, count_branch)?;
+    Ok(count)
+}
+
 pub(crate) fn write_namespace(
     image: &File,
     inodes: &[InodeRecord],
-    entries: &mut [DirectoryRecord<'_>],
+    entries: &[DirectoryRecord<'_>],
     offset: &Cell<u64>,
     capacity: u64,
     page: &mut [u8; PAGE_SIZE],
 ) -> io::Result<(u64, u64)> {
+    let geometry = Geometry::new(DATA_START, capacity, 0)?;
+    let write_branch = |index, level, children: &[Child<'_>], page: &mut [u8; PAGE_SIZE]| {
+        let address = reserve_page(offset, capacity)?;
+        Branch::encode(page, index, geometry, address, level, children)?;
+        image.write_all_at(page, address)?;
+        Ok(address)
+    };
     let mut children = Vec::new();
     for records in inodes.chunks(MAX_RECORDS) {
         let address = reserve_page(offset, capacity)?;
@@ -318,13 +355,11 @@ pub(crate) fn write_namespace(
             address,
         });
     }
-    let inode_root = build_branches(image, page, offset, capacity, Index::Inode, children)?;
-    entries.sort_unstable_by(|a, b| (a.parent, a.name).cmp(&(b.parent, b.name)));
+    let inode_root = build_branches(children, |level, group| {
+        write_branch(Index::Inode, level, group, page)
+    })?;
     let mut children = Vec::new();
-    let mut remaining: &[_] = entries;
-    while !remaining.is_empty() {
-        let count = DirectoryLeaf::fit(remaining);
-        let (records, rest) = remaining.split_at(count);
+    for records in directory_groups(entries) {
         let address = reserve_page(offset, capacity)?;
         DirectoryLeaf::encode(page, address, DATA_START, capacity, records)
             .map_err(|_| invalid("invalid formatted directory leaf"))?;
@@ -336,9 +371,10 @@ pub(crate) fn write_namespace(
             },
             address,
         });
-        remaining = rest;
     }
-    let directory_root = build_branches(image, page, offset, capacity, Index::Directory, children)?;
+    let directory_root = build_branches(children, |level, group| {
+        write_branch(Index::Directory, level, group, page)
+    })?;
     Ok((inode_root, directory_root))
 }
 
@@ -1277,15 +1313,22 @@ fn write_image(
         .try_fold(0u64, |count, length| count.checked_add(length))
         .ok_or(io::ErrorKind::StorageFull)?;
     let extent_pages = extent_tree::pages_for_records(chunk_count);
-    let inode_leaves = tree.inputs.len().div_ceil(crate::inode_page::MAX_RECORDS) as u64;
+    let mut entries: Vec<_> = tree.entries.iter().map(|input| DirectoryRecord {
+        parent: input.parent,
+        name: input.name.as_bytes(),
+        inode: input.inode,
+    }).collect();
+    entries.sort_unstable_by(|a, b| (a.parent, a.name).cmp(&(b.parent, b.name)));
+    let namespace_pages = namespace_pages(tree.inputs.len(), &entries)?;
     // Every mapped chunk uses at least one block, even after compression.
     let minimum_pages = extent_pages
         .checked_add(chunk_count)
-        .and_then(|count| count.checked_add(inode_leaves))
+        .and_then(|count| count.checked_add(namespace_pages))
         .ok_or(io::ErrorKind::StorageFull)?;
     if minimum_pages > capacity.saturating_sub(DATA_START) / PAGE_SIZE as u64 {
         return Err(io::ErrorKind::StorageFull.into());
     }
+    let payload_limit = capacity - namespace_pages * PAGE_SIZE as u64;
     let metadata_end = DATA_START + extent_pages * PAGE_SIZE as u64;
     let mut checkpoint = IndexedCheckpoint {
         format: disk_format,
@@ -1332,7 +1375,7 @@ fn write_image(
                     let start = offset.get();
                     let end = start
                         .checked_add(crate::disk_v2::blocks(bytes.len() as u64))
-                        .filter(|&end| end <= capacity)
+                        .filter(|&end| end <= payload_limit)
                         .ok_or(io::ErrorKind::StorageFull)?;
                     image.write_all_at(bytes, start)?;
                     offset.set(end);
@@ -1363,17 +1406,12 @@ fn write_image(
         )?;
     }
     let inodes: Vec<_> = tree.inputs.iter().map(|input| input.inode).collect();
-    let mut entries: Vec<_> = tree
-        .entries
-        .iter()
-        .map(|input| DirectoryRecord {
-            parent: input.parent,
-            name: input.name.as_bytes(),
-            inode: input.inode,
-        })
-        .collect();
+    let namespace_start = offset.get();
     (checkpoint.inode_root, checkpoint.directory_root) =
-        write_namespace(image, &inodes, &mut entries, &offset, capacity, &mut page)?;
+        write_namespace(image, &inodes, &entries, &offset, capacity, &mut page)?;
+    if offset.get() - namespace_start != namespace_pages * PAGE_SIZE as u64 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "indexed namespace size changed during format"));
+    }
     let expected = IndexedCheckpoints {
         current: checkpoint,
         previous: None,
@@ -1468,7 +1506,9 @@ mod tests {
         fs::remove_file(sample).unwrap();
 
         let output = File::create(scratch.0.join("image.cfs")).unwrap();
-        let capacity = 4 * PAGE_SIZE as u64;
+        // Two slots, one extent leaf, one payload, and one inode leaf fit.
+        // The directory leaf needs one more page.
+        let capacity = 5 * PAGE_SIZE as u64;
         let error = write_image(&output, capacity, [1; 16], tree, IndexedFormat::Classic)
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
