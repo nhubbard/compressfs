@@ -7,7 +7,6 @@ use crate::extent_tree::{self, Extent, Key, PAGE_SIZE};
 use crate::format::crc32;
 use std::io;
 
-pub(crate) use crate::paged_wire::MAGIC;
 pub use crate::paged_wire::{Checkpoint, Inode, DATA_START};
 
 fn invalid(message: &str) -> io::Error {

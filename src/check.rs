@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use crate::{
-    checkpoint_family::CheckpointFamily, codec, extent_tree::PAGE_SIZE, format,
-    indexed_checkpoint::IndexedFormat, invalid, paged_checkpoint, writable,
+    checkpoint_family::CheckpointFamily, codec, extent_tree::PAGE_SIZE, format, invalid,
+    paged_checkpoint, writable,
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -91,44 +91,15 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     };
     let (file, capacity) = open_source(Path::new(path), matches!(repair, Repair::InPlace))?;
     let mut header = [0; format::HEADER];
-    match file.read_exact_at(&mut header, 0) {
-        Ok(()) => {}
-        Err(error) if error.raw_os_error() == Some(libc::EIO) => {
-            let mut magic = [0; 8];
-            if file.read_exact_at(&mut magic, PAGE_SIZE as u64).is_ok() {
-                match repair {
-                    Repair::Check if &magic == paged_checkpoint::MAGIC => {
-                        return check_paged(&file, capacity);
-                    }
-                    Repair::Check if IndexedFormat::from_header(&magic).is_some() => {
-                        return crate::indexed_check::check(&file, capacity);
-                    }
-                    Repair::Copy(output) if &magic == paged_checkpoint::MAGIC => {
-                        return repair_paged(&file, capacity, Some(output));
-                    }
-                    Repair::Copy(output) if IndexedFormat::from_header(&magic).is_some() => {
-                        return crate::indexed_check::repair(&file, capacity, Some(output));
-                    }
-                    Repair::Salvage(output) if &magic == paged_checkpoint::MAGIC => {
-                        return salvage_paged(&file, capacity, output);
-                    }
-                    Repair::Salvage(output) if IndexedFormat::from_header(&magic).is_some() => {
-                        return crate::indexed_check::salvage(&file, capacity, output);
-                    }
-                    Repair::InPlace if IndexedFormat::from_header(&magic).is_some() => {
-                        return crate::indexed_check::repair(&file, capacity, None);
-                    }
-                    _ => {}
-                }
-            }
-            if repair.can_read_degraded() {
-                return writable::check_image(&file, capacity, repair);
-            }
-            return Err(error);
-        }
+    let primary_readable = match file.read_exact_at(&mut header, 0) {
+        Ok(()) => true,
+        // A media error in slot zero need not prevent verification or a
+        // recovery copy from slot one. The selected checker still validates
+        // both slots and reports the unreadable one.
+        Err(error) if error.raw_os_error() == Some(libc::EIO) => false,
         Err(error) => return Err(error),
-    }
-    if &header[..format::MAGIC.len()] == format::MAGIC {
+    };
+    if primary_readable && &header[..format::MAGIC.len()] == format::MAGIC {
         match load_v1(&file, &header, capacity) {
             Ok(metadata) => {
                 if !matches!(repair, Repair::Check) {
@@ -142,7 +113,9 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         }
     }
     let mut alternate = [0; 8];
-    let first = CheckpointFamily::recognize(&header);
+    let first = primary_readable
+        .then(|| CheckpointFamily::recognize(&header))
+        .flatten();
     let second = file
         .read_exact_at(&mut alternate, PAGE_SIZE as u64)
         .ok()
@@ -173,13 +146,18 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             Repair::Salvage(output) => crate::indexed_check::salvage(&file, capacity, output),
         };
     }
-    if family == Some(CheckpointFamily::Paged) {
+    if family == Some(CheckpointFamily::Paged)
+        && (primary_readable || repair.can_read_degraded())
+    {
         return match repair {
             Repair::Check => check_paged(&file, capacity),
             Repair::Copy(output) => repair_paged(&file, capacity, Some(output)),
             Repair::InPlace => repair_paged(&file, capacity, None),
             Repair::Salvage(output) => salvage_paged(&file, capacity, output),
         };
+    }
+    if !primary_readable && !repair.can_read_degraded() {
+        return Err(io::Error::from_raw_os_error(libc::EIO));
     }
     writable::check_image(&file, capacity, repair)
 }
