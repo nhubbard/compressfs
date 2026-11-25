@@ -364,7 +364,8 @@ elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
   done
   before_trim=$(stat -c %b "$work/powercut.cfs")
 elif [[ "$mode" == --indexed-attributes ]]; then
-  if [[ "${VM_ATTRIBUTE_FAULT:-none}" == none ]]; then
+  attribute_fault=${VM_ATTRIBUTE_FAULT:-none}
+  if [[ "$attribute_fault" == none ]]; then
     stage_tool "$cfsstat" /cfsstat
   fi
   mkdir "$work/tree"
@@ -415,7 +416,7 @@ ATTRIBUTES
   "$fsck" -n "$work/powercut.cfs"
   cp --sparse=always "$work/powercut.cfs" "$work/bad-attributes.cfs"
   printf 'Y' | dd of="$work/bad-attributes.cfs" bs=4096 seek=254 conv=notrunc status=none
-  if [[ "${VM_ATTRIBUTE_FAULT:-none}" == none ]]; then
+  if [[ "$attribute_fault" == none || "$attribute_fault" == acl-* ]]; then
     chmod 0640 "$work/tree/sample"
     python3 - "$work/tree" <<'ACL'
 import os
@@ -1414,24 +1415,27 @@ elif [[ "$mode" == --indexed-mkfs ]]; then
   fi
   probe_marker=COMPRESSFS_INDEXED_MKFS_PASS
 elif [[ "$mode" == --indexed-attributes ]]; then
-  attribute_fault=${VM_ATTRIBUTE_FAULT:-none}
-  drive=$work/powercut.cfs
+  attribute_image=$work/powercut.cfs
+  if [[ "$attribute_fault" == acl-* ]]; then
+    attribute_image=$work/acl.cfs
+  fi
+  drive=$attribute_image
   case "$attribute_fault" in
     none)
       cmdline+=" compressfs_io_probe=indexed-attributes"
       probe_marker=COMPRESSFS_INDEXED_ATTRIBUTES_PASS
       ;;
-    cut)
-      cmdline+=" compressfs_io_probe=indexed-attributes-cut"
+    cut|acl-cut)
+      cmdline+=" compressfs_io_probe=indexed-attributes-$attribute_fault"
       ;;
-    preflush|final)
+    preflush|final|acl-preflush|acl-final)
       cat > "$work/attribute-flush.conf" <<'RULE'
 [inject-error]
 event = "flush_to_disk"
 errno = "5"
 once = "on"
 RULE
-      if [[ "$attribute_fault" == final ]]; then
+      if [[ "$attribute_fault" == *final ]]; then
         cat >> "$work/attribute-flush.conf" <<'RULE'
 state = "2"
 
@@ -1636,7 +1640,7 @@ fi
 if (( nvme )); then
   attach_nvme "$work/powercut.cfs"
 fi
-if [[ "$mode" == --indexed-attributes && "$attribute_fault" == cut ]]; then
+if [[ "$mode" == --indexed-attributes && "$attribute_fault" == *cut ]]; then
   python3 tests/powercut.py "${VM_TIMEOUT:-180}" COMPRESSFS_INDEXED_ATTRIBUTE_CUT \
     "${qemu_args[@]}" -append "$cmdline" 2>&1 | tee -a "$log"
 else
@@ -1651,7 +1655,7 @@ else
   fi
 fi
 if [[ "$mode" == --indexed-attributes ]]; then
-  "$fsck" -n "$work/powercut.cfs" | tee -a "$log"
+  "$fsck" -n "$attribute_image" | tee -a "$log"
   if [[ "$attribute_fault" == none ]]; then
     "$fsck" -n "$work/acl.cfs" | tee -a "$log"
     python3 - "$work/powercut.cfs" <<'ATTRIBUTES_REAPED'
@@ -1671,7 +1675,7 @@ ATTRIBUTES_REAPED
     "$fsck" -n "$work/powercut.cfs" | tee -a "$log"
   else
     # Use a fresh guest and an ordinary drive to verify the durable result.
-    qemu_args[-1]="if=virtio,index=0,format=raw,readonly=on,file=$work/powercut.cfs"
+    qemu_args[-1]="if=virtio,index=0,format=raw,readonly=on,file=$attribute_image"
     timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
       -append "${cmdline/indexed-attributes-$attribute_fault/indexed-attributes-recovered-$attribute_fault}" \
       2>&1 | tee -a "$log"

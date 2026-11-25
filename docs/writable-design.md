@@ -167,6 +167,10 @@ new inode. Access and default ACL edits use the VFS ACL handlers.
 An access ACL edit publishes the ACL, the effective inode mode, and
 ctime together. For inodes with an access ACL, chmod stages the ACL
 mask and inode mode in the same checkpoint.
+`make vm-indexed-acl-recovery` injects both flush failures during
+chmod and separately kills QEMU after successful chmod and fsync.
+Offline fsck and a fresh guest verify that the ACL mask, inode mode,
+and ctime come from the same recovered generation.
 
 ## Buffered writes and writeback
 

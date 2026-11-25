@@ -9313,7 +9313,7 @@ static void verify_indexed_salvage_volume(const char *device)
 	free(expected);
 }
 
-static void verify_indexed_attribute_fault(bool final, bool recovered, bool cut)
+static void verify_indexed_attribute_fault(bool final, bool recovered, bool cut, bool acl)
 {
 	char value[4097];
 	struct stat before, after;
@@ -9331,7 +9331,8 @@ static void verify_indexed_attribute_fault(bool final, bool recovered, bool cut)
 	if (cut && !recovered) {
 		memset(value, 'N', sizeof(value));
 		check(sequence == 1 &&
-		      fsetxattr(fd, "user.fixture", value, sizeof(value), XATTR_REPLACE) == 0 &&
+		      (acl ? fchmod(fd, 0600) :
+		       fsetxattr(fd, "user.fixture", value, sizeof(value), XATTR_REPLACE)) == 0 &&
 		      fsync(fd) == 0 &&
 		      report_metric(root, STATS_XATTR, "sequence") == 2,
 		      "sync attribute replacement before abrupt shutdown");
@@ -9348,7 +9349,8 @@ static void verify_indexed_attribute_fault(bool final, bool recovered, bool cut)
 	} else {
 		memset(value, 'N', sizeof(value));
 		check(sequence == 1 &&
-		      fsetxattr(fd, "user.fixture", value, sizeof(value), XATTR_REPLACE) == -1 &&
+		      (acl ? fchmod(fd, 0600) :
+		       fsetxattr(fd, "user.fixture", value, sizeof(value), XATTR_REPLACE)) == -1 &&
 		      errno == EIO, "attribute replacement reports the injected flush error");
 		check(fstat(fd, &after) == 0 &&
 		      after.st_ctim.tv_sec == before.st_ctim.tv_sec &&
@@ -9359,10 +9361,18 @@ static void verify_indexed_attribute_fault(bool final, bool recovered, bool cut)
 		      io_metric(root, "final_flush_errors") == final,
 		      "failed attribute publication preserves ctime and reports commit state");
 	}
-	check(fgetxattr(fd, "user.fixture", value, sizeof(value)) == sizeof(value),
-	      "read complete attribute after flush failure");
-	for (size_t i = 0; i < sizeof(value); i++)
-		check(value[i] == (sequence == 2 ? 'N' : 'X'), "attribute bytes match checkpoint");
+	if (acl) {
+		check(fstat(fd, &after) == 0 &&
+		      (after.st_mode & 0777) == (sequence == 2 ? 0600 : 0640) &&
+		      fgetxattr(fd, "system.posix_acl_access", value, sizeof(value)) == 44 &&
+		      value[30] == (sequence == 2 ? 0 : 4),
+		      "ACL mask and inode mode belong to the same checkpoint");
+	} else {
+		check(fgetxattr(fd, "user.fixture", value, sizeof(value)) == sizeof(value),
+		      "read complete attribute after flush failure");
+		for (size_t i = 0; i < sizeof(value); i++)
+			check(value[i] == (sequence == 2 ? 'N' : 'X'), "attribute bytes match checkpoint");
+	}
 	check(close(fd) == 0 && close(root) == 0 && umount(ROOT) == 0,
 	      "unmount attribute fault volume");
 	puts(recovered ? "COMPRESSFS_INDEXED_ATTRIBUTE_RECOVERY_PASS" :
@@ -10329,7 +10339,8 @@ int main(void)
 		else if (probe && !strncmp(probe, "indexed-attributes-", sizeof("indexed-attributes-") - 1))
 			verify_indexed_attribute_fault(strstr(probe, "final") != NULL,
 						       strstr(probe, "recovered") != NULL,
-						       strstr(probe, "cut") != NULL);
+						       strstr(probe, "cut") != NULL,
+						       strstr(probe, "acl-") != NULL);
 		else if (probe && !strcmp(probe, "indexed-salvage"))
 			verify_indexed_salvage();
 		else if (probe && !strcmp(probe, "indexed-write-enospc"))
