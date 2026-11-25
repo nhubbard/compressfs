@@ -27,6 +27,12 @@ matching kernel and NVMe drivers passed the two partition qualification
 workloads under QEMU with 512-byte and 4 KiB logical sectors.
 The rerun with the module at `88f8fb5` passed both workloads and the
 staged installation and alias checks. The staged package was unsigned.
+With the attribute changes through `ea09e84`, the installed 7.3.6
+kernel passed the 4 KiB-sector NVMe attribute tools suite and both
+attribute power-cut probes. The staged installation check also passed
+with an attribute-capable image, both checkpoint generations, and an
+offline SQLite sample. The module remained unsigned because the
+distribution headers did not include the signing key.
 
 The VM runner checks input readability and compares a recognizable x86
 bzImage release with module vermagic before generating fixtures.

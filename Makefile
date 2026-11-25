@@ -67,11 +67,13 @@ check-install:
 		printf 'Staged module is unsigned for %s\n' "$$release"; \
 	fi; \
 		test -x "$$work/stage/usr/sbin/mkfs.compressfs"; \
+		"$$work/stage/usr/sbin/mkfs.compressfs" --help | rg -F -- '--attribute-format'; \
 		mkdir "$$work/input"; \
 		printf 'staged installation smoke test\n' > "$$work/input/sample"; \
 		"$$work/stage/usr/bin/mkcompressfs" --indexed format "$$work/volume.cfs" 65536 \
-			829e2b2fcbcd49d7a1dfbd492dfb4320 "$$work/input"; \
+			829e2b2fcbcd49d7a1dfbd492dfb4320 "$$work/input" --attribute-format; \
 		"$$work/stage/usr/sbin/fsck.compressfs" -n "$$work/volume.cfs"; \
+		"$$work/stage/usr/bin/mkcompressfs" --indexed verify-checkpoint "$$work/volume.cfs" --previous; \
 		"$$work/stage/usr/bin/cfsstat" --record-offline-volume "$$work/history.sqlite" "$$work/volume.cfs"; \
 		"$$work/stage/usr/bin/cfsstat" --history "$$work/history.sqlite" > "$$work/history.jsonl"; \
 		test -s "$$work/history.jsonl"; \
