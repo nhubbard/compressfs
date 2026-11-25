@@ -2308,7 +2308,8 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
         let current = mount.checkpoint;
         let entry = &mount.inodes[mount.inode_index(number)?];
         let inode = entry.record;
-        let edit_extents = offset < entry.payload_end;
+        let payload_end = entry.payload_end;
+        let edit_extents = offset < payload_end;
         if directory(inode) {
             return Err(EINVAL);
         }
@@ -2395,7 +2396,9 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
                 )?
             };
             extent_root = cut.root;
-            if let Some(delta) = cut.allocation_delta {
+            if offset == 0 && (punch_end == 0 || punch_end >= payload_end) {
+                total = 0;
+            } else if let Some(delta) = cut.allocation_delta {
                 total = total.checked_add_signed(delta).ok_or_else(euclean)?;
             } else if extent_root != current.extent_root {
                 // SAFETY: All extent pages are reserved. Complete their writes

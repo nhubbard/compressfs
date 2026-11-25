@@ -8309,6 +8309,13 @@ static void indexed_payload_replacement_fault(enum indexed_fault_update update)
 	check(complete == expected && fsync(fd) == 0 && io_metric(root, "read_errors") == failures &&
 	      report_metric(root, STATS_XATTR, "sequence") == 2,
 	      "replace the entire unreadable extent without another device error");
+	if (update != INDEXED_FAULT_OVERWRITE) {
+		struct stat info;
+
+		check(fstat(fd, &info) == 0 && info.st_blocks == 0 &&
+		      report_metric(fd, STATS_XATTR, "allocated_bytes") == 0,
+		      "full indexed deallocation is visible in stat and accounting");
+	}
 	check(close(fd) == 0 && close(root) == 0 && umount(ROOT) == 0,
 	      "unmount the overwritten indexed payload");
 	expect_offline_check(device, "-n", NULL, 4);
