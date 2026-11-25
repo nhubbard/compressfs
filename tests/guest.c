@@ -40,6 +40,10 @@ struct fsuuid2 {
 #define FS_IOC_GETFSUUID _IOR(0x15, 0, struct fsuuid2)
 #endif
 
+#ifndef RWF_NOAPPEND
+#define RWF_NOAPPEND 0x00000020
+#endif
+
 #define CHUNK (128 * 1024)
 #define LOOP "/dev/loop0"
 #define ROOT "/mnt"
@@ -4886,6 +4890,9 @@ static void verify_indexed_append(const char *path)
 	check(fstat(fd, &st) == 0 &&
 	      st.st_size == APPEND_START + APPEND_WRITERS * APPEND_RECORDS * APPEND_RECORD_SIZE,
 	      "indexed concurrent append preserves every record");
+	check(pread(fd, record, 2, APPEND_START - 2) == 2 &&
+	      record[0] == 0 && record[1] == 'P',
+	      "indexed positional overwrite preserves the preceding sparse byte");
 	while (offset < st.st_size) {
 		check(pread(fd, record, sizeof(record), offset) == sizeof(record),
 		      "read indexed append record");
@@ -4950,12 +4957,18 @@ static void partition_indexed_append(const char *device)
 		check(waitpid(children[writer], &status, 0) == children[writer] &&
 		      WIFEXITED(status) && WEXITSTATUS(status) == 0, "join indexed append writer");
 	}
+	fd = open(path, O_RDWR | O_APPEND);
+	struct iovec positional = { .iov_base = "P", .iov_len = 1 };
+
+	check(fd >= 0 && pwritev2(fd, &positional, 1, APPEND_START - 1, RWF_NOAPPEND) == 1 &&
+	      lseek(fd, 0, SEEK_CUR) == 0 && fsync(fd) == 0 && close(fd) == 0,
+	      "RWF_NOAPPEND overwrites at the specified offset of an append descriptor");
 	verify_indexed_append(path);
 	check(umount(ROOT) == 0 && mount(device, ROOT, "compressfs", 0, "pair_readahead") == 0,
 	      "remount indexed append file");
 	verify_indexed_append(path);
 	check(unlink(path) == 0, "remove indexed append fixture");
-	puts("VM: concurrent indexed O_APPEND and RWF_APPEND records survived remount");
+	puts("VM: indexed O_APPEND, RWF_APPEND and RWF_NOAPPEND survived remount");
 }
 
 static void partition_indexed_file_locks(void)

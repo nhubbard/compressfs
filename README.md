@@ -147,6 +147,8 @@ filesystem. A deterministic I/O model compares file size, EOF, and
 shared read mappings with an in-memory reference after 96 writes,
 truncates, and hole punches, including four remounts. Four concurrent
 append writers mix `O_APPEND` and `RWF_APPEND` across a chunk boundary.
+The same test checks that `RWF_NOAPPEND` honors a positional offset on an
+`O_APPEND` descriptor and verifies the result after remount.
 The suite checks every record before and after remount. It also verifies
 that OFD byte-range locks and flock follow an inode across hard link,
 rename, and unlink, and release when the owning descriptor closes. A synthetic
