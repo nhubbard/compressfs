@@ -3521,33 +3521,21 @@ pub(super) unsafe fn prefetch_pair(
     index: usize,
     offset: u64,
 ) -> Option<(u64, usize)> {
-    // SAFETY: The caller pins indexed metadata and owns a full-page scratch buffer.
+    // SAFETY: The caller pins indexed metadata and owns the read workspace.
     let mount = unsafe { &*bytes.cast::<IndexedMount>() };
-    let page = unsafe { &mut *state.stored.cast::<extent_wire::Page>() };
     let number = (index as u64).checked_add(2)?;
     let inode = mount.inode(number).ok()?;
     if directory(inode) {
         return None;
     }
     let checkpoint = mount.checkpoint;
-    if offset >= inode.size {
-        return None;
-    }
-    let chunk = u32::try_from(offset / format::CHUNK as u64).ok()?;
-    let next_offset = (u64::from(chunk) + 1) * format::CHUNK as u64;
-    if next_offset >= inode.size {
-        return None;
-    }
     let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence).ok()?;
-    let (first, second) = extent_wire::lookup_pair::<kernel::error::Error>(
-        checkpoint.extent_root, geometry, (number, chunk), page, |at, page| {
-            // SAFETY: The mount is live and the page is exclusive.
-            kernel::error::to_result(unsafe {
-                cfs_read_bytes(state.sb, at, page.as_mut_ptr(), PAGE)
-            })
-        },
-    ).ok().flatten()?;
-    super::prefetch_pair_range(inode.size, next_offset, first, second)
+    // SAFETY: The metadata pins the extent root and device during this lookup.
+    unsafe {
+        super::prefetch_tree_pair(
+            state, checkpoint.extent_root, geometry, number, inode.size, offset, |_, _| true,
+        )
+    }
 }
 
 // SAFETY: The caller pins indexed metadata and owns the read workspace.

@@ -1713,25 +1713,32 @@ unsafe fn paged_prefetch_pair(
     if index != 0 {
         return None;
     }
-    // SAFETY: The caller pins the mount and lends an exclusive full-page workspace.
+    // SAFETY: The caller pins the mount and lends an exclusive read workspace.
     let mount = unsafe { &*bytes.cast::<PagedMount>() };
-    let page = unsafe { &mut *state.stored.cast::<extent_wire::Page>() };
     let checkpoint = &mount.index.retained.current;
     let inode = checkpoint.inode?;
-    prefetch_extent_pair(inode.size, offset, |chunk| {
-        checkpoint.lookup_with_page::<kernel::error::Error>((1, chunk), page, |at, page| {
-            // SAFETY: The device is pinned and the walker lends a full page.
-            kernel::error::to_result(unsafe {
-                cfs_read_bytes(state.sb, at, page.as_mut_ptr(), page.len())
-            })
-        }).ok().flatten()
-    })
+    checkpoint.validate(checkpoint.capacity).ok()?;
+    let geometry = extent_wire::Geometry::new(
+        paged_wire::DATA_START, checkpoint.capacity, checkpoint.sequence,
+    ).ok()?;
+    // SAFETY: The mount pins the root and device throughout the lookup.
+    unsafe {
+        prefetch_tree_pair(
+            state, checkpoint.extent_root, geometry, 1, inode.size, offset,
+            |chunk, extent| checkpoint.validate_extent((1, chunk), extent).is_ok(),
+        )
+    }
 }
 
-fn prefetch_extent_pair(
+// SAFETY: The caller pins the device and extent root and owns the workspace.
+unsafe fn prefetch_tree_pair(
+    state: &mut ReadState,
+    root: u64,
+    geometry: extent_wire::Geometry,
+    inode: u64,
     size: u64,
     offset: u64,
-    mut lookup: impl FnMut(u32) -> Option<extent_wire::Extent>,
+    validate: impl Fn(u32, extent_wire::Extent) -> bool,
 ) -> Option<(u64, usize)> {
     if offset >= size {
         return None;
@@ -1742,20 +1749,19 @@ fn prefetch_extent_pair(
     if next_offset >= size {
         return None;
     }
-    let first = lookup(chunk)?;
-    if first.visible as usize != CHUNK {
+    // SAFETY: The exclusive workspace owns a buffer large enough for one page.
+    let page = unsafe { &mut *state.stored.cast::<extent_wire::Page>() };
+    let (first, second) = extent_wire::lookup_pair::<kernel::error::Error>(
+        root, geometry, (inode, chunk), page, |at, page| {
+            // SAFETY: The device is pinned and the walker lends a full page.
+            kernel::error::to_result(unsafe {
+                cfs_read_bytes(state.sb, at, page.as_mut_ptr(), page.len())
+            })
+        },
+    ).ok().flatten()?;
+    if !validate(chunk, first) || !validate(next, second) {
         return None;
     }
-    let second = lookup(next)?;
-    prefetch_pair_range(size, next_offset, first, second)
-}
-
-fn prefetch_pair_range(
-    size: u64,
-    next_offset: u64,
-    first: extent_wire::Extent,
-    second: extent_wire::Extent,
-) -> Option<(u64, usize)> {
     if next_offset + u64::from(second.visible) > size
         || first.offset + disk_v2::blocks(u64::from(first.stored)) != second.offset
     {
