@@ -5807,10 +5807,10 @@ static void set_nvme_fixture_partition_size(long long length)
 	      "resize the guest's disposable partition mapping");
 }
 
-static void verify_accounting_series_unmount(void)
+static void verify_accounting_series_unmount(const char *device, bool reopen)
 {
-	const char *database = "/series-unmount.sqlite";
-	const char *output = "/series-unmount.jsonl";
+	const char *database = reopen ? "/series-remount.sqlite" : "/series-unmount.sqlite";
+	const char *output = reopen ? "/series-remount.jsonl" : "/series-unmount.jsonl";
 	pid_t child = fork();
 	int status;
 
@@ -5824,8 +5824,13 @@ static void verify_accounting_series_unmount(void)
 		usleep(10000);
 	check(access(database, F_OK) == 0, "wait for the first series sample to open its database");
 	check(umount(ROOT) == 0, "unmount between accounting captures");
+	if (reopen)
+		check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+		      "mount the same indexed volume again before the second capture");
 	check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
-	      WEXITSTATUS(status) == 1, "the next accounting capture fails without a mount");
+	      WEXITSTATUS(status) == 1, "the next accounting capture rejects a missing or replaced mount");
+	if (reopen)
+		check(umount(ROOT) == 0, "unmount the replacement after the accounting series");
 
 	export_stats(database, output, false);
 	FILE *history = fopen(output, "r");
@@ -6304,7 +6309,10 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	}
 	check(fclose(inventory_history) == 0 && inventory_rows > 1 && sample_rows == 1,
 	      "mounted inventory counts a hard-linked file once");
-	verify_accounting_series_unmount();
+	verify_accounting_series_unmount(device, true);
+	check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "mount for the accounting series unmount check");
+	verify_accounting_series_unmount(device, false);
 	inspect_device("--indexed", device, inode, offline, sizeof(offline));
 	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
 		check(metric_value(offline, fields[i]) == live[i], fields[i]);

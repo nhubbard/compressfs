@@ -746,7 +746,12 @@ fn write_delta(database: &Path, from: i64, to: i64, output: &mut dyn Write) -> i
     )
 }
 
-fn record_mounted_sample(database: &Path, path: &Path, file_sample: bool) -> io::Result<()> {
+fn record_mounted_sample(
+    database: &Path,
+    path: &Path,
+    file_sample: bool,
+    expected_mount: Option<[u64; 2]>,
+) -> io::Result<Option<[u64; 2]>> {
     let file = open_target(path.as_os_str())?;
     if file_sample && !file.metadata()?.is_file() {
         return Err(io::Error::new(
@@ -755,11 +760,19 @@ fn record_mounted_sample(database: &Path, path: &Path, file_sample: bool) -> io:
         ));
     }
     let (space, counters) = sample_reports(&file, file_sample)?;
+    let mount = counters.as_deref().and_then(|report| {
+        let number = |key| std::str::from_utf8(report_field(report, key)?).ok()?.parse().ok();
+        Some([number(b"mount_id_hi=")?, number(b"mount_id_lo=")?])
+    });
+    if expected_mount.is_some() && expected_mount != mount {
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, "mount changed during accounting series"));
+    }
     let captured = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?;
     drop(file);
-    save_sample(database, path, captured.as_nanos(), &space, counters.as_deref())
+    save_sample(database, path, captured.as_nanos(), &space, counters.as_deref())?;
+    Ok(mount)
 }
 
 fn run() -> io::Result<()> {
@@ -770,7 +783,8 @@ fn run() -> io::Result<()> {
             Ok(())
         }
         [flag, db, path] if flag == "--record" || flag == "--record-file" => {
-            record_mounted_sample(Path::new(db), Path::new(path), flag == "--record-file")
+            record_mounted_sample(Path::new(db), Path::new(path), flag == "--record-file", None)
+                .map(|_| ())
         }
         [flag, db, path, count, interval] if flag == "--record-series" => {
             let positive = |value: &std::ffi::OsStr| {
@@ -783,11 +797,12 @@ fn run() -> io::Result<()> {
                 )
             })?;
             let interval = Duration::from_millis(interval);
+            let mut mount = None;
             for sample in 0..count {
                 if sample != 0 {
                     thread::sleep(interval);
                 }
-                record_mounted_sample(Path::new(db), Path::new(path), false)?;
+                mount = record_mounted_sample(Path::new(db), Path::new(path), false, mount)?;
             }
             Ok(())
         }
