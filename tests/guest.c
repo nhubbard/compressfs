@@ -6220,11 +6220,29 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 		puts("COMPRESSFS_INDEXED_TRIM_FAULT_PASS");
 		return;
 	}
+	record_volume_sample("/trim-history.sqlite");
 	check(ioctl(root_fd, FITRIM, &stale) == 0 && stale.len == 4096 &&
 	      io_metric(root_fd, "discard_bytes") == 4096 &&
 	      pread(raw, aligned, 4096, stale.start) == 4096 &&
 	      !memcmp(aligned, "\0\0\0\0\0", 5),
 	      "indexed FITRIM discards the selected free block");
+	record_volume_sample("/trim-history.sqlite");
+	export_stats_range("/trim-history.sqlite", "/trim-delta.json", "1", "2");
+	{
+		char expected[96];
+		char *row = NULL;
+		size_t capacity = 0;
+		FILE *report = fopen("/trim-delta.json", "r");
+		unsigned long long elapsed = io_metric(root_fd, "discard_ns");
+
+		snprintf(expected, sizeof(expected), "\"mean_operation_ns\":{\"discard\":\"%llu\"}", elapsed);
+		check(elapsed > 0 && report && getline(&row, &capacity, report) > 0 &&
+		      strstr(row, "\"discard_calls\":\"1\"") &&
+		      strstr(row, "\"discard_bytes\":\"4096\"") && strstr(row, expected),
+		      "FITRIM SQLite delta preserves discard bytes and timing");
+		fclose(report);
+		free(row);
+	}
 	free(aligned);
 	close(raw);
 	check(mount(NULL, ROOT, "compressfs", MS_REMOUNT,
