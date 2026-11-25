@@ -9322,7 +9322,8 @@ static void verify_indexed_attribute_fault(bool final, bool recovered, bool cut,
 
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "attribute fault devtmpfs");
 	load("/compressfs.ko", "");
-	check(mount("/dev/vda", ROOT, "compressfs", recovered ? MS_RDONLY : 0,
+	const char *device = probe_device();
+	check(mount(device, ROOT, "compressfs", recovered ? MS_RDONLY : 0,
 		    "verify_allocations") == 0, "mount attribute fault volume");
 	root = open_file(ROOT);
 	fd = open_file(ROOT "/sample");

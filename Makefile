@@ -268,6 +268,14 @@ vm-indexed-attribute-tools: tools module
 vm-nvme-indexed-attribute-tools-4kn: tools module
 	VM_NVME_LOGICAL_SECTOR=4096 VM_ATTRIBUTE_FAULT=none VM_ATTRIBUTE_TOOLS=1 VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme-indexed-attribute-tools-4kn}.log" ./tests/run-vm.sh --nvme-indexed-attributes
 
+.PHONY: vm-nvme-indexed-attribute-powercut-4kn
+vm-nvme-indexed-attribute-powercut-4kn: tools module
+	for probe in cut acl-cut; do \
+		VM_NVME_LOGICAL_SECTOR=4096 VM_ATTRIBUTE_FAULT=$$probe \
+			VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme-indexed-attribute-powercut-4kn}-$$probe.log" \
+			./tests/run-vm.sh --nvme-indexed-attributes || exit $$?; \
+	done
+
 .PHONY: vm-indexed-acl-recovery
 vm-indexed-acl-recovery: tools module
 	VM_ATTRIBUTE_FAULT=acl-preflush VM_LOG="$${VM_LOG_PREFIX:-build/vm-indexed-acl}-preflush.log" ./tests/run-vm.sh --indexed-attributes
@@ -337,7 +345,7 @@ vm-nvme-indexed-space-pressure: tools module
 .NOTPARALLEL: check-nvme-qualification
 check-nvme-qualification: vm-nvme-indexed-qualification vm-nvme-indexed-sync-lifecycle \
 	vm-nvme-indexed-namespace-powercut-4kn vm-nvme-indexed-attribute-tools-4kn \
-	vm-nvme-indexed-space-pressure vm-nvme-indexed-scale
+	vm-nvme-indexed-attribute-powercut-4kn vm-nvme-indexed-space-pressure vm-nvme-indexed-scale
 
 clean:
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" clean

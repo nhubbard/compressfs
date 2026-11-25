@@ -366,7 +366,7 @@ elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
   before_trim=$(stat -c %b "$work/powercut.cfs")
 elif [[ "$mode" == --indexed-attributes ]]; then
   attribute_fault=${VM_ATTRIBUTE_FAULT:-none}
-  if (( nvme )); then
+  if (( nvme )) && [[ "$attribute_fault" == none ]]; then
     stage_tool "$mkfs_helper" /mkfs.compressfs
     truncate -s 1048576 "$work/blank-attributes.cfs"
   fi
@@ -1483,8 +1483,10 @@ RULE
       ;;
     *) printf 'Invalid VM_ATTRIBUTE_FAULT: %s\n' "$attribute_fault" >&2; exit 2 ;;
   esac
-  if (( nvme )); then
-    [[ "$attribute_fault" == none ]] || { echo "NVMe attribute mode requires VM_ATTRIBUTE_FAULT=none" >&2; exit 2; }
+  if (( nvme )) && [[ "$attribute_fault" == *cut ]]; then
+    attach_nvme "$attribute_image"
+  elif (( nvme )); then
+    [[ "$attribute_fault" == none ]] || { echo "NVMe attribute mode supports normal and abrupt-stop probes" >&2; exit 2; }
     qemu_args+=(-device "nvme,id=attribute-nvme,serial=compressfs-xattr")
     nsid=0
     for fixture in "$attribute_image" "$work/bad-attributes.cfs" "$work/acl.cfs" "$work/blank-attributes.cfs"; do
@@ -1724,7 +1726,9 @@ ATTRIBUTES_REAPED
     "$fsck" -n "$work/powercut.cfs" | tee -a "$log"
   else
     # Use a fresh guest and an ordinary drive to verify the durable result.
-    qemu_args[-1]="if=virtio,index=0,format=raw,readonly=on,file=$attribute_image"
+    if (( !nvme )); then
+      qemu_args[-1]="if=virtio,index=0,format=raw,readonly=on,file=$attribute_image"
+    fi
     timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
       -append "${cmdline/indexed-attributes-$attribute_fault/indexed-attributes-recovered-$attribute_fault}" \
       2>&1 | tee -a "$log"

@@ -184,6 +184,10 @@ on emulated 4 KiB-sector NVMe namespaces, including the corrupted
 attribute fixture. It also formats a blank namespace with
 `mkfs.compressfs --force --attribute-format` and verifies a persistent
 attribute there. It is part of `make check-nvme-qualification`.
+The qualification also runs `make vm-nvme-indexed-attribute-powercut-4kn`,
+which abruptly stops the guest after syncing an xattr replacement or
+ACL-aware chmod on a 4 KiB-sector NVMe namespace. A fresh guest and
+offline fsck verify the committed generation.
 
 ## Buffered writes and writeback
 
