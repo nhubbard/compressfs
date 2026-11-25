@@ -243,6 +243,8 @@ elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
   before_trim=$(stat -c %b "$work/powercut.cfs")
 elif [[ "$mode" == --indexed-format ]]; then
   if [[ -n "${VM_LEAN_TOOLCHAIN:-}" ]]; then
+    lean_builds=${VM_LEAN_BUILDS:-1}
+    [[ "$lean_builds" =~ ^[1-9][0-9]*$ ]] || { printf 'VM_LEAN_BUILDS must be a positive decimal integer\n' >&2; exit 2; }
     lean_toolchain=$(realpath -e -- "$VM_LEAN_TOOLCHAIN")
     stage_tool "$lean_toolchain/bin/lean" /opt/lean/bin/lean "$lean_toolchain" /opt/lean
     for file in "$lean_toolchain"/lib/lean/Init/Prelude.*; do
@@ -546,6 +548,9 @@ faults='COMPRESSFS_VM_FAIL|BUG:|Oops:|WARNING:|Kernel panic|general protection f
 if [[ "$mode" == --indexed-format ]]; then
   drive=$work/powercut.cfs
   attach_nvme "$drive"
+  if [[ -n "${VM_LEAN_TOOLCHAIN:-}" ]]; then
+    cmdline+=" compressfs_lean_builds=$lean_builds"
+  fi
   timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
     -append "$cmdline compressfs_io_probe=indexed-format" 2>&1 | tee "$log"
   rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"

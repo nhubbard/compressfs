@@ -4294,13 +4294,23 @@ static void verify_partition_lean(void)
 		"-c", ROOT "/work/lean/Fixture.c", "/fixtures/Fixture.lean", NULL};
 	int root = open_file(ROOT);
 	uint64_t logical = 0, allocated = 0;
+	const char *count = getenv("compressfs_lean_builds");
+	char *end = NULL;
+	unsigned long builds = count ? strtoul(count, &end, 10) : 0;
 
+	check(count && end && !*end && builds > 0 && builds <= UINT32_MAX,
+	      "select the number of isolated Lean builds");
 	check(mkdir(ROOT "/work/lean", 0755) == 0, "prepare the isolated Lean build directory");
 	uint64_t before_low = io_metric(root, "write_bytes");
 	record_volume_sample("/lean.sqlite");
 	uint64_t before_high = io_metric(root, "write_bytes");
 	uint64_t start = monotonic_ns();
-	run_partition_lean(compile);
+	for (unsigned long build = 0; build < builds; build++) {
+		uint64_t sequence = report_metric(root, STATS_XATTR, "sequence");
+		run_partition_lean(compile);
+		check(report_metric(root, STATS_XATTR, "sequence") > sequence,
+		      "each Lean build publishes a new checkpoint");
+	}
 	uint64_t compile_ns = monotonic_ns() - start;
 	const char *outputs[] = {
 		ROOT "/work/lean/Fixture.olean", ROOT "/work/lean/Fixture.ilean", ROOT "/work/lean/Fixture.c",
@@ -4341,8 +4351,8 @@ static void verify_partition_lean(void)
 	check(fclose(delta) == 0, "close the Lean accounting delta");
 	free(line);
 	close(root);
-	printf("VM: Lean compile took %llu ms, %llu logical output bytes, %llu allocated output bytes, "
-	       "%llu backing write bytes\n", (unsigned long long)(compile_ns / 1000000),
+	printf("VM: %lu Lean build(s) took %llu ms, %llu logical output bytes, %llu allocated output bytes, "
+	       "%llu backing write bytes\n", builds, (unsigned long long)(compile_ns / 1000000),
 	       (unsigned long long)logical, (unsigned long long)allocated, written);
 	char *reference[] = {"/opt/lean/bin/lean", "--root=/fixtures", "-o",
 		"/lean-reference/Fixture.olean", "-i", "/lean-reference/Fixture.ilean",

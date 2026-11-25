@@ -156,6 +156,9 @@ SQLite samples. It repeats the import after remount and both offline
 repair modes. Both repair boots also compare the three output checksums
 against the original RAM reference. The probe uses the two checked-in
 modules and the disposable VM image.
+Set `VM_LEAN_BUILDS` to repeat compilation over the same output paths.
+The accounting delta covers the full series and the output sizes describe
+the final artifacts. Increase `VM_TIMEOUT` for longer runs.
 
 To format and mount a disposable partition, set
 `DEVICE` to an unmounted, dedicated test partition with zeroed checkpoint
