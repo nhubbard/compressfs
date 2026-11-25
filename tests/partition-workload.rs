@@ -41,8 +41,12 @@ impl Latency {
         self.max_ns = self.max_ns.max(other.max_ns);
     }
 
+    fn count(&self) -> u64 {
+        self.buckets.iter().sum()
+    }
+
     fn json(&self) -> String {
-        let count: u64 = self.buckets.iter().sum();
+        let count = self.count();
         if count == 0 {
             return "null".into();
         }
@@ -296,8 +300,11 @@ fn main() -> io::Result<()> {
             timing.directory_sync.measure(|| directory.sync_all())?;
         }
     }
+    // Every timed read or write moves exactly one record.
+    let read_bytes = u128::from(timing.read.count()) * STRIDE as u128;
+    let written_bytes = u128::from(timing.write.count()) * STRIDE as u128;
     println!(
-        "{{\"mode\":\"{}\",\"workers\":{workers},\"slots_per_file\":{slots},\"files_per_worker\":{files},\"overwrite_rounds\":{rounds},\"logical_final_bytes\":{total},\"elapsed_seconds\":{},\"write_latency\":{},\"read_latency\":{},\"file_sync_latency\":{},\"directory_sync_latency\":{}}}",
+        "{{\"mode\":\"{}\",\"workers\":{workers},\"slots_per_file\":{slots},\"files_per_worker\":{files},\"overwrite_rounds\":{rounds},\"logical_final_bytes\":{total},\"logical_read_bytes\":{read_bytes},\"logical_written_bytes\":{written_bytes},\"elapsed_seconds\":{},\"write_latency\":{},\"read_latency\":{},\"file_sync_latency\":{},\"directory_sync_latency\":{}}}",
         if write { "write" } else { "verify" },
         started.elapsed().as_secs_f64(),
         timing.write.json(),

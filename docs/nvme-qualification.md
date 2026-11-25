@@ -117,6 +117,11 @@ cache conditions for each pass. Collect
 `cfsstat --io` before and after each timed phase. Pairing affects read
 submission, so compare post-remount verification separately from the
 write phase, which includes immediate read-back and sync calls.
+The workload reports `logical_read_bytes` and `logical_written_bytes`
+for each phase, including the overwrites and immediate read-backs in the
+write phase. Divide the relevant byte count by `elapsed_seconds` for
+end-to-end workload throughput. Compare the logical byte counts with
+backing I/O deltas to distinguish filesystem traffic from application work.
 
 Repeat using an equivalently sized disposable ext4 or XFS partition on
 the same model of NVMe controller. Use the same workload executable,
