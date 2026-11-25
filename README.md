@@ -169,6 +169,12 @@ Set `VM_LEAN_BUILDS` to repeat compilation over the same output paths.
 The accounting delta covers the full series and the output sizes describe
 the final artifacts. Increase `VM_TIMEOUT` for longer runs.
 
+A three-build run on emulated 4 KiB-sector NVMe produced 676,724 logical
+output bytes occupying 90,112 allocated bytes. The module recorded
+892,928 backing write bytes across the three builds. The outputs passed
+the guest RAM comparison and the remount and repair checks. This
+fixture covers two modules and runs independently of the full proof.
+
 To format and mount a disposable partition, set
 `DEVICE` to an unmounted, dedicated test partition with zeroed checkpoint
 slots, `SOURCE` to an existing input directory (empty is fine), and

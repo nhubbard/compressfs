@@ -6146,7 +6146,8 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	free(series_row);
 	char *inventory[] = {"/cfsstat", "--record-inventory", "/inventory.sqlite", ROOT, NULL};
 
-	check(mkdir("/proc", 0755) == 0 && mount("proc", "/proc", "proc", 0, NULL) == 0,
+	check((mkdir("/proc", 0755) == 0 || errno == EEXIST) &&
+	      mount("proc", "/proc", "proc", 0, NULL) == 0,
 	      "mount procfs for descriptor-based inventory");
 	check(mount("tmpfs", ROOT "/work/sticky", "tmpfs", 0, NULL) == 0,
 	      "hide an indexed directory behind a nested mount");
