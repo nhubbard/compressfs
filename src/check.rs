@@ -112,10 +112,19 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             Err(e) => return Err(e),
         }
     }
-    let mut alternate = [0; 8];
     let first = primary_readable
         .then(|| CheckpointFamily::recognize(&header))
         .flatten();
+    let checkpoint_bytes = 2 * PAGE_SIZE as u64;
+    if first.is_some() && capacity < checkpoint_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "truncated checkpoint area: source has {capacity} bytes, requires at least {checkpoint_bytes}"
+            ),
+        ));
+    }
+    let mut alternate = [0; 8];
     let second = file
         .read_exact_at(&mut alternate, PAGE_SIZE as u64)
         .ok()

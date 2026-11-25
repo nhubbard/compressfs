@@ -227,6 +227,40 @@ fn fsck_literal_sources_preserve_exit_statuses() {
 }
 
 #[test]
+fn fsck_identifies_a_truncated_checkpoint_area() {
+    let scratch = Scratch::create();
+    scratch.expect(&[
+        "format",
+        "truncated",
+        "2097152",
+        "1bfb0449885b9ae2ce530fa87a304326",
+        "sample",
+    ]);
+    let path = scratch.0.join("truncated");
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(4096)
+        .unwrap();
+    let before = fs::read(&path).unwrap();
+    for args in [
+        &["-n", "truncated"][..],
+        &["--repair-in-place", "truncated"],
+        &["--repair-copy", "copy", "truncated"],
+        &["--salvage-copy", "copy", "truncated"],
+    ] {
+        let output = scratch.fsck(args);
+        assert_eq!(output.status.code(), Some(4), "{:?}", output.stderr);
+        assert!(String::from_utf8_lossy(&output.stderr).contains(
+            "truncated checkpoint area: source has 4096 bytes, requires at least 8192"
+        ));
+    }
+    assert_eq!(fs::read(path).unwrap(), before);
+    assert!(!scratch.0.join("copy").exists());
+}
+
+#[test]
 fn fsck_refuses_to_repair_conflicting_checkpoint_families() {
     let scratch = Scratch::create();
     let id = "1bfb0449885b9ae2ce530fa87a304326";
