@@ -69,14 +69,13 @@ targets and references whose extent does not fit its inode.
 
 ## NVMe and multiqueue I/O
 
-Set `VM_INDEXED_MIXED_TRUNCATE=1` with
-`make vm-nvme-indexed-concurrent-rw` to run the mixed reader probe
+Run `make vm-nvme-indexed-mixed-truncate` to run the mixed reader probe
 with two writers alternating sparse extension and shrink on separate
 files. It verifies 64 checkpoint advances, the final sizes and
 contents after remount, and the resulting image with offline fsck.
 Compare snapshot wait, read-call overlap, and p99 with equivalent
 runs of the same workload on another module build. The sparse files
-avoid data encoding in the writer.
+avoid data encoding in the writer. This probe is part of `make check-full`.
 
 Two QEMU runs per module compared commit `1537608` with `0591c24`
 in old/new/new/old order. Each mixed pass read 256 pages and 1 MiB from

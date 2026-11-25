@@ -195,7 +195,7 @@ check-full: test vm-fsck-block vm-powercut vm-writeback-fault vm-flush-fault vm-
 	vm-orphan-recovery-fault vm-create-fault vm-rename-fault \
 	vm-nvme vm-nvme-indexed-mkfs vm-nvme-indexed-mkfs-4kn vm-nvme-indexed-salvage vm-nvme-indexed-wide vm-nvme-indexed-write-enospc vm-nvme-indexed-format vm-nvme-indexed-format-4kn \
 	vm-nvme-indexed-powercut vm-nvme-indexed-punch-powercut vm-nvme-indexed-punch-flush-fault vm-nvme-indexed-write-flush-fault vm-nvme-indexed-unlink-powercut vm-nvme-indexed-tmpfile-powercut vm-nvme-indexed-symlink-powercut \
-	vm-nvme-paged-powercut vm-nvme-paged-unlink-powercut vm-nvme-paged-flush-fault vm-nvme-concurrent vm-nvme-wide vm-nvme-concurrent-rw vm-nvme-indexed-concurrent-rw vm-nvme-trim vm-nvme-fitrim vm-nvme-paged-fitrim
+	vm-nvme-paged-powercut vm-nvme-paged-unlink-powercut vm-nvme-paged-flush-fault vm-nvme-concurrent vm-nvme-wide vm-nvme-concurrent-rw vm-nvme-indexed-concurrent-rw vm-nvme-indexed-mixed-truncate vm-nvme-trim vm-nvme-fitrim vm-nvme-paged-fitrim
 
 clean:
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" clean
@@ -222,6 +222,10 @@ vm-nvme-concurrent-rw: tools module
 
 vm-nvme-indexed-concurrent-rw: tools module
 	VM_CONCURRENT_RW_FORMAT=indexed VM_LOG="$${VM_LOG:-build/vm-nvme-indexed-concurrent-rw.log}" ./tests/run-vm.sh --nvme-concurrent-rw
+
+.PHONY: vm-nvme-indexed-mixed-truncate
+vm-nvme-indexed-mixed-truncate: tools module
+	VM_CONCURRENT_RW_FORMAT=indexed VM_INDEXED_MIXED_TRUNCATE=1 VM_LOG="$${VM_LOG:-build/vm-nvme-indexed-mixed-truncate.log}" ./tests/run-vm.sh --nvme-concurrent-rw
 
 .PHONY: vm-fsck-block
 vm-fsck-block: tools module
