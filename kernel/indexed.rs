@@ -2800,6 +2800,53 @@ fn pack_branches(
     Ok(children[0].address)
 }
 
+/// Build a replacement attribute tree using only transaction reservations.
+#[allow(dead_code, reason = "used once the xattr mutation transaction is enabled")]
+fn pack_attributes(
+    geometry: extent_wire::Geometry,
+    mut records: &[super::attribute_page::Attribute<'_>],
+    page: &mut extent_wire::Page,
+    mut reserve: impl FnMut() -> Result<u64>,
+    mut put: impl FnMut(u64, &extent_wire::Page) -> Result,
+) -> Result<u64> {
+    use super::attribute_page::AttributeLeaf;
+
+    if records.windows(2).any(|pair| pair[0].key() >= pair[1].key()) {
+        return Err(euclean());
+    }
+    let mut children = KVVec::new();
+    while !records.is_empty() {
+        let count = AttributeLeaf::fit(records);
+        if count == 0 {
+            return Err(euclean());
+        }
+        let (group, rest) = records.split_at(count);
+        let address = reserve()?;
+        AttributeLeaf::encode(page, address, geometry, group).ok_or(euclean())?;
+        put(address, page)?;
+        children.push(
+            Child {
+                lower: Key {
+                    number: group[0].inode,
+                    name: group[0].name,
+                },
+                address,
+            },
+            GFP_KERNEL,
+        )?;
+        records = rest;
+    }
+    pack_branches(
+        children,
+        Index::Attribute,
+        geometry,
+        page,
+        |_, _, _| Ok(None),
+        &mut reserve,
+        &mut put,
+    )
+}
+
 fn pack_inodes(
     mount: &IndexedMount,
     geometry: extent_wire::Geometry,

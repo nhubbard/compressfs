@@ -10,7 +10,6 @@ use crate::{
 };
 use core::ops::Range;
 
-#[cfg(test)]
 use crate::slotted_leaf::{CRC, HEADER, SLOT};
 
 const MAGIC: &[u8; 8] = b"CFSXAT01";
@@ -67,7 +66,7 @@ pub(crate) struct Attribute<'a> {
 }
 
 impl<'a> Attribute<'a> {
-    fn key(self) -> (u64, &'a [u8]) {
+    pub(crate) fn key(self) -> (u64, &'a [u8]) {
         (self.inode, self.name)
     }
 
@@ -204,7 +203,20 @@ impl<'a> AttributeLeaf<'a> {
             .map(|index| decode_record(self.0.row(index)).expect("validated attribute row"))
     }
 
-    #[cfg(test)]
+    #[allow(dead_code, reason = "used by the kernel attribute tree writer")]
+    pub(crate) fn fit(records: &[Attribute<'_>]) -> usize {
+        let mut remaining = CRC - HEADER;
+        records.iter().take_while(|record| {
+            let size = SLOT + record.row_len();
+            if size > remaining {
+                return false;
+            }
+            remaining -= size;
+            true
+        }).count()
+    }
+
+    #[allow(dead_code, reason = "used by the kernel attribute tree writer")]
     pub(crate) fn encode(
         page: &mut Page,
         address: u64,
@@ -260,6 +272,23 @@ mod tests {
 
     const BLOCK: u64 = PAGE_SIZE as u64;
     const LEAF: u64 = 2 * BLOCK;
+
+    #[test]
+    fn attribute_leaf_fit_counts_slots_and_inline_bytes() {
+        let geometry = Geometry::new(LEAF, 32 * BLOCK, 1).unwrap();
+        let mut page = [0; PAGE_SIZE];
+        let value = [7; INLINE_MAX];
+        let records = [b"user.a", b"user.b", b"user.c", b"user.d"].map(|name| Attribute {
+            inode: 1,
+            name,
+            value: Value::Inline(&value),
+        });
+        let count = AttributeLeaf::fit(&records);
+        assert_eq!(count, 3);
+        assert!(AttributeLeaf::encode(&mut page, LEAF, geometry, &records).is_none());
+        AttributeLeaf::encode(&mut page, LEAF, geometry, &records[..count]).unwrap();
+        assert_eq!(AttributeLeaf::decode(&page, LEAF, geometry).unwrap().records().len(), count);
+    }
 
     #[test]
     fn attribute_tree_checks_ownership_before_reading_external_bytes() {
