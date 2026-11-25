@@ -83,6 +83,8 @@ enum cfs_metric {
 	CFS_FILE_PREPARE_NS,
 	CFS_WRITE_ALLOCATION_CALLS,
 	CFS_WRITE_ALLOCATION_NS,
+	CFS_INDEXED_WRITE_COMMITS,
+	CFS_INDEXED_WRITE_COMMITTED_BYTES,
 	CFS_INDEXED_VALIDATION_CALLS,
 	CFS_INDEXED_VALIDATION_NS,
 	CFS_INDEXED_RETAINED_MERGE_NS,
@@ -2032,6 +2034,10 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 			cfs_paged_totals(s->metadata, &logical, &allocated);
 	} else if (!ret) {
 		s->commit.sequence++;
+		if (input) {
+			atomic64_inc(&s->metrics[CFS_INDEXED_WRITE_COMMITS]);
+			atomic64_add(written, &s->metrics[CFS_INDEXED_WRITE_COMMITTED_BYTES]);
+		}
 		inode_set_mtime_to_ts(inode, now);
 		inode_set_ctime_to_ts(inode, now);
 	} else if (failure_stage) {
@@ -3400,6 +3406,8 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_FILE_PREPARE_NS] = "file_prepare_ns",
 		[CFS_WRITE_ALLOCATION_CALLS] = "write_allocation_calls",
 		[CFS_WRITE_ALLOCATION_NS] = "write_allocation_ns",
+		[CFS_INDEXED_WRITE_COMMITS] = "indexed_write_commits",
+		[CFS_INDEXED_WRITE_COMMITTED_BYTES] = "indexed_write_committed_bytes",
 		[CFS_INDEXED_VALIDATION_CALLS] = "indexed_validation_calls",
 		[CFS_INDEXED_VALIDATION_NS] = "indexed_validation_ns",
 		[CFS_INDEXED_RETAINED_MERGE_NS] = "indexed_retained_merge_ns",

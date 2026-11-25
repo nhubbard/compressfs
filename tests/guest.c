@@ -5137,6 +5137,8 @@ static void verify_indexed_cold_write(const char *device)
 	check(history && getline(&line, &line_capacity, history) > 0 &&
 	      strstr(line, "\"io_delta\":{") && strstr(line, "\"level10_commits\":\"1\"") &&
 	      strstr(line, "\"indexed_raw_deferrals\":\"1\"") &&
+	      strstr(line, "\"indexed_write_commits\":\"1\"") &&
+	      strstr(line, "\"indexed_write_committed_bytes\":\"131072\"") &&
 	      strstr(line, "\"encode_simple_successes\":\"1\"") &&
 	      strstr(line, "\"recompress_reclaims\":\"1\""),
 	      "SQLite samples give exact cold recompression counter deltas");
@@ -6229,6 +6231,9 @@ static void indexed_punch_powercut(bool fault, bool final)
 	if (fault) {
 		check(operation < 0 && (error == EIO || error == ENODATA),
 		      "indexed data change returns the injected I/O error");
+		check(!io_metric(root, "indexed_write_commits") &&
+		      !io_metric(root, "indexed_write_committed_bytes"),
+		      "failed publication does not account committed user bytes");
 		check(report_metric(root, STATS_XATTR, "sequence") == 0 &&
 		      report_metric(root, STATS_XATTR, "frozen") == final &&
 		      report_metric(root, STATS_XATTR, "checkpoint_error_stage") == (final ? 6 : 0) &&
@@ -7252,10 +7257,14 @@ static void sustained_nvme_writes(const char *device, unsigned long mib)
 		}
 		elapsed = monotonic_ns() - start;
 		commits = report_metric(root, STATS_XATTR, "sequence") - sequence;
-		check(commits == mib, "publish one indexed checkpoint per aligned 1 MiB batch");
+		check(commits == mib && io_metric(root, "indexed_write_commits") == mib &&
+		      io_metric(root, "indexed_write_committed_bytes") == length,
+		      "account one durable indexed publication per aligned 1 MiB batch");
 		printf("VM: indexed NVMe %s %lu MiB with 1 MiB fsync cadence in %llu ns, "
 		       "%llu checkpoints\n", pass == 1 ? "growth" : "overwrite", mib,
 		       (unsigned long long)elapsed, commits);
+		printf("VM: indexed NVMe transferred %llu backing bytes for %llu committed user bytes\n",
+		       io_metric(root, "write_bytes"), (unsigned long long)length);
 		if (pressure) {
 			unsigned long long free_bytes = report_metric(root, STATS_XATTR, "free_data_bytes");
 
@@ -8176,6 +8185,11 @@ static void verify_indexed_write_enospc(void)
 	check(write(fd, "tail", 4) < 0 && errno == ENOSPC &&
 	      lseek(fd, 0, SEEK_CUR) == CHUNK && fsync(fd) == 0,
 	      "retry reports ENOSPC without advancing the offset");
+	int root = open_file(ROOT);
+	check(io_metric(root, "indexed_write_commits") == 1 &&
+	      io_metric(root, "indexed_write_committed_bytes") == 4,
+	      "indexed counters include only the accepted ENOSPC prefix");
+	close(root);
 	close(fd);
 	check(umount(ROOT) == 0 &&
 	      mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,

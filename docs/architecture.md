@@ -336,6 +336,14 @@ a volume sample.
   cached window skips the block plug. A miss can share an in-flight read
   with another caller, so use device statistics or block traces for
   physical I/O counts.
+- `indexed_write_commits` and `indexed_write_committed_bytes` count
+  successful indexed user-data checkpoint publications and the bytes
+  accepted by them. Short writes count only their committed prefix.
+  Namespace updates, recompression, and failed publications contribute
+  neither counter. Compare the byte counter with `write_bytes` across a
+  workload interval to measure transferred backing bytes per committed
+  user byte. The backing counter also includes metadata and completed
+  backing writes from a later-failed publication.
 - `read_ns`, `write_ns`, and `flush_ns` sum elapsed operation time.
   `flush_calls` counts filesystem block flush attempts. The three
   `*_errors` counters count failed windows or flushes.
