@@ -136,9 +136,9 @@ when the prior extent's generation was zero.
 Writers prepare and install snapshots under the exclusive lock and use
 separate scratch buffers. Namespace lookup and enumeration, sparse seeks,
 file and filesystem statistics acquire the snapshot lock in shared mode.
-Indexed regular-file fsync uses the inode lock and checks the mapping
-error and mount-wide error latch. Indexed data writes publish before
-releasing that inode lock.
+Indexed file and directory fsync use the inode lock and check the
+mapping error and mount-wide error latch. Data writes and namespace
+changes publish synchronously under their respective inode locks.
 Readahead holds the selected lock for one logical chunk at a time, resolves
 the span once, and copies into each requested folio in order. It uses the
 pending write overlay when applicable. A failed prefetch leaves its folio

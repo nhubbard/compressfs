@@ -2242,10 +2242,10 @@ static int cfs_rw_fsync(struct file *file, loff_t start, loff_t end, int datasyn
 	int ret;
 
 	inode_lock_shared(inode);
-	if (s->commit.version == CFS_INDEXED_VERSION && S_ISREG(inode->i_mode)) {
+	if (s->commit.version == CFS_INDEXED_VERSION) {
 		/*
-		 * Indexed data writes complete publication before unlocking the
-		 * inode. Only the mount-wide error latch can change here.
+		 * Indexed writes and directory changes publish synchronously.
+		 * The inode lock serializes writes and VFS directory edits.
 		 */
 		ret = file_check_and_advance_wb_err(file);
 		if (!ret && READ_ONCE(s->commit.frozen))
@@ -2255,7 +2255,7 @@ static int cfs_rw_fsync(struct file *file, loff_t start, loff_t end, int datasyn
 	down_read(&s->snapshot_lock);
 	/*
 	 * i_rwsem excludes a new write to this file while fsync runs.
-	 * Directory fsync keeps its mount-wide drain behavior.
+	 * Fixed-table directory fsync drains pending writeback.
 	 */
 	if (s->pending && S_ISDIR(inode->i_mode)) {
 		up_read(&s->snapshot_lock);
