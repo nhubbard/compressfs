@@ -154,6 +154,10 @@ enum cfs_metric {
 	CFS_RECOMPRESS_SCAN_YIELDS,
 	CFS_RECOMPRESS_FOREGROUND_DEFERRALS,
 	CFS_RECOMPRESS_CPU_YIELDS,
+	CFS_RECOMPRESS_BUDGET_YIELDS,
+	CFS_RECOMPRESS_BATCH_YIELDS,
+	CFS_RECOMPRESS_RUNS,
+	CFS_RECOMPRESS_RUN_NS,
 	CFS_RECOMPRESS_NO_SPACE,
 	CFS_RECOMPRESS_ERRORS,
 	CFS_METRICS,
@@ -578,8 +582,9 @@ static void cfs_recompress_work(struct work_struct *work)
 	struct cfs_sb *s = container_of(to_delayed_work(work), struct cfs_sb, recompress);
 	unsigned long delay = HZ;
 	u64 start = ktime_get_ns();
+	unsigned int i;
 
-	for (unsigned int i = 0; i < CFS_RECOMPRESS_BATCH; i++) {
+	for (i = 0; i < CFS_RECOMPRESS_BATCH; i++) {
 		if (!cfs_recompress_one(s)) {
 			delay = HZ;
 			break;
@@ -589,10 +594,16 @@ static void cfs_recompress_work(struct work_struct *work)
 			atomic64_inc(&s->metrics[CFS_RECOMPRESS_CPU_YIELDS]);
 			break;
 		}
-		if (ktime_get_ns() - start >= CFS_RECOMPRESS_BUDGET_NS)
+		if (ktime_get_ns() - start >= CFS_RECOMPRESS_BUDGET_NS) {
+			atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUDGET_YIELDS]);
 			break;
+		}
 		cond_resched();
 	}
+	if (i == CFS_RECOMPRESS_BATCH)
+		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BATCH_YIELDS]);
+	atomic64_inc(&s->metrics[CFS_RECOMPRESS_RUNS]);
+	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_RECOMPRESS_RUN_NS]);
 	queue_delayed_work(s->recompress_wq, &s->recompress, delay);
 }
 
@@ -3546,6 +3557,10 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_RECOMPRESS_SCAN_YIELDS] = "recompress_scan_yields",
 		[CFS_RECOMPRESS_FOREGROUND_DEFERRALS] = "recompress_foreground_deferrals",
 		[CFS_RECOMPRESS_CPU_YIELDS] = "recompress_cpu_yields",
+		[CFS_RECOMPRESS_BUDGET_YIELDS] = "recompress_budget_yields",
+		[CFS_RECOMPRESS_BATCH_YIELDS] = "recompress_batch_yields",
+		[CFS_RECOMPRESS_RUNS] = "recompress_runs",
+		[CFS_RECOMPRESS_RUN_NS] = "recompress_run_ns",
 		[CFS_RECOMPRESS_NO_SPACE] = "recompress_no_space",
 		[CFS_RECOMPRESS_ERRORS] = "recompress_errors",
 		[CFS_CHUNK_CACHE_HITS] = "chunk_cache_hits",

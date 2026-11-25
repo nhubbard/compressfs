@@ -699,7 +699,12 @@ and retries from the same candidate on a later poll. The
 from deferrals before the scan starts.
 Between candidates, the worker ends its batch early if the scheduler requests
 rescheduling. The `recompress_cpu_yields` counter records these early
-exits. A read-only remount drains and suspends the queue. A successful
+exits. `recompress_budget_yields` counts early exits after reaching
+the 20 ms elapsed-time budget. `recompress_batch_yields` counts runs
+that reach the eight-candidate limit. `recompress_runs` counts completed
+workqueue callbacks, and `recompress_run_ns` sums their elapsed time,
+including I/O. These counters are included in the SQLite I/O report.
+A read-only remount drains and suspends the queue. A successful
 writable remount resumes it if recompression was enabled. Unmount
 destroys the queue before block-device teardown. [Linux workqueues](https://docs.kernel.org/core-api/workqueue.html)
 

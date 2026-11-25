@@ -5319,11 +5319,15 @@ static void verify_indexed_cold_write(const char *device)
 	      strstr(line, "\"indexed_raw_deferrals\":\"1\"") &&
 	      strstr(line, "\"indexed_raw_deferred_bytes\":\"131072\"") &&
 	      strstr(line, "\"recompress_foreground_deferrals\":\"") &&
+	      strstr(line, "\"recompress_budget_yields\":\"") &&
+	      strstr(line, "\"recompress_batch_yields\":\"") &&
 	      strstr(line, "\"level10_commits\":\"1\"") &&
 	      strstr(line, simple_total) &&
 	      strstr(line, "\"recompress_reclaims\":\"1\""),
 	      "indexed compression accounting survives SQLite export");
 	fclose(history);
+	check(io_metric(root, "recompress_runs") > 0 && io_metric(root, "recompress_run_ns") > 0,
+	      "account completed recompression runs and their elapsed time");
 	export_stats("/cold.sqlite", "/cold-delta.jsonl", true);
 	history = fopen("/cold-delta.jsonl", "r");
 	check(history && getline(&line, &line_capacity, history) > 0 &&
