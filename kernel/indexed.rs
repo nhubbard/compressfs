@@ -1681,8 +1681,12 @@ unsafe fn stage_indexed_chunk(
         && fits_timestamps
         && required_blocks <= free_blocks
         && mount.space.largest_free_range >= raw_bytes;
-    let defer = allow_raw && (reservations.is_empty()
-        || free_gaps().any(|gap| gap.end - gap.start >= raw_bytes));
+    let raw_plan = if allow_raw {
+        extent_wire::Reservation::plan(free_gaps(), raw_bytes, path.required())
+    } else {
+        None
+    };
+    let defer = raw_plan.is_some();
     let packed = if !defer && raw_bytes > PAGE as u64 {
         // SAFETY: The transaction pins the device and owns the encoder workspace.
         unsafe { encode_indexed_payload(sb, &mut mount.encoder, &mut mount.encode_output, data)? }
@@ -1695,6 +1699,10 @@ unsafe fn stage_indexed_chunk(
     {
         return Err(ENOSPC);
     }
+
+    let plan = raw_plan
+        .or_else(|| extent_wire::Reservation::plan(free_gaps(), blocks, path.required()))
+        .ok_or(ENOSPC)?;
 
     let mut padded_raw;
     let (payload, stored, codec) = if let Some((stored, _)) = packed {
@@ -1726,7 +1734,7 @@ unsafe fn stage_indexed_chunk(
     let (extent_root, edit, mut batch) = unsafe {
         stage_indexed_extent(
             sb,
-            free_gaps(),
+            plan,
             path,
             generation,
             sibling,
@@ -2127,7 +2135,7 @@ impl<'a> IndexedWriteBatch<'a> {
 /// SAFETY: The caller pins the device and serializes allocation until publication.
 unsafe fn stage_indexed_extent<'a>(
     sb: *mut c_void,
-    gaps: impl Iterator<Item = core::ops::Range<u64>>,
+    plan: extent_wire::Reservation,
     path: extent_wire::UpdatePath<'_>,
     generation: extent_wire::EditGeneration,
     sibling: &mut extent_wire::Page,
@@ -2135,9 +2143,6 @@ unsafe fn stage_indexed_extent<'a>(
     payload: &'a [u8],
     inode_pages: usize,
 ) -> Result<(u64, IndexedExtentEdit, IndexedWriteBatch<'a>)> {
-    let plan =
-        extent_wire::Reservation::plan(gaps, payload.len() as u64, path.required())
-            .ok_or(ENOSPC)?;
     extent.offset = plan.payload;
     let mut batch = IndexedWriteBatch::new(plan.metadata().len() + inode_pages, Some((plan.payload, payload)))?;
     let old = path.old();
@@ -2919,9 +2924,12 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
                 crc: super::kernel_crc32(target),
             };
             let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
-            // SAFETY: The device and gaps remain pinned under the checkpoint lock.
+            let plan = extent_wire::Reservation::plan(
+                gaps.iter().cloned(), payload.bytes().len() as u64, path.required(),
+            ).ok_or(ENOSPC)?;
+            // SAFETY: The device and reservations remain pinned under the checkpoint lock.
             let (root, edit, batch) = unsafe {
-                stage_indexed_extent(sb, gaps.iter().cloned(), path, extent_wire::EditGeneration::Successor,
+                stage_indexed_extent(sb, plan, path, extent_wire::EditGeneration::Successor,
                     sibling, extent, payload.bytes(), 0)?
             };
             // SAFETY: The aligned payload and staged metadata are reserved through completion.
@@ -3706,10 +3714,13 @@ unsafe extern "C" fn cfs_recompress_prepare_indexed(
             crc: super::kernel_crc32(&payload[..stored]),
         };
         let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
-        // SAFETY: The snapshot lock protects the gaps and pins the transaction.
+        let plan = extent_wire::Reservation::plan(
+            gaps.iter().cloned(), bytes, path.required(),
+        ).ok_or(ENOSPC)?;
+        // SAFETY: The snapshot lock protects the reservation and pins the transaction.
         let (extent_root, edit, mut batch) = unsafe {
             stage_indexed_extent(
-                sb, gaps.iter().cloned(), path, extent_wire::EditGeneration::Successor,
+                sb, plan, path, extent_wire::EditGeneration::Successor,
                 sibling, replacement, payload,
                 usize::from(mount.inode_height),
             )?
