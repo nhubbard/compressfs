@@ -103,7 +103,7 @@ case "$indexed_trim_fault:$mode" in
 esac
 nvme_sector=${VM_NVME_LOGICAL_SECTOR:-512}
 case "$nvme_sector:$mode:$concurrent_format" in
-  512:*|4096:--indexed-format:*|4096:--indexed-mkfs:*|4096:--indexed-salvage:*|4096:--indexed-wide:*|4096:--indexed-write-enospc:*|4096:--indexed-power-cut:*|4096:--indexed-punch-power-cut:*|4096:--paged-power-cut:*|4096:--fitrim:*|4096:--paged-fitrim:*|4096:--concurrent-rw:indexed) ;;
+  512:*|4096:--indexed-format:*|4096:--indexed-mkfs:*|4096:--indexed-salvage:*|4096:--indexed-wide:*|4096:--indexed-write-enospc:*|4096:--indexed-power-cut:*|4096:--indexed-punch-power-cut:*|4096:--indexed-unlink-power-cut:*|4096:--indexed-tmpfile-power-cut:*|4096:--indexed-symlink-power-cut:*|4096:--paged-power-cut:*|4096:--fitrim:*|4096:--paged-fitrim:*|4096:--concurrent-rw:indexed) ;;
   *) printf 'VM_NVME_LOGICAL_SECTOR=4096 requires a compatible indexed or paged NVMe probe\n' >&2; exit 2 ;;
 esac
 nvme_cache=${VM_NVME_CACHE:-writeback}

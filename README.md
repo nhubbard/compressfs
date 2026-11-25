@@ -31,6 +31,10 @@ Indexed mounts support `O_TMPFILE` and publication with
 it is linked or its last open reference is dropped.
 `make vm-nvme-indexed-tmpfile-powercut` checks recovery after an abrupt
 stop with a synced unnamed file still open.
+The 4 KiB-sector namespace power-cut target,
+`make vm-nvme-indexed-namespace-powercut-4kn`, also verifies recovery
+after unlink and symlink publication. It runs as part of
+`make check-nvme-qualification`.
 Writable indexed mounts can opt into cold compression
 with `recompress=60`.
 

@@ -226,6 +226,14 @@ vm-nvme-indexed-tmpfile-powercut: tools module
 vm-nvme-indexed-unlink-powercut: tools module
 	VM_LOG="$${VM_LOG:-build/vm-nvme-indexed-unlink-powercut.log}" ./tests/run-vm.sh --nvme-indexed-unlink-power-cut
 
+.PHONY: vm-nvme-indexed-namespace-powercut-4kn
+vm-nvme-indexed-namespace-powercut-4kn: tools module
+	for probe in unlink tmpfile symlink; do \
+		VM_NVME_LOGICAL_SECTOR=4096 \
+			VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme-indexed-namespace-powercut}-4kn-$$probe.log" \
+			./tests/run-vm.sh --nvme-indexed-$$probe-power-cut || exit $$?; \
+	done
+
 .PHONY: vm-nvme-paged-flush-fault
 vm-nvme-paged-flush-fault: tools module
 	VM_LOG="$${VM_LOG_PREFIX:-build/vm-nvme-paged}-preflush-fault.log" ./tests/run-vm.sh --nvme-paged-preflush-fault
@@ -306,7 +314,8 @@ vm-nvme-indexed-space-pressure: tools module
 # Keep the longer qualification probes separate from the routine regression matrix.
 .PHONY: check-nvme-qualification
 .NOTPARALLEL: check-nvme-qualification
-check-nvme-qualification: vm-nvme-indexed-qualification vm-nvme-indexed-sync-lifecycle vm-nvme-indexed-space-pressure vm-nvme-indexed-scale
+check-nvme-qualification: vm-nvme-indexed-qualification vm-nvme-indexed-sync-lifecycle \
+	vm-nvme-indexed-namespace-powercut-4kn vm-nvme-indexed-space-pressure vm-nvme-indexed-scale
 
 clean:
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" clean
