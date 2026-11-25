@@ -1475,7 +1475,7 @@ static void cfs_readahead(struct readahead_control *ractl)
 	struct folio *folio = readahead_folio(ractl);
 	bool tree = s->commit.version == CFS_INDEXED_VERSION ||
 		    s->commit.version == CFS_PAGED_VERSION;
-	bool prefetch_pair = s->pair_readahead && (!s->mounted_writable || tree);
+	bool prefetch_pair = READ_ONCE(s->pair_readahead) && (!s->mounted_writable || tree);
 
 	if (folio)
 		cfs_note_access(inode);
@@ -3278,8 +3278,7 @@ static int cfs_show_options(struct seq_file *seq, struct dentry *root)
 		seq_printf(seq, ",recompress=%u", seconds);
 	seq_printf(seq, ",read_workspaces=%u", s->read_workspaces);
 	seq_printf(seq, ",max_folio_order=%u", s->max_folio_order);
-	if (s->pair_readahead)
-		seq_puts(seq, ",pair_readahead");
+	seq_puts(seq, READ_ONCE(s->pair_readahead) ? ",pair_readahead" : ",no_pair_readahead");
 	if (s->verify_allocations)
 		seq_puts(seq, ",verify_allocations");
 	return 0;
@@ -3960,7 +3959,7 @@ static int cfs_get_tree(struct fs_context *fc)
 	    (opts->writeback && !s->writeback) ||
 	    (opts->read_workspaces && opts->read_workspaces != s->read_workspaces) ||
 	    (opts->folio_order_set && opts->max_folio_order != s->max_folio_order) ||
-	    (opts->pair_readahead_set && opts->pair_readahead != s->pair_readahead))
+	    (opts->pair_readahead_set && opts->pair_readahead != READ_ONCE(s->pair_readahead)))
 		return -EBUSY;
 	return 0;
 }
@@ -4088,33 +4087,37 @@ static int cfs_reconfigure(struct fs_context *fc)
 	struct cfs_sb *s = sb->s_fs_info;
 	bool change_ro = (fc->sb_flags_mask & SB_RDONLY) &&
 			 !!(fc->sb_flags & SB_RDONLY) != sb_rdonly(sb);
+	int ret = 0;
 
 	if (opts && ((opts->verify_allocations && !s->verify_allocations) ||
 		     (opts->writeback && !s->writeback) ||
 		     (opts->read_workspaces && opts->read_workspaces != s->read_workspaces) ||
-		     (opts->folio_order_set && opts->max_folio_order != s->max_folio_order) ||
-		     (opts->pair_readahead_set && opts->pair_readahead != s->pair_readahead)))
+		     (opts->folio_order_set && opts->max_folio_order != s->max_folio_order)))
 		return -EOPNOTSUPP;
 	if (opts && opts->recompress_set && opts->cold_seconds != s->cold_seconds) {
 		if (change_ro || sb_rdonly(sb))
 			return -EOPNOTSUPP;
 		if (!s->recompress_wq)
-			return cfs_start_recompress(s, opts->cold_seconds);
-		cfs_retune_recompress(s, opts->cold_seconds);
+			ret = cfs_start_recompress(s, opts->cold_seconds);
+		else
+			cfs_retune_recompress(s, opts->cold_seconds);
 	}
-	if (!change_ro)
-		return 0;
-	if (!(fc->sb_flags & SB_RDONLY))
-		return cfs_resume_writable(sb, s);
 
-	/* Also gate existing writers during an emergency forced remount. */
-	down_write(&s->snapshot_lock);
-	s->remounting_ro = true;
-	up_write(&s->snapshot_lock);
-	cfs_suspend_recompress(s);
-	cfs_stop_orphans(s);
-	/* An EIO here means the commit path is frozen until unmount. */
-	return cfs_sync_fs(sb, 1);
+	if (change_ro && !(fc->sb_flags & SB_RDONLY)) {
+		ret = cfs_resume_writable(sb, s);
+	} else if (change_ro) {
+		/* Also gate existing writers during an emergency forced remount. */
+		down_write(&s->snapshot_lock);
+		s->remounting_ro = true;
+		up_write(&s->snapshot_lock);
+		cfs_suspend_recompress(s);
+		cfs_stop_orphans(s);
+		/* An EIO here means the commit path is frozen until unmount. */
+		ret = cfs_sync_fs(sb, 1);
+	}
+	if (!ret && opts && opts->pair_readahead_set)
+		WRITE_ONCE(s->pair_readahead, opts->pair_readahead);
+	return ret;
 }
 
 static const struct fs_context_operations cfs_context_ops = {

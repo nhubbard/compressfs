@@ -1757,7 +1757,8 @@ static void verify_readonly_remount(void)
 	mountinfo = fopen("/proc/self/mountinfo", "r");
 	check(mountinfo != NULL, "open mountinfo");
 	while (getline(&line, &capacity, mountinfo) >= 0)
-		if (strstr(line, " /mnt ") && strstr(line, ",writeback,recompress=2"))
+		if (strstr(line, " /mnt ") && strstr(line, ",writeback,recompress=2") &&
+		    strstr(line, ",no_pair_readahead"))
 			found = 1;
 	check(!ferror(mountinfo) && found, "mountinfo lists CompressFS options");
 	free(line);
@@ -6041,10 +6042,23 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	      "indexed FITRIM discards the selected free block");
 	free(aligned);
 	close(raw);
+	check(mount(NULL, ROOT, "compressfs", MS_REMOUNT,
+		    "no_pair_readahead,max_folio_order=0") < 0 && errno == EOPNOTSUPP,
+	      "reject mixed remount containing an immutable folio change");
 	fd = open(ROOT "/sample", O_RDWR);
 	check(fd >= 0 && posix_fadvise(fd, CHUNK - 4096, 8192, POSIX_FADV_WILLNEED) == 0 &&
 	      io_metric(root_fd, "readahead_pairs") == 1,
 	      "pair adjacent extents on a writable indexed mount");
+	check(posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) == 0 &&
+	      mount(NULL, ROOT, "compressfs", MS_REMOUNT, "no_pair_readahead") == 0 &&
+	      posix_fadvise(fd, CHUNK - 4096, 8192, POSIX_FADV_WILLNEED) == 0 &&
+	      io_metric(root_fd, "readahead_pairs") == 1,
+	      "disable paired readahead without remounting the device");
+	check(posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) == 0 &&
+	      mount(NULL, ROOT, "compressfs", MS_REMOUNT, "pair_readahead") == 0 &&
+	      posix_fadvise(fd, CHUNK - 4096, 8192, POSIX_FADV_WILLNEED) == 0 &&
+	      io_metric(root_fd, "readahead_pairs") == 2,
+	      "restore paired readahead on the existing mount");
 	close(root_fd);
 	/* Exercise both boundary seconds, where generic ktime conversion saturates. */
 	struct timespec endpoints[] = {{-9223372037LL, 145224192}, {9223372036LL, 854775807}};
