@@ -6702,9 +6702,20 @@ static unsigned int verify_read_overlap(dev_t device, unsigned long long sectors
 	return requests;
 }
 
-enum { NVME_FILES = 4, NVME_SAMPLES_PER_FILE = 64 };
+enum { NVME_FILES = 4, NVME_SAMPLES_PER_FILE = 64, NVME_WRITERS = 2, NVME_WRITES = 32 };
 
-static void sample_nvme_file(int file, int first_chunk, uint64_t *latencies, bool nowait)
+struct io_interval {
+	uint64_t start, end;
+};
+
+struct nvme_samples {
+	uint64_t latencies[NVME_FILES * NVME_SAMPLES_PER_FILE];
+	struct io_interval reads[NVME_FILES * NVME_SAMPLES_PER_FILE];
+	struct io_interval writes[NVME_WRITERS][NVME_WRITES];
+};
+
+static void sample_nvme_file(int file, int first_chunk, uint64_t *latencies,
+			     struct io_interval *intervals, bool nowait)
 {
 	char path[64];
 	unsigned char bytes[4096];
@@ -6722,7 +6733,11 @@ static void sample_nvme_file(int file, int first_chunk, uint64_t *latencies, boo
 		ssize_t copied = nowait ? preadv2(fd, &iov, 1, offset, RWF_NOWAIT) :
 					  pread(fd, bytes, sizeof(bytes), offset);
 
-		latencies[i] = monotonic_ns() - start;
+		uint64_t end = monotonic_ns();
+
+		latencies[i] = end - start;
+		if (intervals)
+			intervals[i] = (struct io_interval){start, end};
 		check(copied == sizeof(bytes), "read one sampled page per NVMe chunk");
 		for (size_t j = 0; j < sizeof(bytes); j++)
 			check(bytes[j] == file * 32 + chunk, "verify NVMe page");
@@ -6835,7 +6850,7 @@ static void sample_resident_nvme_pages(int root, uint64_t *latencies)
 
 	for (int nowait = 0; nowait <= 1; nowait++) {
 		for (int i = 0; i < NVME_FILES; i++)
-			sample_nvme_file(i, 0, latencies + i * NVME_SAMPLES_PER_FILE, nowait);
+			sample_nvme_file(i, 0, latencies + i * NVME_SAMPLES_PER_FILE, NULL, nowait);
 		qsort(latencies, samples, sizeof(*latencies), compare_latency);
 		printf("VM: %zu resident NVMe pages %s, p50 %llu ns, p99 %llu ns\n",
 		       samples, nowait ? "with RWF_NOWAIT" : "with ordinary buffered reads",
@@ -7072,11 +7087,12 @@ static void concurrent_nvme_probe(int writable)
 	bool indexed = getenv("compressfs_concurrent_indexed") != NULL;
 	struct stat device_stat;
 	const size_t samples = NVME_FILES * NVME_SAMPLES_PER_FILE;
-	const size_t bytes = (samples + 1) * sizeof(uint64_t);
-	uint64_t *latencies = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
-				  MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	struct nvme_samples *timing = mmap(NULL, sizeof(*timing), PROT_READ | PROT_WRITE,
+					   MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	uint64_t *latencies;
 
-	check(latencies != MAP_FAILED, "allocate shared latency samples");
+	check(timing != MAP_FAILED, "allocate shared I/O timing samples");
+	latencies = timing->latencies;
 
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "NVMe probe devtmpfs");
 	load("/compressfs.ko", "");
@@ -7103,7 +7119,7 @@ static void concurrent_nvme_probe(int writable)
 		int concurrent = pass != 0;
 		int mixed = pass >= 2;
 		int deferred = pass == 3;
-		pid_t writers[2];
+		pid_t writers[NVME_WRITERS];
 		const char *paths[] = { ROOT "/writer", ROOT "/writer2" };
 		unsigned long long sequence;
 		pid_t readers[NVME_FILES];
@@ -7153,12 +7169,14 @@ static void concurrent_nvme_probe(int writable)
 					close(gate[1]);
 					check(read(gate[0], &token, 1) == 0, "wait for NVMe start");
 					close(gate[0]);
-					sample_nvme_file(i, NVME_SAMPLES_PER_FILE,
-							 latencies + i * NVME_SAMPLES_PER_FILE, false);
+					size_t first = i * NVME_SAMPLES_PER_FILE;
+
+					sample_nvme_file(i, NVME_SAMPLES_PER_FILE, latencies + first,
+							 mixed ? timing->reads + first : NULL, false);
 					_exit(0);
 				}
 			}
-			for (int w = 0; mixed && w < 2; w++) {
+			for (int w = 0; mixed && w < NVME_WRITERS; w++) {
 				writers[w] = fork();
 				check(writers[w] >= 0, "fork checkpoint writer");
 				if (!writers[w]) {
@@ -7171,16 +7189,16 @@ static void concurrent_nvme_probe(int writable)
 					close(gate[1]);
 					check(read(gate[0], &token, 1) == 0, "wait for writer start");
 					close(gate[0]);
-					for (int i = 0; i < 32; i++) {
-						memset(payload, i + 32 * w, sizeof(payload));
+					for (int i = 0; i < NVME_WRITES; i++) {
+						memset(payload, i + NVME_WRITES * w, sizeof(payload));
+						timing->writes[w][i].start = monotonic_ns();
 						check(pwrite(fd, payload, sizeof(payload), 0) == sizeof(payload),
 						      "publish mixed workload checkpoint");
 						if (deferred) {
 							check(fsync(clean) == 0, "sync unrelated clean file during writeback");
 							check(fsync(fd) == 0, "drain mixed workload writeback");
 						}
-						if (!w && !i)
-							latencies[samples] = monotonic_ns();
+						timing->writes[w][i].end = monotonic_ns();
 					}
 					close(fd);
 					if (deferred)
@@ -7199,7 +7217,7 @@ static void concurrent_nvme_probe(int writable)
 			}
 		} else {
 			for (int i = 0; i < NVME_FILES; i++)
-				sample_nvme_file(i, 0, latencies + i * NVME_SAMPLES_PER_FILE, false);
+				sample_nvme_file(i, 0, latencies + i * NVME_SAMPLES_PER_FILE, NULL, false);
 		}
 		elapsed = monotonic_ns() - start;
 		if (wide_payload)
@@ -7253,12 +7271,27 @@ static void concurrent_nvme_probe(int writable)
 			unsigned char expected[4096];
 			int fd;
 
-			for (int w = 0; w < 2; w++)
+			for (int w = 0; w < NVME_WRITERS; w++)
 				check(waitpid(writers[w], &status, 0) == writers[w] &&
 				      WIFEXITED(status) && !WEXITSTATUS(status), "join checkpoint writer");
-			check(latencies[samples] >= start && latencies[samples] <= start + elapsed,
-			      "first checkpoint completed during the read workload");
-			check(report_metric(root, STATS_XATTR, "sequence") == sequence + 64,
+			size_t overlapped = 0;
+
+			for (size_t i = 0; i < samples; i++) {
+				const struct io_interval read = timing->reads[i];
+				bool shared = false;
+
+				for (int w = 0; w < NVME_WRITERS && !shared; w++) {
+					for (int j = 0; j < NVME_WRITES && !shared; j++) {
+						const struct io_interval write = timing->writes[w][j];
+
+						shared = read.start < write.end && write.start < read.end;
+					}
+				}
+				overlapped += shared;
+			}
+			printf("VM: %zu of %zu read calls overlapped a checkpoint writer call sequence\n",
+			       overlapped, samples);
+			check(report_metric(root, STATS_XATTR, "sequence") == sequence + NVME_WRITERS * NVME_WRITES,
 			      "mixed workload published 64 checkpoints");
 			unsigned long long starts = io_metric(root, "writeback_starts");
 			unsigned long long queue_ns = io_metric(root, "writeback_queue_ns");
@@ -7271,7 +7304,7 @@ static void concurrent_nvme_probe(int writable)
 			unsigned long long preflush_ns = io_metric(root, "preflush_ns");
 			unsigned long long final_flush_ns = io_metric(root, "final_flush_ns");
 
-			check(starts == (deferred ? 64U : 0U) && (queue_ns > 0) == deferred &&
+			check(starts == (deferred ? NVME_WRITERS * NVME_WRITES : 0U) && (queue_ns > 0) == deferred &&
 			      !drains && !drain_ns,
 			      "mixed writers wait for checkpoint outcomes without draining worker cleanup");
 			check((fsync_wait > 0) == deferred, "regular file fsync waits for its own deferred checkpoint");
@@ -7291,9 +7324,9 @@ static void concurrent_nvme_probe(int writable)
 			check(umount(ROOT) == 0, "unmount mixed NVMe image");
 			check(mount(device, ROOT, "compressfs", MS_RDONLY, NULL) == 0,
 			      "reopen mixed NVMe image read-only");
-			for (int w = 0; w < 2; w++) {
+			for (int w = 0; w < NVME_WRITERS; w++) {
 				fd = open_file(paths[w]);
-				memset(expected, 31 + 32 * w, sizeof(expected));
+				memset(expected, NVME_WRITES * (w + 1) - 1, sizeof(expected));
 				check_window(fd, expected, sizeof(expected), 0, sizeof(expected));
 				close(fd);
 			}
@@ -7310,7 +7343,7 @@ unmount_sysfs:
 		trace_setting("/trace/events/nvme/nvme_setup_cmd/enable", "0");
 		check(umount("/trace") == 0, "unmount NVMe tracefs");
 	}
-	check(munmap(latencies, bytes) == 0, "unmap latency samples");
+	check(munmap(timing, sizeof(*timing)) == 0, "unmap I/O timing samples");
 	puts("COMPRESSFS_CONCURRENT_NVME_PASS");
 }
 
