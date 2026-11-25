@@ -1362,11 +1362,11 @@ unsafe fn prepare_indexed_attrs(
             return Err(EUCLEAN);
         }
         sort_paged_claims(&mut inode_pages);
+        let expected_claims = current_claims.sorted.len()
+            .checked_sub(mount.inode_pages.len()).ok_or(EUCLEAN)?
+            .checked_add(inode_pages.len()).ok_or(EOVERFLOW)?;
         let mut claims = PagedClaims {
-            sorted: KVVec::with_capacity(
-                current_claims.sorted.len().checked_add(inode_pages.len()).ok_or(EOVERFLOW)?,
-                GFP_KERNEL,
-            )?,
+            sorted: KVVec::with_capacity(expected_claims, GFP_KERNEL)?,
             payload: current_claims.payload,
         };
         merge_verified_claims(
@@ -1380,6 +1380,9 @@ unsafe fn prepare_indexed_attrs(
                 Ok(())
             },
         )?;
+        if claims.sorted.len() != expected_claims {
+            return Err(EUCLEAN);
+        }
         // SAFETY: The device is pinned for checkpoint validation.
         let (space, gaps) =
             unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity) }?;
