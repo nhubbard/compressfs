@@ -9422,15 +9422,31 @@ static void verify_indexed_attributes(void)
 	check(fsetxattr(fd, "user.empty", "bad", 3, XATTR_CREATE) == -1 && errno == EEXIST &&
 	      fsetxattr(fd, "user.absent", "bad", 3, XATTR_REPLACE) == -1 && errno == ENODATA,
 	      "honor xattr create and replace flags");
-	memset(value, 'Z', sizeof(value));
+	memset(value, 'Y', sizeof(value));
 	check(fsetxattr(fd, "user.fixture", value, sizeof(value), XATTR_REPLACE) == 0 &&
 	      fremovexattr(fd, "user.empty") == 0 &&
 	      fremovexattr(fd, "user.empty") == -1 && errno == ENODATA,
 	      "replace an external value and remove an empty attribute");
 	check(fsetxattr(fd, "trusted.fixture", "private", 7, XATTR_CREATE) == 0,
 	      "create a trusted attribute");
-	check(fsync(fd) == 0 && close(fd) == 0 && close(root) == 0 && umount(ROOT) == 0 &&
-	      mount(device, ROOT, "compressfs", 0, NULL) == 0,
+	/* Replace the external value last so the older slot alone owns its old blocks. */
+	memset(value, 'Z', sizeof(value));
+	check(fsetxattr(fd, "user.fixture", value, sizeof(value), XATTR_REPLACE) == 0 &&
+	      fsync(fd) == 0 &&
+	      report_metric(root, STATS_XATTR, "retained_metadata_bytes") >= 2 * 4096,
+	      "retain both old external attribute blocks in the older checkpoint");
+	char *live_sample[] = {"/cfsstat", "--record", "/attribute.sqlite", ROOT, NULL};
+	char *offline_sample[] = {"/cfsstat", "--record-offline-volume", "/attribute.sqlite",
+				  (char *)device, NULL};
+	char *compare_space[] = {"/cfsstat", "--check-space", "/attribute.sqlite", "1", "2", NULL};
+
+	run_partition_command(live_sample);
+	check(close(fd) == 0 && close(root) == 0 && umount(ROOT) == 0,
+	      "unmount for offline xattr space accounting");
+	run_partition_command(offline_sample);
+	run_partition_command(compare_space);
+	puts("VM: SQLite mounted and offline xattr space samples agree");
+	check(mount(device, ROOT, "compressfs", 0, NULL) == 0,
 	      "remount after xattr mutation");
 	fd = open_file(ROOT "/sample");
 	root = open_file(ROOT);

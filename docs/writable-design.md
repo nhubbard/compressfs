@@ -106,6 +106,12 @@ and write-frozen state after the error. Offline fsck and a fresh guest
 verify the recovered volume. A preflush error preserves the original
 generation. After a final-flush error either whole generation can
 survive, with matching attribute bytes and ctime.
+The normal mutation probe records mounted and offline SQLite samples of
+the same generation and compares them with `cfsstat --check-space`
+while the older slot still references a replaced external value.
+Use the guest-compatible `GUEST_FSCK_RUNTIME` from the full VM
+workflow when the host's SQLite runtime requires a newer CPU than
+the guest exposes.
 The same target also kills QEMU immediately after a successful xattr
 replacement and fsync, with the filesystem still mounted. Offline
 fsck and a fresh guest require the new external value and its ctime

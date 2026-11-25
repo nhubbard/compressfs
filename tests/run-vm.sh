@@ -364,6 +364,9 @@ elif [[ "$mode" == --trim || "$mode" == --fitrim ]]; then
   done
   before_trim=$(stat -c %b "$work/powercut.cfs")
 elif [[ "$mode" == --indexed-attributes ]]; then
+  if [[ "${VM_ATTRIBUTE_FAULT:-none}" == none ]]; then
+    stage_tool "$cfsstat" /cfsstat
+  fi
   mkdir "$work/tree"
   printf 'attribute volume' > "$work/tree/sample"
   "$mkfs" --indexed format "$work/powercut.cfs" 1048576 \
