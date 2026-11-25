@@ -55,6 +55,12 @@ under TCG. The standalone init linked against the generic Arch musl package
 worked. Compiler, guest kernel, and VM dependencies used here are under
 ignored `build/deps/`. [Rust for Linux build guidance](https://docs.kernel.org/rust/quick-start.html)
 
+The strict staged install check passed on 7.3.5 with a disposable RSA
+key and certificate in a workspace copy of the matching headers. Kbuild
+signed and compressed the module, and the check reported the expected
+signer. The unsigned package failed strict mode. These checks cover
+package contents. Key enrollment and module loading are deployment steps.
+
 For this machine, the local workspace command is:
 
 ```sh
