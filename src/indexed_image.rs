@@ -612,23 +612,33 @@ fn update_attribute_capacity(file: &File, capacity: u64, grow: bool) -> io::Resu
             },
             ..current
         };
-        next.publish_successor(
-            current,
-            &mut [0; PAGE_SIZE],
-            |offset, page| file.write_all_at(page, offset),
-            || file.sync_all(),
-        ).map_err(checkpoint_publish_error)?;
-        if indexed_check::load_attributes(file, capacity, true)? != (next, Some(current), false) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "indexed attribute successor readback mismatch",
-            ));
-        }
+        publish_verified_attribute(file, capacity, current, next)?;
     }
     if grow {
         println!("Grew indexed filesystem to {capacity} bytes");
     } else {
         println!("Reclaimed {} bytes from the older indexed checkpoint", totals.retained_only_bytes);
+    }
+    Ok(())
+}
+
+fn publish_verified_attribute(
+    file: &File,
+    capacity: u64,
+    current: AttributeCheckpoint,
+    next: AttributeCheckpoint,
+) -> io::Result<()> {
+    next.publish_successor(
+        current,
+        &mut [0; PAGE_SIZE],
+        |offset, page| file.write_all_at(page, offset),
+        || file.sync_all(),
+    ).map_err(checkpoint_publish_error)?;
+    if indexed_check::load_attributes(file, capacity, true)? != (next, Some(current), false) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "indexed attribute successor readback mismatch",
+        ));
     }
     Ok(())
 }
@@ -701,14 +711,25 @@ fn edit_attributes(
     edit: impl FnOnce(&mut InodeRecord) -> io::Result<()>,
 ) -> io::Result<()> {
     let (file, capacity) = crate::check::open_source(path, true)?;
-    let retained = indexed_check::load(&file, capacity)?;
-    if retained.degraded {
-        return Err(invalid(
-            "repair indexed checkpoints before changing inode attributes",
-        ));
-    }
-    let (_, usage) = indexed_check::verify(&file, &retained)?;
-    let current = retained.current;
+    let repair = || invalid("repair indexed checkpoints before changing inode attributes");
+    let (current, attribute_checkpoint, usage) = match indexed_check::load(&file, capacity) {
+        Err(error) if indexed_check::unsupported_fields(&error) => {
+            let (current, previous, degraded) = indexed_check::load_attributes(&file, capacity, true)?;
+            if degraded {
+                return Err(repair());
+            }
+            let (_, usage) = indexed_check::verify_attributes(&file, current, previous)?;
+            (current.base, Some(current), usage)
+        }
+        result => {
+            let retained = result?;
+            if retained.degraded {
+                return Err(repair());
+            }
+            let (_, usage) = indexed_check::verify(&file, &retained)?;
+            (retained.current, None, usage)
+        }
+    };
     let inode = find_inode(&file, current, number)?;
     let mut updated = inode;
     edit(&mut updated)?;
@@ -723,9 +744,24 @@ fn edit_attributes(
         .free_ranges(DATA_START, current.capacity)
         .flat_map(|range| range.step_by(PAGE_SIZE));
     let mut scratch = vec![[0; PAGE_SIZE]; usize::from(MAX_LEVEL) + 1];
+    let geometry = Geometry::new(DATA_START, current.capacity, current.sequence)?;
+    if let Some(checkpoint) = attribute_checkpoint.filter(|_| (updated.mode ^ inode.mode) & 0o777 != 0) {
+        namespace_tree::walk_attributes(
+            checkpoint.root, geometry, number, &mut scratch,
+            |offset, page| file.read_exact_at(page, offset),
+            |offset, page| {
+                let leaf = crate::attribute_page::AttributeLeaf::decode(page, offset, geometry)
+                    .ok_or_else(|| invalid("invalid indexed attribute leaf"))?;
+                if leaf.records().any(|row| row.key() == (number, b"system.posix_acl_access")) {
+                    return Err(invalid("change the mode of an inode with an access ACL on a mounted volume"));
+                }
+                Ok(())
+            },
+        )?;
+    }
     let inode_root = namespace_tree::update_inode(
         current.inode_root,
-        Geometry::new(DATA_START, current.capacity, current.sequence)?,
+        geometry,
         number,
         |inode| *inode = updated,
         &mut scratch,
@@ -734,16 +770,14 @@ fn edit_attributes(
         |offset, page| file.write_all_at(page, offset),
     )?
     .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "indexed inode not found"))?;
-    publish_update(
-        &file,
-        capacity,
-        current,
-        IndexedCheckpoint {
-            inode_root,
-            sequence,
-            ..current
-        },
-    )
+    let next = IndexedCheckpoint { inode_root, sequence, ..current };
+    if let Some(current) = attribute_checkpoint {
+        let next = AttributeCheckpoint { base: next, ..current };
+        indexed_check::verify_attributes(&file, next, Some(current))?;
+        publish_verified_attribute(&file, capacity, current, next)
+    } else {
+        publish_update(&file, capacity, current, next)
+    }
 }
 
 fn select_read_checkpoint(
@@ -1708,6 +1742,20 @@ mod tests {
         let mut value = [0; PAGE_SIZE];
         image.read_exact_at(&mut value, rows[2].value.external_range(geometry).unwrap().start).unwrap();
         assert_eq!(rows[2].value.verify_external(geometry, &value), Some(large.as_slice()));
+        let output = scratch.0.join("output");
+        drop(image);
+        edit_attributes(&output, 2, |inode| {
+            inode.uid = 1234;
+            inode.gid = 2345;
+            Ok(())
+        }).unwrap();
+        let image = File::open(output).unwrap();
+        let (next, previous, _) = indexed_check::load_attributes(&image, capacity, true).unwrap();
+        assert_eq!(previous, Some(current));
+        assert_eq!(next.root, current.root);
+        let updated = find_inode(&image, next.base, 2).unwrap();
+        assert_eq!((updated.uid, updated.gid), (1234, 2345));
+        indexed_check::verify_attributes(&image, next, previous).unwrap();
     }
 
     #[test]

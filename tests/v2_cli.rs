@@ -2505,9 +2505,6 @@ fn indexed_formatter_publishes_two_attribute_capable_checkpoints() {
     let inspect = scratch.run_version("--indexed", &["inspect", "first", "--require-healthy"]);
     assert!(inspect.status.success());
     assert!(String::from_utf8_lossy(&inspect.stdout).contains("indexed_format=attributes"));
-    let legacy_writer = scratch.run_version("--indexed", &["chmod", "first", "2", "600"]);
-    assert!(!legacy_writer.status.success());
-    assert!(String::from_utf8_lossy(&legacy_writer.stderr).contains("unsupported indexed checkpoint fields"));
     let trim = scratch.run_version("--indexed", &["trim-image", "first"]);
     assert!(trim.status.success(), "{}", String::from_utf8_lossy(&trim.stderr));
     assert_eq!(scratch.fsck(&["-n", "first"]).status.code(), Some(0));
@@ -2539,6 +2536,11 @@ fn indexed_formatter_publishes_two_attribute_capable_checkpoints() {
     let inspect = scratch.run_version("--indexed", &["inspect", "first", "--require-healthy"]);
     assert!(inspect.status.success());
     assert!(String::from_utf8_lossy(&inspect.stdout).contains("filesystem_bytes=131072"));
+    let changed = scratch.run_version("--indexed", &["chown", "first", "2", "1234", "2345"]);
+    assert!(changed.status.success(), "{}", String::from_utf8_lossy(&changed.stderr));
+    let stat = scratch.run_version("--indexed", &["stat", "first", "2"]);
+    assert!(stat.status.success());
+    assert!(String::from_utf8_lossy(&stat.stdout).contains("uid=1234\ngid=2345\n"));
     assert_eq!(scratch.fsck(&["-n", "first"]).status.code(), Some(0));
 }
 

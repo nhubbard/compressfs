@@ -76,7 +76,9 @@ generation, including its attribute data. Offline inspection and
 `cfsstat` include attribute metadata in space totals. Offline trim
 verifies both retained generations before discarding free ranges.
 Offline grow and reclaim preserve the current attribute root when
-publishing a successor checkpoint.
+publishing a successor checkpoint. Offline ownership changes also
+preserve the attribute root. Apply permission-bit changes to an inode
+with an access ACL on a mounted volume so chmod updates the ACL too.
 Offline file reads, directory listings, and per-file accounting also
 validate the selected generation's attribute tree.
 The indexed
