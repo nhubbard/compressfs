@@ -585,6 +585,34 @@ fn check_indexed_space(database: &Path, mounted: i64, offline: i64) -> io::Resul
             ));
         }
     }
+    check_space_totals(&live)
+}
+
+// The caller has already checked presence and agreement for these fields.
+fn check_space_totals(metrics: &BTreeMap<String, u64>) -> io::Result<()> {
+    let total = |fields: &[&str]| fields.iter().map(|key| u128::from(metrics[*key])).sum::<u128>();
+    let occupied = total(&[
+        "checkpoint_slot_bytes",
+        "metadata_allocated_bytes",
+        "allocated_bytes",
+        "retained_only_bytes",
+        "free_data_bytes",
+    ]);
+    let retained = total(&["retained_metadata_bytes", "retained_payload_bytes"]);
+    let free = metrics["free_data_bytes"];
+    let largest = metrics["largest_free_data_range_bytes"];
+    let ranges = metrics["free_data_ranges"];
+    if occupied != u128::from(metrics["filesystem_bytes"])
+        || retained != u128::from(metrics["retained_only_bytes"])
+        || largest > free
+        || (free == 0) != (largest == 0)
+        || (free == 0) != (ranges == 0)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "indexed allocation, retention, or free-space totals do not reconcile",
+        ));
+    }
     Ok(())
 }
 
@@ -1171,6 +1199,31 @@ mod tests {
         assert!(empty.contains(r#""savings":{"payload_bytes":"0"}"#));
         let unverified = report_json(b"logical_bytes=4096\n", true).unwrap();
         assert!(!unverified.contains("savings"));
+    }
+
+    #[test]
+    fn indexed_space_totals_detect_double_counted_allocations() {
+        let mut sample: BTreeMap<_, _> = [
+            ("checkpoint_slot_bytes", 8192),
+            ("metadata_allocated_bytes", 8192),
+            ("allocated_bytes", 4096),
+            ("retained_only_bytes", 4096),
+            ("retained_metadata_bytes", 4096),
+            ("retained_payload_bytes", 0),
+            ("free_data_bytes", 8192),
+            ("largest_free_data_range_bytes", 4096),
+            ("free_data_ranges", 2),
+            ("filesystem_bytes", 32768),
+        ].into_iter().map(|(key, value)| (key.to_owned(), value)).collect();
+        assert!(check_space_totals(&sample).is_ok());
+        sample.insert("retained_payload_bytes".into(), u64::MAX);
+        assert_eq!(check_space_totals(&sample).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        sample.insert("retained_payload_bytes".into(), 0);
+        sample.insert("allocated_bytes".into(), 8192);
+        assert!(check_space_totals(&sample).is_err());
+        sample.insert("allocated_bytes".into(), 4096);
+        sample.insert("free_data_ranges".into(), 0);
+        assert!(check_space_totals(&sample).is_err());
     }
 
     #[test]
