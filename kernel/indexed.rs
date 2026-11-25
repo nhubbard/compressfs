@@ -1649,7 +1649,9 @@ unsafe fn stage_indexed_chunk(
     // Legacy repacking always changes at least the leaf containing this inode.
     let inode_pages = if fits_timestamps { u64::from(mount.inode_height) } else { 1 };
     let metadata_pages = path.required() as u64 + inode_pages;
-    let free_blocks = mount.space.free_bytes / PAGE as u64;
+    // The private prefix's reservations are disjoint and drawn from published gaps.
+    let reserved: u64 = reservations.iter().map(|range| range.end - range.start).sum();
+    let free_blocks = mount.space.free_bytes.checked_sub(reserved).ok_or(EUCLEAN)? / PAGE as u64;
     if free_blocks <= metadata_pages {
         return Err(ENOSPC);
     }
@@ -1679,20 +1681,8 @@ unsafe fn stage_indexed_chunk(
         && fits_timestamps
         && required_blocks <= free_blocks
         && mount.space.largest_free_range >= raw_bytes;
-    let defer = allow_raw && if !reservations.is_empty() {
-        // Check the remainder after all private allocations, including both
-        // metadata paths, and preserve a full raw-chunk reserve.
-        let mut blocks = 0;
-        let mut contiguous = false;
-        free_gaps().any(|gap| {
-            let pages = (gap.end - gap.start) / PAGE as u64;
-            blocks += pages;
-            contiguous |= pages >= raw_blocks;
-            contiguous && blocks >= required_blocks
-        })
-    } else {
-        true
-    };
+    let defer = allow_raw && (reservations.is_empty()
+        || free_gaps().any(|gap| gap.end - gap.start >= raw_bytes));
     let packed = if !defer && raw_bytes > PAGE as u64 {
         // SAFETY: The transaction pins the device and owns the encoder workspace.
         unsafe { encode_indexed_payload(sb, &mut mount.encoder, &mut mount.encode_output, data)? }
@@ -1701,7 +1691,7 @@ unsafe fn stage_indexed_chunk(
     };
     let blocks = packed.map_or(raw_bytes, |(_, blocks)| blocks);
     if blocks > mount.space.largest_free_range
-        || blocks + metadata_pages * PAGE as u64 > mount.space.free_bytes
+        || blocks / PAGE as u64 > free_blocks - metadata_pages
     {
         return Err(ENOSPC);
     }
