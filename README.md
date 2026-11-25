@@ -504,6 +504,10 @@ check both checkpoints offline, and verify the final bytes after remount.
 logical sector size, then verifies that a new write can publish and
 survive remount. Both runs are part of `make check-full`. [QEMU block fault options](https://raw.githubusercontent.com/qemu/qemu/master/qapi/block-core.json)
 
+Run `make vm-nvme-indexed-scale` for the separate 700 GB logical
+compression test. It needs about 21 GiB of workspace storage and a
+2 GiB guest by default. [Scale test details](docs/roadmap.md)
+
 Run `make check-full` with the same kernel settings to run the complete
 guest regression matrix. It includes the block-device tools, injected
 read and write failures, abrupt shutdown recovery, and virtio and NVMe

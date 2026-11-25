@@ -507,7 +507,8 @@ elif [[ "$mode" == --indexed-wide ]]; then
   case "${VM_INDEXED_WIDE_PAYLOAD:-sparse}" in
     sparse) fixture=--indexed-wide ;;
     compressed) fixture=--indexed-wide-compressed ;;
-    *) printf 'VM_INDEXED_WIDE_PAYLOAD must be sparse or compressed\n' >&2; exit 2 ;;
+    compressed-extended) fixture=--indexed-wide-compressed-extended ;;
+    *) printf 'VM_INDEXED_WIDE_PAYLOAD must be sparse, compressed, or compressed-extended\n' >&2; exit 2 ;;
   esac
   python3 tests/fixtures.py "$work" "$mkfs" "$fixture" "$indexed_wide_extents" "${VM_INDEXED_WIDE_LAYOUT:-ordered}"
   "$fsck" -n "$work/powercut.cfs"
@@ -1288,7 +1289,7 @@ elif [[ "$mode" == --indexed-wide ]]; then
   if [[ "${VM_INDEXED_WIDE_LAYOUT:-ordered}" == permuted ]]; then
     cmdline+=" compressfs_indexed_wide_permuted=1"
   fi
-  if [[ "$fixture" == --indexed-wide-compressed ]]; then
+  if [[ "$fixture" == --indexed-wide-compressed* ]]; then
     cmdline+=" compressfs_indexed_wide_compressed=1"
   fi
   probe_marker=COMPRESSFS_INDEXED_WIDE_PASS

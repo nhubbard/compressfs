@@ -107,6 +107,13 @@ vm-nvme-indexed-write-enospc-4kn: tools module
 vm-nvme-indexed-wide: tools module
 	VM_LOG="$${VM_LOG:-build/vm-nvme-indexed-wide.log}" ./tests/run-vm.sh --nvme-indexed-wide
 
+.PHONY: vm-nvme-indexed-scale
+vm-nvme-indexed-scale: tools module
+	VM_INDEXED_WIDE_EXTENTS=5340577 VM_INDEXED_WIDE_LAYOUT=permuted VM_INDEXED_WIDE_BATCH=1 \
+		VM_INDEXED_WIDE_PAYLOAD=compressed-extended VM_NVME_LOGICAL_SECTOR="$${VM_NVME_LOGICAL_SECTOR:-4096}" \
+		VM_MEMORY_MIB="$${VM_MEMORY_MIB:-2048}" VM_TIMEOUT="$${VM_TIMEOUT:-360}" \
+		VM_LOG="$${VM_LOG:-build/vm-nvme-indexed-scale.log}" ./tests/run-vm.sh --nvme-indexed-wide
+
 .PHONY: vm-nvme-indexed-format vm-nvme-indexed-format-4kn
 vm-nvme-indexed-format: tools module
 	VM_LOG="$${VM_LOG:-build/vm-nvme-indexed-format.log}" ./tests/run-vm.sh --nvme-indexed-format

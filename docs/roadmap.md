@@ -396,6 +396,17 @@ written bytes and allocation totals. Offline fsck verifies the frames
 before and after the guest run. The fixture uses repeated bytes to
 exercise the format at scale with a predictable oracle.
 
+`make vm-nvme-indexed-scale` builds an extended-format image directly,
+with 5,340,577 fully mapped 128 KiB Zstd chunks covering 700,000,108,544
+logical bytes. The fixture needs about 21 GiB of disposable workspace
+storage. The default guest has 2 GiB RAM and uses 4 KiB NVMe logical
+sectors. Preflight and post-run fsck check the payloads. The VM checks
+FIEMAP coverage, reads a cross-chunk marker and a sequential sample,
+then appends and overwrites data and verifies the results after remount.
+The repeated-byte fixture exercises the address range, validation, and
+metadata scaling. Its compression ratio and single large file differ
+from the Lean artifact workload.
+
 The filesystem is a client of the Linux block layer. Backing reads
 submit up to 64 adjacent 4 KiB buffer heads. Aligned write windows can
 submit up to 64 blocks spanning multiple payloads.

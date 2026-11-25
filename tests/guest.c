@@ -8876,7 +8876,7 @@ static void verify_indexed_wide(void)
 	}
 	if (compressed)
 		check(symlink("sample", ROOT "/converted-link") == 0 && fsync(root) == 0,
-		      "create a symbolic link on the converted volume");
+		      "create a symbolic link on the extended-format volume");
 	if (batch) {
 		unsigned long long sequence = report_metric(root, STATS_XATTR, "sequence");
 		unsigned long long calls = io_metric(root, "indexed_validation_calls");

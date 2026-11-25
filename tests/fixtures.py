@@ -71,7 +71,7 @@ def wide_checkpoint(wide, names, spare_blocks, wide_extents=4097, sparse_payload
         image.write(header)
 
 
-def indexed_wide_checkpoint(image_path, compressed, count, layout):
+def indexed_wide_checkpoint(image_path, compressed, count, layout, extended=False):
     page_size, chunk = 4096, 128 * 1024
     if not 131_073 <= count < 2**32:
         raise ValueError("indexed wide extent count must exceed v4 and leave room for one append")
@@ -93,8 +93,11 @@ def indexed_wide_checkpoint(image_path, compressed, count, layout):
         tree_pages += level_pages
     payload_page = max(2048, tree_pages + 4 + 64)
     capacity = (count + payload_page) * page_size
-    subprocess.run([mkfs, "--indexed", "format", str(image_path), str(capacity),
-                    "215bca19acd2446aabf8fdf67a484a28", str(source)], check=True)
+    format_args = [mkfs, "--indexed", "format", str(image_path), str(capacity),
+                   "215bca19acd2446aabf8fdf67a484a28", str(source)]
+    if extended:
+        format_args.append("--extended-format")
+    subprocess.run(format_args, check=True)
     with image_path.open("r+b") as image:
         checkpoint = bytearray(image.read(page_size))
         inode_page, directory_page = struct.unpack_from("<QQ", checkpoint, 40)
@@ -168,12 +171,13 @@ def indexed_wide_checkpoint(image_path, compressed, count, layout):
         write_page(0, checkpoint)
 
 
-if 4 <= len(sys.argv) <= 6 and sys.argv[3] in ("--indexed-wide", "--indexed-wide-compressed"):
+if 4 <= len(sys.argv) <= 6 and sys.argv[3] in ("--indexed-wide", "--indexed-wide-compressed", "--indexed-wide-compressed-extended"):
     count = int(sys.argv[4]) if len(sys.argv) >= 5 else 131_073
     layout = sys.argv[5] if len(sys.argv) == 6 else "ordered"
     if layout not in ("ordered", "permuted"):
         raise ValueError("indexed wide layout must be ordered or permuted")
-    indexed_wide_checkpoint(out / "powercut.cfs", sys.argv[3].endswith("-compressed"), count, layout)
+    indexed_wide_checkpoint(out / "powercut.cfs", "-compressed" in sys.argv[3], count, layout,
+                            extended=sys.argv[3].endswith("-extended"))
     sys.exit(0)
 
 if len(sys.argv) == 4 and sys.argv[3] == "--wide-flush":
