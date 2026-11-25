@@ -83,29 +83,35 @@ pub(crate) enum SimpleDecode {
 /// The caller must verify any returned checksum before exposing the output.
 #[allow(dead_code, reason = "used by the native kernel decoder")]
 pub(crate) fn decode_simple(input: &[u8], output: &mut [MaybeUninit<u8>]) -> Option<SimpleDecode> {
-    let Some(SimpleFrame {
-        mut blocks,
-        checksum,
-    }) = frame(input, output.len())?
-    else {
+    let Some(frame) = frame(input, output.len())? else {
         return Some(SimpleDecode::Fallback);
     };
-    let mut output = output;
-    while !blocks.is_empty() {
-        let (_, kind, size, data) = block(&mut blocks)?;
-        let (front, rest) = output.split_at_mut_checked(size)?;
-        match kind {
-            0 => {
-                front.write_copy_of_slice(data);
-            }
-            1 => front.fill(MaybeUninit::new(data[0])),
-            _ => return None,
+    frame.decode(|range, block| match block {
+        SimpleBlock::Literal(bytes) => {
+            output[range].write_copy_of_slice(bytes);
         }
-        output = rest;
-    }
-    output
-        .is_empty()
-        .then_some(SimpleDecode::Decoded { checksum })
+        SimpleBlock::Run(byte) => output[range].fill(MaybeUninit::new(byte)),
+    })?;
+    Some(SimpleDecode::Decoded { checksum: frame.checksum })
+}
+
+/// Decode into initialized storage. Entropy coding or a content checksum
+/// requires the platform decoder and leaves the output untouched.
+#[allow(dead_code, reason = "used by the offline checker")]
+pub(crate) fn decode_simple_initialized(input: &[u8], output: &mut [u8]) -> Option<bool> {
+    let Some(frame) = frame(input, output.len())?.filter(|frame| frame.checksum.is_none()) else {
+        return Some(false);
+    };
+    frame.decode(|range, block| match block {
+        SimpleBlock::Literal(bytes) => output[range].copy_from_slice(bytes),
+        SimpleBlock::Run(byte) => output[range].fill(byte),
+    })?;
+    Some(true)
+}
+
+enum SimpleBlock<'a> {
+    Literal(&'a [u8]),
+    Run(u8),
 }
 
 fn block<'a>(input: &mut &'a [u8]) -> Option<(bool, u64, usize, &'a [u8])> {
@@ -123,6 +129,27 @@ fn block<'a>(input: &mut &'a [u8]) -> Option<(bool, u64, usize, &'a [u8])> {
 struct SimpleFrame<'a> {
     blocks: &'a [u8],
     checksum: Option<u32>,
+}
+
+impl SimpleFrame<'_> {
+    fn decode(&self, mut write: impl FnMut(core::ops::Range<usize>, SimpleBlock<'_>)) -> Option<()> {
+        let mut blocks = self.blocks;
+        let mut start = 0;
+        // The envelope parser already checked that the blocks fill the
+        // destination exactly and contain only literal and RLE blocks.
+        while !blocks.is_empty() {
+            let (_, kind, size, data) = block(&mut blocks)?;
+            let end = start + size;
+            let block = match kind {
+                0 => SimpleBlock::Literal(data),
+                1 => SimpleBlock::Run(data[0]),
+                _ => return None,
+            };
+            write(start..end, block);
+            start = end;
+        }
+        Some(())
+    }
 }
 
 fn frame(mut input: &[u8], decoded: usize) -> Option<Option<SimpleFrame<'_>>> {

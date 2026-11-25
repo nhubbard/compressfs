@@ -575,7 +575,9 @@ length before decoding directly into the chunk buffer. When available,
 Linux's XXH64 function verifies the optional content checksum over the
 initialized output. Linux's Zstd decoder handles entropy-coded blocks
 and checksums on builds without kernel XXH64.
-The offline checker decodes through libzstd. The kernel's
+The offline checker uses the same Rust block decoder for checksum-free
+literal and RLE frames. It uses libzstd for entropy coding or a frame
+content checksum. The kernel's
 `kernel/zstd.rs` wrapper owns a reusable decoder workspace and exposes
 bounded Rust slice operations. `kernel/zstd_glue.c` calls Linux's
 Zstd API with a workspace borrowed from Rust. Rust encodes uniform

@@ -111,10 +111,14 @@ impl Drop for Decoder {
 
 impl Decoder {
     pub(crate) fn decode(&mut self, src: &[u8], dst: &mut [u8]) -> io::Result<()> {
-        let bad_frame = || io::Error::new(io::ErrorKind::InvalidData, "invalid Zstd frame");
-        if !zstd_frame::valid(src, dst.len()) {
-            return Err(bad_frame());
+        match zstd_frame::decode_simple_initialized(src, dst) {
+            Some(true) => Ok(()),
+            Some(false) => self.decode_platform(src, dst),
+            None => Err(invalid_frame()),
         }
+    }
+
+    fn decode_platform(&mut self, src: &[u8], dst: &mut [u8]) -> io::Result<()> {
         let context = match self.0 {
             Some(context) => context,
             None => {
@@ -136,10 +140,14 @@ impl Decoder {
             )
         };
         if size != dst.len() {
-            return Err(bad_frame());
+            return Err(invalid_frame());
         }
         Ok(())
     }
+}
+
+fn invalid_frame() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid Zstd frame")
 }
 
 pub(crate) fn decode(src: &[u8], dst: &mut [u8]) -> io::Result<()> {
@@ -195,8 +203,14 @@ mod tests {
             let length = zstd_frame::encode_simple(input, &mut frame).unwrap();
             assert!(length < input.len());
             let mut output = vec![0; input.len()];
-            decode(&frame[..length], &mut output).unwrap();
+            Decoder::default().decode_platform(&frame[..length], &mut output).unwrap();
             assert_eq!(output, input);
+
+            output.fill(0);
+            let mut decoder = Decoder::default();
+            decoder.decode(&frame[..length], &mut output).unwrap();
+            assert_eq!(output, input);
+            assert!(decoder.0.is_none());
             length
         };
         for size in [11, 255, 256, 65791, 65792, crate::format::CHUNK] {
@@ -266,7 +280,10 @@ mod tests {
                     }
                 }
                 let mut reference = vec![0; length];
-                decode(&frame, &mut reference).unwrap();
+                Decoder::default().decode_platform(&frame, &mut reference).unwrap();
+                let mut initialized = vec![0; length];
+                assert_eq!(zstd_frame::decode_simple_initialized(&frame, &mut initialized), Some(true));
+                assert_eq!(initialized, reference);
                 let mut native = vec![MaybeUninit::uninit(); length];
                 assert!(matches!(
                     zstd_frame::decode_simple(&frame, &mut native),
