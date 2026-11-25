@@ -7932,6 +7932,8 @@ static void concurrent_nvme_probe(int writable)
 		if (workspace_option)
 			check(workspaces == strtoull(workspace_option, NULL, 10), "report requested workspace count");
 		sequence = report_metric(root, STATS_XATTR, "sequence");
+		unsigned long long directory_reads = indexed && mixed ?
+			io_metric(root, "indexed_directory_page_reads") : 0;
 		buffer_hits = io_metric(root, "read_buffer_hits");
 		buffer_misses = io_metric(root, "read_buffer_misses");
 		sectors = nvme_sectors_read();
@@ -8085,6 +8087,9 @@ static void concurrent_nvme_probe(int writable)
 			}
 			check(report_metric(root, STATS_XATTR, "sequence") == sequence + NVME_WRITERS * NVME_WRITES,
 			      "mixed workload published 64 checkpoints");
+			if (indexed)
+				check(io_metric(root, "indexed_directory_page_reads") == directory_reads,
+				      "mixed indexed data updates reuse the verified directory tree");
 			unsigned long long starts = io_metric(root, "writeback_starts");
 			unsigned long long queue_ns = io_metric(root, "writeback_queue_ns");
 			unsigned long long drains = io_metric(root, "writeback_drains");
@@ -8121,8 +8126,8 @@ static void concurrent_nvme_probe(int writable)
 				if (truncate) {
 					struct stat st;
 
-					check(fstat(fd, &st) == 0 && st.st_size == sizeof(expected),
-					      "final truncate size survives remount");
+					check(fstat(fd, &st) == 0 && st.st_size == sizeof(expected) && !st.st_blocks,
+					      "final truncate remains sparse at the expected size after remount");
 					memset(expected, 0, sizeof(expected));
 				} else {
 					memset(expected, NVME_WRITES * (w + 1) - 1, sizeof(expected));
