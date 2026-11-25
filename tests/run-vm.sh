@@ -813,7 +813,7 @@ if [[ "$mode" == --indexed-mkfs && -n "${VM_VFIO_NVME:-}" ]]; then
     vfio_marker=COMPRESSFS_VFIO_REPLAY_PASS
   fi
   timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
-    -append "$cmdline compressfs_nvme=1 compressfs_nvme_sector=$nvme_sector compressfs_vfio_partition_bytes=$VM_VFIO_PARTITION_BYTES compressfs_io_probe=vfio-inspect" 2>&1 | tee "$log"
+    -append "$cmdline compressfs_nvme=1 compressfs_nvme_sector=$nvme_sector compressfs_vfio_partition_bytes=$VM_VFIO_PARTITION_BYTES compressfs_io_probe=vfio-inspect" </dev/null 2>&1 | tee "$log"
   rg -q "^$vfio_marker[[:space:]]*$" "$log"
   rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"
   if rg -n "$faults" "$log"; then exit 1; fi
