@@ -529,7 +529,7 @@ elif [[ "$mode" == --indexed-wide ]]; then
     *) printf 'VM_INDEXED_WIDE_PAYLOAD must be sparse, compressed, or compressed-extended\n' >&2; exit 2 ;;
   esac
   python3 tests/fixtures.py "$work" "$mkfs" "$fixture" "$indexed_wide_extents" "${VM_INDEXED_WIDE_LAYOUT:-ordered}"
-  "$fsck" -n "$work/powercut.cfs"
+  "$fsck" -n "$work/powercut.cfs" 2>&1 | tee -a "$log"
   if [[ "$fixture" == --indexed-wide-compressed ]]; then
     mv "$work/powercut.cfs" "$work/classic.cfs"
     "$mkfs" --indexed convert-copy "$work/classic.cfs" "$work/powercut.cfs"
