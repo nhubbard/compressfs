@@ -9655,12 +9655,14 @@ static void verify_indexed_attributes(void)
 	      "indexed write refreshes mapped reads and reuses verified attribute claims");
 	check(fstat(fd, &before) == 0, "read ctime before xattr update");
 	usleep(2000);
+	unsigned long long xattr_windows = io_metric(root, "write_windows");
 	check(fsetxattr(fd, "user.empty", "", 0, XATTR_CREATE) == 0 &&
+	      io_metric(root, "write_windows") - xattr_windows == 2 &&
 	      fstat(fd, &after) == 0 &&
 	      (after.st_ctim.tv_sec != before.st_ctim.tv_sec ||
 	       after.st_ctim.tv_nsec != before.st_ctim.tv_nsec) &&
 	      fgetxattr(fd, "user.empty", value, sizeof(value)) == 0,
-	      "create an empty attribute and update ctime");
+	      "batch inline attribute and inode metadata before slot publication");
 	check(fsetxattr(fd, "user.empty", "bad", 3, XATTR_CREATE) == -1 && errno == EEXIST &&
 	      fsetxattr(fd, "user.absent", "bad", 3, XATTR_REPLACE) == -1 && errno == ENODATA,
 	      "honor xattr create and replace flags");

@@ -1441,7 +1441,7 @@ unsafe extern "C" fn cfs_prepare_set_indexed_attrs(
             let edit = AttributeEdit {
                 name: b"system.posix_acl_access", value: Some(value), create: false, replace: true,
             };
-            mount.with_write_scratch(WALK_PAGES, |mount, scratch| {
+            mount.with_write_scratch(WALK_PAGES + INDEXED_METADATA_BATCH_PAGES, |mount, scratch| {
                 // SAFETY: C pins the device, serializes updates, and lends the output.
                 unsafe { stage_attribute_edit(sb, mount, updated, edit, scratch, prepared) }
             })?;
@@ -3912,7 +3912,7 @@ unsafe extern "C" fn cfs_prepare_indexed_xattr(
         let value = (!input.is_null()).then(|| unsafe { slice::from_raw_parts(input, len) });
         let updated = InodeRecord { ctime_ns, ..mount.inode(inode)? };
         let edit = AttributeEdit { name: full_name, value, create, replace };
-        mount.with_write_scratch(WALK_PAGES, |mount, scratch| {
+        mount.with_write_scratch(WALK_PAGES + INDEXED_METADATA_BATCH_PAGES, |mount, scratch| {
             // SAFETY: C pins the device, serializes the transaction, and owns the output.
             unsafe { stage_attribute_edit(sb, mount, updated, edit, scratch, prepared) }
         })
@@ -3949,7 +3949,7 @@ unsafe extern "C" fn cfs_prepare_indexed_acl(
         let mode = (old.mode & 0o170000) | (mode & 0o7777);
         let updated = InodeRecord { mode, ctime_ns, ..old };
         let edit = AttributeEdit { name, value, create: false, replace: false };
-        mount.with_write_scratch(WALK_PAGES, |mount, scratch| {
+        mount.with_write_scratch(WALK_PAGES + INDEXED_METADATA_BATCH_PAGES, |mount, scratch| {
             // SAFETY: C pins the device and owns the exclusive output slot.
             unsafe { stage_attribute_edit(sb, mount, updated, edit, scratch, prepared) }
         })
@@ -3988,7 +3988,9 @@ unsafe fn stage_attribute_edit(
     let current = mount.checkpoint;
     let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
     let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
-    let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
+    let (pages, staging) = scratch.bytes_mut().as_chunks_mut::<PAGE>().0.split_at_mut(WALK_PAGES);
+    let storage = IndexedBatchStorage::Borrowed(&mut staging[..INDEXED_METADATA_BATCH_PAGES]);
+    let mut batch = IndexedWriteBatch::from_storage(storage, None)?;
     let mut rows = AttributeRows::default();
     let mut found = false;
     rows.load(sb, root, geometry, pages, |entry| {
@@ -4014,7 +4016,7 @@ unsafe fn stage_attribute_edit(
     let mut reserve = || offsets.next().ok_or(ENOSPC);
     let mut put = |offset, page: &extent_wire::Page| {
         // SAFETY: The device is pinned and the allocator returned a private block.
-        unsafe { super::write_blocks(sb, offset, page) }
+        unsafe { batch.queue_metadata(sb, offset, page) }
     };
     let root = pack_attributes(
         geometry, &records, pages.first_mut().ok_or(euclean())?, &mut reserve, &mut put,
@@ -4027,6 +4029,8 @@ unsafe fn stage_attribute_edit(
         },
         &mut reserve, &mut put,
     )?;
+    // SAFETY: All staged pages remain reserved after the write completes.
+    unsafe { batch.submit(sb)? };
     drop(offsets);
     let next = IndexedCheckpoint { sequence, inode_root, ..current };
     // SAFETY: C keeps the snapshot locked and the device pinned through validation.

@@ -138,6 +138,9 @@ Persistent `trusted.*` attributes use the same storage and honor VFS
 permission checks. Listing hides their names without `CAP_SYS_ADMIN`.
 Each mutation rebuilds the index and publishes its root with the
 inode's ctime. Unchanged external values retain their existing blocks.
+The kernel batches rebuilt attribute and inode pages before the
+checkpoint preflush. The 4 KiB-sector NVMe probe checks that an inline
+mutation submits one metadata write window and one checkpoint window.
 Extent path edits reuse verified attribute claims when the root, inode
 identities, and modes are unchanged.
 File writes preserve the attribute tree, and inode retirement removes
