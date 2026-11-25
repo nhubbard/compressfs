@@ -6748,6 +6748,17 @@ static void indexed_punch_powercut(bool fault, bool final)
 		      pread(fd, edges, sizeof(edges), 2 * CHUNK - 4) == sizeof(edges) &&
 		      !memcmp(edges, "BBBBCCCC", sizeof(edges)),
 		      "failed indexed data change leaves original data visible");
+		struct fiemap map = { .fm_length = UINT64_MAX };
+		check(ioctl(fd, FS_IOC_FIEMAP, &map) == 0 && map.fm_mapped_extents,
+		      "unsynchronized FIEMAP can inspect the old indexed mappings");
+		unsigned int mapped = map.fm_mapped_extents;
+
+		map.fm_flags = FIEMAP_FLAG_SYNC;
+		int mapped_sync = ioctl(fd, FS_IOC_FIEMAP, &map);
+
+		check(final ? mapped_sync < 0 && errno == EIO :
+		      mapped_sync == 0 && map.fm_mapped_extents == mapped,
+		      "synchronized FIEMAP rejects uncertain publication and permits a clean rollback");
 		if (write_fault && final) {
 			record_volume_sample("/frozen.sqlite");
 			export_stats("/frozen.sqlite", "/frozen.jsonl", false);
