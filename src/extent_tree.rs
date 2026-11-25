@@ -950,10 +950,12 @@ mod tests {
             result[CRC_OFFSET..].copy_from_slice(&sum.to_le_bytes());
             result
         };
-        let root = page(block, 1, &[((5, 0), 2 * block), ((5, 2), 3 * block)]);
-        let first = leaf(2 * block, &[0, 1]);
-        let second = leaf(3 * block, &[2, 4]);
-        for (chunk, expected_second, read_count) in [(0, Some(9), 2), (1, Some(10), 4), (2, None, 2)] {
+        let root = page(block, 2, &[((5, 0), 2 * block), ((5, 2), 3 * block)]);
+        let first_branch = page(2 * block, 1, &[((5, 0), 4 * block)]);
+        let second_branch = page(3 * block, 1, &[((5, 2), 5 * block)]);
+        let first = leaf(4 * block, &[0, 1]);
+        let second = leaf(5 * block, &[2, 4]);
+        for (chunk, expected_second, read_count) in [(0, Some(9), 3), (1, Some(10), 5), (2, None, 3)] {
             let mut reads = 0;
             let pair = crate::extent_wire::lookup_pair(
                 block,
@@ -964,8 +966,10 @@ mod tests {
                     reads += 1;
                     *output = match address / block {
                         1 => root,
-                        2 => first,
-                        3 => second,
+                        2 => first_branch,
+                        3 => second_branch,
+                        4 => first,
+                        5 => second,
                         _ => panic!("unexpected extent node"),
                     };
                     Ok(())

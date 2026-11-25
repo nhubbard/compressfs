@@ -289,12 +289,18 @@ pub(crate) fn lookup<E: From<Invalid>>(
     page: &mut Page,
     mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
 ) -> Result<Option<Extent>, E> {
-    with_leaf(root, Geometry::new(start, capacity, sequence)?, target, page, &mut read, |node, _| {
-        node.rows().find(|row| key(row) == target).map(decode_extent)
-    }).map(Option::flatten)
+    with_leaf(
+        NodeRef { offset: root, ..NodeRef::default() },
+        Geometry::new(start, capacity, sequence)?,
+        target,
+        None,
+        page,
+        &mut read,
+        |node, _| node.rows().find(|row| key(row) == target).map(decode_extent),
+    ).map(Option::flatten)
 }
 
-/// Find consecutive extents with one descent when they share a leaf.
+/// Find consecutive extents without rereading their common ancestors.
 #[allow(dead_code, reason = "kernel readahead")]
 pub(crate) fn lookup_pair<E: From<Invalid>>(
     root: u64,
@@ -307,12 +313,13 @@ pub(crate) fn lookup_pair<E: From<Invalid>>(
         return Ok(None);
     };
     let next = (target.0, next_chunk);
-    let Some((first, second, cross_leaf)) = with_leaf(
-        root, geometry, target, page, &mut read, |node, upper| {
+    let Some((first, second, successor)) = with_leaf(
+        NodeRef { offset: root, ..NodeRef::default() },
+        geometry, target, Some(next), page, &mut read, |node, successor| {
             let mut rows = node.rows().skip_while(|row| key(row) < target);
             let first = rows.next().filter(|row| key(row) == target).map(decode_extent);
             let second = rows.next().filter(|row| key(row) == next).map(decode_extent);
-            (first, second, upper == Some(next))
+            (first, second, successor)
         },
     )? else {
         return Ok(None);
@@ -320,8 +327,8 @@ pub(crate) fn lookup_pair<E: From<Invalid>>(
     let Some(first) = first.filter(|extent| extent.visible as usize == crate::format::CHUNK) else {
         return Ok(None);
     };
-    let second = if cross_leaf {
-        with_leaf(root, geometry, next, page, &mut read, |node, _| {
+    let second = if let Some(successor) = successor {
+        with_leaf(successor, geometry, next, None, page, &mut read, |node, _| {
             node.rows().next().filter(|row| key(row) == next).map(decode_extent)
         })?.flatten()
     } else {
@@ -331,27 +338,32 @@ pub(crate) fn lookup_pair<E: From<Invalid>>(
 }
 
 fn with_leaf<E: From<Invalid>, T>(
-    root: u64,
+    mut reference: NodeRef,
     geometry: Geometry,
     target: Key,
+    next: Option<Key>,
     page: &mut Page,
     read: &mut impl FnMut(u64, &mut Page) -> Result<(), E>,
-    visit: impl FnOnce(Node<'_>, Option<Key>) -> T,
+    visit: impl FnOnce(Node<'_>, Option<NodeRef>) -> T,
 ) -> Result<Option<T>, E> {
-    let mut reference = NodeRef {
-        offset: root,
-        ..NodeRef::default()
-    };
+    let mut successor = None;
     while reference.offset != 0 {
         let node = read_node(page, reference, geometry, read)?;
         if node.level == 0 {
-            return Ok(Some(visit(node, reference.upper)));
+            return Ok(Some(visit(node, successor)));
         }
-        let Some(child) = node
-            .children(reference.upper)
-            .take_while(|child| child.lower <= Some(target))
-            .last()
-        else {
+        let mut chosen = None;
+        for child in node.children(reference.upper) {
+            if child.lower > Some(target) {
+                // The next chunk can start in a sibling of any ancestor.
+                if child.lower == next {
+                    successor = Some(child);
+                }
+                break;
+            }
+            chosen = Some(child);
+        }
+        let Some(child) = chosen else {
             return Ok(None);
         };
         reference = child;
