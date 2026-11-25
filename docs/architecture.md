@@ -25,6 +25,14 @@ The module at `ee2e79a` also builds against the installed
 `7.3.6-1-cachyos` headers with the same Rust and Clang toolchain. The
 matching kernel and NVMe drivers passed the two partition qualification
 workloads under QEMU with 512-byte and 4 KiB logical sectors.
+The rerun with the module at `88f8fb5` passed both workloads and the
+staged installation and alias checks. The staged package was unsigned.
+
+The VM runner checks input readability and compares a recognizable x86
+bzImage release with module vermagic before generating fixtures.
+A mismatched release aborts even for a test that would otherwise create
+the 21 GiB scale image. QEMU still validates images whose release the
+host utilities cannot identify.
 
 The build selects a compatibility path for 6.18 headers. It adapts the
 block plug and directory headers, `ilookup5_nowait`, mmap descriptor

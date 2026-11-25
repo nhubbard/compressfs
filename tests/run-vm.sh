@@ -143,6 +143,25 @@ fi
 cc=${GUEST_CC:-cc}
 log=${VM_LOG:-build/vm.log}
 module=${MODULE:-kernel/compressfs.ko}
+for input in "$KERNEL_IMAGE" "$module"; do
+  if [[ ! -r "$input" ]]; then
+    printf 'VM input is not readable: %s\n' "$input" >&2
+    exit 2
+  fi
+done
+# Older file databases may not recognize an image. Leave its validation to QEMU.
+if command -v file >/dev/null && command -v modinfo >/dev/null; then
+  image_release=$(LC_ALL=C file -b -- "$KERNEL_IMAGE" |
+    sed -nE 's/^Linux kernel x86 boot executable, bzImage, version ([^[:space:]]+).*/\1/p')
+  if [[ -n "$image_release" ]] && module_release=$(modinfo -F vermagic "$module" 2>/dev/null); then
+    module_release=${module_release%% *}
+    if [[ "$image_release" != "$module_release" ]]; then
+      printf 'VM kernel release %s does not match module release %s\n' \
+        "$image_release" "$module_release" >&2
+      exit 2
+    fi
+  fi
+fi
 tools_dir=${CARGO_TARGET_DIR:-target}/release
 mkfs=${MKFS:-$tools_dir/mkcompressfs}
 fsck=${FSCK:-$tools_dir/fsck-compressfs}
