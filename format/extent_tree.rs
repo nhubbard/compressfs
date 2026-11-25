@@ -931,7 +931,14 @@ impl Reservation {
         let mut pages = [0; MAX_UPDATE_PAGES];
         let mut filled = 0;
         let mut payload = None;
+        let mut previous_end = 0;
         for mut gap in gaps {
+            if gap.start < previous_end || gap.end < gap.start
+                || !gap.start.is_multiple_of(block) || !gap.end.is_multiple_of(block)
+            {
+                return None;
+            }
+            previous_end = gap.end;
             if payload.is_none() && gap.end - gap.start >= payload_bytes {
                 payload = Some(gap.start);
                 gap.start += payload_bytes;

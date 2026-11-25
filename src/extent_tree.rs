@@ -742,6 +742,21 @@ mod tests {
     }
 
     #[test]
+    fn reservation_rejects_invalid_gaps_before_assigning_blocks() {
+        use core::ops::Range;
+
+        for gaps in [
+            [Range { start: 8192, end: 4096 }, 12288..20480],
+            [4096..8193, 12288..20480],
+            [4096..8192, 12289..20480],
+            [4096..8192, 4096..16384],
+            [8192..12288, 4096..8192],
+        ] {
+            assert!(crate::extent_wire::Reservation::plan(gaps, 8192, 1).is_none());
+        }
+    }
+
+    #[test]
     fn replacement_copies_only_the_leaf_and_its_ancestors() {
         let checkpoint = crate::paged_checkpoint::Checkpoint {
             uuid: [1; 16],
