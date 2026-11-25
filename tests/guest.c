@@ -8213,13 +8213,31 @@ static void indexed_checkpoint_read_fault(bool newest_unreadable)
 	puts("COMPRESSFS_INDEXED_CHECKPOINT_READ_FAULT_PASS");
 }
 
-static void indexed_checkpoint_contents_read_fault(void)
+static void indexed_checkpoint_contents_read_fault(bool metadata_fault)
 {
 	static const unsigned char payload[] = "indexed recovery payload";
 
 	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "indexed payload fault devtmpfs");
 	load("/compressfs.ko", "");
 	const char *device = probe_device();
+
+	if (metadata_fault) {
+		check(mount(device, ROOT, "compressfs", 0, "verify_allocations") < 0 && errno == EIO,
+		      "refuse writable fallback after a metadata read fault");
+		check(mount(device, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+		      "mount the older indexed checkpoint read-only");
+		int root = open_file(ROOT);
+		int sample = open_file(ROOT "/sample");
+
+		check(report_metric(root, STATS_XATTR, "sequence") == 0 &&
+		      report_metric(root, STATS_XATTR, "checkpoint_roots") == 1 &&
+		      report_metric(root, STATS_XATTR, "checkpoint_degraded") == 1 &&
+		      report_metric(root, STATS_XATTR, "checkpoint_fallback_error") == EIO,
+		      "read-only fallback exposes the surviving generation and device error");
+		check_window(sample, payload, sizeof(payload) - 1, 0, sizeof(payload) - 1);
+		check(close(sample) == 0 && close(root) == 0 && umount(ROOT) == 0,
+		      "unmount the degraded indexed checkpoint before offline repair");
+	}
 
 	expect_offline_check(device, "-n", NULL, 4);
 	expect_offline_check(device, "--repair-copy", "/fixtures/indexed-recovered.cfs", 1);
@@ -9588,7 +9606,7 @@ int main(void)
 				   !strcmp(probe, "indexed-checkpoint-error-inode") ||
 				   !strcmp(probe, "indexed-checkpoint-error-extent") ||
 				   !strcmp(probe, "indexed-checkpoint-error-directory")))
-			indexed_checkpoint_contents_read_fault();
+			indexed_checkpoint_contents_read_fault(strcmp(probe, "indexed-checkpoint-error-payload") != 0);
 		else if (probe && !strcmp(probe, "indexed-checkpoint-error-0"))
 			indexed_checkpoint_read_fault(false);
 		else if (probe && !strcmp(probe, "indexed-checkpoint-error-1"))
