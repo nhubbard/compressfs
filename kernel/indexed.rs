@@ -1444,6 +1444,196 @@ struct IndexedWrite {
     deferred_bytes: usize,
 }
 
+struct StagedIndexedChunk {
+    checkpoint: IndexedCheckpoint,
+    edit: IndexedExtentEdit,
+    size: u64,
+    allocated: u64,
+    deferred_bytes: usize,
+}
+
+// SAFETY: The caller pins the device and serializes access to the mount and
+// decoder. Allocations must exclude both published checkpoints.
+unsafe fn stage_indexed_chunk(
+    mount: &mut IndexedMount,
+    scratch: &mut Buffer,
+    state: &mut ReadState,
+    number: u64,
+    offset: u64,
+    input: &[u8],
+    now_ns: i64,
+    raw_budget: u64,
+) -> Result<StagedIndexedChunk> {
+    use super::{disk_v2, kernel_crc32};
+    const CHUNK: usize = format::CHUNK;
+
+    let length = input.len();
+    let within = (offset % CHUNK as u64) as usize;
+    if length == 0 || length > CHUNK - within {
+        return Err(EINVAL);
+    }
+    let sb = state.sb;
+    let current = mount.checkpoint;
+    let mounted_inode = &mount.inodes[mount.inode_index(number)?];
+    let inode = mounted_inode.record;
+    let fits_timestamps = mounted_inode.fits_timestamps;
+    if directory(inode) {
+        return Err(EINVAL);
+    }
+    let end = offset
+        .checked_add(length as u64)
+        .filter(|&end| end <= disk_v2::MAX_SIZE)
+        .ok_or(EFBIG)?;
+    let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
+    let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+    let read = |offset, page: &mut extent_wire::Page| {
+        // SAFETY: The transaction pins sb and exclusively lends the scratch page.
+        kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
+    };
+    let key = (number, (offset / CHUNK as u64) as u32);
+    let [page, sibling, ancestors @ ..] = scratch.bytes_mut().as_chunks_mut::<PAGE>().0 else {
+        return Err(EUCLEAN);
+    };
+    let path = extent_wire::update_path::<kernel::error::Error>(
+        current.extent_root,
+        geometry,
+        key,
+        true,
+        page,
+        ancestors,
+        read,
+    )?;
+    let old = path.old();
+    let old_visible = old.map_or(0, |extent| extent.visible as usize);
+    let visible = old_visible.max(within + length);
+    if old.is_some_and(|extent| {
+        u64::from(key.1) * CHUNK as u64 + u64::from(extent.visible) > inode.size
+    }) {
+        return Err(EUCLEAN);
+    }
+    let mut merged;
+    let data = if within == 0 && length >= old_visible {
+        input
+    } else {
+        merged = Buffer::new(visible)?;
+        if let Some(extent) = old {
+            // SAFETY: The verified extent fits the exclusive read workspace.
+            unsafe { fill_paged_chunk(state, extent)? };
+            // SAFETY: The successful read initialized the old visible prefix.
+            let decoded = unsafe { slice::from_raw_parts(state.decoded, old_visible) };
+            merged.bytes_mut()[..old_visible].copy_from_slice(decoded);
+        }
+        merged.bytes_mut()[within..within + length].copy_from_slice(input);
+        merged.bytes()
+    };
+    let raw_bytes = disk_v2::blocks(visible as u64);
+    let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
+    // A normal update copies exactly one page per inode level.
+    // Legacy repacking always changes at least the leaf containing this inode.
+    let inode_pages = if fits_timestamps { u64::from(mount.inode_height) } else { 1 };
+    let metadata_pages = path.required() as u64 + inode_pages;
+    let defer = raw_bytes > PAGE as u64
+        && fits_timestamps
+        && raw_bytes / PAGE as u64 + metadata_pages <= raw_budget
+        && mount.space.largest_free_range >= raw_bytes;
+    let packed = if !defer && raw_bytes > PAGE as u64 {
+        // SAFETY: The transaction pins the device and owns the encoder workspace.
+        unsafe { encode_indexed_payload(sb, &mut mount.encoder, &mut mount.encode_output, data)? }
+    } else {
+        None
+    };
+    let mut padded_raw;
+    let (payload, stored, blocks, codec) = if let Some((stored, blocks)) = packed {
+        let buffer = mount.encode_output.as_ref().ok_or(EUCLEAN)?;
+        (&buffer.bytes()[..blocks as usize], stored, blocks, disk_v2::ZSTD)
+    } else if raw_bytes == visible as u64 {
+        (data, visible, raw_bytes, disk_v2::RAW)
+    } else {
+        padded_raw = Buffer::new(raw_bytes as usize)?;
+        padded_raw.bytes_mut()[..visible].copy_from_slice(data);
+        (padded_raw.bytes(), visible, raw_bytes, disk_v2::RAW)
+    };
+    if blocks > mount.space.largest_free_range
+        || blocks + metadata_pages * PAGE as u64 > mount.space.free_bytes
+    {
+        return Err(ENOSPC);
+    }
+    let extent = extent_wire::Extent {
+        offset: 0,
+        generation: sequence,
+        stored: stored as u32,
+        logical: visible as u32,
+        visible: visible as u32,
+        codec,
+        crc: kernel_crc32(&payload[..stored]),
+    };
+    let size = inode.size.max(end);
+    let total = inode
+        .allocated
+        .checked_sub(old.map_or(0, |extent| disk_v2::blocks(u64::from(extent.stored))))
+        .and_then(|bytes| bytes.checked_add(blocks))
+        .ok_or(EUCLEAN)?;
+    // SAFETY: C pins the device and the exclusive snapshot lock protects the gaps.
+    let (extent_root, edit, mut batch) = unsafe {
+        stage_indexed_extent(
+            sb,
+            gaps,
+            path,
+            sibling,
+            extent,
+            payload,
+            if fits_timestamps { inode_pages as usize } else { 0 },
+        )?
+    };
+    let plan = &edit.reservation;
+    let mut free = gaps
+        .iter()
+        .cloned()
+        .flat_map(|range| range.step_by(PAGE))
+        .filter(|address| {
+            !plan.metadata().contains(address)
+                && !(plan.payload..plan.payload + blocks).contains(address)
+        });
+    let inode_root = edit_inode_tree(
+        mount,
+        geometry,
+        number,
+        true,
+        |inode| {
+            inode.size = size;
+            inode.allocated = total;
+            inode.mtime_ns = now_ns;
+            inode.ctime_ns = now_ns;
+        },
+        scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
+        read,
+        || free.next().ok_or(ENOSPC),
+        |offset, page| {
+            if fits_timestamps {
+                batch.push(offset, page)
+            } else {
+                // SAFETY: The legacy repack can write arbitrarily many reserved pages.
+                unsafe { super::write_blocks(sb, offset, page) }
+            }
+        },
+    )?;
+    // SAFETY: The payload stays live and all writes use reserved free pages.
+    unsafe { batch.submit(sb)? };
+    let next = IndexedCheckpoint {
+        sequence,
+        inode_root,
+        extent_root,
+        ..current
+    };
+    Ok(StagedIndexedChunk {
+        checkpoint: next,
+        edit,
+        size,
+        allocated: total,
+        deferred_bytes: if defer { visible } else { 0 },
+    })
+}
+
 #[no_mangle]
 unsafe extern "C" fn cfs_prepare_write_indexed(
     read_state: *mut ReadState,
@@ -1458,187 +1648,44 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
     allocated: *mut u64,
     prepared: *mut *mut IndexedWrite,
 ) -> i32 {
-    use super::{disk_v2, kernel_crc32};
-    const CHUNK: usize = format::CHUNK;
-
-    // SAFETY: C holds the exclusive snapshot lock for the entire call.
-    let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
-    let result = mount.with_write_scratch(WALK_PAGES.max(2 + usize::from(extent_wire::MAX_LEVEL)), |mount, scratch| -> Result {
-        let within = (offset % CHUNK as u64) as usize;
-        if length == 0 || length > CHUNK - within {
-            return Err(EINVAL);
-        }
-        // SAFETY: C lends the exclusive decoder workspace and initialized input.
-        let (state, input) = unsafe { (&mut *read_state, slice::from_raw_parts(input, length)) };
-        let sb = state.sb;
-        let current = mount.checkpoint;
-        let mounted_inode = &mount.inodes[mount.inode_index(number)?];
-        let inode = mounted_inode.record;
-        let fits_timestamps = mounted_inode.fits_timestamps;
-        if directory(inode) {
-            return Err(EINVAL);
-        }
-        let end = offset
-            .checked_add(length as u64)
-            .filter(|&end| end <= disk_v2::MAX_SIZE)
-            .ok_or(EFBIG)?;
-        let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
-        let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
-        let read = |offset, page: &mut extent_wire::Page| {
-            // SAFETY: The transaction pins sb and exclusively lends the scratch page.
-            kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
-        };
-        let key = (number, (offset / CHUNK as u64) as u32);
-        let [page, sibling, ancestors @ ..] = scratch.bytes_mut().as_chunks_mut::<PAGE>().0 else {
-            return Err(EUCLEAN);
-        };
-        let path = extent_wire::update_path::<kernel::error::Error>(
-            current.extent_root,
-            geometry,
-            key,
-            true,
-            page,
-            ancestors,
-            read,
-        )?;
-        let old = path.old();
-        let old_visible = old.map_or(0, |extent| extent.visible as usize);
-        let visible = old_visible.max(within + length);
-        if old.is_some_and(|extent| {
-            u64::from(key.1) * CHUNK as u64 + u64::from(extent.visible) > inode.size
-        }) {
-            return Err(EUCLEAN);
-        }
-        let mut merged;
-        let data = if within == 0 && length >= old_visible {
-            input
-        } else {
-            merged = Buffer::new(visible)?;
-            if let Some(extent) = old {
-                // SAFETY: The verified extent fits the exclusive read workspace.
-                unsafe { fill_paged_chunk(state, extent)? };
-                // SAFETY: The successful read initialized the old visible prefix.
-                let decoded = unsafe { slice::from_raw_parts(state.decoded, old_visible) };
-                merged.bytes_mut()[..old_visible].copy_from_slice(decoded);
+    if length == 0 {
+        return EINVAL.to_errno();
+    }
+    // SAFETY: C holds the exclusive snapshot lock and lends the decoder and input.
+    let (mount, state, input) = unsafe {
+        (
+            &mut *metadata.cast::<IndexedMount>(),
+            &mut *read_state,
+            slice::from_raw_parts(input, length),
+        )
+    };
+    let result = mount.with_write_scratch(
+        WALK_PAGES.max(2 + usize::from(extent_wire::MAX_LEVEL)),
+        |mount, scratch| -> Result {
+            let current = mount.checkpoint;
+            // SAFETY: The snapshot lock pins both published generations and their allocator.
+            let chunk = unsafe {
+                stage_indexed_chunk(mount, scratch, state, number, offset, input, now_ns, raw_budget)?
+            };
+            // SAFETY: C pins the device and serializes the live transaction.
+            let updated = unsafe {
+                validate_indexed_update(state.sb, mount, chunk.checkpoint, Some(&chunk.edit), scratch)?
+            };
+            let staged = KBox::new(IndexedWrite {
+                current,
+                updated,
+                slot: Buffer::new(PAGE)?,
+                deferred_bytes: chunk.deferred_bytes,
+            }, GFP_KERNEL)?;
+            // SAFETY: C lends distinct writable outputs and takes ownership of staged.
+            unsafe {
+                logical.write(chunk.size);
+                allocated.write(chunk.allocated);
+                prepared.write(KBox::into_raw(staged));
             }
-            merged.bytes_mut()[within..within + length].copy_from_slice(input);
-            merged.bytes()
-        };
-        let raw_bytes = disk_v2::blocks(visible as u64);
-        let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
-        // A normal update copies exactly one page per inode level.
-        // Legacy repacking always changes at least the leaf containing this inode.
-        let inode_pages = if fits_timestamps { u64::from(mount.inode_height) } else { 1 };
-        let metadata_pages = path.required() as u64 + inode_pages;
-        let defer = raw_bytes > PAGE as u64
-            && fits_timestamps
-            && raw_bytes / PAGE as u64 + metadata_pages <= raw_budget
-            && mount.space.largest_free_range >= raw_bytes;
-        let packed = if !defer && raw_bytes > PAGE as u64 {
-            // SAFETY: The transaction pins the device and owns the encoder workspace.
-            unsafe { encode_indexed_payload(sb, &mut mount.encoder, &mut mount.encode_output, data)? }
-        } else {
-            None
-        };
-        let mut padded_raw;
-        let (payload, stored, blocks, codec) = if let Some((stored, blocks)) = packed {
-            let buffer = mount.encode_output.as_ref().ok_or(EUCLEAN)?;
-            (&buffer.bytes()[..blocks as usize], stored, blocks, disk_v2::ZSTD)
-        } else if raw_bytes == visible as u64 {
-            (data, visible, raw_bytes, disk_v2::RAW)
-        } else {
-            padded_raw = Buffer::new(raw_bytes as usize)?;
-            padded_raw.bytes_mut()[..visible].copy_from_slice(data);
-            (padded_raw.bytes(), visible, raw_bytes, disk_v2::RAW)
-        };
-        if blocks > mount.space.largest_free_range
-            || blocks + metadata_pages * PAGE as u64 > mount.space.free_bytes
-        {
-            return Err(ENOSPC);
-        }
-        let extent = extent_wire::Extent {
-            offset: 0,
-            generation: sequence,
-            stored: stored as u32,
-            logical: visible as u32,
-            visible: visible as u32,
-            codec,
-            crc: kernel_crc32(&payload[..stored]),
-        };
-        let size = inode.size.max(end);
-        let total = inode
-            .allocated
-            .checked_sub(old.map_or(0, |extent| disk_v2::blocks(u64::from(extent.stored))))
-            .and_then(|bytes| bytes.checked_add(blocks))
-            .ok_or(EUCLEAN)?;
-        // SAFETY: C pins the device and the exclusive snapshot lock protects the gaps.
-        let (extent_root, edit, mut batch) = unsafe {
-            stage_indexed_extent(
-                sb,
-                gaps,
-                path,
-                sibling,
-                extent,
-                payload,
-                if fits_timestamps { inode_pages as usize } else { 0 },
-            )?
-        };
-        let plan = &edit.reservation;
-        let mut free = gaps
-            .iter()
-            .cloned()
-            .flat_map(|range| range.step_by(PAGE))
-            .filter(|address| {
-                !plan.metadata().contains(address)
-                    && !(plan.payload..plan.payload + blocks).contains(address)
-            });
-        let inode_root = edit_inode_tree(
-            mount,
-            geometry,
-            number,
-            true,
-            |inode| {
-                inode.size = size;
-                inode.allocated = total;
-                inode.mtime_ns = now_ns;
-                inode.ctime_ns = now_ns;
-            },
-            scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
-            read,
-            || free.next().ok_or(ENOSPC),
-            |offset, page| {
-                if fits_timestamps {
-                    batch.push(offset, page)
-                } else {
-                    // SAFETY: The legacy repack can write arbitrarily many reserved pages.
-                    unsafe { super::write_blocks(sb, offset, page) }
-                }
-            },
-        )?;
-        // SAFETY: The payload stays live and all writes use reserved free pages.
-        unsafe { batch.submit(sb)? };
-        let next = IndexedCheckpoint {
-            sequence,
-            inode_root,
-            extent_root,
-            ..current
-        };
-        // SAFETY: C pins the device and serializes the live transaction.
-        let updated = unsafe { validate_indexed_update(sb, mount, next, Some(&edit), scratch)? };
-        let staged = KBox::new(IndexedWrite {
-            current,
-            updated,
-            slot: Buffer::new(PAGE)?,
-            deferred_bytes: if defer { visible } else { 0 },
-        }, GFP_KERNEL)?;
-        // SAFETY: C lends distinct writable outputs and takes ownership of staged.
-        unsafe {
-            logical.write(size);
-            allocated.write(total);
-            prepared.write(KBox::into_raw(staged));
-        }
-        Ok(())
-    });
+            Ok(())
+        },
+    );
     result.map_or_else(|error| error.to_errno(), |()| 0)
 }
 
