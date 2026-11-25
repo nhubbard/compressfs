@@ -4795,6 +4795,48 @@ static void verify_partition_short_write_data(void)
 	puts("VM: indexed short write across a chunk boundary verified after remount");
 }
 
+static void race_indexed_splice(int fd, off_t start)
+{
+	const char *const patterns[] = { "AAAAAAAA", "BBBBBBBB" };
+	int ready[2], status;
+	char byte;
+
+	check(pwrite(fd, patterns[0], 8, start) == 8 && pipe(ready) == 0,
+	      "prepare indexed splice race");
+	pid_t child = fork();
+
+	check(child >= 0, "fork the indexed splice reader");
+	if (!child) {
+		int queue[2];
+		char data[8];
+
+		close(ready[0]);
+		check(pipe(queue) == 0 && write(ready[1], "r", 1) == 1,
+		      "start indexed splice reader");
+		close(ready[1]);
+		for (int i = 0; i < 64; i++) {
+			off_t offset = start;
+
+			check(splice(fd, &offset, queue[1], NULL, sizeof(data), 0) == sizeof(data) &&
+			      read(queue[0], data, sizeof(data)) == sizeof(data) &&
+			      (!memcmp(data, patterns[0], sizeof(data)) ||
+			       !memcmp(data, patterns[1], sizeof(data))),
+			      "indexed splice returns one complete overwrite generation");
+			usleep(1000);
+		}
+		close(queue[0]);
+		close(queue[1]);
+		_exit(0);
+	}
+	close(ready[1]);
+	check(read(ready[0], &byte, 1) == 1, "wait for indexed splice reader");
+	close(ready[0]);
+	for (int i = 0; i < 32; i++)
+		check(pwrite(fd, patterns[(i + 1) % 2], 8, start) == 8, "overwrite indexed splice source");
+	check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	      "indexed splice reader completed");
+}
+
 static void partition_range_copy(void)
 {
 	const off_t start = CHUNK - 4;
@@ -4851,6 +4893,7 @@ static void partition_range_copy(void)
 	close(queued[0]);
 	close(queued[1]);
 	close(root);
+	race_indexed_splice(target, start);
 	void *inaccessible = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	struct iovec partial[] = {
 		{ .iov_base = "done", .iov_len = 4 },
