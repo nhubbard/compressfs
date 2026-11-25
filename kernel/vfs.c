@@ -276,7 +276,7 @@ static void cfs_checkpoint_failed(struct cfs_sb *s, int error, u32 stage)
 {
 	s->checkpoint_error = error;
 	s->checkpoint_error_stage = stage;
-	s->commit.frozen = true;
+	WRITE_ONCE(s->commit.frozen, true);
 	pr_err_ratelimited("compressfs (%s): checkpoint after sequence %llu failed at stage %u: %d\n",
 			   s->read.sb->s_id, s->commit.sequence, stage, error);
 }
@@ -2242,6 +2242,16 @@ static int cfs_rw_fsync(struct file *file, loff_t start, loff_t end, int datasyn
 	int ret;
 
 	inode_lock_shared(inode);
+	if (s->commit.version == CFS_INDEXED_VERSION && S_ISREG(inode->i_mode)) {
+		/*
+		 * Indexed data writes complete publication before unlocking the
+		 * inode. Only the mount-wide error latch can change here.
+		 */
+		ret = file_check_and_advance_wb_err(file);
+		if (!ret && READ_ONCE(s->commit.frozen))
+			ret = -EIO;
+		goto unlock_inode;
+	}
 	down_read(&s->snapshot_lock);
 	/*
 	 * i_rwsem excludes a new write to this file while fsync runs.
@@ -2266,6 +2276,7 @@ static int cfs_rw_fsync(struct file *file, loff_t start, loff_t end, int datasyn
 	if (!ret && s->commit.frozen)
 		ret = -EIO;
 	up_read(&s->snapshot_lock);
+unlock_inode:
 	inode_unlock_shared(inode);
 	return ret;
 }

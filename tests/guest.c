@@ -6514,6 +6514,10 @@ static void indexed_punch_powercut(bool fault, bool final)
 		if (write_fault && final) {
 			check(fsync(fd) < 0 && errno == error && fsync(fd) < 0 && errno == EIO,
 			      "indexed file sync reports the transport error and the frozen state");
+			int clean = open_file(ROOT "/tail");
+
+			check(fsync(clean) < 0 && errno == EIO && close(clean) == 0,
+			      "a clean indexed file sees the mount-wide error latch");
 			check(fsync(root) < 0 && errno == EIO && syncfs(root) < 0 && errno == EIO &&
 			      ioctl(root, FIFREEZE, 0) < 0 && errno == EIO,
 			      "indexed directory sync, volume sync and freeze reject uncertain publication");
