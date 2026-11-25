@@ -429,6 +429,16 @@ windows of at most 1 MiB. It skips padding, free space, and metadata
 during the payload pass. If a batched read fails with a device read
 error or short read, fsck retries each extent to identify the affected
 checkpoint, inode, and byte offset.
+A regular-file benchmark with 2,048 contiguous raw chunks compared
+individual reads with 256 KiB, 512 KiB, and 1 MiB windows. Over six
+alternating warm-cache runs per variant, median wall times were
+112, 111, 113, and 114 ms respectively. After advising cache eviction for
+the image before each pass, the medians were 141, 187, 148, and 146 ms.
+The 1 MiB window used 111 ms median CPU time in that run, compared with
+120 ms for individual reads. These measurements establish no wall-time
+gain on the regular-file fixture. The test environment denied ptrace,
+so the benchmark did not collect syscall counts. The batching regression
+checks read counts and verifies recovery of an exact failed extent.
 
 A CachyOS 7.3.5 rerun at `f0a5603` verified 5,340,577 payloads before
 boot and 5,340,587 after the guest edits. The remount validated both
