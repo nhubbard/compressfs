@@ -9548,9 +9548,11 @@ static void verify_indexed_attributes(void)
 	      "mount writable attribute volume");
 	fd = open(ROOT "/sample", O_RDWR);
 	root = open_file(ROOT);
+	unsigned long long directory_reads = io_metric(root, "indexed_directory_page_reads");
 	check(fd >= 0 && pwrite(fd, "!", 1, 16) == 1 && fsync(fd) == 0 &&
+	      io_metric(root, "indexed_directory_page_reads") == directory_reads &&
 	      fgetxattr(fd, "user.fixture", value, sizeof(value)) == sizeof(value),
-	      "ordinary writes preserve seeded attributes");
+	      "indexed write reuses verified namespace and attribute claims");
 	check(fstat(fd, &before) == 0, "read ctime before xattr update");
 	usleep(2000);
 	check(fsetxattr(fd, "user.empty", "", 0, XATTR_CREATE) == 0 &&

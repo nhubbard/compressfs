@@ -1658,10 +1658,15 @@ unsafe fn validate_indexed_update(
         let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
         // The prior totals cover unchanged extent claims. A path edit supplies
         // the precise removal and insertion; other tree edits require a walk.
-        // The incremental merge currently tracks edits to extent and namespace
-        // claims. Attribute volumes with live attributes use a full walk.
-        let full_attribute_walk = mount.attribute_root.is_some_and(|root| root != 0)
-            || attribute_root.is_some_and(|root| root != 0);
+        // An extent path edit keeps the same attribute tree and inode set.
+        // The incremental claim merge carries those allocations forward.
+        let reuse_attributes = attribute_root.is_some_and(|root| root != 0)
+            && attribute_root == mount.attribute_root
+            && next.capacity == current.capacity
+            && next.directory_root == current.directory_root
+            && !extent_edits.is_empty();
+        let full_attribute_walk = !reuse_attributes && (mount.attribute_root.is_some_and(|root| root != 0)
+            || attribute_root.is_some_and(|root| root != 0));
         let verified_mount = (!full_attribute_walk
             && next.capacity == current.capacity
             && (next.extent_root == current.extent_root || !extent_edits.is_empty()))
@@ -1673,8 +1678,22 @@ unsafe fn validate_indexed_update(
                 sb, next, true, true, verified_mount,
                 tracked_edits, false, Some(&mut claim_cache), pages,
             )?;
-        load_attribute_claims(sb, attribute_root, mount.enforce_acl, &mut updated, &mut claims, pages)?;
-        verify_retained_attribute_values(&updated.attribute_allocations, &mount.attribute_allocations)?;
+        if reuse_attributes {
+            // Check the assumptions that make the existing owners and ACL
+            // mode validation applicable to the next checkpoint.
+            if updated.inodes.len() != mount.inodes.len()
+                || updated.inodes.iter().zip(&mount.inodes).any(|(new, old)| {
+                    new.record.number != old.record.number || new.record.mode != old.record.mode
+                })
+            {
+                return Err(euclean());
+            }
+            updated.attribute_root = attribute_root;
+            updated.enforce_acl = mount.enforce_acl;
+        } else {
+            load_attribute_claims(sb, attribute_root, mount.enforce_acl, &mut updated, &mut claims, pages)?;
+            verify_retained_attribute_values(&updated.attribute_allocations, &mount.attribute_allocations)?;
+        }
         // SAFETY: The device is pinned for checkpoint validation.
         let (space, gaps) =
             unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity) }?;
@@ -1691,6 +1710,10 @@ unsafe fn validate_indexed_update(
 }
 
 fn apply_indexed_update(mount: &mut IndexedMount, mut updated: IndexedMount) {
+    if updated.attribute_root == mount.attribute_root {
+        // The immutable tree keeps the same external value owners.
+        updated.attribute_allocations = core::mem::take(&mut mount.attribute_allocations);
+    }
     if updated.checkpoint.directory_root == mount.checkpoint.directory_root {
         // A staged update can validate an unchanged tree using borrowed
         // entries. Move their storage only after the checkpoint is durable.
