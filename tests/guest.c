@@ -8256,6 +8256,8 @@ static void verify_indexed_salvage_volume(const char *device);
 
 static void verify_indexed_decode_cache_fault(void)
 {
+	const char *directory = "/fixtures/salvage-output";
+	const char *output = "/fixtures/salvage-output/image.cfs";
 	char byte;
 	int fd, root;
 	const char *device;
@@ -8285,18 +8287,26 @@ static void verify_indexed_decode_cache_fault(void)
 	      "failed raw read invalidates generation-zero cached bytes and reuses the decoder");
 	close(root);
 	close(fd);
-	expect_offline_check(device, "--salvage-copy", "/fixtures/salvage.cfs", 8);
+	check(mkdir(directory, 0700) == 0 &&
+	      mount("tmpfs", directory, "tmpfs", 0, "size=16k") == 0,
+	      "prepare a capacity-limited salvage destination");
+	expect_offline_check(device, "--salvage-copy", output, 8);
+	list(directory, 3);
 	check(umount(ROOT) == 0, "unmount the checksum-fault fixture");
-	check(access("/fixtures/salvage.cfs", F_OK) < 0 && errno == ENOENT,
-	      "mounted-source salvage leaves no output");
-	expect_offline_check(device, "--salvage-copy", "/fixtures/salvage.cfs", 1);
-	expect_offline_check("/fixtures/salvage.cfs", "-n", NULL, 0);
+	expect_offline_check(device, "--salvage-copy", output, 8);
+	list(directory, 3);
+	check(mount(NULL, directory, "tmpfs", MS_REMOUNT, "size=2m") == 0,
+	      "expand the salvage destination for a retry");
+	expect_offline_check(device, "--salvage-copy", output, 1);
+	expect_offline_check(output, "-n", NULL, 0);
 	load("/loop.ko", "max_loop=1");
-	int loop = attach("salvage.cfs", 1);
+	int loop = attach("salvage-output/image.cfs", 1);
 
 	verify_indexed_salvage_volume(LOOP);
 	detach(loop);
-	expect_offline_check("/fixtures/salvage.cfs", "-n", NULL, 0);
+	expect_offline_check(output, "-n", NULL, 0);
+	check(umount(directory) == 0 && rmdir(directory) == 0,
+	      "release the temporary salvage filesystem");
 	puts("COMPRESSFS_INDEXED_DECODE_CACHE_PASS");
 }
 

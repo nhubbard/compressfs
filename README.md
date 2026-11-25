@@ -668,8 +668,10 @@ Unrecoverable namespace corruption still requires separate recovery.
 `make vm-nvme-indexed-salvage` damages a regular-file chunk and a
 symbolic link, verifies the copy, and mounts it on an emulated NVMe
 device. The guest also runs fsck against the damaged NVMe source,
-checks that a mounted source is refused, and mounts the copy made from
-the detached source on a loop device. The runner checks the source
+checks that a mounted source is refused, and forces the detached-source
+copy to run out of space. It checks that the destination directory is
+empty after failure, expands it, and mounts the successful retry on a
+loop device. The runner checks the source
 checksum after salvage. The probe checks the removed aliases, preserved symlink, and zero-filled
 hole, then writes through the preserved link and verifies the bytes
 after remount and offline fsck. Use `make vm-nvme-indexed-salvage-4kn`
