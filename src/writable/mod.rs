@@ -452,10 +452,10 @@ fn display_path(path: Option<Vec<u8>>) -> String {
 }
 
 pub(super) fn check_image(file: &File, capacity: u64, repair: Repair<'_>) -> io::Result<u8> {
-    let (mut volume, unreadable) = if repair.can_read_degraded() {
-        Volume::open_for_inspection(ImageFile(file), capacity)?
-    } else {
-        (open_for_mutation(file, capacity)?, None)
+    let (mut volume, unreadable) = match repair {
+        Repair::Copy(_) => Volume::open_for_copy_repair(ImageFile(file), capacity)?,
+        Repair::Check | Repair::Salvage(_) => Volume::open_for_inspection(ImageFile(file), capacity)?,
+        Repair::InPlace => (open_for_mutation(file, capacity)?, None),
     };
     if let Some(slot) = unreadable {
         eprintln!(

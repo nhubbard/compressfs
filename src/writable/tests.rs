@@ -1116,6 +1116,39 @@ fn salvage_skips_unreadable_payloads_without_changing_the_source() {
 }
 
 #[test]
+fn repair_copy_accepts_cross_checkpoint_ownership_conflicts() {
+    let mut seed = volume(8);
+    seed.write(0, 0, b"shared", 1).unwrap();
+    let mut old = seed.snapshot.clone();
+    let mut checkpoint = seed.current.clone();
+    seed.write(0, 0, b"shared", 2).unwrap();
+    let latest = seed.snapshot.extents[&(0, 0)];
+    let old_extent = old.extents.get_mut(&(0, 0)).unwrap();
+    assert_ne!(old_extent.id, latest.id);
+    old_extent.offset = latest.offset;
+    let encoded = old.encode();
+    checkpoint.snapshot_crc = crc32(&encoded);
+    seed.device.write(checkpoint.bank(), &encoded).unwrap();
+    seed.device.write(BLOCK, &checkpoint.encode()).unwrap();
+    seed.device.flush().unwrap();
+
+    let capacity = seed.current.capacity;
+    let mut disk = seed.device.crash();
+    assert!(matches!(Volume::open(&mut disk, capacity), Err(e) if e.to_string().contains("alias")));
+    assert!(Volume::open_for_inspection(&mut disk, capacity).is_err());
+    let (mut volume, unreadable) = Volume::open_for_copy_repair(&mut disk, capacity).unwrap();
+    assert_eq!(unreadable, None);
+    assert_eq!(volume.repair_sequence(true).unwrap(), 2);
+    assert!(volume.repair_in_place(2).is_err());
+    let mut destination = Disk::new(capacity);
+    volume.repair_copy(&mut destination, 2).unwrap();
+    assert_eq!(disk.operation, 0);
+    let recovered = Volume::open(destination, capacity).unwrap();
+    assert_eq!(recovered.verify().unwrap(), (3, 2, 1));
+    assert_eq!(bytes(&recovered, 0), b"shared");
+}
+
+#[test]
 fn repair_copy_falls_back_from_unreadable_newest_payloads() {
     let mut seed = volume(8);
     seed.write(0, 0, b"verified older content", 1).unwrap();

@@ -625,10 +625,10 @@ block device or detached image. It supports v2 through v4, paged, and
 indexed volumes. Paged in-place repair requires both checkpoint slots
 to be readable and refuses a checksum-valid checkpoint whose recorded
 capacity exceeds the backing device. Copy repair can use a surviving
-checkpoint when its peer returns a read error. For paged and indexed
-volumes, when both generations verify separately but conflict over
-block ownership, in-place repair preserves both. Copy repair can
-recover the newest verified generation to a separate image.
+checkpoint when its peer returns a read error. When retained
+generations conflict over block ownership, in-place repair preserves the
+source. Copy repair can recover the newest fully verified generation to
+a separate image when the checkpoint headers agree on the volume.
 `--salvage-copy OUTPUT SOURCE` can preserve readable data and replace
 damaged regular-file extents with holes in a new image. On indexed
 volumes, it selects a structurally readable checkpoint and preserves

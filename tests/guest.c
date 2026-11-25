@@ -581,6 +581,37 @@ static void verify_v2(const char *name, const char *fixture, size_t tail_mapped,
 	check(munmap((void *)expected, size) == 0, "v2 fixture munmap");
 }
 
+static void expect_offline_check(const char *device, const char *option,
+				 const char *output, int expected);
+
+static void verify_v2_conflict_copy(void)
+{
+	struct stat st;
+	const char expected[] = "tail data should be clipped";
+	char actual[sizeof(expected) - 1];
+	int loop = attach("v2-overlapping-roots", 1);
+
+	expect_offline_check(LOOP, "--repair-in-place", NULL, 4);
+	expect_offline_check(LOOP, "--repair-copy", "/fixtures/v2-conflict-copy", 1);
+	expect_offline_check(LOOP, "-n", NULL, 4);
+	detach(loop);
+
+	loop = attach("v2-conflict-copy", 1);
+	expect_offline_check(LOOP, "-n", NULL, 0);
+	check(mount(LOOP, ROOT, "compressfs", 0, NULL) == 0,
+	      "mount fixed-table conflict recovery copy writable");
+	int fd = open_file(ROOT "/sample");
+
+	check(fstat(fd, &st) == 0 && st.st_size == 2 * CHUNK + 17 + sizeof(actual) &&
+	      pread(fd, actual, sizeof(actual), 2 * CHUNK + 17) == sizeof(actual) &&
+	      !memcmp(actual, expected, sizeof(actual)),
+	      "recover the newest fixed-table data from conflicting allocations");
+	close(fd);
+	check(umount(ROOT) == 0, "unmount fixed-table conflict recovery copy");
+	detach(loop);
+	puts("VM: fixed-table copy repair preserved the conflicting source");
+}
+
 static void verify_v2_faults(void)
 {
 	int loop = attach("v2-bad-payload", 0);
@@ -4040,6 +4071,8 @@ static void run(void)
 	verify_v2("v2-bad-slot-zero", "/fixtures/v2-slot-one-expected", 44, 1);
 	verify_v2("v2-repaired-bad-slot-zero", "/fixtures/v2-slot-one-expected", 44, 0);
 	verify_v2_faults();
+	if (getenv("compressfs_fsck"))
+		verify_v2_conflict_copy();
 	verify_payload_repair();
 	verify_grown_image();
 	verify_large_extent_table();
@@ -4892,8 +4925,6 @@ static void verify_partition_archive_file(void)
 	close(fd);
 }
 
-static void expect_offline_check(const char *device, const char *option,
-				 const char *output, int expected);
 
 static void verify_indexed_recompress_padding(int fd, const char *device)
 {

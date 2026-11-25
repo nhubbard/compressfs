@@ -216,17 +216,22 @@ impl<D: Device> Volume<D> {
     }
 
     pub fn open(device: D, capacity: u64) -> io::Result<Self> {
-        Self::open_inner(device, capacity, false).map(|(volume, _)| volume)
+        Self::open_inner(device, capacity, false, false).map(|(volume, _)| volume)
     }
 
     pub fn open_for_inspection(device: D, capacity: u64) -> io::Result<(Self, Option<u64>)> {
-        Self::open_inner(device, capacity, true)
+        Self::open_inner(device, capacity, true, false)
+    }
+
+    pub(super) fn open_for_copy_repair(device: D, capacity: u64) -> io::Result<(Self, Option<u64>)> {
+        Self::open_inner(device, capacity, true, true)
     }
 
     fn open_inner(
         device: D,
         capacity: u64,
         allow_unreadable: bool,
+        allow_allocation_conflict: bool,
     ) -> io::Result<(Self, Option<u64>)> {
         // With an unreadable slot, only a separate destination can be written.
         let mut unreadable = None;
@@ -276,7 +281,18 @@ impl<D: Device> Volume<D> {
                 return Err(unreadable.map_or_else(|| corrupt("no valid checkpoint"), |(_, e)| e));
             }
         };
-        let ranges = live_ranges(&snapshot, previous.as_ref(), data_start(current.version))?;
+        let data = data_start(current.version);
+        let ranges = match live_ranges(&snapshot, previous.as_ref(), data) {
+            Ok(ranges) => Some(ranges),
+            Err(error) => {
+                // Only copy repair may open a pair with conflicting allocation
+                // ownership. Both roots must still be structurally valid alone.
+                let old = previous.as_ref().filter(|_| allow_allocation_conflict).ok_or(error)?;
+                live_ranges(old, None, data)?;
+                live_ranges(&snapshot, None, data)?;
+                None
+            }
+        };
         let unreadable = unreadable.map(|(slot, _)| slot);
         Ok((
             Self {
@@ -284,8 +300,8 @@ impl<D: Device> Volume<D> {
                 current,
                 snapshot,
                 previous,
-                retained_ranges: OnceCell::from(ranges),
-                frozen: unreadable.is_some(),
+                frozen: unreadable.is_some() || ranges.is_none(),
+                retained_ranges: ranges.map_or_else(OnceCell::new, OnceCell::from),
             },
             unreadable,
         ))
