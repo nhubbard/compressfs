@@ -5616,6 +5616,28 @@ static void verify_live_indexed_symlink(void)
 	      "resolve the live relative symbolic link");
 }
 
+static const struct timespec indexed_symlink_times[] = {
+	{ .tv_sec = 1234567890, .tv_nsec = 123456789 },
+	{ .tv_sec = 1234567891, .tv_nsec = 987654321 },
+};
+
+static void verify_indexed_symlink_metadata(void)
+{
+	struct stat link, target, source;
+
+	check(lstat(ROOT "/work/live-symlink", &link) == 0 &&
+	      S_ISLNK(link.st_mode) && (link.st_mode & 0777) == 0777 &&
+	      link.st_uid == 1234 && link.st_gid == 2345 &&
+	      link.st_atim.tv_sec == indexed_symlink_times[0].tv_sec &&
+	      link.st_atim.tv_nsec == indexed_symlink_times[0].tv_nsec &&
+	      link.st_mtim.tv_sec == indexed_symlink_times[1].tv_sec &&
+	      link.st_mtim.tv_nsec == indexed_symlink_times[1].tv_nsec &&
+	      stat(ROOT "/work/live-symlink", &target) == 0 && stat("/tree/sample", &source) == 0 &&
+	      target.st_uid == source.st_uid && target.st_gid == source.st_gid &&
+	      target.st_mtim.tv_sec != indexed_symlink_times[1].tv_sec,
+	      "preserve symlink ownership and nanosecond times without modifying the referent");
+}
+
 static void create_live_indexed_symlink(void)
 {
 	char *copy[] = {"/bin/cp", "-a", ROOT "/work/original-symlink",
@@ -5642,6 +5664,11 @@ static void create_live_indexed_symlink(void)
 	check(unlink(ROOT "/work/live-symlink") == 0, "remove the archived symlink");
 	run_partition_command(extract);
 	verify_live_indexed_symlink();
+	check(lchown(ROOT "/work/live-symlink", 1234, 2345) == 0 &&
+	      utimensat(AT_FDCWD, ROOT "/work/live-symlink", indexed_symlink_times,
+			AT_SYMLINK_NOFOLLOW) == 0,
+	      "update metadata on the symbolic link itself");
+	verify_indexed_symlink_metadata();
 }
 
 static void verify_published_tmpfile(void)
@@ -5898,6 +5925,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 		verify_indexed_partition_file(0600);
 		verify_indexed_symlink();
 		verify_live_indexed_symlink();
+		verify_indexed_symlink_metadata();
 		verify_published_tmpfile();
 		struct stat root, tree;
 		check(stat(ROOT, &root) == 0 && root.st_mtim.tv_sec > 0 &&
@@ -6233,6 +6261,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	}
 	verify_indexed_partition_file(0600);
 	verify_live_indexed_symlink();
+	verify_indexed_symlink_metadata();
 	verify_published_tmpfile();
 	verify_partition_archive_file();
 	verify_partition_sparse_file();
