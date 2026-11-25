@@ -88,7 +88,9 @@ logical size on disk and that fewer than 8 MiB remain allocatable after
 each pass. The offline reader still compares both generations. A
 1 GiB QEMU run passed growth, overwrite, remount, and verification of
 sequences 2047 and 2048. The overwrite left 4,354,048 bytes allocatable
-on a 1,032 MiB emulated NVMe device.
+on a 1,032 MiB emulated NVMe device. Set
+`VM_NVME_LOGICAL_SECTOR=4096` to run either the sustained or mixed
+indexed workload on a 4 KiB logical-sector namespace.
 The original 256 MiB QEMU run published 2,048 checkpoints per pass.
 The indexed writer now stages up to eight chunks and publishes 256
 checkpoints per pass on the same workload. Each edit updates private
