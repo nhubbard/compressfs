@@ -56,7 +56,7 @@ set -eu
 test -b "$DEVICE"
 DEVICE=$(realpath -e -- "$DEVICE")
 test "$(lsblk --noheadings --nodeps --output TYPE -- "$DEVICE")" = part
-device_number=$(lsblk --noheadings --nodeps --output MAJ:MIN -- "$DEVICE")
+device_number=$(lsblk --raw --noheadings --nodeps --output MAJ:MIN -- "$DEVICE")
 partition_stat="/sys/dev/block/$device_number/stat"
 test -r "$partition_stat"
 test -d "$MOUNT"
@@ -218,7 +218,7 @@ set -eu
 mount_path=$(realpath -e -- "$MOUNT")
 results_path=$(realpath -e -- "$RESULTS")
 test ! -e "$results_path/trim.sqlite"
-device_number=$(lsblk --noheadings --nodeps --output MAJ:MIN -- "$DEVICE")
+device_number=$(lsblk --raw --noheadings --nodeps --output MAJ:MIN -- "$DEVICE")
 partition_stat="/sys/dev/block/$device_number/stat"
 test -r "$partition_stat"
 mount -t compressfs -o verify_allocations "$DEVICE" "$mount_path"
