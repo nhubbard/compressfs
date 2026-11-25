@@ -4745,6 +4745,97 @@ static void partition_range_copy(void)
 	      unlink(ROOT "/work/range-copy") == 0, "remove the range copy fixture");
 }
 
+static uint32_t indexed_model_next(uint32_t *state)
+{
+	*state = *state * UINT32_C(1664525) + UINT32_C(1013904223);
+	return *state >> 8;
+}
+
+static void check_indexed_model(const char *path, const unsigned char *expected,
+				 size_t size, unsigned int step)
+{
+	struct stat st;
+	int fd = open_file(path);
+
+	check(fstat(fd, &st) == 0 && st.st_size == (off_t)size,
+	      "indexed model file size");
+	check_window(fd, expected, size, size, 1);
+	if (size) {
+		void *mapping = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+
+		check(mapping != MAP_FAILED, "map indexed model file");
+		if (memcmp(mapping, expected, size)) {
+			const unsigned char *actual = mapping;
+			size_t mismatch = 0;
+
+			while (actual[mismatch] == expected[mismatch])
+				mismatch++;
+			fprintf(stderr, "Indexed model step %u, offset %zu, expected %u, read %u\n",
+				step, mismatch, expected[mismatch], actual[mismatch]);
+			check(0, "indexed model shared read mapping contents");
+		}
+		check(munmap(mapping, size) == 0, "release indexed model mapping");
+	}
+	check(close(fd) == 0, "close indexed model reader");
+}
+
+static void partition_indexed_model(const char *device)
+{
+	const char *path = ROOT "/work/io-model";
+	const size_t capacity = 4 * CHUNK;
+	unsigned char *expected = calloc(1, capacity);
+	unsigned char input[8192];
+	uint32_t seed = UINT32_C(0x52c0ffee);
+	size_t size = 0;
+	int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+
+	check(expected && fd >= 0, "initialize indexed I/O model");
+	for (unsigned int step = 0; step < 96; step++) {
+		size_t offset = indexed_model_next(&seed) % (capacity - sizeof(input));
+		size_t length = 1 + indexed_model_next(&seed) % sizeof(input);
+
+		switch (step % 4) {
+		case 0:
+		case 1:
+			if (step % 4 == 0)
+				offset = (1 + step / 4 % 3) * CHUNK - length / 2;
+			memset(input, step + 1, length);
+			check(pwrite(fd, input, length, offset) == (ssize_t)length,
+			      "write indexed model range");
+			memcpy(expected + offset, input, length);
+			if (offset + length > size)
+				size = offset + length;
+			break;
+		case 2:
+			check(ftruncate(fd, offset) == 0, "truncate indexed model file");
+			if (offset < size)
+				memset(expected + offset, 0, size - offset);
+			size = offset;
+			break;
+		case 3:
+			check(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+					offset, length) == 0, "punch indexed model range");
+			if (offset < size)
+				memset(expected + offset, 0, length < size - offset ?
+				       length : size - offset);
+			break;
+		}
+		check_indexed_model(path, expected, size, step);
+		if (step % 24 == 23) {
+			check(fsync(fd) == 0 && close(fd) == 0 && umount(ROOT) == 0,
+			      "sync and unmount the indexed model file");
+			check(mount(device, ROOT, "compressfs", 0, "pair_readahead") == 0,
+			      "remount for indexed model verification");
+			fd = open(path, O_RDWR);
+			check(fd >= 0, "reopen indexed model file");
+			check_indexed_model(path, expected, size, step);
+		}
+	}
+	check(close(fd) == 0 && unlink(path) == 0, "remove indexed model file");
+	free(expected);
+	puts("VM: indexed I/O model matched after 96 mutations and four remounts");
+}
+
 enum { PARTITION_ARTIFACT_GENERATIONS = 8 };
 
 static void verify_partition_artifact(int fd, unsigned int generation)
@@ -5773,6 +5864,7 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	      close(fd) == 0, "reject the sticky bit on a regular indexed file");
 	verify_partition_shared_directory(true);
 	partition_range_copy();
+	partition_indexed_model(device);
 	verify_partition_short_write();
 	partition_file_commands();
 	punch_indexed_fixture();

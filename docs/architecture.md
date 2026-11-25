@@ -589,8 +589,12 @@ metadata-only punch allocates no payload vector storage. The snapshot
 lock protects metadata and commit ordering. The C shim submits
 whole blocks and asks the block layer to flush before and after the
 checkpoint write. Writes return after durable completion, so `fsync`
-waits for in-progress work and reports any recorded error. Writable mounts support private mappings and use the kernel's
-`copy_splice_read` helper for splice and sendfile reads. The helper calls
+waits for in-progress work and reports any recorded error. Writable mounts
+support private mappings and read-only shared mappings through an
+`O_RDONLY` descriptor. The kernel's read-only mmap helper rejects shared
+mappings through an `O_RDWR` descriptor, including requests with
+`PROT_READ`. The filesystem uses the kernel's `copy_splice_read` helper
+for splice and sendfile reads. The helper calls
 the normal read iterator and queues independent pipe pages, so writes
 can invalidate the filesystem page cache while previously queued bytes
 remain available. Pipe-to-file splice uses `iter_file_splice_write` to

@@ -110,7 +110,10 @@ written with timestamps require an updated module
 and offline tools.
 The suite also checks `copy_file_range` over a compression chunk
 boundary, including a cached destination, and `sendfile` to another
-filesystem. A synthetic build-artifact test repeatedly writes and syncs
+filesystem. A deterministic I/O model compares file size, EOF, and
+shared read mappings with an in-memory reference after 96 writes,
+truncates, and hole punches, including four remounts. A synthetic
+build-artifact test repeatedly writes and syncs
 a multi-chunk temporary file, renames it over the published artifact,
 and syncs the directory. Open readers verify every byte of the replaced
 generation, and a remount verifies every byte of the final generation.
