@@ -8213,7 +8213,7 @@ static void indexed_checkpoint_read_fault(bool newest_unreadable)
 	puts("COMPRESSFS_INDEXED_CHECKPOINT_READ_FAULT_PASS");
 }
 
-static void indexed_extent_or_inode_read_fault(void)
+static void indexed_checkpoint_contents_read_fault(void)
 {
 	static const unsigned char payload[] = "indexed recovery payload";
 
@@ -9586,8 +9586,9 @@ int main(void)
 			nvme_trim_probe(!strcmp(probe, "fitrim"));
 		else if (probe && (!strcmp(probe, "indexed-checkpoint-error-payload") ||
 				   !strcmp(probe, "indexed-checkpoint-error-inode") ||
-				   !strcmp(probe, "indexed-checkpoint-error-extent")))
-			indexed_extent_or_inode_read_fault();
+				   !strcmp(probe, "indexed-checkpoint-error-extent") ||
+				   !strcmp(probe, "indexed-checkpoint-error-directory")))
+			indexed_checkpoint_contents_read_fault();
 		else if (probe && !strcmp(probe, "indexed-checkpoint-error-0"))
 			indexed_checkpoint_read_fault(false);
 		else if (probe && !strcmp(probe, "indexed-checkpoint-error-1"))
