@@ -776,6 +776,26 @@ checkpoint when its peer returns a read error. When retained
 generations conflict over block ownership, in-place repair preserves the
 source. Copy repair can recover the newest fully verified generation to
 a separate image when the checkpoint headers agree on the volume.
+
+On indexed volumes, allocation verification checks checkpoint metadata
+and block ownership. File payloads are checked when read. An unreadable
+index can force a read-only mount to select the older checkpoint, and a
+writable mount rejects that fallback. An unreadable payload can instead
+return `EIO` from file reads while the active checkpoint remains selected.
+Unmount and run `fsck.compressfs -n` to verify both retained generations
+and identify a surviving sequence. Repair from the older checkpoint can
+discard changes made since that sequence.
+
+If verified replacement data is already available, a full-extent
+overwrite can replace the unreadable payload. A hole punch covering
+the extent can discard it and preserve the file size. Partial updates
+that need to preserve unreadable bytes return `EIO`. The older checkpoint
+can still reference the damaged extent after a successful update.
+Offline repair can restore redundancy from the new verified generation.
+Use a separate destination with copy repair when preserving the source
+matters. The `vm-indexed-checkpoint-read-fault` target tests all of
+these paths on disposable devices.
+
 `--salvage-copy OUTPUT SOURCE` can preserve readable data and replace
 damaged regular-file extents with holes in a new image. On paged and
 indexed volumes, it selects a structurally readable checkpoint and
