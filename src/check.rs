@@ -49,6 +49,16 @@ fn valid_checkpoint(family: CheckpointFamily, file: &File, slot: u64) -> io::Res
     Ok(family.intact(&page, slot))
 }
 
+fn truncated_checkpoint_area(capacity: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "truncated checkpoint area: source has {capacity} bytes, requires at least {}",
+            2 * PAGE_SIZE
+        ),
+    )
+}
+
 impl Repair<'_> {
     pub(super) fn can_read_degraded(&self) -> bool {
         !matches!(self, Self::InPlace)
@@ -91,6 +101,22 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     };
     let (file, capacity) = open_source(Path::new(path), matches!(repair, Repair::InPlace))?;
     let mut header = [0; format::HEADER];
+    if capacity < header.len() as u64 {
+        let mut magic = [0; 8];
+        if capacity >= magic.len() as u64 {
+            file.read_exact_at(&mut magic, 0)?;
+            if CheckpointFamily::recognize(&magic).is_some() {
+                return Err(truncated_checkpoint_area(capacity));
+            }
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!(
+                "truncated filesystem header: source has {capacity} bytes, requires at least {}",
+                header.len()
+            ),
+        ));
+    }
     let primary_readable = match file.read_exact_at(&mut header, 0) {
         Ok(()) => true,
         // A media error in slot zero need not prevent verification or a
@@ -122,12 +148,7 @@ pub fn check_image(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         .and_then(|()| CheckpointFamily::recognize(&alternate));
     let checkpoint_bytes = 2 * PAGE_SIZE as u64;
     if (first.is_some() || second.is_some()) && capacity < checkpoint_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "truncated checkpoint area: source has {capacity} bytes, requires at least {checkpoint_bytes}"
-            ),
-        ));
+        return Err(truncated_checkpoint_area(capacity));
     }
     let family = match (first, second) {
         (Some(first), Some(second)) if first != second => {

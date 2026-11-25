@@ -266,6 +266,21 @@ fn fsck_identifies_a_truncated_checkpoint_area() {
     assert!(String::from_utf8_lossy(&output.stderr).contains(
         "truncated checkpoint area: source has 4104 bytes, requires at least 8192"
     ));
+
+    fs::write(scratch.0.join("magic-only"), &before[..8]).unwrap();
+    let output = scratch.fsck(&["--repair-copy", "copy", "magic-only"]);
+    assert_eq!(output.status.code(), Some(4), "{:?}", output.stderr);
+    assert!(String::from_utf8_lossy(&output.stderr).contains(
+        "truncated checkpoint area: source has 8 bytes, requires at least 8192"
+    ));
+    assert!(!scratch.0.join("copy").exists());
+
+    fs::write(scratch.0.join("short-header"), b"CFSZSTD\0").unwrap();
+    let output = scratch.fsck(&["-n", "short-header"]);
+    assert_eq!(output.status.code(), Some(4), "{:?}", output.stderr);
+    assert!(String::from_utf8_lossy(&output.stderr).contains(
+        "truncated filesystem header: source has 8 bytes, requires at least 64"
+    ));
 }
 
 #[test]
