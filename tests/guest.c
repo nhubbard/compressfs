@@ -5600,6 +5600,19 @@ static void indexed_readahead_probe(const char *device, bool paired)
 	      "repeat reads reuse initialized slots");
 	trace_setting("/trace/tracing_on", "0");
 	verify_indexed_pair_request(paired);
+	int queued[2];
+	off_t offset = CHUNK - 4;
+	unsigned long long delivered = io_metric(root, "read_iter_bytes");
+
+	check(pipe(queued) == 0 &&
+	      splice(fd, &offset, queued[1], NULL, sizeof(data), 0) == sizeof(data) &&
+	      offset == CHUNK + 4 &&
+	      read(queued[0], data, sizeof(data)) == sizeof(data) &&
+	      !memcmp(data, "IIIItail", sizeof(data)) &&
+	      io_metric(root, "read_iter_bytes") - delivered == sizeof(data),
+	      "read-only indexed splice accounts for bytes queued to the pipe");
+	close(queued[0]);
+	close(queued[1]);
 	close(root);
 	close(fd);
 	check(umount(ROOT) == 0, "unmount indexed readahead fixture");

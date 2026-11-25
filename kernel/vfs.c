@@ -2400,16 +2400,20 @@ static int cfs_mmap_prepare(struct vm_area_desc *desc)
 	return generic_file_readonly_mmap_prepare(desc);
 }
 
-static ssize_t cfs_indexed_splice_read(struct file *file, loff_t *pos,
+static ssize_t cfs_file_splice_read(struct file *file, loff_t *pos,
 				       struct pipe_inode_info *pipe, size_t len,
 				       unsigned int flags)
 {
 	struct cfs_sb *s = file_inode(file)->i_sb->s_fs_info;
+	ssize_t ret;
 
 	/* Writable volumes need the same read serialization as buffered I/O. */
 	if (s->mounted_writable)
 		return copy_splice_read(file, pos, pipe, len, flags);
-	return filemap_splice_read(file, pos, pipe, len, flags);
+	ret = filemap_splice_read(file, pos, pipe, len, flags);
+	if (ret > 0)
+		percpu_counter_add_local(&s->read_iter_bytes, ret);
+	return ret;
 }
 
 static struct file_operations cfs_ro_fops;
@@ -4223,12 +4227,12 @@ int cfs_register(void)
 	cfs_ro_fops.llseek = cfs_file_llseek;
 	cfs_ro_fops.open = cfs_file_open;
 	cfs_ro_fops.read_iter = cfs_file_read_iter;
+	cfs_ro_fops.splice_read = cfs_file_splice_read;
 	cfs_ro_fops.mmap_prepare = cfs_mmap_prepare;
 	cfs_indexed_fops = cfs_ro_fops;
 	cfs_indexed_fops.fsync = cfs_rw_fsync;
 	cfs_indexed_fops.fallocate = cfs_fallocate;
 	cfs_indexed_fops.write_iter = cfs_rw_write;
-	cfs_indexed_fops.splice_read = cfs_indexed_splice_read;
 	cfs_indexed_fops.splice_write = iter_file_splice_write;
 	return register_filesystem(&cfs_type);
 }

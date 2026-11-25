@@ -397,11 +397,12 @@ a volume sample.
 - `read_workspace_fallbacks` counts demand reads that acquire an idle,
   already-initialized decoder workspace while their preferred one is busy.
   Readahead retains its preferred-workspace placement.
-- `read_iter_bytes` counts bytes returned by successful file read
-  iterators, including resident and NOWAIT reads. The counter uses
-  per-CPU updates and sums them when reporting. Memory-mapped page
-  faults contribute to backing traffic. Compare read iterator bytes
-  with backing or device bytes over a controlled workload interval.
+- `read_iter_bytes` counts bytes delivered by file reads, including
+  resident and NOWAIT reads and bytes queued to a pipe by splice.
+  The counter uses per-CPU updates and sums them when reporting.
+  Memory-mapped page faults contribute to backing traffic. Compare
+  delivered bytes with backing or device bytes over a controlled workload
+  interval.
 - `indexed_write_commits` and `indexed_write_committed_bytes` count
   successful indexed user-data checkpoint publications and the bytes
   accepted by them. Short writes count only their committed prefix.
