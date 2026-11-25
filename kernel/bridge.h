@@ -248,10 +248,10 @@ int cfs_reclaim_indexed(struct super_block *sb, u8 *state, u64 *free_blocks,
 int cfs_recompress_pick_indexed(struct cfs_read_state *read, const u8 *state,
 			       struct cfs_recompress_attempt *attempts, size_t count,
 			       size_t *cursor, struct cfs_recompress_candidate *candidate);
-int cfs_recompress_publish_indexed(struct super_block *sb, u8 *state,
+int cfs_recompress_prepare_indexed(struct super_block *sb, u8 *state,
 				  const struct cfs_recompress_candidate *candidate,
 				  const u8 *encoded, size_t stored, u64 budget,
-				  u64 *free_blocks, u32 *failure_stage);
+				  struct cfs_indexed_update **prepared);
 int cfs_recompress_pick_paged(struct cfs_read_state *state, const u8 *metadata,
 			      struct cfs_recompress_attempt *attempts, size_t attempt_count,
 			      size_t *cursor, struct cfs_recompress_candidate *candidate);

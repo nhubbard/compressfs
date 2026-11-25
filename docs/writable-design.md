@@ -426,7 +426,10 @@ when orphan membership stays the same. Changes to orphan membership
 rebuild the candidate list from the verified claims.
 The worker copies the decoded candidate under the
 snapshot lock and encodes it outside the lock. Before replacing it, the
-worker checks the inode, extent generation, and access age again.
+worker checks the inode, extent generation, and access age again. Once
+it reserves the publication slot, it releases the snapshot lock during
+checkpoint I/O. Foreground readers can use the prior extent until the
+worker installs the verified replacement.
 It publishes only when compression saves at least one allocation block,
 preserving timestamps and logical contents. The VM regression starts
 with a multiblock level-10 Zstd frame, checks that reads defer the

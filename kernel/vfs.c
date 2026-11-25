@@ -316,6 +316,8 @@ static int cfs_publish_checkpoint(struct cfs_sb *s, struct cfs_prepared *prepare
 }
 
 #if IS_REACHABLE(CONFIG_ZSTD_COMPRESS)
+static int cfs_publish_indexed_update(struct cfs_sb *s, struct cfs_indexed_update *prepared,
+				      u32 *failure_stage);
 static int cfs_init_read_state(struct cfs_sb *s, struct cfs_read_state *state);
 static void cfs_free_read_state(struct cfs_read_state *state);
 
@@ -491,12 +493,18 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		else if (s->info.free_blocks < reserve + blocks)
 			picked = -ENOSPC;
 		else if (indexed) {
+			struct cfs_indexed_update *update;
 			u32 failure_stage = 0;
 
 			start = ktime_get_ns();
-			picked = cfs_recompress_publish_indexed(sb, s->metadata, &candidate,
-				s->compress_output, stored, s->info.free_blocks - reserve,
-				&s->info.free_blocks, &failure_stage);
+			picked = cfs_recompress_prepare_indexed(sb, s->metadata, &candidate,
+				s->compress_output, stored, s->info.free_blocks - reserve, &update);
+			if (picked > 0) {
+				int ret = cfs_publish_indexed_update(s, update, &failure_stage);
+
+				if (ret)
+					picked = ret;
+			}
 			atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_RECOMPRESS_PUBLISH_NS]);
 			if (picked > 0)
 				s->commit.sequence++;

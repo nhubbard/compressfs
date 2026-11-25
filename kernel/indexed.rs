@@ -3595,15 +3595,14 @@ unsafe extern "C" fn cfs_recompress_pick_indexed(
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_recompress_publish_indexed(
+unsafe extern "C" fn cfs_recompress_prepare_indexed(
     sb: *mut c_void,
     state: *mut u8,
     candidate: *const super::RecompressCandidate,
     encoded: *const u8,
     stored: usize,
     budget: u64,
-    free_blocks: *mut u64,
-    failure_stage: *mut u32,
+    prepared: *mut *mut IndexedUpdate,
 ) -> i32 {
     use super::disk_v2;
     use kernel::error::code::EAGAIN;
@@ -3712,11 +3711,8 @@ unsafe extern "C" fn cfs_recompress_publish_indexed(
             extent_root,
             ..current
         };
-        // SAFETY: C pins the device, serializes publication, and owns distinct outputs.
-        unsafe {
-            finish_indexed(sb, mount, next, Some(&edit), scratch, failure_stage)?;
-            free_blocks.write(mount.space.free_bytes / PAGE as u64);
-        }
+        // SAFETY: C pins the device, serializes staging, and lends the output.
+        unsafe { prepare_indexed_update(sb, mount, next, core::slice::from_ref(&edit), scratch, prepared)? };
         Ok(true)
     });
     result.map_or_else(|error| error.to_errno(), i32::from)
