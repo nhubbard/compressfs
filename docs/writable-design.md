@@ -378,7 +378,10 @@ and exchanging existing entries. It preserves inode identity and
 updates directory link counts across parents. Unlink preserves a
 zero-link inode while open descriptors use it. Eviction lets a
 worker retire its inode and extents, and writable mount retries
-retirement after a crash. If there is insufficient space to write a
+retirement after a crash. Orphan retirement releases the snapshot lock
+while publishing its checkpoint so unrelated readers can proceed. A
+read-only remount drains the in-flight retirement and stops the worker
+from starting another. If there is insufficient space to write a
 recovery checkpoint, the orphan stays hidden and allocated.
 `rmdir` removes only empty directories. Regular files support hard
 links across directories. Their extent allocations stay attached to

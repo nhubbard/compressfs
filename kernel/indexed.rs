@@ -3147,12 +3147,11 @@ unsafe extern "C" fn cfs_indexed_next_orphan(metadata: *const u8, after: u64) ->
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_reap_indexed(
+unsafe extern "C" fn cfs_prepare_reap_indexed(
     sb: *mut c_void,
     metadata: *mut u8,
     number: u64,
-    free_blocks: *mut u64,
-    failure_stage: *mut u32,
+    prepared: *mut *mut IndexedUpdate,
 ) -> i32 {
     // SAFETY: C pins the state, excludes publication, and checked VFS references.
     let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
@@ -3221,14 +3220,8 @@ unsafe extern "C" fn cfs_reap_indexed(
             extent_root,
             ..current
         };
-        // SAFETY: The pinned device and exclusive lock cover publication.
-        unsafe {
-            finish_indexed(sb, mount, next, None, scratch, failure_stage)?;
-        }
-        // SAFETY: C exclusively lends the accounting output.
-        unsafe {
-            free_blocks.write(mount.space.free_bytes / PAGE as u64);
-        }
+        // SAFETY: C pins the device, serializes staging, and lends the output.
+        unsafe { prepare_indexed_update(sb, mount, next, &[], scratch, prepared)? };
         Ok(())
     });
     result.map_or_else(|error| error.to_errno(), |()| 0)

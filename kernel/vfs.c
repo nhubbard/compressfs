@@ -315,9 +315,10 @@ static int cfs_publish_checkpoint(struct cfs_sb *s, struct cfs_prepared *prepare
 	return ret;
 }
 
-#if IS_REACHABLE(CONFIG_ZSTD_COMPRESS)
 static int cfs_publish_indexed_update(struct cfs_sb *s, struct cfs_indexed_update *prepared,
 				      u32 *failure_stage);
+
+#if IS_REACHABLE(CONFIG_ZSTD_COMPRESS)
 static int cfs_init_read_state(struct cfs_sb *s, struct cfs_read_state *state);
 static void cfs_free_read_state(struct cfs_read_state *state);
 
@@ -1128,7 +1129,8 @@ static int cfs_reap_indexed_orphans(struct cfs_sb *s, bool recovering)
 {
 	u64 number = 0;
 
-	while ((number = cfs_indexed_next_orphan(s->metadata, number))) {
+	while (!s->remounting_ro && (number = cfs_indexed_next_orphan(s->metadata, number))) {
+		struct cfs_indexed_update *prepared;
 		u32 failure_stage = 0;
 		int ret;
 
@@ -1140,8 +1142,9 @@ static int cfs_reap_indexed_orphans(struct cfs_sb *s, bool recovering)
 				continue;
 			}
 		}
-		ret = cfs_reap_indexed(s->read.sb, s->metadata, number, &s->info.free_blocks,
-				       &failure_stage);
+		ret = cfs_prepare_reap_indexed(s->read.sb, s->metadata, number, &prepared);
+		if (!ret)
+			ret = cfs_publish_indexed_update(s, prepared, &failure_stage);
 		if (ret) {
 			if (failure_stage)
 				cfs_checkpoint_failed(s, ret, failure_stage);
