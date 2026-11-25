@@ -43,6 +43,11 @@ At `3ccf5c7`, all nine NVMe qualification scenarios passed on LTS,
 including delayed sync and freeze recovery, near-full overwrites, and
 the 700 GB logical compressed fixture. Offline fsck verified both
 retained checkpoints after the scale run.
+The rerun at `117c20d` passed `vm-nvme-indexed-format-4kn` and all
+six `vm-nvme-indexed-sync-lifecycle` cases. The 4 KiB readahead trace
+confirmed three read windows with pairing and four without it. The
+lifecycle cases recovered committed data after abrupt shutdown
+following `syncfs`, freeze, and synchronized FIEMAP on both sector sizes.
 The full LTS regression matrix also passed after correcting the wide
 readahead test to allow equal command counts across its paired and
 unpaired passes. The indexed partition test still requires coalescing
