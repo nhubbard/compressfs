@@ -51,16 +51,44 @@ const START: u64 = crate::paged_wire::DATA_START;
 #[derive(Clone, Copy)]
 struct MountedInode {
     record: InodeRecord,
-    leaf: u64,
-    fits_timestamps: bool,
+    // Decoded inode leaf addresses are page aligned.
+    leaf_flags: u64,
     parent: Option<core::num::NonZeroU32>,
     links: u32,
-    rooted: bool,
     payload: extent_wire::PayloadTotals,
     payload_end: u64,
 }
 
+// A million rows must fit in the mounted inode table's spare-buffer budget.
+const _: () = assert!(size_of::<MountedInode>() <= 128);
+const INODE_SPARE_MAX_BYTES: usize = 128 * 1024 * 1024;
+
 impl MountedInode {
+    const FITS_TIMESTAMPS: u64 = 1;
+    const ROOTED: u64 = 2;
+    const LEAF_FLAGS: u64 = Self::FITS_TIMESTAMPS | Self::ROOTED;
+
+    fn leaf(&self) -> u64 {
+        self.leaf_flags & !Self::LEAF_FLAGS
+    }
+
+    fn set_leaf(&mut self, address: u64) {
+        // The inode path verifier only supplies page-aligned addresses.
+        self.leaf_flags = address | (self.leaf_flags & Self::LEAF_FLAGS);
+    }
+
+    fn fits_timestamps(&self) -> bool {
+        self.leaf_flags & Self::FITS_TIMESTAMPS != 0
+    }
+
+    fn rooted(&self) -> bool {
+        self.leaf_flags & Self::ROOTED != 0
+    }
+
+    fn set_rooted(&mut self, rooted: bool) {
+        self.leaf_flags = (self.leaf_flags & !Self::ROOTED) | (u64::from(rooted) * Self::ROOTED);
+    }
+
     fn parent_slot(&self) -> Option<usize> {
         self.parent.map(|parent| (parent.get() - 1) as usize)
     }
@@ -380,7 +408,7 @@ impl IndexedMount {
         {
             for (next, old) in self.inodes[cursor..end.0].iter_mut().zip(&prior.inodes[cursor..end.0]) {
                 next.links = old.links;
-                next.rooted = old.rooted;
+                next.set_rooted(old.rooted());
                 next.parent = old.parent;
             }
             cursor = end.1;
@@ -419,7 +447,7 @@ impl IndexedMount {
             }
             last = Some(index);
             let inode = &self.inodes[index];
-            if inode.record.links != inode.links || (directory(inode.record) && !inode.rooted) {
+            if inode.record.links != inode.links || (directory(inode.record) && !inode.rooted()) {
                 return Err(euclean());
             }
             if inode.links == 0 {
@@ -488,7 +516,7 @@ impl IndexedMount {
             for (new, old) in self.inodes[..common].iter_mut().zip(&prior.inodes[..common]) {
                 new.parent = old.parent;
                 new.links = old.links;
-                new.rooted = old.rooted;
+                new.set_rooted(old.rooted());
             }
             return Ok(());
         }
@@ -532,7 +560,7 @@ impl IndexedMount {
                 let new = &mut self.inodes[index];
                 new.parent = parent;
                 new.links = old.links;
-                new.rooted = old.rooted;
+                new.set_rooted(old.rooted());
             }
         }
         Ok(())
@@ -555,22 +583,22 @@ impl IndexedMount {
                     .checked_add(inode.record.allocated)
                     .ok_or(euclean())?;
             }
-            if !directory(inode.record) || inode.rooted {
+            if !directory(inode.record) || inode.rooted() {
                 continue;
             }
             let mut ancestor = index;
             for _ in 0..self.inodes.len() {
-                if self.inodes[ancestor].rooted {
+                if self.inodes[ancestor].rooted() {
                     break;
                 }
                 ancestor = self.inodes[ancestor].parent_slot().ok_or(euclean())?;
             }
-            if !self.inodes[ancestor].rooted {
+            if !self.inodes[ancestor].rooted() {
                 return Err(euclean());
             }
             let mut ancestor = index;
-            while !self.inodes[ancestor].rooted {
-                self.inodes[ancestor].rooted = true;
+            while !self.inodes[ancestor].rooted() {
+                self.inodes[ancestor].set_rooted(true);
                 ancestor = self.inodes[ancestor].parent_slot().ok_or(euclean())?;
             }
         }
@@ -1142,10 +1170,10 @@ struct VerifiedInodeEdit {
 }
 
 fn inode_leaf_range(mount: &IndexedMount, edited: usize) -> core::ops::Range<usize> {
-    let leaf = mount.inodes[edited].leaf;
+    let leaf = mount.inodes[edited].leaf();
     let first = edited - mount.inodes[..edited].iter().rev()
-        .take_while(|inode| inode.leaf == leaf).count();
-    let count = mount.inodes[edited..].iter().take_while(|inode| inode.leaf == leaf).count();
+        .take_while(|inode| inode.leaf() == leaf).count();
+    let count = mount.inodes[edited..].iter().take_while(|inode| inode.leaf() == leaf).count();
     first..edited + count
 }
 
@@ -1159,7 +1187,7 @@ fn verify_inode_leaf_edit(
     if leaf.records().len() != siblings.len()
         || leaf.records().zip(siblings).any(|(record, cached)| {
             let wanted = if cached.record.number == expected.number { expected } else { cached.record };
-            record != wanted || leaf.fits_timestamps() != cached.fits_timestamps
+            record != wanted || leaf.fits_timestamps() != cached.fits_timestamps()
         })
     {
         return Err(euclean());
@@ -1234,7 +1262,7 @@ fn verify_indexed_write_inode(
         read_page(new, new_page)?;
         let level = height - depth - 1;
         if level == 0 {
-            if mount.inodes[index].leaf != old {
+            if mount.inodes[index].leaf() != old {
                 return Err(euclean());
             }
             let leaf = InodeLeaf::decode(new_page, new, START, next.capacity).map_err(|_| euclean())?;
@@ -1244,7 +1272,7 @@ fn verify_indexed_write_inode(
                 if rows.len() != siblings.len() + 1
                     || rows.next_back() != Some(expected)
                     || rows.zip(siblings).any(|(record, cached)| {
-                        record != cached.record || leaf.fits_timestamps() != cached.fits_timestamps
+                        record != cached.record || leaf.fits_timestamps() != cached.fits_timestamps()
                     })
                 {
                     return Err(euclean());
@@ -1254,7 +1282,7 @@ fn verify_indexed_write_inode(
                 let (removed, remaining) = siblings.split_last().ok_or(euclean())?;
                 if removed.record != expected || leaf.records().len() != remaining.len()
                     || leaf.records().zip(remaining).any(|(record, cached)| {
-                        record != cached.record || leaf.fits_timestamps() != cached.fits_timestamps
+                        record != cached.record || leaf.fits_timestamps() != cached.fits_timestamps()
                     })
                 {
                     return Err(euclean());
@@ -1369,16 +1397,19 @@ impl IndexedMount {
 }
 
 fn mounted_inode(checkpoint: IndexedCheckpoint, record: InodeRecord, leaf: u64, fits_timestamps: bool) -> Result<MountedInode> {
-    if (record.is_symlink() && checkpoint.format != indexed_checkpoint::IndexedFormat::Extended)
+    if !leaf.is_multiple_of(PAGE as u64)
+        || (record.is_symlink() && checkpoint.format != indexed_checkpoint::IndexedFormat::Extended)
         || record.number >= checkpoint.next_inode
         || usize::try_from(record.number).is_err()
     {
         return Err(euclean());
     }
     Ok(MountedInode {
-        record, leaf, fits_timestamps, parent: None,
+        record,
+        leaf_flags: leaf | (u64::from(fits_timestamps) * MountedInode::FITS_TIMESTAMPS)
+            | (u64::from(record.number == 1) * MountedInode::ROOTED),
+        parent: None,
         links: if directory(record) { 2 } else { 0 },
-        rooted: record.number == 1,
         payload: extent_wire::PayloadTotals::default(), payload_end: 0,
     })
 }
@@ -1475,7 +1506,7 @@ fn cached_inode_leaf_len(inodes: &[MountedInode]) -> usize {
     // Both wire layouts cap the length of a verified leaf.
     inodes.first().map_or(0, |first| {
         inodes[..inodes.len().min(inode_page::MAX_LEGACY_RECORDS)]
-            .partition_point(|inode| inode.leaf == first.leaf)
+            .partition_point(|inode| inode.leaf() == first.leaf())
     })
 }
 
@@ -1495,8 +1526,8 @@ fn cached_inode_subtree<'a>(
         inodes.binary_search_by_key(&lower.number, |inode| inode.record.number).ok()?
     };
     let end = if level == 0 {
-        if inodes[start].leaf != address
-            || start.checked_sub(1).is_some_and(|index| inodes[index].leaf == address)
+        if inodes[start].leaf() != address
+            || start.checked_sub(1).is_some_and(|index| inodes[index].leaf() == address)
         {
             return None;
         }
@@ -1521,7 +1552,7 @@ fn reset_inode_links(inode: &mut MountedInode) {
     if directory(inode.record) {
         inode.parent = None;
         inode.links = 2;
-        inode.rooted = inode.record.number == 1;
+        inode.set_rooted(inode.record.number == 1);
     } else {
         // Non-directories never get parent slots or rooted flags.
         inode.links = 0;
@@ -1571,7 +1602,18 @@ fn scan_inode_layout(
     pages: &mut [extent_wire::Page],
 ) -> Result<InodeLayout> {
     let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
-    spare.reserve(capacity, GFP_KERNEL)?;
+    if spare.capacity() < capacity {
+        // Spare rows are empty. Give growth a little room without letting
+        // geometric reallocation push a usable buffer over the cache cap.
+        let limit = INODE_SPARE_MAX_BYTES / size_of::<MountedInode>();
+        let padded = capacity.saturating_add(64).min(limit);
+        spare = if padded > capacity {
+            KVVec::with_capacity(padded, GFP_NOWAIT)
+                .or_else(|_| KVVec::with_capacity(capacity, GFP_KERNEL))?
+        } else {
+            KVVec::with_capacity(capacity, GFP_KERNEL)?
+        };
+    }
     let mut branches = KVVec::with_capacity(namespace_tree::MAX_LEVEL as usize + 1, GFP_KERNEL)?;
     for _ in 0..=namespace_tree::MAX_LEVEL {
         branches.push(KVVec::new(), GFP_KERNEL)?;
@@ -1977,7 +2019,10 @@ fn load_namespace(
         unsafe { cfs_account_indexed_layout_phase(sb, directory_start, IndexedLayoutPhase::DirectoryWalk) };
         Ok(())
     };
-    let inode_capacity = prior_namespace.map_or(0, |prior| prior.inodes.len().saturating_add(1));
+    let inode_capacity = prior_namespace.map_or(0, |prior| {
+        let appending = checkpoint.next_inode > prior.checkpoint.next_inode;
+        prior.inodes.len().saturating_add(usize::from(appending))
+    });
     const PARALLEL_INODE_THRESHOLD: usize = 16_384;
     let inode_cache = cache.map(|prior| (&prior.inodes[..], &prior.inode_branches));
     let carry_payload = cache.zip(verified_mount).is_some_and(|(cached, verified)| {
@@ -2646,7 +2691,7 @@ unsafe extern "C" fn cfs_prepare_set_indexed_attrs(
         if !mode_or_owner_changed && !update_times {
             return Ok(0);
         }
-        let repack = update_times && !mounted_inode.fits_timestamps;
+        let repack = update_times && !mounted_inode.fits_timestamps();
         let full_validation = repack || (mount.enforce_acl && inode.mode & 0o777 != mode & 0o777);
         mount.with_write_scratch(WALK_PAGES + INDEXED_METADATA_BATCH_PAGES, |mount, scratch| {
             let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
@@ -2909,7 +2954,7 @@ fn validate_indexed_attr_path(
     scratch: &mut Buffer,
 ) -> Result<(KVVec<PagedClaim>, u64)> {
     let count = staged.batch.count;
-    let old_leaf = mount.inodes[edited].leaf;
+    let old_leaf = mount.inodes[edited].leaf();
     let old_path = staged.old_path.get(..count).ok_or(euclean())?;
     let new_path = staged.batch.offsets.get(..count).ok_or(euclean())?;
     let pages = staged.batch.staged.pages().get(..count).ok_or(euclean())?;
@@ -2946,7 +2991,7 @@ unsafe fn prepare_indexed_attrs(
     let current = mount.checkpoint;
     let (next, expected) = (staged.next, staged.expected);
     let edited = mount.inode_index(expected.number)?;
-    let old_leaf = mount.inodes[edited].leaf;
+    let old_leaf = mount.inodes[edited].leaf();
     let mut new_leaf = None;
     let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
     let geometry = extent_wire::Geometry::new(START, next.capacity, next.sequence)?;
@@ -2986,14 +3031,14 @@ unsafe fn prepare_indexed_attrs(
                             } else {
                                 cached.record
                             };
-                            if record != wanted || leaf.fits_timestamps() != cached.fits_timestamps {
+                            if record != wanted || leaf.fits_timestamps() != cached.fits_timestamps() {
                                 return Err(euclean());
                             }
-                            if cached.leaf == old_leaf {
+                            if cached.leaf() == old_leaf {
                                 if *new_leaf.get_or_insert(address) != address {
                                     return Err(euclean());
                                 }
-                            } else if cached.leaf != address {
+                            } else if cached.leaf() != address {
                                 return Err(euclean());
                             }
                             seen += 1;
@@ -3207,7 +3252,6 @@ fn apply_indexed_update(mount: &mut IndexedMount, mut updated: KBox<IndexedMount
     }
     // The old table can be recycled only after durable publication. Cap
     // idle memory per mount and let an oversized table drop normally.
-    const INODE_SPARE_MAX_BYTES: usize = 128 * 1024 * 1024;
     if mount.inodes.capacity() <= INODE_SPARE_MAX_BYTES / size_of::<MountedInode>() {
         mount.inodes.truncate(0);
         updated.spare_inodes = core::mem::take(&mut mount.inodes);
@@ -3586,7 +3630,7 @@ fn install_inode_checkpoint(
     }
     let leaf = inode_leaf_range(mount, attrs.edited);
     for inode in &mut mount.inodes[leaf] {
-        inode.leaf = attrs.new_leaf;
+        inode.set_leaf(attrs.new_leaf);
     }
     if let Some(inode) = appended {
         // Preparation reserved one slot in each vector under the
@@ -3712,7 +3756,7 @@ unsafe fn stage_indexed_chunk(
         inode.size = chunk.size;
         inode.allocated = chunk.allocated;
     }
-    let fits_timestamps = mounted_inode.fits_timestamps;
+    let fits_timestamps = mounted_inode.fits_timestamps();
     if directory(inode) {
         return Err(EINVAL);
     }
@@ -3950,7 +3994,7 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
                 (within + input.len()).div_ceil(format::CHUNK), GFP_KERNEL,
             )?;
             let mut reservations = KVVec::new();
-            let fits_timestamps = mount.inodes[mount.inode_index(number)?].fits_timestamps;
+            let fits_timestamps = mount.inodes[mount.inode_index(number)?].fits_timestamps();
             let mut deferred_bytes = 0;
             let mut deferred_chunks = 0;
             while accepted < input.len() {
@@ -4018,7 +4062,7 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
             }
             let chunk = last.ok_or(euclean())?;
             let mounted = &mount.inodes[mount.inode_index(number)?];
-            let changes = if validate_changed_path && mounted.fits_timestamps
+            let changes = if validate_changed_path && mounted.fits_timestamps()
                 && mount.totals.is_some() && mount.recompressible_offsets.is_some()
             {
                 let record = InodeRecord {
@@ -4074,7 +4118,7 @@ unsafe extern "C" fn cfs_publish_update_indexed(
 fn indexed_retire_hint(mount: &IndexedMount) -> u64 {
     let [.., previous, tail] = &mount.inodes[..] else { return 0 };
     if tail.links != 0 || tail.payload_end == 0 || tail.payload.raw + tail.payload.zstd != 1
-        || !tail.fits_timestamps || previous.leaf != tail.leaf || mount.totals.is_none()
+        || !tail.fits_timestamps() || previous.leaf() != tail.leaf() || mount.totals.is_none()
         || mount.attribute_owners.binary_search_by_key(&tail.record.number, |owner| owner.inode).is_ok()
     {
         return 0;
@@ -4564,7 +4608,7 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
         }
         let chunk = format::CHUNK as u64;
         let local_resize = punch_end == 0
-            && !inode.is_symlink() && entry.fits_timestamps
+            && !inode.is_symlink() && entry.fits_timestamps()
             && mount.totals.is_some() && mount.recompressible_offsets.is_some()
             // SAFETY: The policy is immutable for this mount.
             && unsafe { cfs_indexed_cache_namespace_leaves() };
@@ -4885,7 +4929,7 @@ fn edit_inode_tree(
     put: impl FnMut(u64, &extent_wire::Page) -> Result,
 ) -> Result<u64> {
     let inode = &mount.inodes[mount.inode_index(number)?];
-    if !timestamps || inode.fits_timestamps {
+    if !timestamps || inode.fits_timestamps() {
         return namespace_tree::update_inode(
             mount.checkpoint.inode_root,
             geometry,
@@ -5176,7 +5220,7 @@ fn pack_inodes(
         {
             children.push(Child {
                 lower: Key { number: window[0].number, name: &[] },
-                address: old_leaf[0].leaf,
+                address: old_leaf[0].leaf(),
             }, GFP_KERNEL)?;
             window = &window[old_leaf.len()..];
         }
@@ -5407,9 +5451,9 @@ fn namespace_inode_updates<'a>(
         previous = number;
         let inode = &mount.inodes[mount.inode_index(number)?];
         let updated = edit(inode.record)?;
-        if let Some(record) = updated.filter(|_| inode.fits_timestamps) {
+        if let Some(record) = updated.filter(|_| inode.fits_timestamps()) {
             rows.push(record, GFP_KERNEL)?;
-        } else if updated.is_none() && inode.fits_timestamps && remove.is_none() {
+        } else if updated.is_none() && inode.fits_timestamps() && remove.is_none() {
             remove = Some(number);
         } else {
             // Full legacy leaves may require more than one output leaf.
@@ -5937,7 +5981,7 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
                 Ok(Some(record))
             };
             namespace_inode_updates(mount, &mut [parent, number], edit, &mut rows)?
-        } else if name.is_none() || mounted_parent.fits_timestamps {
+        } else if name.is_none() || mounted_parent.fits_timestamps() {
             NamespaceInodes::Paths {
                 updates: name.map_or(&[][..], |_| core::slice::from_ref(&parent_record)),
                 append: Some(new_inode),
@@ -6277,7 +6321,7 @@ unsafe extern "C" fn cfs_prepare_reap_indexed(
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
         let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
         let retired_attributes = attributes_after_retirement(sb, mount, number, scratch)?;
-        let local_retire = orphan.fits_timestamps && retired_attributes.is_none()
+        let local_retire = orphan.fits_timestamps() && retired_attributes.is_none()
             && index + 1 == mount.inodes.len() && inode_leaf_range(mount, index).len() > 1
             && mount.totals.is_some()
             // SAFETY: The policy is immutable for this mount.
@@ -6325,7 +6369,7 @@ unsafe extern "C" fn cfs_prepare_reap_indexed(
                 },
             )?.root
         };
-        let inode_root = if orphan.fits_timestamps {
+        let inode_root = if orphan.fits_timestamps() {
             stage_inode_paths(
                 current.inode_root, geometry, &[], None, Some(number), pages,
                 |offset, page| {
