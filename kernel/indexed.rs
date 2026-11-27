@@ -1627,6 +1627,12 @@ fn load_namespace(
             // SAFETY: The validation pass pins the device and borrows the spare map exclusively.
             claims.sorted = unsafe { reserve_claim_map(sb, claim_cache, capacity) }?;
             expected_claims = Some(capacity);
+        } else if let Some(prior) = prior_namespace {
+            // Full census still reads and validates every extent. The old
+            // claim count is just a capacity hint for the new map.
+            let (previous, _) = prior.allocator.as_ref().ok_or(euclean())?;
+            // SAFETY: This scan exclusively owns the spare map and pins the device.
+            claims.sorted = unsafe { reserve_claim_map(sb, claim_cache, previous.sorted.len()) }?;
         }
         let extent_start = super::monotonic::now_ns();
         if let Some(previous) = verified_mount {
