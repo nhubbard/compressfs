@@ -5485,47 +5485,9 @@ fn plan_directory_leaf<'a>(
     Ok(Some(DirectoryLeafPlan { address: leaf, lower, rows }))
 }
 
-/// Stage one leaf and its ancestors when neither its separator nor shape changes.
+/// Stage the union of affected paths, reading and copying each ancestor once.
 #[inline(never)]
-fn stage_directory_leaf(
-    mount: &IndexedMount,
-    geometry: extent_wire::Geometry,
-    edits: &[DirectoryEdit<'_>],
-    page: &mut extent_wire::Page,
-    mut read: impl FnMut(u64, &mut extent_wire::Page) -> Result,
-    mut reserve: impl FnMut() -> Result<u64>,
-    mut put: impl FnMut(u64, &extent_wire::Page) -> Result,
-) -> Result<Option<u64>> {
-    let Some(plan) = plan_directory_leaf(mount, edits)? else { return Ok(None) };
-    let DirectoryLeafPlan { address: leaf, lower: key, rows } = plan;
-    let mut ancestors = [0; namespace_tree::MAX_LEVEL as usize];
-    let mut depth = 0;
-    let mut address = mount.checkpoint.directory_root;
-    while address != leaf {
-        let ancestor = ancestors.get_mut(depth).ok_or(euclean())?;
-        *ancestor = address;
-        depth += 1;
-        read(address, page)?;
-        let branch = Branch::decode(page, Index::Directory, geometry, address)?;
-        address = branch.children().take_while(|child| child.lower <= key)
-            .last().ok_or(euclean())?.address;
-    }
-    let mut replacement = reserve()?;
-    DirectoryLeaf::encode(page, replacement, START, geometry.capacity, &rows).map_err(|_| EINVAL)?;
-    put(replacement, page)?;
-    for &parent in ancestors[..depth].iter().rev() {
-        read(parent, page)?;
-        let next = reserve()?;
-        namespace_tree::retarget_directory_children(page, geometry, parent, next, &[(address, replacement, key)])?;
-        put(next, page)?;
-        (address, replacement) = (parent, next);
-    }
-    Ok(Some(replacement))
-}
-
-// Stage the union of two paths. A common ancestor is copied only once.
-#[inline(never)]
-fn stage_directory_pair(
+fn stage_directory_paths(
     mount: &IndexedMount,
     geometry: extent_wire::Geometry,
     edits: &[DirectoryEdit<'_>],
@@ -5534,14 +5496,6 @@ fn stage_directory_pair(
     mut reserve: impl FnMut() -> Result<u64>,
     mut put: impl FnMut(u64, &extent_wire::Page) -> Result,
 ) -> Result<Option<u64>> {
-    if edits.len() != 2 || pages.len() < WALK_PAGES {
-        return Ok(None);
-    }
-    let Some(left) = plan_directory_leaf(mount, &edits[..1])? else { return Ok(None) };
-    let Some(right) = plan_directory_leaf(mount, &edits[1..])? else { return Ok(None) };
-    if left.address == right.address {
-        return Ok(None);
-    }
     fn rewrite(
         address: u64,
         geometry: extent_wire::Geometry,
@@ -5562,27 +5516,38 @@ fn stage_directory_pair(
         }
         read(address, page)?;
         let branch = Branch::decode(page, Index::Directory, geometry, address)?;
-        let mut children = [0; 2];
-        for (child, plan) in children.iter_mut().zip(plans) {
-            *child = branch.children().take_while(|child| child.lower <= plan.lower)
-                .last().ok_or(euclean())?.address;
-        }
-        let next_left = rewrite(children[0], geometry,
-            if plans.len() == 2 && children[0] == children[1] { plans } else { &plans[..1] },
-            rest, read, reserve, put)?;
-        let left = (children[0], next_left, plans[0].lower);
-        let next = reserve()?;
-        if plans.len() == 2 && children[0] != children[1] {
-            let next_right = rewrite(children[1], geometry, &plans[1..], rest, read, reserve, put)?;
-            let right = (children[1], next_right, plans[1].lower);
-            namespace_tree::retarget_directory_children(page, geometry, address, next, &[left, right])?;
+        let left = branch.directory_child_slot(plans[0].lower).ok_or(euclean())?;
+        let right = if plans.len() == 2 {
+            Some(branch.directory_child_slot(plans[1].lower).ok_or(euclean())?)
         } else {
-            namespace_tree::retarget_directory_children(page, geometry, address, next, &[left])?;
+            None
+        };
+        let split = right.filter(|right| right.address != left.address);
+        let left_plans = if split.is_some() { &plans[..1] } else { plans };
+        let next_left = rewrite(left.address, geometry, left_plans, rest, read, reserve, put)?;
+        let next = reserve()?;
+        if let Some(right) = split {
+            let next_right = rewrite(right.address, geometry, &plans[1..], rest, read, reserve, put)?;
+            namespace_tree::retarget_directory_children(page, geometry, address, next, &[(left, next_left), (right, next_right)])?;
+        } else {
+            namespace_tree::retarget_directory_children(page, geometry, address, next, &[(left, next_left)])?;
         }
         put(next, page)?;
         Ok(next)
     }
-    rewrite(mount.checkpoint.directory_root, geometry, &[left, right], pages, &mut read, &mut reserve, &mut put).map(Some)
+    let root = mount.checkpoint.directory_root;
+    if let Some(plan) = plan_directory_leaf(mount, edits)? {
+        return rewrite(root, geometry, &[plan], pages, &mut read, &mut reserve, &mut put).map(Some);
+    }
+    if edits.len() != 2 {
+        return Ok(None);
+    }
+    let Some(left) = plan_directory_leaf(mount, &edits[..1])? else { return Ok(None) };
+    let Some(right) = plan_directory_leaf(mount, &edits[1..])? else { return Ok(None) };
+    if left.address == right.address {
+        return Ok(None);
+    }
+    rewrite(root, geometry, &[left, right], pages, &mut read, &mut reserve, &mut put).map(Some)
 }
 
 fn pack_directory(
@@ -5598,10 +5563,7 @@ fn pack_directory(
     if edits.is_empty() {
         return Ok(mount.checkpoint.directory_root);
     }
-    if let Some(root) = stage_directory_leaf(mount, geometry, edits, &mut pages[0], &mut read, &mut reserve, &mut put)? {
-        return Ok(root);
-    }
-    if let Some(root) = stage_directory_pair(mount, geometry, edits, pages, &mut read, &mut reserve, &mut put)? {
+    if let Some(root) = stage_directory_paths(mount, geometry, edits, pages, &mut read, &mut reserve, &mut put)? {
         return Ok(root);
     }
     let page = &mut pages[0];
@@ -5711,12 +5673,8 @@ unsafe fn stage_namespace(
     scratch: &mut Buffer,
     free: &mut impl Iterator<Item = u64>,
 ) -> Result<(u64, u64, Option<u64>)> {
-    let path_pages = match inodes {
-        NamespaceInodes::All(_) => 1,
-        NamespaceInodes::Paths { .. } => WALK_PAGES,
-    };
     let (pages, staging) = scratch.bytes_mut().as_chunks_mut::<PAGE>().0
-        .split_at_mut_checked(path_pages).ok_or(euclean())?;
+        .split_at_mut_checked(WALK_PAGES).ok_or(euclean())?;
     let storage = IndexedBatchStorage::Borrowed(
         staging.get_mut(..INDEXED_METADATA_BATCH_PAGES).ok_or(euclean())?,
     );

@@ -199,35 +199,48 @@ impl<'a> Branch<'a> {
     }
 }
 
-/// Replace verified directory children while keeping their separators.
+/// A child reference located in an already decoded directory branch.
+#[derive(Clone, Copy)]
+pub(crate) struct DirectoryChildSlot {
+    pub address: u64,
+    offset: usize,
+}
+
+#[allow(dead_code, reason = "used by the indexed kernel writer")]
+impl Branch<'_> {
+    pub(crate) fn directory_child_slot(&self, key: Key<'_>) -> Option<DirectoryChildSlot> {
+        let mut offset = HEADER;
+        let mut slot = None;
+        for child in self.children().take_while(|child| child.lower <= key) {
+            slot = Some(DirectoryChildSlot { address: child.address, offset });
+            offset += PREFIX + child.lower.name.len();
+        }
+        slot
+    }
+}
+
+/// Replace child pointers in a directory branch already checked by the caller.
 #[allow(dead_code, reason = "used by the indexed kernel writer")]
 pub(crate) fn retarget_directory_children(
     page: &mut Page,
     geometry: Geometry,
     old_address: u64,
     new_address: u64,
-    edits: &[(u64, u64, Key<'_>)],
+    edits: &[(DirectoryChildSlot, u64)],
 ) -> Result<(), Invalid> {
-    let branch = Branch::decode(page, Index::Directory, geometry, old_address)?;
-    if !geometry.contains_page(new_address) || new_address == old_address || edits.len() > 2 {
+    if u64_at(page, 8) != old_address || !geometry.contains_page(new_address)
+        || new_address == old_address || !(1..=2).contains(&edits.len())
+    {
         return Err(Invalid("invalid directory path reservation"));
     }
-    let mut offsets = [0; 2];
-    for (slot, &(old_child, new_child, key)) in offsets.iter_mut().zip(edits) {
+    for &(slot, new_child) in edits {
         if !geometry.contains_page(new_child) || new_address == new_child {
             return Err(Invalid("invalid directory child reservation"));
         }
-        let mut offset = HEADER;
-        let mut selected = None;
-        for child in branch.children().take_while(|child| child.lower <= key) {
-            selected = Some((offset, child.address));
-            offset += PREFIX + child.lower.name.len();
+        if u64_at(page, slot.offset + 8) != slot.address {
+            return Err(Invalid("directory path child changed"));
         }
-        *slot = selected.filter(|&(_, address)| address == old_child)
-            .ok_or(Invalid("missing directory path child"))?.0;
-    }
-    for (&offset, &(_, new_child, _)) in offsets.iter().zip(edits) {
-        page[offset + 8..offset + 16].copy_from_slice(&new_child.to_le_bytes());
+        page[slot.offset + 8..slot.offset + 16].copy_from_slice(&new_child.to_le_bytes());
     }
     page[8..16].copy_from_slice(&new_address.to_le_bytes());
     let checksum = crc32(&page[..CRC]);
