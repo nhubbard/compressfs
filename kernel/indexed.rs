@@ -223,7 +223,8 @@ struct IndexedMount {
     current_gaps: Option<PagedGaps>,
     claim_cache: KVVec<PagedClaim>,
     claim_segments: ClaimSegments,
-    spare_inodes: KVVec<MountedInode>,
+    spare_inodes: SpareInodes,
+    next_spare_matches: KVVec<core::ops::Range<usize>>,
     spare_directory: (KVVec<Name>, KVVec<u8>),
     encoder: super::zstd::Encoder,
     encode_output: Option<Buffer>,
@@ -508,6 +509,23 @@ impl IndexedMount {
                 self.orphans.inodes += 1;
                 self.orphans.allocated_bytes = self.orphans.allocated_bytes
                     .checked_add(inode.record.allocated).ok_or(euclean())?;
+            }
+        }
+        // The carried rows began with identical records and accounting.
+        // Exclude every slot touched by link validation before reuse.
+        if prior.inodes.len() >= 131_072 {
+            for run in inode_runs {
+                let (mut start, end) = (run.start, run.start + run.prior.len());
+                let first = removed.partition_point(|&slot| slot < start);
+                for &slot in removed[first..].iter().take_while(|&&slot| slot < end) {
+                    if start < slot {
+                        self.next_spare_matches.push(start..slot, GFP_KERNEL)?;
+                    }
+                    start = slot + 1;
+                }
+                if start < end {
+                    self.next_spare_matches.push(start..end, GFP_KERNEL)?;
+                }
             }
         }
         Ok(true)
@@ -1703,7 +1721,7 @@ struct InodeScanDevice(*mut c_void);
 unsafe impl Send for InodeScanDevice {}
 
 impl InodeScanDevice {
-    fn scan(self, checkpoint: IndexedCheckpoint, verify: bool, cache: Option<InodeCache<'_>>, carry_payload: bool, carry_links: bool, capacity: usize, spare: KVVec<MountedInode>) -> Result<InodeLayout> {
+    fn scan(self, checkpoint: IndexedCheckpoint, verify: bool, cache: Option<InodeCache<'_>>, carry_payload: bool, carry_links: bool, capacity: usize, spare: SpareInodes) -> Result<InodeLayout> {
         let mut scratch = Buffer::new(PAGE * WALK_PAGES)?;
         scan_inode_layout(
             self.0, checkpoint, verify, cache, carry_payload, carry_links, capacity, spare,
@@ -1763,7 +1781,15 @@ struct CarriedInodes {
     start: usize,
 }
 
+#[derive(Default)]
+struct SpareInodes {
+    rows: KVVec<MountedInode>,
+    matches: KVVec<core::ops::Range<usize>>,
+    sequence: u64,
+}
+
 struct InodeLayout {
+    written: usize,
     inodes: KVVec<MountedInode>,
     claims: KVVec<PagedClaim>,
     height: u8,
@@ -1836,11 +1862,29 @@ fn append_cached_inodes(
     rows: core::ops::Range<usize>,
     carry_payload: bool,
     carry_links: bool,
+    matches: &[core::ops::Range<usize>],
 ) -> Result {
-    let start = layout.inodes.len();
+    let start = layout.written;
     let source = &prior[rows.clone()];
-    layout.inodes.reserve(source.len(), GFP_KERNEL)?;
-    let destination = &mut layout.inodes.spare_capacity_mut()[..source.len()];
+    let end = start.checked_add(source.len()).ok_or(EOVERFLOW)?;
+    let extending = start == layout.inodes.len();
+    let destination = if extending {
+        layout.inodes.reserve(source.len(), GFP_KERNEL)?;
+        &mut layout.inodes.spare_capacity_mut()[..source.len()]
+    } else {
+        if end > layout.inodes.len() {
+            layout.inodes.resize(end, source[0], GFP_KERNEL)?;
+        }
+        let initialized = &mut layout.inodes[start..end];
+        // SAFETY: Same size and alignment, and every overwritten row is Copy.
+        // This mutable view is confined to already initialized storage.
+        unsafe {
+            slice::from_raw_parts_mut(
+                initialized.as_mut_ptr().cast::<core::mem::MaybeUninit<MountedInode>>(),
+                initialized.len(),
+            )
+        }
+    };
     // Reset successor-only accounting while initializing the spare table.
     let fill = |destination: &mut [core::mem::MaybeUninit<MountedInode>], source: &[MountedInode]| {
         for (slot, mut inode) in destination.iter_mut().zip(source.iter().copied()) {
@@ -1855,18 +1899,35 @@ fn append_cached_inodes(
         }
         Ok(())
     };
-    const PARALLEL_RUN_THRESHOLD: usize = 131_072;
-    // SAFETY: The query reads the kernel CPU mask.
-    if source.len() >= PARALLEL_RUN_THRESHOLD && unsafe { cfs_indexed_can_split_scan() } {
-        let middle = source.len() / 2;
-        let (first, second) = source.split_at(middle);
-        let (first_slots, second_slots) = destination.split_at_mut(middle);
-        indexed_parallel(sb, false, || fill(first_slots, first), || fill(second_slots, second))?;
-    } else {
-        fill(destination, source)?;
+    let copy = |destination: &mut [core::mem::MaybeUninit<MountedInode>], source: &[MountedInode]| -> Result {
+        const PARALLEL_RUN_THRESHOLD: usize = 131_072;
+        // SAFETY: The query reads the kernel CPU mask.
+        if source.len() >= PARALLEL_RUN_THRESHOLD && unsafe { cfs_indexed_can_split_scan() } {
+            let middle = source.len() / 2;
+            let (first, second) = source.split_at(middle);
+            let (first_slots, second_slots) = destination.split_at_mut(middle);
+            indexed_parallel(sb, false, || fill(first_slots, first), || fill(second_slots, second))?;
+        } else {
+            fill(destination, source)?;
+        }
+        Ok(())
+    };
+    let mut cursor = 0;
+    if !extending && carry_payload && carry_links && rows.start == start {
+        let first = matches.partition_point(|range| range.end <= start);
+        for range in matches[first..].iter().take_while(|range| range.start < end) {
+            let left = range.start.max(start) - start;
+            let right = range.end.min(end) - start;
+            copy(&mut destination[cursor..left], &source[cursor..left])?;
+            cursor = right;
+        }
     }
-    // SAFETY: Every new slot was initialized above and reserve covered the run.
-    unsafe { layout.inodes.inc_len(source.len()) };
+    copy(&mut destination[cursor..], &source[cursor..])?;
+    if extending {
+        // SAFETY: The complete new run was initialized in the spare capacity.
+        unsafe { layout.inodes.inc_len(source.len()) };
+    }
+    layout.written = end;
     if carry_payload {
         layout.carried.push(CarriedInodes { prior: rows, start }, GFP_KERNEL)?;
     }
@@ -1881,16 +1942,26 @@ fn scan_inode_layout(
     carry_payload: bool,
     carry_links: bool,
     capacity: usize,
-    mut spare: KVVec<MountedInode>,
+    spare: SpareInodes,
     pages: &mut [extent_wire::Page],
 ) -> Result<InodeLayout> {
     let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
-    if spare.capacity() < capacity {
+    let SpareInodes { mut rows, mut matches, sequence } = spare;
+    // An intervening in-place publication may have changed the live rows.
+    if sequence.checked_add(1) != Some(checkpoint.sequence)
+        || !carry_payload || !carry_links
+    {
+        matches.truncate(0);
+        rows.truncate(0);
+    }
+    if rows.capacity() < capacity {
+        matches.truncate(0);
+
         // Spare rows are empty. Give growth a little room without letting
         // geometric reallocation push a usable buffer over the cache cap.
         let limit = INODE_SPARE_MAX_BYTES / size_of::<MountedInode>();
         let padded = capacity.saturating_add(64).min(limit);
-        spare = if padded > capacity {
+        rows = if padded > capacity {
             KVVec::with_capacity(padded, GFP_NOWAIT)
                 .or_else(|_| KVVec::with_capacity(capacity, GFP_KERNEL))?
         } else {
@@ -1902,7 +1973,8 @@ fn scan_inode_layout(
         branches.push(KVVec::new(), GFP_KERNEL)?;
     }
     let mut layout = InodeLayout {
-        inodes: spare,
+        written: 0,
+        inodes: rows,
         claims: KVVec::new(),
         height: 0,
         branches,
@@ -1939,11 +2011,17 @@ fn scan_inode_layout(
             match page {
                 Some(namespace_tree::DecodedLeaf::Inode(leaf)) => {
                     if let Some(run) = pending.take() {
-                        append_cached_inodes(sb, &mut layout, cache.ok_or(euclean())?.0, run, carry_payload, carry_links)?;
+                        append_cached_inodes(sb, &mut layout, cache.ok_or(euclean())?.0, run, carry_payload, carry_links, &matches)?;
                     }
-                    layout.branches[0].push(NamespaceBranch { first_entry: layout.inodes.len(), address }, GFP_KERNEL)?;
+                    layout.branches[0].push(NamespaceBranch { first_entry: layout.written, address }, GFP_KERNEL)?;
                     for record in leaf.records() {
-                        layout.inodes.push(mounted_inode(checkpoint, record, address, leaf.fits_timestamps())?, GFP_KERNEL)?;
+                        let inode = mounted_inode(checkpoint, record, address, leaf.fits_timestamps())?;
+                        if let Some(slot) = layout.inodes.get_mut(layout.written) {
+                            *slot = inode;
+                        } else {
+                            layout.inodes.push(inode, GFP_KERNEL)?;
+                        }
+                        layout.written += 1;
                     }
                 }
                 Some(namespace_tree::DecodedLeaf::Cached(rows)) => {
@@ -1953,7 +2031,7 @@ fn scan_inode_layout(
                     }) {
                         return Err(euclean());
                     }
-                    let start = layout.inodes.len() + pending.as_ref().map_or(0, |run| run.len());
+                    let start = layout.written + pending.as_ref().map_or(0, |run| run.len());
                     if level == 0 {
                         layout.branches[0].push(NamespaceBranch { first_entry: start, address }, GFP_KERNEL)?;
                         layout.reuses += 1;
@@ -1982,12 +2060,12 @@ fn scan_inode_layout(
                     if let Some(run) = pending.as_mut().filter(|run| run.end == rows.start) {
                         run.end = rows.end;
                     } else if let Some(run) = pending.replace(rows) {
-                        append_cached_inodes(sb, &mut layout, prior, run, carry_payload, carry_links)?;
+                        append_cached_inodes(sb, &mut layout, prior, run, carry_payload, carry_links, &matches)?;
                     }
                 }
                 None => {
                     layout.branches[usize::from(level)].push(NamespaceBranch {
-                        first_entry: layout.inodes.len() + pending.as_ref().map_or(0, |run| run.len()),
+                        first_entry: layout.written + pending.as_ref().map_or(0, |run| run.len()),
                         address,
                     }, GFP_KERNEL)?;
                 }
@@ -1998,13 +2076,14 @@ fn scan_inode_layout(
     );
     let loaded = walked.and_then(|()| {
         if let Some(run) = pending {
-            append_cached_inodes(sb, &mut layout, cache.ok_or(euclean())?.0, run, carry_payload, carry_links)?;
+            append_cached_inodes(sb, &mut layout, cache.ok_or(euclean())?.0, run, carry_payload, carry_links, &matches)?;
         }
         Ok(())
     });
     // SAFETY: The device is pinned for the whole verification pass.
     unsafe { cfs_account_indexed_layout_phase(sb, inode_start, IndexedLayoutPhase::InodeWalk) };
     loaded?;
+    layout.inodes.truncate(layout.written);
     Ok(layout)
 }
 
@@ -2149,7 +2228,7 @@ fn load_namespace(
     count_claims: bool,
     claim_cache: Option<&mut KVVec<PagedClaim>>,
     delta: Option<&mut ClaimDelta>,
-    spare_inodes: KVVec<MountedInode>,
+    spare_inodes: SpareInodes,
     spare_directory: (KVVec<Name>, KVVec<u8>),
     pages: &mut [extent_wire::Page],
 ) -> Result<(KBox<IndexedMount>, PagedClaims)> {
@@ -2188,7 +2267,8 @@ fn load_namespace(
         current_gaps: None,
         claim_cache: KVVec::new(),
         claim_segments: ClaimSegments::default(),
-        spare_inodes: KVVec::new(),
+        spare_inodes: SpareInodes::default(),
+        next_spare_matches: KVVec::new(),
         spare_directory: Default::default(),
         encoder: super::zstd::Encoder::default(),
         encode_output: None,
@@ -2673,6 +2753,9 @@ fn load_namespace(
         }
         let accounting_base = verified_mount.filter(|_| carry_payload && extent_edits.is_empty());
         verify_inode_accounting(mount, accounting_base, &carried_inodes)?;
+        if !extent_edits.is_empty() {
+            mount.next_spare_matches.truncate(0);
+        }
     }
     Ok((mount, claims))
 }
@@ -2708,7 +2791,7 @@ fn load_mount_namespace(
     pages: &mut [extent_wire::Page],
 ) -> Result<(KBox<IndexedMount>, PagedClaims)> {
     let (mut mount, mut claims) =
-        load_namespace(sb, checkpoint, verify, writable, None, None, &[], false, true, None, None, KVVec::new(), Default::default(), pages)?;
+        load_namespace(sb, checkpoint, verify, writable, None, None, &[], false, true, None, None, SpareInodes::default(), Default::default(), pages)?;
     load_attribute_claims(sb, attribute_root, enforce_acl, &mut mount, &mut claims, pages)?;
     Ok((mount, claims))
 }
@@ -3627,8 +3710,15 @@ fn apply_indexed_update(mount: &mut IndexedMount, mut updated: KBox<IndexedMount
     // The old table can be recycled only after durable publication. Cap
     // idle memory per mount and let an oversized table drop normally.
     if mount.inodes.capacity() <= INODE_SPARE_MAX_BYTES / size_of::<MountedInode>() {
-        mount.inodes.truncate(0);
-        updated.spare_inodes = core::mem::take(&mut mount.inodes);
+        let matches = core::mem::take(&mut updated.next_spare_matches);
+        if matches.is_empty() {
+            mount.inodes.truncate(0);
+        }
+        updated.spare_inodes = SpareInodes {
+            rows: core::mem::take(&mut mount.inodes),
+            matches,
+            sequence: updated.checkpoint.sequence,
+        };
     }
     updated.claim_cache = core::mem::take(&mut mount.claim_cache);
     if !updated.claim_segments.0.is_empty() {
