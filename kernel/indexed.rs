@@ -3601,12 +3601,25 @@ unsafe extern "C" fn cfs_publish_update_indexed(
     ) }.map_or_else(|error| error.to_errno(), |()| 0)
 }
 
+fn indexed_retire_hint(mount: &IndexedMount) -> u64 {
+    let [.., previous, tail] = &mount.inodes[..] else { return 0 };
+    if tail.links != 0 || tail.payload_end == 0 || tail.payload.raw + tail.payload.zstd != 1
+        || !tail.fits_timestamps || previous.leaf != tail.leaf || mount.totals.is_none()
+        || mount.attribute_owners.binary_search_by_key(&tail.record.number, |owner| owner.inode).is_ok()
+    {
+        return 0;
+    }
+    // SAFETY: The module's validation policy is immutable.
+    if unsafe { cfs_indexed_cache_namespace_leaves() } { tail.record.number } else { 0 }
+}
+
 #[no_mangle]
 unsafe extern "C" fn cfs_apply_update_indexed(
     sb: *mut c_void,
     metadata: *mut u8,
     prepared: *mut IndexedUpdate,
     free_blocks: *mut u64,
+    retire_hint: *mut u64,
     published: bool,
 ) {
     // SAFETY: C transfers its owned job back exactly once.
@@ -3653,6 +3666,7 @@ unsafe extern "C" fn cfs_apply_update_indexed(
         }
         // SAFETY: C lends an exclusive result and keeps the device live.
         unsafe {
+            retire_hint.write(indexed_retire_hint(mount));
             free_blocks.write(mount.space.free_bytes / PAGE as u64);
             if deferred_bytes != 0 {
                 super::cfs_account_indexed_raw_deferral(sb, deferred_chunks, deferred_bytes);

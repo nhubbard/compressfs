@@ -338,7 +338,7 @@ int cfs_prepare_write_indexed(struct cfs_read_state *read, u8 *state, u64 number
 int cfs_publish_update_indexed(struct super_block *sb, struct cfs_indexed_update *prepared,
 			      u32 *failure_stage);
 void cfs_apply_update_indexed(struct super_block *sb, u8 *state, struct cfs_indexed_update *prepared,
-			     u64 *free_blocks, bool published);
+			     u64 *free_blocks, u64 *retire_hint, bool published);
 int cfs_prepare_resize_indexed(struct cfs_read_state *read, u8 *state, u64 number,
 			       u64 offset, u64 punch_end, s64 now_ns, u64 *allocated,
 			       struct cfs_indexed_update **prepared);

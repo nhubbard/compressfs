@@ -522,6 +522,9 @@ a volume sample.
   An unlinked final inode with at most one mapped extent can be retired
   from the same path if the leaf remains populated and attributes stay
   unchanged. Any removed payload is pinned by the retained checkpoint.
+  Publication supplies an eviction scheduling hint for an eligible
+  one-extent orphan. The worker checks eligibility again under the
+  snapshot lock.
 - Validation of a changed namespace can scan the inode tree on one
   worker while the caller decodes the directory tree. The scans own
   separate scratch buffers and finish before link and allocation checks.

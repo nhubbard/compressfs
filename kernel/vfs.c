@@ -319,6 +319,7 @@ struct cfs_sb {
 	bool orphan_stopped;
 	spinlock_t orphan_lock;
 	struct delayed_work orphan_work;
+	u64 indexed_retire_hint;
 	u8 orphan_ready[CFS_ORPHAN_SLOTS];
 	struct delayed_work writeback_work;
 	struct cfs_prepared *pending;
@@ -1552,9 +1553,10 @@ static void cfs_evict_inode(struct inode *inode)
 {
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	unsigned long index = inode->i_ino - CFS_FIRST_INO;
-	/* Empty regular files can run the inode-only retirement path. */
-	bool empty_indexed_file = s->commit.version == CFS_INDEXED_VERSION &&
-				  S_ISREG(inode->i_mode) && !inode->i_blocks;
+	/* The hint only affects scheduling. The worker rechecks eligibility. */
+	bool quick_retire = s->commit.version == CFS_INDEXED_VERSION &&
+			    S_ISREG(inode->i_mode) &&
+			    (!inode->i_blocks || inode->i_ino == READ_ONCE(s->indexed_retire_hint));
 
 	truncate_inode_pages_final(&inode->i_data);
 	clear_inode(inode);
@@ -1570,7 +1572,7 @@ static void cfs_evict_inode(struct inode *inode)
 		spin_unlock(&s->orphan_lock);
 	}
 	queue_delayed_work(system_freezable_wq, &s->orphan_work,
-			   empty_indexed_file ? 0 :
+			   quick_retire ? 0 :
 			   msecs_to_jiffies(CFS_ORPHAN_DELAY_MS));
 }
 
@@ -2451,6 +2453,7 @@ static void cfs_paged_commit_result(struct inode *inode, int ret, u32 failure_st
 static int cfs_publish_indexed_update(struct cfs_sb *s, struct cfs_indexed_update *prepared,
 				      u32 *failure_stage)
 {
+	u64 retire_hint;
 	int ret;
 
 	/* Readers can keep using the old roots during slot publication. */
@@ -2458,7 +2461,10 @@ static int cfs_publish_indexed_update(struct cfs_sb *s, struct cfs_indexed_updat
 	up_write(&s->snapshot_lock);
 	ret = cfs_publish_update_indexed(s->read.sb, prepared, failure_stage);
 	down_write(&s->snapshot_lock);
-	cfs_apply_update_indexed(s->read.sb, s->metadata, prepared, &s->info.free_blocks, !ret);
+	cfs_apply_update_indexed(s->read.sb, s->metadata, prepared, &s->info.free_blocks,
+				 &retire_hint, !ret);
+	if (!ret)
+		WRITE_ONCE(s->indexed_retire_hint, retire_hint);
 	WRITE_ONCE(s->private_checkpoint, false);
 	cfs_checkpoint_slot_released(s);
 	return ret;
