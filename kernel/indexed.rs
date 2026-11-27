@@ -226,6 +226,7 @@ struct IndexedMount {
     spare_inodes: SpareInodes,
     next_spare_matches: KVVec<core::ops::Range<usize>>,
     spare_directory: (KVVec<Name>, KVVec<u8>),
+    next_directory_prefix: usize,
     encoder: super::zstd::Encoder,
     encode_output: Option<Buffer>,
     write_scratch: Option<Buffer>,
@@ -584,6 +585,32 @@ impl IndexedMount {
             }, GFP_KERNEL)?;
         }
         Ok(())
+    }
+
+    fn trim_directory_prefix(&mut self, count: usize) {
+        self.entries.truncate(count);
+        let bytes = self.entries.last().map_or(0, |row| row.start + usize::from(row.len));
+        self.names.truncate(bytes);
+    }
+
+    fn flush_cached_directory(
+        &mut self,
+        sb: *mut c_void,
+        prior: &Self,
+        mut rows: core::ops::Range<usize>,
+        prefix_pending: &mut bool,
+    ) -> Result {
+        if core::mem::take(prefix_pending) {
+            // The spare prefix matches the live directory. Use it only
+            // where this walk also verified the same leading rows.
+            let count = if rows.start == 0 { self.entries.len().min(rows.len()) } else { 0 };
+            self.trim_directory_prefix(count);
+            rows.start += count;
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.add_cached_entries(sb, prior, &prior.entries[rows], false)
     }
 
     fn reuse_directory_links(&mut self, prior: &Self) -> Result {
@@ -2270,6 +2297,7 @@ fn load_namespace(
         spare_inodes: SpareInodes::default(),
         next_spare_matches: KVVec::new(),
         spare_directory: Default::default(),
+        next_directory_prefix: 0,
         encoder: super::zstd::Encoder::default(),
         encode_output: None,
         write_scratch: None,
@@ -2292,9 +2320,15 @@ fn load_namespace(
             claims.extend_from_slice(&previous.directory_pages, GFP_KERNEL)?;
             mount.reuse_directory_links(previous)?;
         } else {
+            if resolve || cache.is_none() {
+                mount.trim_directory_prefix(0);
+            }
             if let Some(prior) = prior_namespace {
                 let entries = prior.entries.len().saturating_add(1);
                 let names = prior.names.len().saturating_add(directory_page::NAME_MAX);
+                if mount.entries.capacity() < entries || mount.names.capacity() < names {
+                    mount.trim_directory_prefix(0);
+                }
                 let bytes = entries.saturating_mul(size_of::<Name>()).saturating_add(names);
                 if bytes > DIRECTORY_SPARE_MAX_BYTES / 2 {
                     let entries_limit = DIRECTORY_SPARE_MAX_BYTES
@@ -2304,10 +2338,11 @@ fn load_namespace(
                         .saturating_sub(mount.entries.capacity().saturating_mul(size_of::<Name>()));
                     reserve_large_directory(&mut mount.names, names, names_limit)?;
                 } else {
-                    mount.entries.reserve(entries, GFP_KERNEL)?;
-                    mount.names.reserve(names, GFP_KERNEL)?;
+                    mount.entries.reserve(entries.saturating_sub(mount.entries.len()), GFP_KERNEL)?;
+                    mount.names.reserve(names.saturating_sub(mount.names.len()), GFP_KERNEL)?;
                 }
             }
+            let mut prefix_pending = !mount.entries.is_empty();
             let mut reads = 0;
             let mut cached_row = 0;
             let mut pending: Option<core::ops::Range<usize>> = None;
@@ -2332,7 +2367,10 @@ fn load_namespace(
                         Some(namespace_tree::DecodedLeaf::Directory(leaf)) => {
                             if let Some(run) = pending.take() {
                                 let prior = cache.ok_or(euclean())?;
-                                mount.add_cached_entries(sb, prior, &prior.entries[run], false)?;
+                                mount.flush_cached_directory(sb, prior, run, &mut prefix_pending)?;
+                            }
+                            if core::mem::take(&mut prefix_pending) {
+                                mount.trim_directory_prefix(0);
                             }
                             for entry in leaf.records() {
                                 mount.add_entry(address, entry, resolve)?;
@@ -2340,7 +2378,7 @@ fn load_namespace(
                         }
                         Some(namespace_tree::DecodedLeaf::Cached(rows)) => {
                             let prior = cache.ok_or(euclean())?;
-                            let successor_start = mount.entries.len() + pending.as_ref().map_or(0, |run| run.len());
+                            let successor_start = (if prefix_pending { 0 } else { mount.entries.len() }) + pending.as_ref().map_or(0, |run| run.len());
                             if level > 0 {
                                 for (old, new) in prior.directory_branches[..usize::from(level)]
                                     .iter().zip(&mut mount.directory_branches)
@@ -2382,13 +2420,13 @@ fn load_namespace(
                             } else if let Some(run) = pending.as_mut().filter(|run| run.end == rows.start) {
                                 run.end = rows.end;
                             } else if let Some(run) = pending.replace(rows) {
-                                mount.add_cached_entries(sb, prior, &prior.entries[run], false)?;
+                                mount.flush_cached_directory(sb, prior, run, &mut prefix_pending)?;
                             }
                         }
                         None if writable => {
                             // Preorder traversal reaches each branch before its first entry.
                             mount.directory_branches[usize::from(level - 1)].push(
-                                NamespaceBranch { first_entry: mount.entries.len() + pending.as_ref().map_or(0, |run| run.len()), address },
+                                NamespaceBranch { first_entry: (if prefix_pending { 0 } else { mount.entries.len() }) + pending.as_ref().map_or(0, |run| run.len()), address },
                                 GFP_KERNEL,
                             )?;
                         }
@@ -2403,7 +2441,10 @@ fn load_namespace(
             walked?;
             if let Some(run) = pending {
                 let prior = cache.ok_or(euclean())?;
-                mount.add_cached_entries(sb, prior, &prior.entries[run], false)?;
+                mount.flush_cached_directory(sb, prior, run, &mut prefix_pending)?;
+            }
+            if prefix_pending {
+                mount.trim_directory_prefix(0);
             }
         }
         // SAFETY: The device is pinned for the whole verification pass.
@@ -2454,6 +2495,9 @@ fn load_namespace(
         unsafe { measure_layout(sb, IndexedLayoutPhase::LinkCheck, || {
             if let Some(prior) = verified_mount.filter(|_| carry_links) {
                 if mount.reuse_edited_directory_links(prior, &layout.carried, &directory_runs)? {
+                    if let Some(run) = directory_runs.first().filter(|run| run.start == 0 && run.prior.start == 0) {
+                        mount.next_directory_prefix = run.prior.len();
+                    }
                     links_verified = true;
                     return Ok(());
                 }
@@ -3699,8 +3743,9 @@ fn apply_indexed_update(mount: &mut IndexedMount, mut updated: KBox<IndexedMount
         // The preceding directory rows can become scratch only after commit.
         let entries_bytes = mount.entries.capacity().saturating_mul(size_of::<Name>());
         if entries_bytes.saturating_add(mount.names.capacity()) <= DIRECTORY_SPARE_MAX_BYTES {
-            mount.entries.truncate(0);
-            mount.names.truncate(0);
+            // A carried leading run preserves both row slots and name
+            // offsets. The successful link delta left its hints untouched.
+            mount.trim_directory_prefix(updated.next_directory_prefix);
             updated.spare_directory = (
                 core::mem::take(&mut mount.entries),
                 core::mem::take(&mut mount.names),
