@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 use super::{
-    cfs_read_bytes, extent_wire, fill_paged_chunk, format, merge_paged_claims, sort_paged_claims,
+    cfs_read_bytes, extent_wire, fill_paged_chunk, format, merge_paged_claims, merge_paged_claims_with_retained, sort_paged_claims,
     Buffer, Entry, FiemapExtent, MountInfo, PagedClaim, PagedClaims, PagedGaps, PagedSpace, ReadState,
 };
 use core::{ffi::c_void, mem::size_of, ptr, slice};
@@ -47,6 +47,7 @@ const WALK_PAGES: usize = if namespace_tree::MAX_LEVEL > extent_wire::MAX_LEVEL 
     extent_wire::MAX_LEVEL as usize + 1
 };
 const START: u64 = crate::paged_wire::DATA_START;
+const MAX_CACHED_RANGES: usize = 1 << 18;
 
 #[derive(Clone, Copy)]
 struct MountedInode {
@@ -3226,13 +3227,29 @@ unsafe extern "C" fn cfs_load_indexed(
                 .as_ref()
                 .map_or(&[][..], |(_, claims)| &claims.sorted);
             let mut gaps = PagedGaps::new();
-            mount.space = merge_paged_claims(&claims, older, checkpoint.capacity, |gap| {
-                if writable {
-                    gaps.push(gap, GFP_KERNEL)?;
+            // Allocation still excludes both checkpoints. Collect the
+            // current-only free map from the same ordered validation pass.
+            // SAFETY: The policy is immutable throughout this mount.
+            let mut current_gaps = (writable && unsafe { cfs_indexed_cache_namespace_leaves() })
+                .then(PagedGaps::new);
+            mount.space = merge_paged_claims_with_retained(&claims, older, checkpoint.capacity, |range, retained| {
+                if let Some(current) = &mut current_gaps {
+                    if current.len() >= MAX_CACHED_RANGES {
+                        current_gaps = None;
+                    } else if let Err(error) = extend_free_gap(current, range.clone()) {
+                        if error != kernel::error::code::ENOMEM {
+                            return Err(error);
+                        }
+                        current_gaps = None;
+                    }
+                }
+                if writable && !retained {
+                    gaps.push(range, GFP_KERNEL)?;
                 }
                 Ok(())
             })?;
             if writable {
+                mount.current_gaps = current_gaps;
                 mount.allocator = Some((claims, gaps));
             }
         }
@@ -3567,7 +3584,6 @@ fn merge_retained_gaps(
         extend_free_gap(&mut successor, range.clone())?;
     }
     // The auxiliary map is optional for heavily fragmented volumes.
-    const MAX_CACHED_RANGES: usize = 1 << 18;
     let cache = (successor.len() <= MAX_CACHED_RANGES).then_some(successor);
     Ok(Some((space, retained, cache)))
 }

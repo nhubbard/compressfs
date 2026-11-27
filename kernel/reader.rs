@@ -930,27 +930,38 @@ fn merge_paged_claims(
     capacity: u64,
     mut gap: impl FnMut(core::ops::Range<u64>) -> Result,
 ) -> Result<PagedSpace> {
+    merge_paged_claims_with_retained(current, previous, capacity, |range, retained| {
+        if retained { Ok(()) } else { gap(range) }
+    })
+}
+
+fn merge_paged_claims_with_retained(
+    current: &PagedClaims,
+    previous: &[PagedClaim],
+    capacity: u64,
+    mut range: impl FnMut(core::ops::Range<u64>, bool) -> Result,
+) -> Result<PagedSpace> {
     let mut left = &current.sorted[..];
     let mut right = previous;
     let mut space = PagedSpace { payload: current.payload, ..PagedSpace::default() };
     let mut cursor = paged_wire::DATA_START;
     loop {
-        let claim = match (left, right) {
+        let (claim, retained) = match (left, right) {
             ([a, later @ ..], [b, prior @ ..]) if a.offset == b.offset => {
                 if !a.same_allocation(b) {
                     return Err(euclean());
                 }
                 left = later;
                 right = prior;
-                a
+                (a, false)
             }
             ([a, rest @ ..], []) => {
                 left = rest;
-                a
+                (a, false)
             }
             ([a, rest @ ..], [b, ..]) if a.offset < b.offset => {
                 left = rest;
-                a
+                (a, false)
             }
             (_, [prior, rest @ ..]) => {
                 right = rest;
@@ -959,7 +970,7 @@ fn merge_paged_claims(
                 } else {
                     space.retained_metadata_bytes += prior.allocated();
                 }
-                prior
+                (prior, true)
             }
             ([], []) => break,
         };
@@ -967,13 +978,16 @@ fn merge_paged_claims(
             return Err(euclean());
         }
         if cursor < claim.offset {
-            gap(cursor..claim.offset)?;
+            range(cursor..claim.offset, false)?;
             space.add_gap(claim.offset - cursor);
+        }
+        if retained {
+            range(claim.offset..claim.end(), true)?;
         }
         cursor = claim.end();
     }
     if cursor < capacity {
-        gap(cursor..capacity)?;
+        range(cursor..capacity, false)?;
         space.add_gap(capacity - cursor);
     }
     Ok(space)
