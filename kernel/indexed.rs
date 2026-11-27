@@ -117,6 +117,7 @@ unsafe extern "C" fn cfs_find_indexed_trim_range(
     0
 }
 
+#[derive(Clone, Copy)]
 struct Name {
     leaf: u64,
     parent: u64,
@@ -437,31 +438,37 @@ impl IndexedMount {
         let bytes = prior.names.get(first.start..end).ok_or(euclean())?;
         let base = self.names.len();
         self.names.extend_from_slice(bytes, GFP_KERNEL)?;
+        if !resolve {
+            self.entries.reserve(rows.len(), GFP_KERNEL)?;
+            let slots = &mut self.entries.spare_capacity_mut()[..rows.len()];
+            // Rebase into the copied byte range even when the new base is lower.
+            let shift = base.wrapping_sub(first.start);
+            for (slot, row) in slots.iter_mut().zip(rows.iter().copied()) {
+                slot.write(Name { start: row.start.wrapping_add(shift), ..row });
+            }
+            // SAFETY: Every slot in the reserved run has been initialized.
+            unsafe { self.entries.inc_len(rows.len()) };
+            return Ok(());
+        }
         let mut parent_slot = None;
         for row in rows {
             // Inode insertion or removal may shift a row's old slot. Check
             // identity and fall back to the ordered lookup on a mismatch.
-            let (parent, target) = if resolve {
-                let parent = match parent_slot {
-                    Some((number, slot)) if number == row.parent => slot,
-                    _ => {
-                        let slot = self.inode_index_from_hint(row.parent, row.parent_slot)?;
-                        parent_slot = Some((row.parent, slot));
-                        slot
-                    }
-                };
-                let target = self.inode_index_from_hint(row.inode, row.inode_slot)?;
-                self.account_directory_link(parent, target)?;
-                (u32::try_from(parent).map_err(|_| euclean())?, u32::try_from(target).map_err(|_| euclean())?)
-            } else {
-                (row.parent_slot, row.inode_slot)
+            let parent = match parent_slot {
+                Some((number, slot)) if number == row.parent => slot,
+                _ => {
+                    let slot = self.inode_index_from_hint(row.parent, row.parent_slot)?;
+                    parent_slot = Some((row.parent, slot));
+                    slot
+                }
             };
+            let target = self.inode_index_from_hint(row.inode, row.inode_slot)?;
+            self.account_directory_link(parent, target)?;
             self.entries.push(Name {
-                leaf: row.leaf, parent: row.parent, inode: row.inode,
                 start: base + (row.start - first.start),
-                parent_slot: parent,
-                inode_slot: target,
-                len: row.len,
+                parent_slot: u32::try_from(parent).map_err(|_| euclean())?,
+                inode_slot: u32::try_from(target).map_err(|_| euclean())?,
+                ..*row
             }, GFP_KERNEL)?;
         }
         Ok(())
