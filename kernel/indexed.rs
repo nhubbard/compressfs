@@ -1172,10 +1172,10 @@ struct InodeScanDevice(*mut c_void);
 unsafe impl Send for InodeScanDevice {}
 
 impl InodeScanDevice {
-    fn scan(self, checkpoint: IndexedCheckpoint, verify: bool, cache: Option<&[MountedInode]>, capacity: usize) -> Result<InodeLayout> {
+    fn scan(self, checkpoint: IndexedCheckpoint, verify: bool, cache: Option<&[MountedInode]>, carry_payload: bool, capacity: usize) -> Result<InodeLayout> {
         let mut scratch = Buffer::new(PAGE * WALK_PAGES)?;
         scan_inode_layout(
-            self.0, checkpoint, verify, cache, capacity,
+            self.0, checkpoint, verify, cache, carry_payload, capacity,
             scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
         )
     }
@@ -1219,11 +1219,17 @@ where
     Ok((worker.result?, foreground.result?))
 }
 
+struct CarriedInodes {
+    prior: core::ops::Range<usize>,
+    start: usize,
+}
+
 struct InodeLayout {
     inodes: KVVec<MountedInode>,
     claims: KVVec<PagedClaim>,
     height: u8,
     reuses: u64,
+    carried: KVVec<CarriedInodes>,
 }
 
 fn cached_inode_leaf<'a>(
@@ -1258,6 +1264,7 @@ fn scan_inode_layout(
     checkpoint: IndexedCheckpoint,
     verify: bool,
     cache: Option<&[MountedInode]>,
+    carry_payload: bool,
     capacity: usize,
     pages: &mut [extent_wire::Page],
 ) -> Result<InodeLayout> {
@@ -1267,6 +1274,7 @@ fn scan_inode_layout(
         claims: KVVec::new(),
         height: 0,
         reuses: 0,
+        carried: KVVec::new(),
     };
     let inode_start = super::monotonic::now_ns();
     let mut next_cached_row = 0;
@@ -1299,7 +1307,7 @@ fn scan_inode_layout(
                 }
                 Some(namespace_tree::DecodedLeaf::Cached(rows)) => {
                     let prior = cache.ok_or(euclean())?;
-                    let cached = &prior[rows];
+                    let cached = &prior[rows.clone()];
                     // Cached immutable records passed format and host-size
                     // checks in the predecessor. Its inode numbers are ordered.
                     if cached.last().is_none_or(|inode| inode.record.number >= checkpoint.next_inode) {
@@ -1311,8 +1319,19 @@ fn scan_inode_layout(
                         inode.parent = None;
                         inode.links = if directory(inode.record) { 2 } else { 0 };
                         inode.rooted = inode.record.number == 1;
-                        inode.payload = extent_wire::PayloadTotals::default();
-                        inode.payload_end = 0;
+                        if !carry_payload {
+                            inode.payload = extent_wire::PayloadTotals::default();
+                            inode.payload_end = 0;
+                        }
+                    }
+                    if carry_payload {
+                        if let Some(last) = layout.carried.last_mut().filter(|last| {
+                            last.prior.end == rows.start && last.start + last.prior.len() == start
+                        }) {
+                            last.prior.end = rows.end;
+                        } else {
+                            layout.carried.push(CarriedInodes { prior: rows, start }, GFP_KERNEL)?;
+                        }
                     }
                     layout.reuses += 1;
                 }
@@ -1326,6 +1345,40 @@ fn scan_inode_layout(
     unsafe { cfs_account_indexed_layout_phase(sb, inode_start, IndexedLayoutPhase::InodeWalk) };
     walked?;
     Ok(layout)
+}
+
+fn carry_extent_owners(
+    prior: &[MountedInode],
+    staged: &mut [MountedInode],
+    carried: &[CarriedInodes],
+) -> Result {
+    // A reused inode leaf includes the exact records and accounting from
+    // the verified extent predecessor. Match owners only in the gaps.
+    let end = CarriedInodes { prior: prior.len()..prior.len(), start: staged.len() };
+    let (mut prior_cursor, mut staged_cursor) = (0, 0);
+    for run in carried.iter().chain(core::iter::once(&end)) {
+        let prior_gap = prior.get(prior_cursor..run.prior.start).ok_or(euclean())?;
+        let staged_gap = staged.get_mut(staged_cursor..run.start).ok_or(euclean())?;
+        let mut candidates = staged_gap.iter_mut().peekable();
+        for old in prior_gap.iter().filter(|inode| inode.payload_end != 0) {
+            while candidates.peek().is_some_and(|inode| inode.record.number < old.record.number) {
+                candidates.next();
+            }
+            let inode = candidates.next().ok_or(euclean())?;
+            if inode.record.number != old.record.number
+                || inode.record.mode & 0o170000 != old.record.mode & 0o170000
+                || inode.record.size < old.payload_end
+                || (inode.record.is_symlink() && inode.record.size != old.record.size)
+            {
+                return Err(euclean());
+            }
+            inode.payload = old.payload;
+            inode.payload_end = old.payload_end;
+        }
+        prior_cursor = run.prior.end;
+        staged_cursor = run.start + run.prior.len();
+    }
+    Ok(())
 }
 
 fn load_namespace(
@@ -1450,15 +1503,18 @@ fn load_namespace(
     let inode_capacity = prior_namespace.map_or(0, |prior| prior.inodes.len().saturating_add(1));
     const PARALLEL_INODE_THRESHOLD: usize = 16_384;
     let inode_cache = cache.map(|prior| &prior.inodes[..]);
+    let carry_payload = cache.zip(verified_mount).is_some_and(|(cached, verified)| {
+        core::ptr::eq(cached, verified)
+    });
     let parallel = writable && inode_capacity >= PARALLEL_INODE_THRESHOLD
         && prior_namespace.is_some_and(|prior| prior.checkpoint.directory_root != checkpoint.directory_root)
         // SAFETY: The query touches only the kernel CPU mask.
         && unsafe { cfs_indexed_can_parallel() };
-    let inode_reuses = if parallel {
+    let (inode_reuses, carried_inodes) = if parallel {
         let device = InodeScanDevice(sb);
         let (layout, ()) = indexed_parallel(
             sb,
-            move || device.scan(checkpoint, verify, inode_cache, inode_capacity),
+            move || device.scan(checkpoint, verify, inode_cache, carry_payload, inode_capacity),
             || load_directory(&mut mount, &mut claims.sorted, pages, false),
         )?;
         mount.inodes = layout.inodes;
@@ -1467,14 +1523,14 @@ fn load_namespace(
         // Both trees have passed wire validation. Check the relationships
         // using the successor's inode slots before the checkpoint can publish.
         unsafe { measure_layout(sb, IndexedLayoutPhase::LinkCheck, || mount.resolve_directory_links()) }?;
-        layout.reuses
+        (layout.reuses, layout.carried)
     } else {
-        let layout = scan_inode_layout(sb, checkpoint, verify, inode_cache, inode_capacity, pages)?;
+        let layout = scan_inode_layout(sb, checkpoint, verify, inode_cache, carry_payload, inode_capacity, pages)?;
         mount.inodes = layout.inodes;
         mount.inode_height = layout.height;
         claims.sorted = layout.claims;
         load_directory(&mut mount, &mut claims.sorted, pages, true)?;
-        layout.reuses
+        (layout.reuses, layout.carried)
     };
     mount.inode(1)?;
     // SAFETY: The device remains pinned through namespace validation.
@@ -1550,24 +1606,7 @@ fn load_namespace(
         }
         let extent_start = super::monotonic::now_ns();
         if let Some(previous) = verified_mount {
-            let mut staged = mount.inodes.iter_mut();
-            let mut next = staged.next();
-            for prior in previous.inodes.iter().filter(|inode| inode.payload_end != 0) {
-                while next.as_ref().is_some_and(|inode| inode.record.number < prior.record.number) {
-                    next = staged.next();
-                }
-                let inode = next.take().ok_or(euclean())?;
-                if inode.record.number != prior.record.number
-                    || inode.record.mode & 0o170000 != prior.record.mode & 0o170000
-                    || inode.record.size < prior.payload_end
-                    || (inode.record.is_symlink() && inode.record.size != prior.record.size)
-                {
-                    return Err(euclean());
-                }
-                inode.payload = prior.payload;
-                inode.payload_end = prior.payload_end;
-                next = staged.next();
-            }
+            carry_extent_owners(&previous.inodes, &mut mount.inodes, &carried_inodes)?;
             claims.payload = verified_extents.ok_or(euclean())?.payload;
         }
         for edit in extent_edits {
