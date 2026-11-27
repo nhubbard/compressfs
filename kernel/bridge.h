@@ -13,7 +13,8 @@ struct cfs_prepared;
 struct cfs_decoder;
 
 bool cfs_indexed_can_parallel(void);
-void cfs_indexed_parallel(struct super_block *sb, void (*worker)(void *),
+bool cfs_indexed_can_split_scan(void);
+void cfs_indexed_parallel(struct super_block *sb, bool measure, void (*worker)(void *),
 			  void *worker_context, void (*foreground)(void *),
 			  void *foreground_context);
 

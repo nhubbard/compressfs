@@ -486,7 +486,12 @@ bool cfs_indexed_can_parallel(void)
 	return num_online_cpus() > 1;
 }
 
-void cfs_indexed_parallel(struct super_block *sb, void (*worker)(void *),
+bool cfs_indexed_can_split_scan(void)
+{
+	return num_online_cpus() >= 4;
+}
+
+void cfs_indexed_parallel(struct super_block *sb, bool measure, void (*worker)(void *),
 			  void *worker_context, void (*foreground)(void *),
 			  void *foreground_context)
 {
@@ -495,12 +500,14 @@ void cfs_indexed_parallel(struct super_block *sb, void (*worker)(void *),
 		.s = s,
 		.run = worker,
 		.context = worker_context,
-		.measure = cfs_measuring_indexed_prepare(s),
+		.measure = measure && cfs_measuring_indexed_prepare(s),
 	};
 
-	atomic64_inc(&s->metrics[CFS_INDEXED_PARALLEL_SCANS]);
+	if (measure)
+		atomic64_inc(&s->metrics[CFS_INDEXED_PARALLEL_SCANS]);
 	INIT_WORK_ONSTACK(&job.work, cfs_indexed_parallel_worker);
-	queue_work(system_unbound_wq, &job.work);
+	/* A scan can wait for a copy, so use separate workqueue limits. */
+	queue_work(measure ? system_unbound_wq : system_dfl_long_wq, &job.work);
 	foreground(foreground_context);
 	flush_work(&job.work);
 	destroy_work_on_stack(&job.work);

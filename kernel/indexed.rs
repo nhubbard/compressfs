@@ -1433,8 +1433,10 @@ fn mounted_inode(checkpoint: IndexedCheckpoint, record: InodeRecord, leaf: u64, 
 
 unsafe extern "C" {
     fn cfs_indexed_can_parallel() -> bool;
+    fn cfs_indexed_can_split_scan() -> bool;
     fn cfs_indexed_parallel(
         sb: *mut c_void,
+        measure: bool,
         worker: unsafe extern "C" fn(*mut c_void),
         worker_context: *mut c_void,
         foreground: unsafe extern "C" fn(*mut c_void),
@@ -1464,6 +1466,7 @@ impl InodeScanDevice {
 // its result cross threads. The foreground keeps its exclusive local borrows.
 fn indexed_parallel<L: Send, R, A: Send, B>(
     sb: *mut c_void,
+    measure: bool,
     worker: L,
     foreground: R,
 ) -> Result<(A, B)>
@@ -1491,7 +1494,7 @@ where
     // synchronous bridge stops using both jobs before returning.
     unsafe {
         cfs_indexed_parallel(
-            sb, invoke::<L, A>, (&mut worker as *mut Job<L, A>).cast(),
+            sb, measure, invoke::<L, A>, (&mut worker as *mut Job<L, A>).cast(),
             invoke::<R, B>, (&mut foreground as *mut Job<R, B>).cast(),
         );
     }
@@ -1577,6 +1580,7 @@ fn reset_inode_links(inode: &mut MountedInode) {
 }
 
 fn append_cached_inodes(
+    sb: *mut c_void,
     layout: &mut InodeLayout,
     prior: &[MountedInode],
     rows: core::ops::Range<usize>,
@@ -1587,17 +1591,29 @@ fn append_cached_inodes(
     let source = &prior[rows.clone()];
     layout.inodes.reserve(source.len(), GFP_KERNEL)?;
     let destination = &mut layout.inodes.spare_capacity_mut()[..source.len()];
-    // Reset successor-only accounting as each verified row is copied so the
-    // spare table is filled with one pass over its memory.
-    for (slot, mut inode) in destination.iter_mut().zip(source.iter().copied()) {
-        if !carry_links {
-            reset_inode_links(&mut inode);
+    // Reset successor-only accounting while initializing the spare table.
+    let fill = |destination: &mut [core::mem::MaybeUninit<MountedInode>], source: &[MountedInode]| {
+        for (slot, mut inode) in destination.iter_mut().zip(source.iter().copied()) {
+            if !carry_links {
+                reset_inode_links(&mut inode);
+            }
+            if !carry_payload {
+                inode.payload = extent_wire::PayloadTotals::default();
+                inode.payload_end = 0;
+            }
+            slot.write(inode);
         }
-        if !carry_payload {
-            inode.payload = extent_wire::PayloadTotals::default();
-            inode.payload_end = 0;
-        }
-        slot.write(inode);
+        Ok(())
+    };
+    const PARALLEL_RUN_THRESHOLD: usize = 131_072;
+    // SAFETY: The query reads the kernel CPU mask.
+    if source.len() >= PARALLEL_RUN_THRESHOLD && unsafe { cfs_indexed_can_split_scan() } {
+        let middle = source.len() / 2;
+        let (first, second) = source.split_at(middle);
+        let (first_slots, second_slots) = destination.split_at_mut(middle);
+        indexed_parallel(sb, false, || fill(first_slots, first), || fill(second_slots, second))?;
+    } else {
+        fill(destination, source)?;
     }
     // SAFETY: Every new slot was initialized above and reserve covered the run.
     unsafe { layout.inodes.inc_len(source.len()) };
@@ -1673,7 +1689,7 @@ fn scan_inode_layout(
             match page {
                 Some(namespace_tree::DecodedLeaf::Inode(leaf)) => {
                     if let Some(run) = pending.take() {
-                        append_cached_inodes(&mut layout, cache.ok_or(euclean())?.0, run, carry_payload, carry_links)?;
+                        append_cached_inodes(sb, &mut layout, cache.ok_or(euclean())?.0, run, carry_payload, carry_links)?;
                     }
                     layout.branches[0].push(NamespaceBranch { first_entry: layout.inodes.len(), address }, GFP_KERNEL)?;
                     for record in leaf.records() {
@@ -1716,7 +1732,7 @@ fn scan_inode_layout(
                     if let Some(run) = pending.as_mut().filter(|run| run.end == rows.start) {
                         run.end = rows.end;
                     } else if let Some(run) = pending.replace(rows) {
-                        append_cached_inodes(&mut layout, prior, run, carry_payload, carry_links)?;
+                        append_cached_inodes(sb, &mut layout, prior, run, carry_payload, carry_links)?;
                     }
                 }
                 None => {
@@ -1732,7 +1748,7 @@ fn scan_inode_layout(
     );
     let loaded = walked.and_then(|()| {
         if let Some(run) = pending {
-            append_cached_inodes(&mut layout, cache.ok_or(euclean())?.0, run, carry_payload, carry_links)?;
+            append_cached_inodes(sb, &mut layout, cache.ok_or(euclean())?.0, run, carry_payload, carry_links)?;
         }
         Ok(())
     });
@@ -2071,7 +2087,7 @@ fn load_namespace(
         let layout = if multicore {
             let device = InodeScanDevice(sb);
             let (layout, ()) = indexed_parallel(
-                sb,
+                sb, true,
                 move || device.scan(checkpoint, verify, inode_cache, carry_payload, carry_links, inode_capacity, spare_inodes),
                 || load_directory(&mut mount, &mut claims.sorted, pages, false),
             )?;
@@ -2112,7 +2128,7 @@ fn load_namespace(
         let payload = unsafe { reserve_claim_map(sb, claim_cache.take(), previous.sorted.len()) }?;
         let device = InodeScanDevice(sb);
         let (layout, extents) = indexed_parallel(
-            sb,
+            sb, true,
             move || device.scan(checkpoint, verify, inode_cache, carry_payload, false, inode_capacity, spare_inodes),
             || collect_extent_claims(checkpoint, geometry, pages, read, payload),
         )?;
