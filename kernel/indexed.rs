@@ -246,6 +246,11 @@ impl IndexedMount {
         if !directory(self.inodes[parent].record) {
             return Err(euclean());
         }
+        self.account_link_to_child(parent, target)
+    }
+
+    // The caller has checked that the parent slot belongs to a directory.
+    fn account_link_to_child(&mut self, parent: usize, target: usize) -> Result {
         if directory(self.inodes[target].record) {
             if self.inodes[target].parent.replace(MountedInode::encode_parent(parent)?).is_some() {
                 return Err(euclean());
@@ -284,15 +289,21 @@ impl IndexedMount {
                 Some((number, slot)) if number == row.parent => slot,
                 _ => {
                     let slot = self.inode_index_from_hint(row.parent, row.parent_slot)?;
+                    if !directory(self.inodes[slot].record) {
+                        return Err(euclean());
+                    }
                     last_parent = Some((row.parent, slot));
                     slot
                 }
             };
             let target = self.inode_index_from_hint(row.inode, row.inode_slot)?;
-            self.account_directory_link(parent, target)?;
-            let row = &mut self.entries[index];
-            row.parent_slot = u32::try_from(parent).map_err(|_| euclean())?;
-            row.inode_slot = u32::try_from(target).map_err(|_| euclean())?;
+            let hints_match = row.parent_slot as usize == parent && row.inode_slot as usize == target;
+            self.account_link_to_child(parent, target)?;
+            if !hints_match {
+                let row = &mut self.entries[index];
+                row.parent_slot = u32::try_from(parent).map_err(|_| euclean())?;
+                row.inode_slot = u32::try_from(target).map_err(|_| euclean())?;
+            }
         }
         Ok(())
     }
