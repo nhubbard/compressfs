@@ -1485,6 +1485,51 @@ fn carry_extent_owners(
     Ok(())
 }
 
+fn verify_inode_accounting(
+    staged: &mut IndexedMount,
+    previous: Option<&IndexedMount>,
+    carried: &[CarriedInodes],
+) -> Result {
+    let allocated_matches = |inode: &MountedInode| {
+        inode.payload.allocated == inode.record.allocated
+    };
+    if let Some((previous, (logical, allocated))) =
+        previous.and_then(|prior| prior.totals.map(|totals| (prior, totals)))
+    {
+        // Each carried run retains identical records and payload accounting.
+        // Validate and sum only the gaps between those runs.
+        let end = CarriedInodes {
+            prior: previous.inodes.len()..previous.inodes.len(),
+            start: staged.inodes.len(),
+        };
+        let (mut prior_cursor, mut next_cursor) = (0, 0);
+        let (mut old_logical, mut old_allocated) = (logical, allocated);
+        let (mut new_logical, mut new_allocated) = (Some(0u64), Some(0u64));
+        for run in carried.iter().chain(core::iter::once(&end)) {
+            let old_gap = previous.inodes.get(prior_cursor..run.prior.start).ok_or(euclean())?;
+            let new_gap = staged.inodes.get(next_cursor..run.start).ok_or(euclean())?;
+            for inode in old_gap {
+                old_logical = old_logical.checked_sub(inode.record.size).ok_or(euclean())?;
+                old_allocated = old_allocated.checked_sub(inode.record.allocated).ok_or(euclean())?;
+            }
+            for inode in new_gap {
+                if !allocated_matches(inode) {
+                    return Err(euclean());
+                }
+                new_logical = new_logical.and_then(|bytes| bytes.checked_add(inode.record.size));
+                new_allocated = new_allocated.and_then(|bytes| bytes.checked_add(inode.record.allocated));
+            }
+            prior_cursor = run.prior.end;
+            next_cursor = run.start + run.prior.len();
+        }
+        staged.totals = new_logical.and_then(|bytes| bytes.checked_add(old_logical))
+            .zip(new_allocated.and_then(|bytes| bytes.checked_add(old_allocated)));
+    } else if staged.inodes.iter().any(|inode| !allocated_matches(inode)) {
+        return Err(euclean());
+    }
+    Ok(())
+}
+
 fn collect_extent_claims(
     checkpoint: IndexedCheckpoint,
     geometry: extent_wire::Geometry,
@@ -1891,18 +1936,13 @@ fn load_namespace(
         // A namespace transaction with a verified predecessor checks every
         // overlap while merging both checkpoints to rebuild free ranges.
         // Standalone loads still need to validate their own allocations.
-        if (verified_mount.is_none()
-            && claims
-                .sorted
-                .windows(2)
-                .any(|pair| pair[0].end() > pair[1].offset))
-            || mount
-                .inodes
-                .iter()
-                .any(|inode| inode.payload.allocated != inode.record.allocated)
+        if verified_mount.is_none()
+            && claims.sorted.windows(2).any(|pair| pair[0].end() > pair[1].offset)
         {
             return Err(euclean());
         }
+        let accounting_base = verified_mount.filter(|_| carry_payload && extent_edits.is_empty());
+        verify_inode_accounting(&mut mount, accounting_base, &carried_inodes)?;
     }
     Ok((mount, claims))
 }
@@ -2759,7 +2799,9 @@ unsafe fn validate_indexed_update(
         updated.space = space;
         updated.allocator = Some((claims, gaps));
         updated.current_gaps = current_gaps;
-        updated.update_totals();
+        if updated.totals.is_none() {
+            updated.update_totals();
+        }
         updated.roots = 2;
         if reuse_attributes {
             // SAFETY: The transaction pins the superblock through validation.
