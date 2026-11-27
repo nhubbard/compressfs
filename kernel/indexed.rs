@@ -1171,28 +1171,40 @@ unsafe extern "C" {
 }
 
 impl IndexedMount {
-    fn cached_directory_leaf(
+    fn cached_directory_subtree(
         &self,
         address: u64,
+        level: u8,
         lower: Key<'_>,
         cursor: &mut usize,
-    ) -> Option<namespace_tree::CachedLeaf<'_>> {
+    ) -> Option<namespace_tree::CachedSubtree<'_>> {
         let key = |entry: &Name| Key { number: entry.parent, name: self.label(entry) };
         let start = if self.entries.get(*cursor).is_some_and(|entry| {
-            entry.leaf == address && key(entry) == lower
+            key(entry) == lower
         }) {
             *cursor
         } else {
             self.directory_slot(lower.number, lower.name).ok()?
         };
-        if self.entries[start].leaf != address
-            || start.checked_sub(1).is_some_and(|index| self.entries[index].leaf == address)
-        {
-            return None;
-        }
-        let end = start + directory_leaf_len(&self.entries[start..]);
+        let end = if level == 0 {
+            if self.entries[start].leaf != address
+                || start.checked_sub(1).is_some_and(|index| self.entries[index].leaf == address)
+            {
+                return None;
+            }
+            start + directory_leaf_len(&self.entries[start..])
+        } else {
+            let branches = &self.directory_branches[usize::from(level - 1)];
+            let index = branches.binary_search_by_key(&start, |branch| branch.first_entry).ok()?;
+            if branches[index].address != address {
+                return None;
+            }
+            // The walk visits all branches at a given height in key order.
+            // The next branch at the same height starts after this subtree.
+            branches.get(index + 1).map_or(self.entries.len(), |branch| branch.first_entry)
+        };
         *cursor = end;
-        Some(namespace_tree::CachedLeaf {
+        Some(namespace_tree::CachedSubtree {
             first: key(&self.entries[start]),
             last: key(&self.entries[end - 1]),
             rows: start..end,
@@ -1307,7 +1319,7 @@ fn cached_inode_leaf<'a>(
     address: u64,
     lower: Key<'_>,
     cursor: &mut usize,
-) -> Option<namespace_tree::CachedLeaf<'a>> {
+) -> Option<namespace_tree::CachedSubtree<'a>> {
     let start = if inodes.get(*cursor).is_some_and(|inode| {
         inode.leaf == address && inode.record.number == lower.number
     }) {
@@ -1322,7 +1334,7 @@ fn cached_inode_leaf<'a>(
     }
     let end = start + cached_inode_leaf_len(&inodes[start..]);
     *cursor = end;
-    Some(namespace_tree::CachedLeaf {
+    Some(namespace_tree::CachedSubtree {
         first: Key { number: inodes[start].record.number, name: &[] },
         last: Key { number: inodes[end - 1].record.number, name: &[] },
         rows: start..end,
@@ -1396,7 +1408,11 @@ fn scan_inode_layout(
             // SAFETY: The caller pins the superblock through the inode walk.
             kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
         },
-        |address, lower| cached_inode_leaf(cache?, address, lower, &mut next_cached_row),
+        |address, level, lower| if level == 0 {
+            cached_inode_leaf(cache?, address, lower, &mut next_cached_row)
+        } else {
+            None
+        },
         |address, level, page| {
             // The root is visited first and its level determines every leaf depth.
             if layout.height == 0 {
@@ -1633,7 +1649,7 @@ fn load_namespace(
                     reads += 1;
                     read(offset, page)
                 },
-                |address, lower| cache?.cached_directory_leaf(address, lower, &mut cached_row),
+                |address, level, lower| cache?.cached_directory_subtree(address, level, lower, &mut cached_row),
                 |address, level, page| {
                     if verify {
                         claims.push(
@@ -1649,8 +1665,35 @@ fn load_namespace(
                         }
                         Some(namespace_tree::DecodedLeaf::Cached(rows)) => {
                             let prior = cache.ok_or(euclean())?;
-                            mount.add_cached_entries(prior, &prior.entries[rows], resolve)?;
-                            directory_reuses += 1;
+                            let successor_start = mount.entries.len();
+                            if level > 0 {
+                                for (old, new) in prior.directory_branches[..usize::from(level)]
+                                    .iter().zip(&mut mount.directory_branches)
+                                {
+                                    let start = old.partition_point(|branch| branch.first_entry < rows.start);
+                                    let end = old.partition_point(|branch| branch.first_entry < rows.end);
+                                    for branch in &old[start..end] {
+                                        new.push(DirectoryBranch {
+                                            first_entry: successor_start + (branch.first_entry - rows.start),
+                                            address: branch.address,
+                                        }, GFP_KERNEL)?;
+                                        if verify && branch.address != address {
+                                            claims.push(PagedClaim::metadata(branch.address, Index::Directory as u32), GFP_KERNEL)?;
+                                        }
+                                    }
+                                }
+                            }
+                            let entries = &prior.entries[rows];
+                            let mut remaining = entries;
+                            while let Some(first) = remaining.first() {
+                                let count = directory_leaf_len(remaining);
+                                if verify && level > 0 {
+                                    claims.push(PagedClaim::metadata(first.leaf, Index::Directory as u32), GFP_KERNEL)?;
+                                }
+                                directory_reuses += 1;
+                                remaining = &remaining[count..];
+                            }
+                            mount.add_cached_entries(prior, entries, resolve)?;
                         }
                         None if writable => {
                             // Preorder traversal reaches each branch before its first entry.

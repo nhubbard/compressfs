@@ -263,7 +263,7 @@ pub(crate) enum DecodedLeaf<'a> {
     Cached(core::ops::Range<usize>),
 }
 
-pub(crate) struct CachedLeaf<'a> {
+pub(crate) struct CachedSubtree<'a> {
     pub first: Key<'a>,
     pub last: Key<'a>,
     pub rows: core::ops::Range<usize>,
@@ -279,12 +279,13 @@ pub(crate) fn walk<E: From<Invalid>>(
     read: impl FnMut(u64, &mut Page) -> Result<(), E>,
     mut visit: impl FnMut(u64, Option<&Page>) -> Result<(), E>,
 ) -> Result<(), E> {
-    walk_selected(root, index, geometry, None, scratch, read, |_, _| None, |address, _, leaf| {
+    walk_selected(root, index, geometry, None, scratch, read, |_, _, _| None, |address, _, leaf| {
         visit(address, leaf.map(|(page, _)| page))
     })
 }
 
 /// Visit branches before their children with the verified level of each node.
+/// A cached subtree replaces the visits for all its descendants.
 #[allow(dead_code, reason = "used by the kernel namespace loader")]
 pub(crate) fn walk_nodes<'cache, E: From<Invalid>>(
     root: u64,
@@ -292,7 +293,7 @@ pub(crate) fn walk_nodes<'cache, E: From<Invalid>>(
     geometry: Geometry,
     scratch: &mut [Page],
     read: impl FnMut(u64, &mut Page) -> Result<(), E>,
-    cached: impl FnMut(u64, Key<'_>) -> Option<CachedLeaf<'cache>>,
+    cached: impl FnMut(u64, u8, Key<'_>) -> Option<CachedSubtree<'cache>>,
     mut visit: impl FnMut(u64, u8, Option<DecodedLeaf<'_>>) -> Result<(), E>,
 ) -> Result<(), E> {
     walk_selected(root, index, geometry, None, scratch, read, cached, |address, level, leaf| {
@@ -317,7 +318,7 @@ pub(crate) fn walk_directory<E: From<Invalid>>(
         Some(Selection::Number(parent)),
         scratch,
         read,
-        |_, _| None,
+        |_, _, _| None,
         |address, _, leaf| leaf.map_or(Ok(()), |(page, _)| visit(address, page)),
     )
 }
@@ -336,7 +337,7 @@ pub(crate) fn walk_attributes<E: From<Invalid>>(
     let selection = name.map_or(Selection::Number(inode), |name| {
         Selection::Exact(Key { number: inode, name })
     });
-    walk_selected(root, Index::Attribute, geometry, Some(selection), scratch, read, |_, _| None,
+    walk_selected(root, Index::Attribute, geometry, Some(selection), scratch, read, |_, _, _| None,
         |address, _, leaf| leaf.map_or(Ok(()), |(page, _)| visit(address, page)))
 }
 
@@ -353,7 +354,7 @@ fn walk_selected<'cache, E: From<Invalid>>(
     selection: Option<Selection<'_>>,
     scratch: &mut [Page],
     mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
-    mut cached: impl FnMut(u64, Key<'_>) -> Option<CachedLeaf<'cache>>,
+    mut cached: impl FnMut(u64, u8, Key<'_>) -> Option<CachedSubtree<'cache>>,
     mut visit: impl FnMut(u64, u8, Option<(&Page, DecodedLeaf<'_>)>) -> Result<(), E>,
 ) -> Result<(), E> {
     fn descend<'cache, E: From<Invalid>>(
@@ -363,7 +364,7 @@ fn walk_selected<'cache, E: From<Invalid>>(
         selection: Option<Selection<'_>>,
         scratch: &mut [Page],
         read: &mut impl FnMut(u64, &mut Page) -> Result<(), E>,
-        cached: &mut impl FnMut(u64, Key<'_>) -> Option<CachedLeaf<'cache>>,
+        cached: &mut impl FnMut(u64, u8, Key<'_>) -> Option<CachedSubtree<'cache>>,
         visit: &mut impl FnMut(u64, u8, Option<(&Page, DecodedLeaf<'_>)>) -> Result<(), E>,
     ) -> Result<(), E> {
         if !geometry.contains_page(reference.address) {
@@ -372,10 +373,10 @@ fn walk_selected<'cache, E: From<Invalid>>(
         let (page, remaining) = scratch
             .split_first_mut()
             .ok_or(Invalid("namespace walk scratch exhausted"))?;
-        if reference.level == Some(0) {
-            if let Some(leaf) = reference.lower.and_then(|lower| cached(reference.address, lower)) {
-                reference.validate_bounds(leaf.first, leaf.last)?;
-                return visit(reference.address, 0, Some((page, DecodedLeaf::Cached(leaf.rows))));
+        if let Some((level, lower)) = reference.level.zip(reference.lower) {
+            if let Some(subtree) = cached(reference.address, level, lower) {
+                reference.validate_bounds(subtree.first, subtree.last)?;
+                return visit(reference.address, level, Some((page, DecodedLeaf::Cached(subtree.rows))));
             }
         }
         read(reference.address, page)?;
