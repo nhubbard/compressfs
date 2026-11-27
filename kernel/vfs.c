@@ -1552,6 +1552,9 @@ static void cfs_evict_inode(struct inode *inode)
 {
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
 	unsigned long index = inode->i_ino - CFS_FIRST_INO;
+	/* Empty regular files can run the inode-only retirement path. */
+	bool empty_indexed_file = s->commit.version == CFS_INDEXED_VERSION &&
+				  S_ISREG(inode->i_mode) && !inode->i_blocks;
 
 	truncate_inode_pages_final(&inode->i_data);
 	clear_inode(inode);
@@ -1567,6 +1570,7 @@ static void cfs_evict_inode(struct inode *inode)
 		spin_unlock(&s->orphan_lock);
 	}
 	queue_delayed_work(system_freezable_wq, &s->orphan_work,
+			   empty_indexed_file ? 0 :
 			   msecs_to_jiffies(CFS_ORPHAN_DELAY_MS));
 }
 
