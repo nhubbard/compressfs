@@ -488,6 +488,11 @@ a volume sample.
   `indexed_retained_delta_merges` counts successful uses of that path.
   A visibility-only replacement keeps the payload allocation shared
   after checking that all storage fields match the predecessor.
+  The allocator can also cache the free ranges of the current root.
+  It removes new blocks from that map to find space free in both
+  retained roots, then adds predecessor-only blocks to derive the
+  successor's single-root map. This map is installed after publication
+  and is separate from the ranges available for immediate allocation.
   Mount verification and transactions without a complete claim delta
   use the full check.
 - `indexed_claim_buffer_reuses` counts staged claim maps built in a

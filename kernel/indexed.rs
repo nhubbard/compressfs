@@ -161,6 +161,7 @@ struct IndexedMount {
     recompressible_offsets: Option<KVVec<u64>>,
     roots: u32,
     allocator: Option<(PagedClaims, PagedGaps)>,
+    current_gaps: Option<PagedGaps>,
     claim_cache: KVVec<PagedClaim>,
     spare_inodes: KVVec<MountedInode>,
     encoder: super::zstd::Encoder,
@@ -700,6 +701,7 @@ unsafe fn reserve_claim_map(
 struct ClaimDelta {
     added: KVVec<PagedClaim>,
     shared_offsets: KVVec<u64>,
+    retired: PagedGaps,
     retained_payload_bytes: u64,
     retained_metadata_bytes: u64,
 }
@@ -821,6 +823,7 @@ fn merge_verified_claims(
                 delta.shared_offsets.push(claim.offset, GFP_KERNEL)?;
                 continue;
             }
+            delta.retired.push(claim.offset..claim.end(), GFP_KERNEL)?;
             if claim.is_payload() {
                 delta.retained_payload_bytes = delta.retained_payload_bytes
                     .checked_add(claim.allocated()).ok_or(euclean())?;
@@ -1472,6 +1475,7 @@ fn load_namespace(
         recompressible_offsets: None,
         roots: 1,
         allocator: None,
+        current_gaps: None,
         claim_cache: KVVec::new(),
         spare_inodes: KVVec::new(),
         encoder: super::zstd::Encoder::default(),
@@ -2324,23 +2328,33 @@ unsafe fn verify_retained_claims(
     current: &PagedClaims,
     capacity: u64,
     delta: Option<&ClaimDelta>,
-) -> Result<(PagedSpace, PagedGaps)> {
-    let mut gaps = PagedGaps::new();
+    current_gaps: Option<&PagedGaps>,
+) -> Result<(PagedSpace, PagedGaps, Option<PagedGaps>)> {
     let started = super::monotonic::now_ns();
     let mut used_delta = false;
-    let build = || -> Result<(PagedSpace, PagedGaps)> {
+    let mut build = || -> Result<_> {
         if let Some(delta) = delta {
-            if let Some(space) = merge_retained_delta(&current.sorted, delta, next.payload, capacity, &mut gaps)? {
+            let mut initial = PagedGaps::new();
+            let predecessor = if let Some(gaps) = current_gaps {
+                gaps
+            } else {
+                merge_paged_claims(current, &[], capacity, |gap| {
+                    initial.push(gap, GFP_KERNEL)?;
+                    Ok(())
+                })?;
+                &initial
+            };
+            if let Some(result) = merge_retained_gaps(predecessor, &current.sorted, delta, next.payload, capacity)? {
                 used_delta = true;
-                return Ok((space, gaps));
+                return Ok(result);
             }
-            gaps.truncate(0);
         }
+        let mut gaps = PagedGaps::new();
         let space = merge_paged_claims(next, &current.sorted, capacity, |gap| {
             gaps.push(gap, GFP_KERNEL)?;
             Ok(())
         })?;
-        Ok((space, gaps))
+        Ok((space, gaps, None))
     };
     let result = build();
     // SAFETY: The caller keeps the superblock pinned.
@@ -2348,60 +2362,91 @@ unsafe fn verify_retained_claims(
     result
 }
 
-// Unchanged claims were copied verbatim from the verified predecessor.
-// Removed claims still occupy space in the retained checkpoint. Only new
-// claims need to be inserted into the predecessor's physical layout.
-fn merge_retained_delta(
-    mut prior: &[PagedClaim],
+// The predecessor map describes one verified root. Subtracting new
+// allocations gives the free space for both retained roots. Adding back
+// the predecessor-only allocations gives the successor's single-root map.
+fn merge_retained_gaps(
+    predecessor: &[core::ops::Range<u64>],
+    prior_claims: &[PagedClaim],
     delta: &ClaimDelta,
     payload: extent_wire::PayloadTotals,
     capacity: u64,
-    gaps: &mut PagedGaps,
-) -> Result<Option<PagedSpace>> {
+) -> Result<Option<(PagedSpace, PagedGaps, Option<PagedGaps>)>> {
+    let mut retained = PagedGaps::new();
     let mut space = PagedSpace {
         payload,
         retained_payload_bytes: delta.retained_payload_bytes,
         retained_metadata_bytes: delta.retained_metadata_bytes,
         ..PagedSpace::default()
     };
-    let mut cursor = START;
-    let mut account = |claims: &[PagedClaim]| -> Result {
-        for claim in claims {
-            if claim.offset < cursor || claim.end() > capacity {
-                return Err(euclean());
-            }
-            if cursor < claim.offset {
-                gaps.push(cursor..claim.offset, GFP_KERNEL)?;
-                space.add_gap(claim.offset - cursor);
-            }
-            cursor = claim.end();
+    let mut add_gap = |gap: core::ops::Range<u64>| -> Result {
+        if !gap.is_empty() {
+            space.add_gap(gap.end - gap.start);
+            retained.push(gap, GFP_KERNEL)?;
         }
         Ok(())
     };
-    for added in &delta.added {
-        let count = prior.partition_point(|claim| claim.offset < added.offset);
-        let (before, after) = prior.split_at(count);
-        prior = if let Some((old, remaining)) = after.split_first()
-            .filter(|(claim, _)| claim.offset == added.offset)
+    let mut additions = delta.added.iter().filter(|claim| {
+        delta.shared_offsets.binary_search(&claim.offset).is_err()
+    }).peekable();
+    let mut previous_added_end = START;
+    for claim in &delta.added {
+        if claim.offset < previous_added_end || claim.end() > capacity {
+            return Err(euclean());
+        }
+        previous_added_end = claim.end();
+        if delta.shared_offsets.binary_search(&claim.offset).is_ok()
+            && !prior_claims.binary_search_by_key(&claim.offset, |old| old.offset)
+                .is_ok_and(|index| claim.same_allocation(&prior_claims[index]))
         {
-            if delta.shared_offsets.binary_search(&added.offset).is_err()
-                || !added.same_allocation(old)
-            {
+            return Ok(None);
+        }
+    }
+    for gap in predecessor {
+        let mut start = gap.start;
+        while let Some(claim) = additions.peek().filter(|claim| claim.offset < gap.end) {
+            if claim.offset < start || claim.end() > gap.end {
                 return Ok(None);
             }
-            remaining
-        } else {
-            after
-        };
-        account(before)?;
-        account(core::slice::from_ref(added))?;
+            add_gap(start..claim.offset)?;
+            start = claim.end();
+            additions.next();
+        }
+        add_gap(start..gap.end)?;
     }
-    account(prior)?;
-    if cursor < capacity {
-        gaps.push(cursor..capacity, GFP_KERNEL)?;
-        space.add_gap(capacity - cursor);
+    if additions.next().is_some() {
+        return Ok(None);
     }
-    Ok(Some(space))
+
+    let mut successor = PagedGaps::new();
+    let mut retired = delta.retired.iter().peekable();
+    for gap in &retained {
+        while let Some(range) = retired.next_if(|range| range.start < gap.start) {
+            extend_free_gap(&mut successor, range.clone())?;
+        }
+        extend_free_gap(&mut successor, gap.clone())?;
+    }
+    for range in retired {
+        extend_free_gap(&mut successor, range.clone())?;
+    }
+    // The auxiliary map is optional for heavily fragmented volumes.
+    const MAX_CACHED_RANGES: usize = 1 << 18;
+    let cache = (successor.len() <= MAX_CACHED_RANGES).then_some(successor);
+    Ok(Some((space, retained, cache)))
+}
+
+fn extend_free_gap(gaps: &mut PagedGaps, range: core::ops::Range<u64>) -> Result {
+    if let Some(last) = gaps.last_mut() {
+        if last.end > range.start {
+            return Err(euclean());
+        }
+        if last.end == range.start {
+            last.end = range.end;
+            return Ok(());
+        }
+    }
+    gaps.push(range, GFP_KERNEL)?;
+    Ok(())
 }
 
 // The inode editor stages a same-shape replacement, with old pages visited
@@ -2537,21 +2582,21 @@ unsafe fn prepare_indexed_attrs(
             return Err(euclean());
         }
         // SAFETY: The device is pinned for checkpoint validation.
-        let (space, gaps) =
-            unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity, validate_changed_path.then_some(&delta)) }?;
-        Ok((claims, gaps, space, inode_pages))
+        let (space, gaps, current_gaps) =
+            unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity, validate_changed_path.then_some(&delta), mount.current_gaps.as_ref()) }?;
+        Ok((claims, gaps, current_gaps, space, inode_pages))
     })();
     // SAFETY: The caller pins the device until accounting and publication complete.
     unsafe { super::cfs_account_indexed_checkpoint(sb, started, true) };
     mount.claim_cache = claim_cache;
-    let (claims, gaps, space, inode_pages) = checked?;
+    let (claims, gaps, current_gaps, space, inode_pages) = checked?;
     let new_leaf = new_leaf.ok_or(euclean())?;
     let staged = KBox::new(IndexedUpdate {
         current,
         next,
         attribute_roots: mount.attribute_root.map(|root| (root, root)),
         changes: IndexedChanges::Attributes(IndexedAttributeEdits {
-            edited, new_leaf, expected, inode_pages, claims, gaps, space,
+            edited, new_leaf, expected, inode_pages, claims, gaps, current_gaps, space,
         }),
         slot: Buffer::new(PAGE)?,
         deferred_chunks: 0,
@@ -2631,10 +2676,11 @@ unsafe fn validate_indexed_update(
             verify_retained_attribute_values(&updated.attribute_allocations, &mount.attribute_allocations)?;
         }
         // SAFETY: The device is pinned for checkpoint validation.
-        let (space, gaps) =
-            unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity, use_delta.then_some(&delta)) }?;
+        let (space, gaps, current_gaps) =
+            unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity, use_delta.then_some(&delta), mount.current_gaps.as_ref()) }?;
         updated.space = space;
         updated.allocator = Some((claims, gaps));
+        updated.current_gaps = current_gaps;
         updated.update_totals();
         updated.roots = 2;
         if reuse_attributes {
@@ -2762,6 +2808,7 @@ struct IndexedAttributeEdits {
     inode_pages: KVVec<PagedClaim>,
     claims: PagedClaims,
     gaps: PagedGaps,
+    current_gaps: Option<PagedGaps>,
     space: PagedSpace,
 }
 
@@ -2892,7 +2939,7 @@ unsafe fn prepare_indexed_write_delta(
             return Err(euclean());
         }
         // SAFETY: The published predecessor and new claims remain pinned until validation ends.
-        let (space, gaps) = unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity, Some(&delta)) }?;
+        let (space, gaps, current_gaps) = unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity, Some(&delta), mount.current_gaps.as_ref()) }?;
         let (logical, allocated) = mount.totals.ok_or(euclean())?;
         let logical = logical.checked_sub(prior.record.size).ok_or(euclean())?
             .checked_add(expected.size);
@@ -2913,7 +2960,7 @@ unsafe fn prepare_indexed_write_delta(
         Ok(IndexedWriteEdits {
             inode,
             metadata: IndexedAttributeEdits {
-                edited: verified.index, new_leaf: verified.leaf, expected, inode_pages, claims, gaps, space,
+                edited: verified.index, new_leaf: verified.leaf, expected, inode_pages, claims, gaps, current_gaps, space,
             },
             totals,
             orphan_bytes,
@@ -2962,6 +3009,7 @@ fn install_inode_checkpoint(mount: &mut IndexedMount, next: IndexedCheckpoint, a
     if let Some((old_claims, _)) = mount.allocator.replace((attrs.claims, attrs.gaps)) {
         recycle_claim_map(&mut mount.claim_cache, old_claims.sorted);
     }
+    mount.current_gaps = attrs.current_gaps;
     mount.space = attrs.space;
     mount.roots = 2;
 }
