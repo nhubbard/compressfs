@@ -156,6 +156,19 @@ struct Name {
     len: u8,
 }
 
+#[derive(Default)]
+struct SpareDirectory {
+    entries: KVVec<Name>,
+    names: KVVec<u8>,
+    matches: KVVec<CarriedInodes>,
+}
+
+#[derive(Default)]
+struct DirectoryCursor {
+    rows: usize,
+    bytes: usize,
+}
+
 type InodeBranches = KVVec<KVVec<NamespaceBranch>>;
 type NamespaceBranches = [KVVec<NamespaceBranch>; namespace_tree::MAX_LEVEL as usize];
 
@@ -225,8 +238,7 @@ struct IndexedMount {
     claim_segments: ClaimSegments,
     spare_inodes: SpareInodes,
     next_spare_matches: KVVec<core::ops::Range<usize>>,
-    spare_directory: (KVVec<Name>, KVVec<u8>),
-    next_directory_prefix: usize,
+    spare_directory: SpareDirectory,
     encoder: super::zstd::Encoder,
     encode_output: Option<Buffer>,
     write_scratch: Option<Buffer>,
@@ -315,7 +327,7 @@ impl IndexedMount {
         Ok(())
     }
 
-    fn add_entry(&mut self, leaf: u64, entry: DirectoryRecord<'_>, resolve: bool) -> Result {
+    fn add_entry(&mut self, leaf: u64, entry: DirectoryRecord<'_>, resolve: bool, cursor: &mut DirectoryCursor) -> Result {
         let (parent, target) = if resolve {
             let parent = self.inode_index(entry.parent)?;
             let target = self.inode_index(entry.inode)?;
@@ -324,13 +336,19 @@ impl IndexedMount {
         } else {
             (0, 0)
         };
-        let start = self.names.len();
-        self.names.extend_from_slice(entry.name, GFP_KERNEL)?;
-        self.entries.push(Name {
+        let start = cursor.bytes;
+        self.write_directory_names(entry.name, cursor)?;
+        let row = Name {
             leaf, parent: entry.parent, inode: entry.inode, start,
             parent_slot: parent, inode_slot: target,
             len: u8::try_from(entry.name.len()).map_err(|_| euclean())?,
-        }, GFP_KERNEL)?;
+        };
+        if let Some(slot) = self.entries.get_mut(cursor.rows) {
+            *slot = row;
+        } else {
+            self.entries.push(row, GFP_KERNEL)?;
+        }
+        cursor.rows += 1;
         Ok(())
     }
 
@@ -532,15 +550,42 @@ impl IndexedMount {
         Ok(true)
     }
 
-    fn add_cached_entries(&mut self, sb: *mut c_void, prior: &Self, rows: &[Name], resolve: bool) -> Result {
+    fn write_directory_names(&mut self, bytes: &[u8], cursor: &mut DirectoryCursor) -> Result {
+        let overwrite = bytes.len().min(self.names.len().saturating_sub(cursor.bytes));
+        if overwrite != 0 {
+            self.names[cursor.bytes..cursor.bytes + overwrite].copy_from_slice(&bytes[..overwrite]);
+        }
+        self.names.extend_from_slice(&bytes[overwrite..], GFP_KERNEL)?;
+        cursor.bytes += bytes.len();
+        Ok(())
+    }
+
+    fn add_cached_entries(&mut self, sb: *mut c_void, prior: &Self, rows: &[Name], resolve: bool, cursor: &mut DirectoryCursor) -> Result {
         let (first, last) = (rows.first().ok_or(euclean())?, rows.last().ok_or(euclean())?);
         let end = last.start.checked_add(usize::from(last.len)).ok_or(euclean())?;
         let bytes = prior.names.get(first.start..end).ok_or(euclean())?;
-        let base = self.names.len();
-        self.names.extend_from_slice(bytes, GFP_KERNEL)?;
+        let base = cursor.bytes;
+        self.write_directory_names(bytes, cursor)?;
         if !resolve {
-            self.entries.reserve(rows.len(), GFP_KERNEL)?;
-            let slots = &mut self.entries.spare_capacity_mut()[..rows.len()];
+            let extending = cursor.rows == self.entries.len();
+            let slots = if extending {
+                self.entries.reserve(rows.len(), GFP_KERNEL)?;
+                &mut self.entries.spare_capacity_mut()[..rows.len()]
+            } else {
+                let end = cursor.rows.checked_add(rows.len()).ok_or(EOVERFLOW)?;
+                if end > self.entries.len() {
+                    self.entries.resize(end, *first, GFP_KERNEL)?;
+                }
+                let initialized = &mut self.entries[cursor.rows..end];
+                // SAFETY: The mutable view covers only initialized Copy rows
+                // with the same size and alignment.
+                unsafe {
+                    slice::from_raw_parts_mut(
+                        initialized.as_mut_ptr().cast::<core::mem::MaybeUninit<Name>>(),
+                        initialized.len(),
+                    )
+                }
+            };
             // Rebase into the copied byte range even when the new base is lower.
             let shift = base.wrapping_sub(first.start);
             let fill = |slots: &mut [core::mem::MaybeUninit<Name>], rows: &[Name]| {
@@ -559,8 +604,11 @@ impl IndexedMount {
             } else {
                 fill(slots, rows)?;
             }
-            // SAFETY: Every slot in the reserved run has been initialized.
-            unsafe { self.entries.inc_len(rows.len()) };
+            if extending {
+                // SAFETY: Every slot in the reserved run has been initialized.
+                unsafe { self.entries.inc_len(rows.len()) };
+            }
+            cursor.rows += rows.len();
             return Ok(());
         }
         let mut parent_slot = None;
@@ -584,13 +632,8 @@ impl IndexedMount {
                 ..*row
             }, GFP_KERNEL)?;
         }
+        cursor.rows += rows.len();
         Ok(())
-    }
-
-    fn trim_directory_prefix(&mut self, count: usize) {
-        self.entries.truncate(count);
-        let bytes = self.entries.last().map_or(0, |row| row.start + usize::from(row.len));
-        self.names.truncate(bytes);
     }
 
     fn flush_cached_directory(
@@ -598,19 +641,33 @@ impl IndexedMount {
         sb: *mut c_void,
         prior: &Self,
         mut rows: core::ops::Range<usize>,
-        prefix_pending: &mut bool,
+        cursor: &mut DirectoryCursor,
+        matches: &[CarriedInodes],
     ) -> Result {
-        if core::mem::take(prefix_pending) {
-            // The spare prefix matches the live directory. Use it only
-            // where this walk also verified the same leading rows.
-            let count = if rows.start == 0 { self.entries.len().min(rows.len()) } else { 0 };
-            self.trim_directory_prefix(count);
-            rows.start += count;
+        let first = matches.partition_point(|run| run.start + run.prior.len() <= rows.start);
+        for run in matches[first..].iter().take_while(|run| run.start < rows.end) {
+            let start = rows.start.max(run.start);
+            let end = rows.end.min(run.start + run.prior.len());
+            let old = run.prior.start + (start - run.start);
+            let next = cursor.rows + (start - rows.start);
+            let next_bytes = cursor.bytes + (prior.entries[start].start - prior.entries[rows.start].start);
+            // Compose the two verified walks. The old backing rows can
+            // stay in place only if both row positions and byte offsets match.
+            if old != next || self.entries[old].start != next_bytes {
+                continue;
+            }
+            if start > rows.start {
+                self.add_cached_entries(sb, prior, &prior.entries[rows.start..start], false, cursor)?;
+            }
+            cursor.rows += end - start;
+            let last = &self.entries[cursor.rows - 1];
+            cursor.bytes = last.start + usize::from(last.len);
+            rows.start = end;
         }
-        if rows.is_empty() {
-            return Ok(());
+        if !rows.is_empty() {
+            self.add_cached_entries(sb, prior, &prior.entries[rows], false, cursor)?;
         }
-        self.add_cached_entries(sb, prior, &prior.entries[rows], false)
+        Ok(())
     }
 
     fn reuse_directory_links(&mut self, prior: &Self) -> Result {
@@ -2288,7 +2345,7 @@ fn load_namespace(
     claim_cache: Option<&mut KVVec<PagedClaim>>,
     delta: Option<&mut ClaimDelta>,
     spare_inodes: SpareInodes,
-    spare_directory: (KVVec<Name>, KVVec<u8>),
+    spare_directory: SpareDirectory,
     pages: &mut [extent_wire::Page],
 ) -> Result<(KBox<IndexedMount>, PagedClaims)> {
     // SAFETY: The read-only policy is fixed when the module loads.
@@ -2299,7 +2356,7 @@ fn load_namespace(
     let mut directory_reuses = 0;
     let mut directory_runs = KVVec::<CarriedInodes>::new();
     let mut claims = PagedClaims::default();
-    let (entries, names) = spare_directory;
+    let SpareDirectory { entries, names, mut matches } = spare_directory;
     // Keep the successor off the stack during recursive namespace walks.
     let mut mount = KBox::new(IndexedMount {
         verified: verify,
@@ -2329,7 +2386,6 @@ fn load_namespace(
         spare_inodes: SpareInodes::default(),
         next_spare_matches: KVVec::new(),
         spare_directory: Default::default(),
-        next_directory_prefix: 0,
         encoder: super::zstd::Encoder::default(),
         encode_output: None,
         write_scratch: None,
@@ -2353,13 +2409,17 @@ fn load_namespace(
             mount.reuse_directory_links(previous)?;
         } else {
             if resolve || cache.is_none() {
-                mount.trim_directory_prefix(0);
+                mount.entries.truncate(0);
+                mount.names.truncate(0);
+                matches.truncate(0);
             }
             if let Some(prior) = prior_namespace {
                 let entries = prior.entries.len().saturating_add(1);
                 let names = prior.names.len().saturating_add(directory_page::NAME_MAX);
                 if mount.entries.capacity() < entries || mount.names.capacity() < names {
-                    mount.trim_directory_prefix(0);
+                    mount.entries.truncate(0);
+                    mount.names.truncate(0);
+                    matches.truncate(0);
                 }
                 let bytes = entries.saturating_mul(size_of::<Name>()).saturating_add(names);
                 if bytes > DIRECTORY_SPARE_MAX_BYTES / 2 {
@@ -2374,7 +2434,7 @@ fn load_namespace(
                     mount.names.reserve(names.saturating_sub(mount.names.len()), GFP_KERNEL)?;
                 }
             }
-            let mut prefix_pending = !mount.entries.is_empty();
+            let mut cursor = DirectoryCursor::default();
             let mut reads = 0;
             let mut cached_row = 0;
             let mut pending: Option<core::ops::Range<usize>> = None;
@@ -2399,18 +2459,15 @@ fn load_namespace(
                         Some(namespace_tree::DecodedLeaf::Directory(leaf)) => {
                             if let Some(run) = pending.take() {
                                 let prior = cache.ok_or(euclean())?;
-                                mount.flush_cached_directory(sb, prior, run, &mut prefix_pending)?;
-                            }
-                            if core::mem::take(&mut prefix_pending) {
-                                mount.trim_directory_prefix(0);
+                                mount.flush_cached_directory(sb, prior, run, &mut cursor, &matches)?;
                             }
                             for entry in leaf.records() {
-                                mount.add_entry(address, entry, resolve)?;
+                                mount.add_entry(address, entry, resolve, &mut cursor)?;
                             }
                         }
                         Some(namespace_tree::DecodedLeaf::Cached(rows)) => {
                             let prior = cache.ok_or(euclean())?;
-                            let successor_start = (if prefix_pending { 0 } else { mount.entries.len() }) + pending.as_ref().map_or(0, |run| run.len());
+                            let successor_start = cursor.rows + pending.as_ref().map_or(0, |run| run.len());
                             if level > 0 {
                                 for (old, new) in prior.directory_branches[..usize::from(level)]
                                     .iter().zip(&mut mount.directory_branches)
@@ -2448,17 +2505,17 @@ fn load_namespace(
                                 remaining = &remaining[count..];
                             }
                             if resolve {
-                                mount.add_cached_entries(sb, prior, entries, true)?;
+                                mount.add_cached_entries(sb, prior, entries, true, &mut cursor)?;
                             } else if let Some(run) = pending.as_mut().filter(|run| run.end == rows.start) {
                                 run.end = rows.end;
                             } else if let Some(run) = pending.replace(rows) {
-                                mount.flush_cached_directory(sb, prior, run, &mut prefix_pending)?;
+                                mount.flush_cached_directory(sb, prior, run, &mut cursor, &matches)?;
                             }
                         }
                         None if writable => {
                             // Preorder traversal reaches each branch before its first entry.
                             mount.directory_branches[usize::from(level - 1)].push(
-                                NamespaceBranch { first_entry: (if prefix_pending { 0 } else { mount.entries.len() }) + pending.as_ref().map_or(0, |run| run.len()), address },
+                                NamespaceBranch { first_entry: cursor.rows + pending.as_ref().map_or(0, |run| run.len()), address },
                                 GFP_KERNEL,
                             )?;
                         }
@@ -2473,11 +2530,10 @@ fn load_namespace(
             walked?;
             if let Some(run) = pending {
                 let prior = cache.ok_or(euclean())?;
-                mount.flush_cached_directory(sb, prior, run, &mut prefix_pending)?;
+                mount.flush_cached_directory(sb, prior, run, &mut cursor, &matches)?;
             }
-            if prefix_pending {
-                mount.trim_directory_prefix(0);
-            }
+            mount.entries.truncate(cursor.rows);
+            mount.names.truncate(cursor.bytes);
         }
         // SAFETY: The device is pinned for the whole verification pass.
         unsafe { cfs_account_indexed_layout_phase(sb, directory_start, IndexedLayoutPhase::DirectoryWalk) };
@@ -2527,9 +2583,7 @@ fn load_namespace(
         unsafe { measure_layout(sb, IndexedLayoutPhase::LinkCheck, || {
             if let Some(prior) = verified_mount.filter(|_| carry_links) {
                 if mount.reuse_edited_directory_links(prior, &layout.carried, &directory_runs)? {
-                    if let Some(run) = directory_runs.first().filter(|run| run.start == 0 && run.prior.start == 0) {
-                        mount.next_directory_prefix = run.prior.len();
-                    }
+                    mount.spare_directory.matches = core::mem::take(&mut directory_runs);
                     links_verified = true;
                     return Ok(());
                 }
@@ -3775,13 +3829,14 @@ fn apply_indexed_update(mount: &mut IndexedMount, mut updated: KBox<IndexedMount
         // The preceding directory rows can become scratch only after commit.
         let entries_bytes = mount.entries.capacity().saturating_mul(size_of::<Name>());
         if entries_bytes.saturating_add(mount.names.capacity()) <= DIRECTORY_SPARE_MAX_BYTES {
-            // A carried leading run preserves both row slots and name
-            // offsets. The successful link delta left its hints untouched.
-            mount.trim_directory_prefix(updated.next_directory_prefix);
-            updated.spare_directory = (
-                core::mem::take(&mut mount.entries),
-                core::mem::take(&mut mount.names),
-            );
+            if updated.spare_directory.matches.is_empty() {
+                mount.entries.truncate(0);
+                mount.names.truncate(0);
+            }
+            updated.spare_directory.entries = core::mem::take(&mut mount.entries);
+            updated.spare_directory.names = core::mem::take(&mut mount.names);
+        } else {
+            updated.spare_directory.matches.truncate(0);
         }
     }
     // The old table can be recycled only after durable publication. Cap
