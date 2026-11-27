@@ -5044,25 +5044,31 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
             parent_record.mtime_ns = entry.ctime_ns as i64;
             parent_record.ctime_ns = entry.ctime_ns as i64;
         }
-        let mut all_inodes = KVVec::new();
-        let inodes = if !link && name.is_some() && mounted_parent.fits_timestamps {
-            NamespaceInodes::Paths { updates: core::slice::from_ref(&parent_record), append: Some(new_inode), remove: None }
-        } else {
-            all_inodes.reserve(mount.inodes.len().checked_add(usize::from(!link)).ok_or(EOVERFLOW)?, GFP_KERNEL)?;
-            for inode in &mount.inodes {
-                let mut record = inode.record;
+        let mut rows = KVVec::new();
+        let inodes = if link {
+            let edit = |mut record: InodeRecord| -> Result<Option<InodeRecord>> {
                 if record.number == parent {
                     record = parent_record;
-                } else if link && record.number == number {
+                } else if record.number == number {
                     record.links = record.links.checked_add(1).ok_or(ENOSPC)?;
                     record.ctime_ns = entry.ctime_ns as i64;
                 }
-                all_inodes.push(record, GFP_KERNEL)?;
+                Ok(Some(record))
+            };
+            namespace_inode_updates(mount, &mut [parent, number], edit, &mut rows)?
+        } else if name.is_none() || mounted_parent.fits_timestamps {
+            NamespaceInodes::Paths {
+                updates: name.map_or(&[][..], |_| core::slice::from_ref(&parent_record)),
+                append: Some(new_inode),
+                remove: None,
             }
-            if !link {
-                all_inodes.push(new_inode, GFP_KERNEL)?;
+        } else {
+            rows.reserve(mount.inodes.len().checked_add(1).ok_or(EOVERFLOW)?, GFP_KERNEL)?;
+            for inode in &mount.inodes {
+                rows.push(if inode.record.number == parent { parent_record } else { inode.record }, GFP_KERNEL)?;
             }
-            NamespaceInodes::All(&all_inodes)
+            rows.push(new_inode, GFP_KERNEL)?;
+            NamespaceInodes::All(&rows)
         };
         if name.is_some_and(|name| mount.directory_slot(parent, name).is_ok()) {
             return Err(EEXIST);

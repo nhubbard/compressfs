@@ -526,10 +526,10 @@ a volume sample.
 - Namespace edits pass only changed directory records to the packer.
   It merges those edits into the affected leaves and reuses the remaining
   leaf addresses. An inode-only edit keeps the existing directory root.
-  Rename, unlink, rmdir, and orphan retirement also copy only the
-  affected inode paths when the edited records fit their existing
-  leaves. Removing the last record in a leaf drops that leaf and any
-  ancestor that loses its last child.
+  Hard links, temporary-file creation, rename, unlink, rmdir, and orphan
+  retirement copy only the affected inode paths when the edited records
+  fit their existing leaves. Removing the last record in a leaf drops
+  that leaf and any ancestor that loses its last child.
 - At safety level 2, shrinking within the last mapped chunk can update
   the inode and extent paths while retaining the stored payload and its
   checksum. The new extent visibility is checked before publication.
