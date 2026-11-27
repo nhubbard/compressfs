@@ -1576,18 +1576,38 @@ fn replace_inode_page_claims(
     old: &[u64],
     new: &[u64],
 ) -> Result<KVVec<PagedClaim>> {
-    let mut pages = KVVec::with_capacity(mount.inode_pages.len(), GFP_KERNEL)?;
-    for claim in &mount.inode_pages {
-        if !old.contains(&claim.offset) {
-            pages.push(*claim, GFP_KERNEL)?;
+    let mut removed_offsets = [0; WALK_PAGES];
+    let mut added_offsets = [0; WALK_PAGES];
+    let removed = removed_offsets.get_mut(..old.len()).ok_or(euclean())?;
+    let added = added_offsets.get_mut(..new.len()).ok_or(euclean())?;
+    removed.copy_from_slice(old);
+    added.copy_from_slice(new);
+    removed.sort_unstable();
+    added.sort_unstable();
+    let mut removed = &removed[..];
+    let mut added = &added[..];
+    let mut prior = &mount.inode_pages[..];
+    let capacity = prior.len().checked_sub(removed.len()).ok_or(euclean())?
+        .checked_add(added.len()).ok_or(EOVERFLOW)?;
+    let mut pages = KVVec::with_capacity(capacity, GFP_KERNEL)?;
+    while let Some(offset) = removed.first().into_iter().chain(added.first()).min().copied() {
+        let split = prior.partition_point(|claim| claim.offset < offset);
+        pages.extend_from_slice(&prior[..split], GFP_KERNEL)?;
+        prior = &prior[split..];
+        if removed.first() == Some(&offset) {
+            let (claim, rest) = prior.split_first().ok_or(euclean())?;
+            if claim.offset != offset {
+                return Err(euclean());
+            }
+            prior = rest;
+            removed = &removed[1..];
+        }
+        if added.first() == Some(&offset) {
+            pages.push(PagedClaim::metadata(offset, Index::Inode as u32), GFP_KERNEL)?;
+            added = &added[1..];
         }
     }
-    if pages.len().checked_add(old.len()) != Some(mount.inode_pages.len()) {
-        return Err(euclean());
-    }
-    for &offset in new {
-        pages.push(PagedClaim::metadata(offset, Index::Inode as u32), GFP_KERNEL)?;
-    }
+    pages.extend_from_slice(prior, GFP_KERNEL)?;
     Ok(pages)
 }
 
@@ -4118,8 +4138,7 @@ unsafe fn prepare_indexed_write_delta(
         }
         let old_path = &verified.replaced[..verified.height];
         let new_path = &verified.added[..verified.height];
-        let mut inode_pages = replace_inode_page_claims(mount, old_path, new_path)?;
-        sort_paged_claims(&mut inode_pages);
+        let inode_pages = replace_inode_page_claims(mount, old_path, new_path)?;
         let mut removed = [PagedClaim::node(0); WALK_PAGES];
         let mut added = [PagedClaim::node(0); WALK_PAGES];
         for (claim, &offset) in removed.iter_mut().zip(old_path) {
