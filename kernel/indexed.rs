@@ -392,6 +392,42 @@ impl IndexedMount {
             let inode = &mut self.inodes[index];
             inode.links = inode.links.checked_add(1).ok_or(euclean())?;
         }
+        removed.extend_from_slice(&added, GFP_KERNEL)?;
+        // Changed directory edges can affect inodes in otherwise reused leaves.
+        // Changed inode records and newly appended inodes also need checking.
+        let mut cursor = 0;
+        for (start, end) in inode_runs.iter().map(|run| (run.start, run.prior.end))
+            .chain(core::iter::once((self.inodes.len(), self.inodes.len())))
+        {
+            for index in cursor..start {
+                removed.push(index, GFP_KERNEL)?;
+            }
+            cursor = end;
+        }
+        // Stable slots and verified inode runs preserve the other links and
+        // directory ancestry. Rebuild the orphan list from prior orphans and
+        // any inode that the transaction could have orphaned.
+        for &number in &prior.orphan_numbers {
+            removed.push(self.inode_index(number)?, GFP_KERNEL)?;
+        }
+        removed.sort_unstable();
+        let mut last = None;
+        for &index in &removed {
+            if last == Some(index) {
+                continue;
+            }
+            last = Some(index);
+            let inode = &self.inodes[index];
+            if inode.record.links != inode.links || (directory(inode.record) && !inode.rooted) {
+                return Err(euclean());
+            }
+            if inode.links == 0 {
+                self.orphan_numbers.push(inode.record.number, GFP_KERNEL)?;
+                self.orphans.inodes += 1;
+                self.orphans.allocated_bytes = self.orphans.allocated_bytes
+                    .checked_add(inode.record.allocated).ok_or(euclean())?;
+            }
+        }
         Ok(true)
     }
 
@@ -1933,6 +1969,7 @@ fn load_namespace(
     });
     let mut scanned_extents = None;
     let mut claim_cache = claim_cache;
+    let mut links_verified = false;
     let (inode_reuses, carried_inodes) = if multicore && directory_changed {
         let device = InodeScanDevice(sb);
         let (layout, ()) = indexed_parallel(
@@ -1949,6 +1986,7 @@ fn load_namespace(
         unsafe { measure_layout(sb, IndexedLayoutPhase::LinkCheck, || {
             if let Some(prior) = verified_mount.filter(|_| carry_payload && allow_link_delta) {
                 if mount.reuse_edited_directory_links(prior, &layout.carried, &directory_runs)? {
+                    links_verified = true;
                     return Ok(());
                 }
                 for run in &layout.carried {
@@ -1992,7 +2030,9 @@ fn load_namespace(
     // SAFETY: The device remains pinned through namespace validation.
     unsafe { cfs_account_indexed_leaf_reuse(sb, inode_reuses, directory_reuses) };
     // SAFETY: The device remains pinned for the consistency checks.
-    unsafe { measure_layout(sb, IndexedLayoutPhase::LinkCheck, || mount.verify_namespace(writable)) }?;
+    if !links_verified {
+        unsafe { measure_layout(sb, IndexedLayoutPhase::LinkCheck, || mount.verify_namespace(writable)) }?;
+    }
     // One-block extents never enter the recompression scan. When orphan
     // membership is unchanged, a path edit affects only its own payload.
     let candidate_unchanged = extent_edits.iter().all(|edit| {
