@@ -1259,6 +1259,29 @@ fn cached_inode_leaf<'a>(
     })
 }
 
+fn append_cached_inodes(
+    layout: &mut InodeLayout,
+    prior: &[MountedInode],
+    rows: core::ops::Range<usize>,
+    carry_payload: bool,
+) -> Result {
+    let start = layout.inodes.len();
+    layout.inodes.extend_from_slice(&prior[rows.clone()], GFP_KERNEL)?;
+    for inode in &mut layout.inodes[start..] {
+        inode.parent = None;
+        inode.links = if directory(inode.record) { 2 } else { 0 };
+        inode.rooted = inode.record.number == 1;
+        if !carry_payload {
+            inode.payload = extent_wire::PayloadTotals::default();
+            inode.payload_end = 0;
+        }
+    }
+    if carry_payload {
+        layout.carried.push(CarriedInodes { prior: rows, start }, GFP_KERNEL)?;
+    }
+    Ok(())
+}
+
 fn scan_inode_layout(
     sb: *mut c_void,
     checkpoint: IndexedCheckpoint,
@@ -1278,6 +1301,7 @@ fn scan_inode_layout(
     };
     let inode_start = super::monotonic::now_ns();
     let mut next_cached_row = 0;
+    let mut pending: Option<core::ops::Range<usize>> = None;
     let walked = namespace_tree::walk_nodes(
         checkpoint.inode_root,
         Index::Inode,
@@ -1301,37 +1325,26 @@ fn scan_inode_layout(
             }
             match page {
                 Some(namespace_tree::DecodedLeaf::Inode(leaf)) => {
+                    if let Some(run) = pending.take() {
+                        append_cached_inodes(&mut layout, cache.ok_or(euclean())?, run, carry_payload)?;
+                    }
                     for record in leaf.records() {
                         layout.inodes.push(mounted_inode(checkpoint, record, address, leaf.fits_timestamps())?, GFP_KERNEL)?;
                     }
                 }
                 Some(namespace_tree::DecodedLeaf::Cached(rows)) => {
                     let prior = cache.ok_or(euclean())?;
-                    let cached = &prior[rows.clone()];
-                    // Cached immutable records passed format and host-size
-                    // checks in the predecessor. Its inode numbers are ordered.
-                    if cached.last().is_none_or(|inode| inode.record.number >= checkpoint.next_inode) {
+                    if prior[rows.clone()].last().is_none_or(|inode| {
+                        inode.record.number >= checkpoint.next_inode
+                    }) {
                         return Err(euclean());
                     }
-                    let start = layout.inodes.len();
-                    layout.inodes.extend_from_slice(cached, GFP_KERNEL)?;
-                    for inode in &mut layout.inodes[start..] {
-                        inode.parent = None;
-                        inode.links = if directory(inode.record) { 2 } else { 0 };
-                        inode.rooted = inode.record.number == 1;
-                        if !carry_payload {
-                            inode.payload = extent_wire::PayloadTotals::default();
-                            inode.payload_end = 0;
-                        }
-                    }
-                    if carry_payload {
-                        if let Some(last) = layout.carried.last_mut().filter(|last| {
-                            last.prior.end == rows.start && last.start + last.prior.len() == start
-                        }) {
-                            last.prior.end = rows.end;
-                        } else {
-                            layout.carried.push(CarriedInodes { prior: rows, start }, GFP_KERNEL)?;
-                        }
+                    // Decode and check each leaf boundary, then copy adjacent
+                    // verified rows together before the next changed leaf.
+                    if let Some(run) = pending.as_mut().filter(|run| run.end == rows.start) {
+                        run.end = rows.end;
+                    } else if let Some(run) = pending.replace(rows) {
+                        append_cached_inodes(&mut layout, prior, run, carry_payload)?;
                     }
                     layout.reuses += 1;
                 }
@@ -1341,9 +1354,15 @@ fn scan_inode_layout(
             Ok::<_, kernel::error::Error>(())
         },
     );
+    let loaded = walked.and_then(|()| {
+        if let Some(run) = pending {
+            append_cached_inodes(&mut layout, cache.ok_or(euclean())?, run, carry_payload)?;
+        }
+        Ok(())
+    });
     // SAFETY: The device is pinned for the whole verification pass.
     unsafe { cfs_account_indexed_layout_phase(sb, inode_start, IndexedLayoutPhase::InodeWalk) };
-    walked?;
+    loaded?;
     Ok(layout)
 }
 
