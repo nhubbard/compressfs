@@ -81,6 +81,7 @@ int cfs_prepare_set_indexed_attrs(struct super_block *sb, u8 *metadata, u64 numb
 int cfs_write_staged_indexed_attrs(struct super_block *sb, const struct cfs_indexed_attr_stage *staged);
 int cfs_finish_staged_indexed_attrs(struct super_block *sb, u8 *metadata,
 				    struct cfs_indexed_attr_stage *staged, int write_status,
+				    bool validate_changed_path,
 				    struct cfs_indexed_update **prepared);
 int cfs_indexed_next_inode(const u8 *metadata, u64 *number);
 struct cfs_inherited_acls {
@@ -228,14 +229,28 @@ u64 cfs_find_trim_range(const struct cfs_commit_state *commit, u64 capacity,
 /* The output is usable only on success. A failed read may initialize a prefix. */
 int cfs_read_bytes(struct super_block *sb, u64 offset, u8 *dst, size_t len);
 void cfs_account_chunk_cache(struct super_block *sb, bool hit);
+/* Keep in sync with Rust IndexedLayoutPhase. */
+enum cfs_indexed_layout_phase {
+	CFS_LAYOUT_NAMESPACE_PACK,
+	CFS_LAYOUT_INODE_WALK,
+	CFS_LAYOUT_DIRECTORY_WALK,
+	CFS_LAYOUT_LINK_CHECK,
+	CFS_LAYOUT_CLAIM_SORT,
+	CFS_LAYOUT_EXTENT_ACCOUNTING,
+	CFS_LAYOUT_NAMESPACE_EDIT,
+};
+void cfs_account_indexed_layout_phase(struct super_block *sb, u64 start, u32 phase);
 void cfs_account_indexed_prepare_payload(struct super_block *sb, u64 start);
 void cfs_account_indexed_checkpoint(struct super_block *sb, u64 start, bool validation);
+bool cfs_indexed_cache_namespace_leaves(void);
+size_t cfs_indexed_claim_cache_bytes(void);
+void cfs_account_indexed_leaf_reuse(struct super_block *sb, u64 inodes, u64 directories);
 void cfs_account_indexed_directory_reads(struct super_block *sb, u64 pages);
 void cfs_account_indexed_attribute_validation(struct super_block *sb, u64 pages, bool reused);
 void cfs_account_indexed_claim_reuse(struct super_block *sb);
 void cfs_account_indexed_claims(struct super_block *sb, u64 start, bool reserve);
 void cfs_account_indexed_sort(struct super_block *sb, bool compact, bool packed);
-void cfs_account_indexed_retained_merge(struct super_block *sb, u64 start);
+void cfs_account_indexed_retained_merge(struct super_block *sb, u64 start, bool used_delta);
 void cfs_account_write_allocation(struct super_block *sb, u64 start);
 void cfs_account_payload_crc(struct super_block *sb, u64 start, size_t len, bool failed);
 void cfs_account_decode(struct super_block *sb, u64 start, size_t len, bool failed, bool initialized,
@@ -313,7 +328,7 @@ int cfs_overwrite_paged(struct cfs_read_state *read, u8 *state, u64 offset,
 			struct cfs_paged_space *verified_space, u32 *failure_stage);
 int cfs_prepare_write_indexed(struct cfs_read_state *read, u8 *state, u64 number,
 			      u64 offset, const u8 *input, size_t length, s64 now_ns, bool defer_raw,
-			      u64 *logical, u64 *allocated, size_t *written,
+			      bool validate_changed_path, u64 *logical, u64 *allocated, size_t *written,
 			      struct cfs_indexed_update **prepared);
 int cfs_publish_update_indexed(struct super_block *sb, struct cfs_indexed_update *prepared,
 			      u32 *failure_stage);

@@ -10,7 +10,7 @@ use crate::{
 
 const MAGIC: &[u8; 8] = b"CFSDIR01";
 const PREFIX: usize = 18;
-const MAX_RECORDS: usize = (CRC - HEADER) / (SLOT + PREFIX + 1);
+pub(crate) const MAX_RECORDS: usize = (CRC - HEADER) / (SLOT + PREFIX + 1);
 pub const NAME_MAX: usize = 255;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -24,7 +24,7 @@ pub struct DirectoryRecord<'a> {
 pub struct InvalidDirectoryPage;
 
 impl<'a> DirectoryRecord<'a> {
-    fn key(self) -> (u64, &'a [u8]) {
+    pub(crate) fn key(self) -> (u64, &'a [u8]) {
         (self.parent, self.name)
     }
 
@@ -98,7 +98,7 @@ impl<'a> DirectoryLeaf<'a> {
         None
     }
 
-    pub fn records(&self) -> impl ExactSizeIterator<Item = DirectoryRecord<'a>> + '_ {
+    pub fn records(&self) -> impl DoubleEndedIterator + ExactSizeIterator<Item = DirectoryRecord<'a>> + '_ {
         (0..self.slots.count()).map(|index| self.entry(index))
     }
 

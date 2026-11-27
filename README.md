@@ -23,9 +23,10 @@ devices, and partitions. The indexed format supports a multi-file
 writable namespace with nested directories. It supports file creation,
 buffered writes, truncate, rename with replacement, hard links, unlink,
 mkdir, rmdir, and chmod. Indexed directories support sticky and setgid
-modes, which require updated kernel and offline tools. Creating files
-still repacks the namespace indexes, with unchanged inode leaves,
-directory leaves, and directory branches shared across checkpoints.
+modes, which require updated kernel and offline tools. Namespace updates
+share unchanged inode leaves, directory leaves, and directory branches
+across checkpoints. Directory leaf boundaries are preserved so an
+insertion near the beginning can reuse the leaves that follow it.
 Indexed mounts support `O_TMPFILE` and publication with
 `linkat(AT_EMPTY_PATH)`. An unnamed file uses the orphan lifecycle until
 it is linked or its last open reference is dropped.
@@ -340,6 +341,23 @@ when the module loads. The parameter accepts 1–64 chunks of 128 KiB
 it on an already loaded module, unmount its volumes and reload the
 module. For subsequent loads, the same option can be set in a
 `modprobe.d` configuration file.
+
+The indexed validation level is also set at module load. Both levels
+reuse the mounted directory walk while the directory root stays unchanged.
+The default is `indexed_safety_level=3`.
+`indexed_safety_level=2` validates only the changed inode path for
+ordinary attribute changes and regular writes that preserve the inode
+tree's shape. It reads back new inode pages and checks both retained
+checkpoints' allocation claims. A write installs its verified inode and
+accounting changes after the checkpoint flush, reusing the existing
+mount's unchanged namespace. Namespace updates at level 2 can reuse
+decoded leaves from the verified predecessor when their physical address
+and key bounds match. New pages still get read and checked, and link and
+allocation validation still runs. Level 3 walks every leaf of a changed
+tree. Mount and fsck verification walk the on-disk trees. Writable
+mount verification, fsck, and checkpoint flush ordering apply at both
+levels. The module currently accepts levels 2 and 3. Use
+`VM_INDEXED_SAFETY_LEVEL=2 make vm-test` to exercise level 2 in QEMU.
 
 Read-ahead overlaps FUSE decoding with destination I/O. Indexed writes
 and namespace updates still serialize checkpoint publication, so the

@@ -613,8 +613,12 @@ namespace and allocation layout.
 Indexed mounts support regular-file
 creation and `mkdir` under existing directories. Creation stores a
 fresh inode number and publishes both namespace roots together.
-It currently repacks both namespace indexes into free blocks on
-each create, so space and work scale with the existing namespace.
+Namespace updates preserve prior inode and directory leaf key boundaries
+and reuse leaves whose records are unchanged. Inserting a directory
+entry or retiring an inode can update its leaf without moving records
+in later leaves.
+The staged namespace still goes through full verification before
+checkpoint publication.
 Indexed rename supports moving files and directories to vacant names
 and exchanging existing entries. It preserves inode identity and
 updates directory link counts across parents. Unlink preserves a

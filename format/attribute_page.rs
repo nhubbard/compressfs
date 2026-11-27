@@ -261,7 +261,7 @@ impl<'a> AttributeLeaf<'a> {
         .map(Self)
     }
 
-    pub(crate) fn records(&self) -> impl ExactSizeIterator<Item = Attribute<'a>> + '_ {
+    pub(crate) fn records(&self) -> impl DoubleEndedIterator + ExactSizeIterator<Item = Attribute<'a>> + '_ {
         (0..self.0.count())
             .map(|index| decode_record(self.0.row(index)).expect("validated attribute row"))
     }

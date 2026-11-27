@@ -162,7 +162,7 @@ unsafe extern "C" {
     fn cfs_account_indexed_claim_reuse(sb: *mut c_void);
     fn cfs_account_indexed_claims(sb: *mut c_void, start: u64, reserve: bool);
     fn cfs_account_indexed_sort(sb: *mut c_void, compact: bool, packed: bool);
-    fn cfs_account_indexed_retained_merge(sb: *mut c_void, start: u64);
+    fn cfs_account_indexed_retained_merge(sb: *mut c_void, start: u64, used_delta: bool);
     fn cfs_account_write_allocation(sb: *mut c_void, start: u64);
     fn cfs_account_payload_crc(sb: *mut c_void, start: u64, len: usize, failed: bool);
     fn cfs_account_decode(

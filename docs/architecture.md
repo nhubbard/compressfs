@@ -483,21 +483,48 @@ a volume sample.
 - `indexed_retained_merge_ns` is the part of `indexed_validation_ns` spent
   reconciling staged claims with the retained checkpoint and rebuilding
   the free-space ranges. It covers indexed write and attribute publication.
+  At indexed safety level 2, incremental transactions can merge just
+  their added claims with the already-verified predecessor map.
+  `indexed_retained_delta_merges` counts successful uses of that path.
+  Mount verification and transactions without a complete claim delta
+  use the full check.
 - `indexed_claim_buffer_reuses` counts staged claim maps built in a
-  recycled allocation. Each writable mount keeps at most one spare map
-  with up to 8 MiB of claim capacity. The old map becomes eligible only
-  after the successor checkpoint is durable.
+  recycled allocation. Each writable indexed mount keeps at most one
+  spare map. The load-time parameter `indexed_claim_cache_mib` sets its
+  limit (0–256 MiB, default 8). The old map becomes eligible only after
+  the successor checkpoint is durable.
 - `indexed_directory_page_reads` counts directory tree page read attempts
   during indexed checkpoint validation, including the mount walk. Cached
   directory reuse adds zero. Use the backing read counters to measure
-  actual I/O.
+  actual I/O. At indexed safety level 2, `indexed_inode_leaf_reuses` and
+  `indexed_directory_leaf_reuses` count the previously verified leaves
+  whose decoded records were reused during checkpoint preparation.
+  The directory walk tries the next cached leaf first and checks its key
+  and address before reusing it.
+- At both indexed safety levels, an unchanged directory root reuses the
+  mounted directory walk. Inode-only edits retain link accounting when
+  inode identities and types match and removed inodes have no links.
+- Namespace edits pass only changed directory records to the packer.
+  It merges those edits into the affected leaves and reuses the remaining
+  leaf addresses. An inode-only edit keeps the existing directory root.
 - `indexed_claim_reserve_ns` measures reservation of the staged claim map
-  when namespace validation reuses a verified snapshot. The separate
-  attribute-only fast path is outside this counter.
+  when namespace validation reuses a verified snapshot, including the
+  attribute-only fast path.
   `indexed_claim_stage_ns` measures construction of that map for a
   write, recompression, or namespace edit that reuses verified extent
   claims. It includes any recompression candidate scan. Both counters
   are separate parts of `indexed_validation_ns`.
+- Indexed preparation measures creation of edited namespace rows in
+  `indexed_prepare_namespace_edit_ns`, then packing and metadata staging
+  in `indexed_prepare_namespace_pack_ns`. Within validation, separate timers
+  cover the inode walk (`indexed_prepare_inode_walk_ns`), directory walk
+  or rebinding (`indexed_prepare_directory_walk_ns`), directory-link and
+  orphan checks (`indexed_prepare_link_check_ns`), namespace-claim sorting
+  (`indexed_prepare_claim_sort_ns`), and payload-accounting updates
+  (`indexed_prepare_extent_accounting_ns`). The read and write timers
+  also include I/O done inside these phases. Use differences between two
+  samples from the same mount, and avoid adding the I/O totals to phase
+  totals as though they were disjoint.
 - `indexed_sort_compact` counts large disordered claim maps sorted using
   compact scratch records. `indexed_sort_packed` counts the subset that
   fit both their block number and source index in a single 64-bit record.

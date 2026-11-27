@@ -41,7 +41,6 @@ use namespace_tree::{Branch, Child, Index, Key};
 
 const PAGE: usize = extent_wire::PAGE_SIZE;
 // Retain one bounded spare map per writable mount.
-const CLAIM_CACHE_LIMIT: usize = 8 * 1024 * 1024 / core::mem::size_of::<PagedClaim>();
 const WALK_PAGES: usize = if namespace_tree::MAX_LEVEL > extent_wire::MAX_LEVEL {
     namespace_tree::MAX_LEVEL as usize + 1
 } else {
@@ -49,6 +48,7 @@ const WALK_PAGES: usize = if namespace_tree::MAX_LEVEL > extent_wire::MAX_LEVEL 
 };
 const START: u64 = crate::paged_wire::DATA_START;
 
+#[derive(Clone, Copy)]
 struct MountedInode {
     record: InodeRecord,
     leaf: u64,
@@ -113,7 +113,9 @@ struct Name {
     parent: u64,
     inode: u64,
     start: usize,
-    len: usize,
+    parent_slot: u32,
+    inode_slot: u32,
+    len: u8,
 }
 
 struct DirectoryBranch {
@@ -210,12 +212,18 @@ impl IndexedMount {
     }
 
     fn label(&self, entry: &Name) -> &[u8] {
-        &self.names[entry.start..entry.start + entry.len]
+        &self.names[entry.start..entry.start + usize::from(entry.len)]
     }
 
-    fn account_directory_link(&mut self, parent: u64, target: u64) -> Result {
-        let parent = self.inode_index(parent)?;
-        let target = self.inode_index(target)?;
+    fn inode_index_from_hint(&self, number: u64, hint: u32) -> Result<usize> {
+        let index = hint as usize;
+        if self.inodes.get(index).is_some_and(|inode| inode.record.number == number) {
+            return Ok(index);
+        }
+        self.inode_index(number)
+    }
+
+    fn account_directory_link(&mut self, parent: usize, target: usize) -> Result {
         if !directory(self.inodes[parent].record) {
             return Err(euclean());
         }
@@ -231,19 +239,108 @@ impl IndexedMount {
     }
 
     fn add_entry(&mut self, leaf: u64, entry: DirectoryRecord<'_>) -> Result {
-        self.account_directory_link(entry.parent, entry.inode)?;
+        let parent = self.inode_index(entry.parent)?;
+        let target = self.inode_index(entry.inode)?;
+        self.account_directory_link(parent, target)?;
         let start = self.names.len();
         self.names.extend_from_slice(entry.name, GFP_KERNEL)?;
-        self.entries.push(
-            Name {
-                leaf,
-                parent: entry.parent,
-                inode: entry.inode,
-                start,
-                len: entry.name.len(),
-            },
-            GFP_KERNEL,
-        )?;
+        self.entries.push(Name {
+            leaf, parent: entry.parent, inode: entry.inode, start,
+            parent_slot: u32::try_from(parent).map_err(|_| euclean())?,
+            inode_slot: u32::try_from(target).map_err(|_| euclean())?,
+            len: u8::try_from(entry.name.len()).map_err(|_| euclean())?,
+        }, GFP_KERNEL)?;
+        Ok(())
+    }
+
+    fn add_cached_entries(&mut self, prior: &Self, rows: &[Name]) -> Result {
+        let (first, last) = (rows.first().ok_or(euclean())?, rows.last().ok_or(euclean())?);
+        let end = last.start.checked_add(usize::from(last.len)).ok_or(euclean())?;
+        let bytes = prior.names.get(first.start..end).ok_or(euclean())?;
+        let base = self.names.len();
+        self.names.extend_from_slice(bytes, GFP_KERNEL)?;
+        let mut parent_slot = None;
+        for row in rows {
+            // Inode insertion or removal may shift a row's old slot. Check
+            // identity and fall back to the ordered lookup on a mismatch.
+            let parent = match parent_slot {
+                Some((number, slot)) if number == row.parent => slot,
+                _ => {
+                    let slot = self.inode_index_from_hint(row.parent, row.parent_slot)?;
+                    parent_slot = Some((row.parent, slot));
+                    slot
+                }
+            };
+            let target = self.inode_index_from_hint(row.inode, row.inode_slot)?;
+            self.account_directory_link(parent, target)?;
+            self.entries.push(Name {
+                leaf: row.leaf, parent: row.parent, inode: row.inode,
+                start: base + (row.start - first.start),
+                parent_slot: u32::try_from(parent).map_err(|_| euclean())?,
+                inode_slot: u32::try_from(target).map_err(|_| euclean())?,
+                len: row.len,
+            }, GFP_KERNEL)?;
+        }
+        Ok(())
+    }
+
+    fn reuse_directory_links(&mut self, prior: &Self) -> Result {
+        if self.inodes.len() == prior.inodes.len()
+            && self.inodes.iter().zip(&prior.inodes).all(|(new, old)| {
+                new.record.number == old.record.number
+                    && new.record.mode & 0o170000 == old.record.mode & 0o170000
+            })
+        {
+            for (new, old) in self.inodes.iter_mut().zip(&prior.inodes) {
+                new.parent = old.parent;
+                new.links = old.links;
+                new.rooted = old.rooted;
+            }
+            return Ok(());
+        }
+        // An unchanged directory tree can keep its accounting when inode
+        // identities and kinds match and removed inodes had no directory links.
+        let mut old_inodes = prior.inodes.iter().peekable();
+        let compatible = self.inodes.iter().all(|new| {
+            let number = new.record.number;
+            while old_inodes.peek().is_some_and(|old| old.record.number < number) {
+                if old_inodes.next().is_some_and(|old| old.links != 0) {
+                    return false;
+                }
+            }
+            old_inodes.next_if(|old| old.record.number == number)
+                .is_none_or(|old| old.record.mode & 0o170000 == new.record.mode & 0o170000)
+        }) && old_inodes.all(|old| old.links == 0);
+        if !compatible {
+            for entry in &prior.entries {
+                let parent = self.inode_index_from_hint(entry.parent, entry.parent_slot)?;
+                let target = self.inode_index_from_hint(entry.inode, entry.inode_slot)?;
+                self.account_directory_link(parent, target)?;
+            }
+            return Ok(());
+        }
+
+        let mut old_inodes = prior.inodes.iter().peekable();
+        for index in 0..self.inodes.len() {
+            let number = self.inodes[index].record.number;
+            while old_inodes.peek().is_some_and(|old| old.record.number < number) {
+                old_inodes.next();
+            }
+            if let Some(old) = old_inodes.next_if(|old| old.record.number == number) {
+                let parent = old.parent.map(|slot| {
+                    let identity = prior.inodes[slot].record.number;
+                    if self.inodes.get(slot).is_some_and(|inode| inode.record.number == identity) {
+                        Ok(slot)
+                    } else {
+                        self.inode_index(identity)
+                    }
+                }).transpose()?;
+                let new = &mut self.inodes[index];
+                new.parent = parent;
+                new.links = old.links;
+                new.rooted = old.rooted;
+            }
+        }
         Ok(())
     }
 
@@ -542,12 +639,39 @@ struct IndexedExtentEdit {
     payload: PagedClaim,
 }
 
+// SAFETY: The caller pins the device and exclusively owns the spare map.
+unsafe fn reserve_claim_map(
+    sb: *mut c_void,
+    cache: Option<&mut KVVec<PagedClaim>>,
+    capacity: usize,
+) -> Result<KVVec<PagedClaim>> {
+    let started = super::monotonic::now_ns();
+    let result = if let Some(cache) = cache.filter(|cache| cache.capacity() >= capacity) {
+        // SAFETY: The caller pins the superblock for accounting.
+        unsafe { super::cfs_account_indexed_claim_reuse(sb) };
+        Ok(core::mem::take(cache))
+    } else {
+        KVVec::with_capacity(capacity, GFP_KERNEL)
+    };
+    // SAFETY: The caller pins the superblock for accounting.
+    unsafe { super::cfs_account_indexed_claims(sb, started, true) };
+    Ok(result?)
+}
+
+#[derive(Default)]
+struct ClaimDelta {
+    added: KVVec<PagedClaim>,
+    retained_payload_bytes: u64,
+    retained_metadata_bytes: u64,
+}
+
 fn merge_verified_claims(
     edits: &[IndexedExtentEdit],
     previous: &PagedClaims,
     previous_inode_pages: &[PagedClaim],
     previous_directory_pages: &[PagedClaim],
     namespace: &[PagedClaim],
+    delta: Option<&mut ClaimDelta>,
     mut record: impl FnMut(&[PagedClaim]) -> Result,
 ) -> Result {
     let prior = &previous.sorted[..];
@@ -644,6 +768,21 @@ fn merge_verified_claims(
     let mut pending = merge_indexed_claims(new_pages.iter().copied(), added.iter()).peekable();
     skipped.extend_from_slice(removed, GFP_KERNEL)?;
     skipped.sort_unstable();
+    if let Some(delta) = delta {
+        for claim in merge_indexed_claims(new_pages.iter().copied(), added.iter()) {
+            delta.added.push(*claim, GFP_KERNEL)?;
+        }
+        for &index in &skipped {
+            let claim = prior.get(index).ok_or(euclean())?;
+            if claim.is_payload() {
+                delta.retained_payload_bytes = delta.retained_payload_bytes
+                    .checked_add(claim.allocated()).ok_or(euclean())?;
+            } else {
+                delta.retained_metadata_bytes = delta.retained_metadata_bytes
+                    .checked_add(claim.allocated()).ok_or(euclean())?;
+            }
+        }
+    }
     let mut start = 0;
     for stop in skipped.iter().copied().chain(core::iter::once(prior.len())) {
         let mut run = prior.get(start..stop).ok_or(euclean())?;
@@ -775,17 +914,243 @@ fn sort_indexed_claims(
     Ok(())
 }
 
+struct VerifiedInodeEdit {
+    index: usize,
+    leaf: u64,
+    replaced: [u64; WALK_PAGES],
+    added: [u64; WALK_PAGES],
+    height: usize,
+}
+
+fn inode_leaf_range(mount: &IndexedMount, edited: usize) -> core::ops::Range<usize> {
+    let leaf = mount.inodes[edited].leaf;
+    let first = edited - mount.inodes[..edited].iter().rev()
+        .take_while(|inode| inode.leaf == leaf).count();
+    let count = mount.inodes[edited..].iter().take_while(|inode| inode.leaf == leaf).count();
+    first..edited + count
+}
+
+fn verify_inode_leaf_edit(
+    mount: &IndexedMount,
+    edited: usize,
+    expected: InodeRecord,
+    leaf: &InodeLeaf<'_>,
+) -> Result {
+    let siblings = &mount.inodes[inode_leaf_range(mount, edited)];
+    if leaf.records().len() != siblings.len()
+        || leaf.records().zip(siblings).any(|(record, cached)| {
+            let wanted = if cached.record.number == expected.number { expected } else { cached.record };
+            record != wanted || leaf.fits_timestamps() != cached.fits_timestamps
+        })
+    {
+        return Err(euclean());
+    }
+    Ok(())
+}
+
+fn replace_inode_page_claims(
+    mount: &IndexedMount,
+    old: &[u64],
+    new: &[u64],
+) -> Result<KVVec<PagedClaim>> {
+    let mut pages = KVVec::with_capacity(mount.inode_pages.len(), GFP_KERNEL)?;
+    for claim in &mount.inode_pages {
+        if !old.contains(&claim.offset) {
+            pages.push(*claim, GFP_KERNEL)?;
+        }
+    }
+    if pages.len().checked_add(old.len()) != Some(mount.inode_pages.len()) {
+        return Err(euclean());
+    }
+    for &offset in new {
+        pages.push(PagedClaim::metadata(offset, Index::Inode as u32), GFP_KERNEL)?;
+    }
+    Ok(pages)
+}
+
+// Compare the two paths and require every sibling reference and separator
+// to be identical. The unchanged subtrees were verified by the predecessor.
+fn verify_indexed_write_inode(
+    sb: *mut c_void,
+    mount: &IndexedMount,
+    next: IndexedCheckpoint,
+    expected: InodeRecord,
+    scratch: &mut [extent_wire::Page],
+) -> Result<VerifiedInodeEdit> {
+    let index = mount.inode_index(expected.number)?;
+    let geometry = extent_wire::Geometry::new(START, next.capacity, next.sequence)?;
+    let [old_page, new_page, ..] = scratch else { return Err(euclean()) };
+    let (mut old, mut new) = (mount.checkpoint.inode_root, next.inode_root);
+    let mut old_path = [0; WALK_PAGES];
+    let mut new_path = [0; WALK_PAGES];
+    let height = usize::from(mount.inode_height);
+    if height == 0 || height > WALK_PAGES {
+        return Err(euclean());
+    }
+    let read_page = |offset, page: &mut extent_wire::Page| {
+        if !geometry.contains_page(offset) {
+            return Err(euclean());
+        }
+        // SAFETY: The transaction pins the device and owns the page buffer.
+        kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
+    };
+    for depth in 0..height {
+        if old == new {
+            return Err(euclean());
+        }
+        old_path[depth] = old;
+        new_path[depth] = new;
+        read_page(new, new_page)?;
+        let level = height - depth - 1;
+        if level == 0 {
+            if mount.inodes[index].leaf != old {
+                return Err(euclean());
+            }
+            let leaf = InodeLeaf::decode(new_page, new, START, next.capacity).map_err(|_| euclean())?;
+            verify_inode_leaf_edit(mount, index, expected, &leaf)?;
+            break;
+        }
+
+        read_page(old, old_page)?;
+        let old_branch = Branch::decode(old_page, Index::Inode, geometry, old)?;
+        let new_branch = Branch::decode(new_page, Index::Inode, geometry, new)?;
+        if usize::from(old_branch.level) != level || usize::from(new_branch.level) != level {
+            return Err(euclean());
+        }
+        let selected = old_branch.children()
+            .take_while(|child| child.lower.number <= expected.number)
+            .last().ok_or(euclean())?;
+        let mut children = new_branch.children();
+        for prior in old_branch.children() {
+            let candidate = children.next().ok_or(euclean())?;
+            if prior.lower == selected.lower {
+                if candidate.lower != prior.lower {
+                    return Err(euclean());
+                }
+                (old, new) = (prior.address, candidate.address);
+            } else if candidate != prior {
+                return Err(euclean());
+            }
+        }
+        if children.next().is_some() {
+            return Err(euclean());
+        }
+    }
+    Ok(VerifiedInodeEdit {
+        index, leaf: new, replaced: old_path, added: new_path, height,
+    })
+}
+
+// Match cfs_indexed_layout_phase in bridge.h.
+#[repr(u32)]
+enum IndexedLayoutPhase {
+    NamespacePack,
+    InodeWalk,
+    DirectoryWalk,
+    LinkCheck,
+    ClaimSort,
+    ExtentAccounting,
+    NamespaceEdit,
+}
+
+unsafe extern "C" {
+    fn cfs_account_indexed_layout_phase(sb: *mut c_void, start: u64, phase: IndexedLayoutPhase);
+}
+
+// SAFETY: The caller pins sb throughout the measured operation.
+unsafe fn measure_layout<T>(sb: *mut c_void, phase: IndexedLayoutPhase, run: impl FnOnce() -> T) -> T {
+    let started = super::monotonic::now_ns();
+    let result = run();
+    // SAFETY: The caller pins sb through this accounting call.
+    unsafe { cfs_account_indexed_layout_phase(sb, started, phase) };
+    result
+}
+
+unsafe extern "C" {
+    fn cfs_indexed_cache_namespace_leaves() -> bool;
+    fn cfs_account_indexed_leaf_reuse(sb: *mut c_void, inodes: u64, directories: u64);
+}
+
+impl IndexedMount {
+    // The lower key must identify the beginning of the leaf at this physical
+    // address. Only the verified predecessor can supply cached rows.
+    fn cached_inode_leaf(&self, address: u64, lower: Key<'_>) -> Option<namespace_tree::CachedLeaf<'_>> {
+        let start = self.inode_index(lower.number).ok()?;
+        if self.inodes[start].leaf != address
+            || start.checked_sub(1).is_some_and(|index| self.inodes[index].leaf == address)
+        {
+            return None;
+        }
+        let end = start + self.inodes[start..].partition_point(|inode| inode.leaf == address);
+        Some(namespace_tree::CachedLeaf {
+            first: Key { number: self.inodes[start].record.number, name: &[] },
+            last: Key { number: self.inodes[end - 1].record.number, name: &[] },
+            rows: start..end,
+        })
+    }
+
+    fn cached_directory_leaf(
+        &self,
+        address: u64,
+        lower: Key<'_>,
+        cursor: &mut usize,
+    ) -> Option<namespace_tree::CachedLeaf<'_>> {
+        let key = |entry: &Name| Key { number: entry.parent, name: self.label(entry) };
+        let start = if self.entries.get(*cursor).is_some_and(|entry| {
+            entry.leaf == address && key(entry) == lower
+        }) {
+            *cursor
+        } else {
+            self.directory_slot(lower.number, lower.name).ok()?
+        };
+        if self.entries[start].leaf != address
+            || start.checked_sub(1).is_some_and(|index| self.entries[index].leaf == address)
+        {
+            return None;
+        }
+        let end = start + directory_leaf_len(&self.entries[start..]);
+        *cursor = end;
+        Some(namespace_tree::CachedLeaf {
+            first: key(&self.entries[start]),
+            last: key(&self.entries[end - 1]),
+            rows: start..end,
+        })
+    }
+
+    fn add_loaded_inode(&mut self, record: InodeRecord, leaf: u64, fits_timestamps: bool) -> Result {
+        if (record.is_symlink() && self.checkpoint.format != indexed_checkpoint::IndexedFormat::Extended)
+            || record.number >= self.checkpoint.next_inode
+            || usize::try_from(record.number).is_err()
+        {
+            return Err(euclean());
+        }
+        self.inodes.push(MountedInode {
+            record, leaf, fits_timestamps, parent: None,
+            links: if directory(record) { 2 } else { 0 },
+            rooted: record.number == 1,
+            payload: extent_wire::PayloadTotals::default(), payload_end: 0,
+        }, GFP_KERNEL)?;
+        Ok(())
+    }
+}
+
 fn load_namespace(
     sb: *mut c_void,
     checkpoint: IndexedCheckpoint,
     verify: bool,
     writable: bool,
     verified_mount: Option<&IndexedMount>,
+    prior_namespace: Option<&IndexedMount>,
     extent_edits: &[IndexedExtentEdit],
     count_claims: bool,
     claim_cache: Option<&mut KVVec<PagedClaim>>,
+    delta: Option<&mut ClaimDelta>,
     pages: &mut [extent_wire::Page],
 ) -> Result<(IndexedMount, PagedClaims)> {
+    // SAFETY: The read-only policy is fixed when the module loads.
+    let cache = prior_namespace.filter(|_| unsafe { cfs_indexed_cache_namespace_leaves() });
+    let namespace_source = verified_mount.or(cache);
+    let (mut inode_reuses, mut directory_reuses) = (0, 0);
     let mut claims = PagedClaims::default();
     let mut mount = IndexedMount {
         verified: verify,
@@ -794,7 +1159,7 @@ fn load_namespace(
         enforce_acl: false,
         attribute_allocations: KVVec::new(),
         attribute_owners: KVVec::new(),
-        inodes: KVVec::new(),
+        inodes: KVVec::with_capacity(namespace_source.map_or(0, |prior| prior.inodes.len().saturating_add(1)), GFP_KERNEL)?,
         inode_height: 0,
         entries: KVVec::new(),
         directory_branches: core::array::from_fn(|_| KVVec::new()),
@@ -818,12 +1183,14 @@ fn load_namespace(
         // SAFETY: The block device and exclusive scratch remain live through I/O.
         kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
     };
-    namespace_tree::walk_nodes(
+    let inode_start = super::monotonic::now_ns();
+    let walked = namespace_tree::walk_nodes(
         checkpoint.inode_root,
         Index::Inode,
         geometry,
         pages,
         read,
+        |address, lower| cache?.cached_inode_leaf(address, lower),
         |address, level, page| {
             // The root is visited first and its level determines every leaf depth.
             if mount.inode_height == 0 {
@@ -835,61 +1202,44 @@ fn load_namespace(
                     GFP_KERNEL,
                 )?;
             }
-            if let Some(page) = page {
-                let leaf = InodeLeaf::decode(page, address, START, checkpoint.capacity)
-                    .map_err(|_| euclean())?;
-                for record in leaf.records() {
-                    if (record.is_symlink() && checkpoint.format != indexed_checkpoint::IndexedFormat::Extended)
-                        || record.number >= checkpoint.next_inode
-                        || usize::try_from(record.number).is_err()
-                    {
-                        return Err(euclean());
+            match page {
+                Some(namespace_tree::DecodedLeaf::Inode(leaf)) => {
+                    for record in leaf.records() {
+                        mount.add_loaded_inode(record, address, leaf.fits_timestamps())?;
                     }
-                    mount.inodes.push(
-                        MountedInode {
-                            record,
-                            leaf: address,
-                            fits_timestamps: leaf.fits_timestamps(),
-                            parent: None,
-                            links: if directory(record) { 2 } else { 0 },
-                            rooted: record.number == 1,
-                            payload: extent_wire::PayloadTotals::default(),
-                            payload_end: 0,
-                        },
-                        GFP_KERNEL,
-                    )?;
                 }
+                Some(namespace_tree::DecodedLeaf::Cached(rows)) => {
+                    let prior = cache.ok_or(euclean())?;
+                    for inode in &prior.inodes[rows] {
+                        mount.add_loaded_inode(inode.record, address, inode.fits_timestamps)?;
+                    }
+                    inode_reuses += 1;
+                }
+                None => {}
+                _ => return Err(euclean()),
             }
             Ok::<_, kernel::error::Error>(())
         },
-    )?;
+    );
+    // SAFETY: The device is pinned for the whole verification pass.
+    unsafe { cfs_account_indexed_layout_phase(sb, inode_start, IndexedLayoutPhase::InodeWalk) };
+    walked?;
     mount.inode(1)?;
-    if let Some(previous) = verified_mount.filter(|previous| {
+    let directory_start = super::monotonic::now_ns();
+    if let Some(previous) = prior_namespace.filter(|previous| {
         previous.checkpoint.directory_root == checkpoint.directory_root
     }) {
-        // The directory root is immutable and the prior snapshot verified
-        // every page. Check its links against the new inode table as usual.
+        // A verified directory root pins immutable pages. Even a full
+        // allocation census can use those claims and the mounted walk result.
         claims.sorted.extend_from_slice(&previous.directory_pages, GFP_KERNEL)?;
-        if mount.inodes.len() == previous.inodes.len()
-            && mount.inodes.iter().zip(&previous.inodes).all(|(new, old)| {
-                new.record.number == old.record.number
-                    && new.record.mode & 0o170000 == old.record.mode & 0o170000
-            })
-        {
-            // Parent indices and link counts depend only on the directory
-            // tree and the ordered inode identities and types.
-            for (new, old) in mount.inodes.iter_mut().zip(&previous.inodes) {
-                new.parent = old.parent;
-                new.links = old.links;
-                new.rooted = old.rooted;
-            }
-        } else {
-            for entry in &previous.entries {
-                mount.account_directory_link(entry.parent, entry.inode)?;
-            }
-        }
+        mount.reuse_directory_links(previous)?;
     } else {
+        if let Some(prior) = namespace_source {
+            mount.entries = KVVec::with_capacity(prior.entries.len().saturating_add(1), GFP_KERNEL)?;
+            mount.names = KVVec::with_capacity(prior.names.len().saturating_add(directory_page::NAME_MAX), GFP_KERNEL)?;
+        }
         let mut reads = 0;
+        let mut cached_row = 0;
         let walked = namespace_tree::walk_nodes(
             checkpoint.directory_root,
             Index::Directory,
@@ -899,6 +1249,7 @@ fn load_namespace(
                 reads += 1;
                 read(offset, page)
             },
+            |address, lower| cache?.cached_directory_leaf(address, lower, &mut cached_row),
             |address, level, page| {
                 if verify {
                     claims.sorted.push(
@@ -906,22 +1257,26 @@ fn load_namespace(
                         GFP_KERNEL,
                     )?;
                 }
-                if let Some(page) = page {
-                    let leaf = DirectoryLeaf::decode(page, address, START, checkpoint.capacity)
-                        .map_err(|_| euclean())?;
-                    for entry in leaf.records() {
-                        mount.add_entry(address, entry)?;
+                match page {
+                    Some(namespace_tree::DecodedLeaf::Directory(leaf)) => {
+                        for entry in leaf.records() {
+                            mount.add_entry(address, entry)?;
+                        }
                     }
-                } else if writable {
-                    // Preorder traversal reaches each branch before its first entry.
-                    // Branches at the same level are visited in key order.
-                    mount.directory_branches[usize::from(level - 1)].push(
-                        DirectoryBranch {
-                            first_entry: mount.entries.len(),
-                            address,
-                        },
-                        GFP_KERNEL,
-                    )?;
+                    Some(namespace_tree::DecodedLeaf::Cached(rows)) => {
+                        let prior = cache.ok_or(euclean())?;
+                        mount.add_cached_entries(prior, &prior.entries[rows])?;
+                        directory_reuses += 1;
+                    }
+                    None if writable => {
+                        // Preorder traversal reaches each branch before its first entry.
+                        mount.directory_branches[usize::from(level - 1)].push(
+                            DirectoryBranch { first_entry: mount.entries.len(), address },
+                            GFP_KERNEL,
+                        )?;
+                    }
+                    None => {}
+                    _ => return Err(euclean()),
                 }
                 Ok::<_, kernel::error::Error>(())
             },
@@ -930,7 +1285,12 @@ fn load_namespace(
         unsafe { super::cfs_account_indexed_directory_reads(sb, reads) };
         walked?;
     }
-    mount.verify_namespace(writable)?;
+    // SAFETY: The device is pinned for the whole verification pass.
+    unsafe { cfs_account_indexed_layout_phase(sb, directory_start, IndexedLayoutPhase::DirectoryWalk) };
+    // SAFETY: The device remains pinned through namespace validation.
+    unsafe { cfs_account_indexed_leaf_reuse(sb, inode_reuses, directory_reuses) };
+    // SAFETY: The device remains pinned for the consistency checks.
+    unsafe { measure_layout(sb, IndexedLayoutPhase::LinkCheck, || mount.verify_namespace(writable)) }?;
     // One-block extents never enter the recompression scan. When orphan
     // membership is unchanged, a path edit affects only its own payload.
     let candidate_unchanged = extent_edits.iter().all(|edit| {
@@ -970,7 +1330,8 @@ fn load_namespace(
         let mut namespace = core::mem::take(&mut claims.sorted);
         if writable {
             // Only the writable snapshot can become a transaction predecessor.
-            sort_paged_claims(&mut namespace);
+            // SAFETY: The device remains pinned while staging allocation claims.
+            unsafe { measure_layout(sb, IndexedLayoutPhase::ClaimSort, || sort_paged_claims(&mut namespace)) };
             for claim in &namespace {
                 if claim.node_kind() == Index::Inode as u32 {
                     mount.inode_pages.push(*claim, GFP_KERNEL)?;
@@ -993,19 +1354,11 @@ fn load_namespace(
                 .and_then(|count| count.checked_add(additions))
                 .ok_or(EOVERFLOW)?
                 .checked_sub(removals).ok_or(euclean())?;
-            let started = super::monotonic::now_ns();
-            let reserved = if let Some(cache) = claim_cache.filter(|cache| cache.capacity() >= capacity) {
-                // SAFETY: Validation owns a live superblock for metric accounting.
-                unsafe { super::cfs_account_indexed_claim_reuse(sb) };
-                Ok(core::mem::take(cache))
-            } else {
-                KVVec::with_capacity(capacity, GFP_KERNEL)
-            };
-            // SAFETY: Validation owns a live superblock for metric accounting.
-            unsafe { super::cfs_account_indexed_claims(sb, started, true) };
-            claims.sorted = reserved?;
+            // SAFETY: The validation pass pins the device and borrows the spare map exclusively.
+            claims.sorted = unsafe { reserve_claim_map(sb, claim_cache, capacity) }?;
             expected_claims = Some(capacity);
         }
+        let extent_start = super::monotonic::now_ns();
         if let Some(previous) = verified_mount {
             let mut staged = mount.inodes.iter_mut();
             let mut next = staged.next();
@@ -1044,6 +1397,8 @@ fn load_namespace(
             }
             claims.payload.add(inode.account_extent(key, extent)?)?;
         }
+        // SAFETY: The device is pinned for the whole verification pass.
+        unsafe { cfs_account_indexed_layout_phase(sb, extent_start, IndexedLayoutPhase::ExtentAccounting) };
         if verified_extents.is_none() {
             // Geometric growth can keep two large buffers live during the
             // walk and leaves spare capacity pinned into the first write.
@@ -1059,6 +1414,8 @@ fn load_namespace(
                 claims.sorted = KVVec::with_capacity(count, GFP_KERNEL)?;
             }
         }
+        let (inodes, candidates) = (&mut mount.inodes, &mut mount.recompressible_offsets);
+        let mut extent_owner = 0;
         let mut record_claims = |batch: &[PagedClaim]| -> Result {
             if verified_mount.is_some() && !rebuild_candidates {
                 claims.sorted.extend_from_slice(batch, GFP_KERNEL)?;
@@ -1068,13 +1425,27 @@ fn load_namespace(
                 let Some((key, extent)) = claim.as_payload() else { continue };
                 let candidate = rebuild_candidates && extent.stored as usize > PAGE;
                 if verified_mount.is_none() || candidate {
-                    let index = mount.inode_index(key.0)?;
-                    let inode = &mut mount.inodes[index];
+                    let index = if verified_mount.is_none() {
+                        // The full tree walk emits increasing logical keys.
+                        // Reuse a forward cursor across chunks and inode boundaries.
+                        while inodes.get(extent_owner).is_some_and(|inode| inode.record.number < key.0) {
+                            extent_owner += 1;
+                        }
+                        if !inodes.get(extent_owner).is_some_and(|inode| inode.record.number == key.0) {
+                            return Err(euclean());
+                        }
+                        extent_owner
+                    } else {
+                        // Incremental claims are merged in physical order.
+                        inodes.binary_search_by_key(&key.0, |inode| inode.record.number)
+                            .map_err(|_| euclean())?
+                    };
+                    let inode = &mut inodes[index];
                     if verified_mount.is_none() {
                         claims.payload.add(inode.account_extent(key, extent)?)?;
                     }
                     if candidate && inode.links != 0 {
-                        if let Some(candidates) = &mut mount.recompressible_offsets {
+                        if let Some(candidates) = &mut *candidates {
                             candidates.push(claim.offset, GFP_KERNEL)?;
                         }
                     }
@@ -1085,13 +1456,21 @@ fn load_namespace(
         };
         if let Some(previous) = verified_mount {
             let prior_claims = verified_extents.ok_or(euclean())?;
+            // An identical directory root means identical verified claims.
+            let (old_directory, edited_namespace) =
+                if previous.checkpoint.directory_root == checkpoint.directory_root {
+                    (&[][..], &mount.inode_pages[..])
+                } else {
+                    (&previous.directory_pages[..], &namespace[..])
+                };
             let started = super::monotonic::now_ns();
             let staged = merge_verified_claims(
                 extent_edits,
                 prior_claims,
                 &previous.inode_pages,
-                &previous.directory_pages,
-                &namespace,
+                old_directory,
+                edited_namespace,
+                delta,
                 record_claims,
             );
             // SAFETY: Validation owns a live superblock for metric accounting.
@@ -1151,6 +1530,9 @@ struct AttributeOwner {
 // Distinguish external value blocks from all namespace and extent nodes.
 const ATTRIBUTE_VALUE_CLAIM: u32 = 4;
 
+// Keep the full namespace construction frame out of the checkpoint selector,
+// which can hold both generations while validating their relationship.
+#[inline(never)]
 fn load_mount_namespace(
     sb: *mut c_void,
     checkpoint: IndexedCheckpoint,
@@ -1159,11 +1541,11 @@ fn load_mount_namespace(
     writable: bool,
     enforce_acl: bool,
     pages: &mut [extent_wire::Page],
-) -> Result<(IndexedMount, PagedClaims)> {
+) -> Result<(KBox<IndexedMount>, PagedClaims)> {
     let (mut mount, mut claims) =
-        load_namespace(sb, checkpoint, verify, writable, None, &[], true, None, pages)?;
+        load_namespace(sb, checkpoint, verify, writable, None, None, &[], true, None, None, pages)?;
     load_attribute_claims(sb, attribute_root, enforce_acl, &mut mount, &mut claims, pages)?;
-    Ok((mount, claims))
+    Ok((KBox::new(mount, GFP_KERNEL)?, claims))
 }
 
 fn load_attribute_claims(
@@ -1411,7 +1793,6 @@ unsafe extern "C" fn cfs_load_indexed(
             }
         }
         let free_blocks = mount.space.free_bytes / PAGE as u64;
-        let boxed = KBox::new(mount, GFP_KERNEL)?;
         // SAFETY: The outputs are distinct writable slots owned by the mount caller.
         unsafe {
             info.write(MountInfo {
@@ -1427,7 +1808,7 @@ unsafe extern "C" fn cfs_load_indexed(
                 write_batch: chunks * format::CHUNK,
                 name_max: directory_page::NAME_MAX,
             });
-            metadata.write(KBox::into_raw(boxed).cast());
+            metadata.write(KBox::into_raw(mount).cast());
             length.write(size_of::<IndexedMount>());
             uuid.write(checkpoint.uuid);
             sequence.write(checkpoint.sequence);
@@ -1441,6 +1822,7 @@ unsafe extern "C" fn cfs_load_indexed(
 
 struct IndexedAttributeStage {
     batch: IndexedWriteBatch<'static>,
+    old_path: [u64; WALK_PAGES],
     next: IndexedCheckpoint,
     expected: InodeRecord,
 }
@@ -1516,6 +1898,8 @@ unsafe extern "C" fn cfs_prepare_set_indexed_attrs(
                 inode.mtime_ns = mtime_ns;
                 inode.ctime_ns = ctime_ns;
             };
+            let mut old_path = [0; WALK_PAGES];
+            let mut path_len = 0;
             let inode_root = edit_inode_tree(
                 mount,
                 geometry,
@@ -1524,6 +1908,10 @@ unsafe extern "C" fn cfs_prepare_set_indexed_attrs(
                 edit,
                 pages,
                 |offset, page| {
+                    if !full_validation {
+                        *old_path.get_mut(path_len).ok_or(euclean())? = offset;
+                        path_len += 1;
+                    }
                     // SAFETY: The pinned device and exclusive scratch cover the read.
                     kernel::error::to_result(unsafe {
                         cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE)
@@ -1556,7 +1944,11 @@ unsafe extern "C" fn cfs_prepare_set_indexed_attrs(
                 let IndexedBatchStorage::Owned(buffer) = batch.staged else {
                     return Err(euclean());
                 };
+                if path_len != batch.count {
+                    return Err(euclean());
+                }
                 let stage = KBox::new(IndexedAttributeStage {
+                    old_path,
                     batch: IndexedWriteBatch {
                         payload: None,
                         staged: IndexedBatchStorage::Owned(buffer),
@@ -1590,6 +1982,7 @@ unsafe extern "C" fn cfs_finish_staged_indexed_attrs(
     metadata: *mut u8,
     staged: *mut IndexedAttributeStage,
     write_status: i32,
+    validate_changed_path: bool,
     prepared: *mut *mut IndexedUpdate,
 ) -> i32 {
     // SAFETY: C transfers the unique staged allocation back even if I/O failed.
@@ -1601,7 +1994,7 @@ unsafe extern "C" fn cfs_finish_staged_indexed_attrs(
     let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
     let result = mount.with_write_scratch(WALK_PAGES, |mount, scratch| {
         // SAFETY: The completed writes and reserved blocks still belong to this transaction.
-        unsafe { prepare_indexed_attrs(sb, mount, staged.next, staged.expected, scratch, prepared) }
+        unsafe { prepare_indexed_attrs(sb, mount, &staged, validate_changed_path, scratch, prepared) }
     });
     result.map_or_else(|error| error.to_errno(), |()| 1)
 }
@@ -1612,96 +2005,205 @@ unsafe fn verify_retained_claims(
     next: &PagedClaims,
     current: &PagedClaims,
     capacity: u64,
+    delta: Option<&ClaimDelta>,
 ) -> Result<(PagedSpace, PagedGaps)> {
     let mut gaps = PagedGaps::new();
     let started = super::monotonic::now_ns();
-    let space = merge_paged_claims(next, &current.sorted, capacity, |gap| {
-        gaps.push(gap, GFP_KERNEL)?;
-        Ok(())
-    });
+    let mut used_delta = false;
+    let build = || -> Result<(PagedSpace, PagedGaps)> {
+        if let Some(delta) = delta {
+            if let Some(space) = merge_retained_delta(&current.sorted, delta, next.payload, capacity, &mut gaps)? {
+                used_delta = true;
+                return Ok((space, gaps));
+            }
+            gaps.truncate(0);
+        }
+        let space = merge_paged_claims(next, &current.sorted, capacity, |gap| {
+            gaps.push(gap, GFP_KERNEL)?;
+            Ok(())
+        })?;
+        Ok((space, gaps))
+    };
+    let result = build();
     // SAFETY: The caller keeps the superblock pinned.
-    unsafe { super::cfs_account_indexed_retained_merge(sb, started) };
-    Ok((space?, gaps))
+    unsafe { super::cfs_account_indexed_retained_merge(sb, started, used_delta) };
+    result
+}
+
+// Unchanged claims were copied verbatim from the verified predecessor.
+// Removed claims still occupy space in the retained checkpoint. Only new
+// claims need to be inserted into the predecessor's physical layout.
+fn merge_retained_delta(
+    mut prior: &[PagedClaim],
+    delta: &ClaimDelta,
+    payload: extent_wire::PayloadTotals,
+    capacity: u64,
+    gaps: &mut PagedGaps,
+) -> Result<Option<PagedSpace>> {
+    let mut space = PagedSpace {
+        payload,
+        retained_payload_bytes: delta.retained_payload_bytes,
+        retained_metadata_bytes: delta.retained_metadata_bytes,
+        ..PagedSpace::default()
+    };
+    let mut cursor = START;
+    let mut account = |claims: &[PagedClaim]| -> Result {
+        for claim in claims {
+            if claim.offset < cursor || claim.end() > capacity {
+                return Err(euclean());
+            }
+            if cursor < claim.offset {
+                gaps.push(cursor..claim.offset, GFP_KERNEL)?;
+                space.add_gap(claim.offset - cursor);
+            }
+            cursor = claim.end();
+        }
+        Ok(())
+    };
+    for added in &delta.added {
+        let count = prior.partition_point(|claim| claim.offset < added.offset);
+        let (before, after) = prior.split_at(count);
+        if after.first().is_some_and(|claim| claim.offset == added.offset) {
+            // The general validator handles exact sharing and rejects two
+            // claims that describe different allocations at the same offset.
+            return Ok(None);
+        }
+        account(before)?;
+        account(core::slice::from_ref(added))?;
+        prior = after;
+    }
+    account(prior)?;
+    if cursor < capacity {
+        gaps.push(cursor..capacity, GFP_KERNEL)?;
+        space.add_gap(capacity - cursor);
+    }
+    Ok(Some(space))
+}
+
+// The inode editor stages a same-shape replacement, with old pages visited
+// root-first and new pages emitted leaf-first. All other references remain
+// in previously verified, immutable pages.
+fn validate_indexed_attr_path(
+    sb: *mut c_void,
+    mount: &IndexedMount,
+    staged: &IndexedAttributeStage,
+    edited: usize,
+    scratch: &mut Buffer,
+) -> Result<(KVVec<PagedClaim>, u64)> {
+    let count = staged.batch.count;
+    let old_leaf = mount.inodes[edited].leaf;
+    let old_path = staged.old_path.get(..count).ok_or(euclean())?;
+    let new_path = staged.batch.offsets.get(..count).ok_or(euclean())?;
+    let pages = staged.batch.staged.pages().get(..count).ok_or(euclean())?;
+    if old_path.first() != Some(&mount.checkpoint.inode_root)
+        || old_path.last() != Some(&old_leaf)
+        || new_path.last() != Some(&staged.next.inode_root)
+    {
+        return Err(euclean());
+    }
+
+    let new_leaf = InodeLeaf::decode(&pages[0], new_path[0], START, staged.next.capacity)
+        .map_err(|_| euclean())?;
+    verify_inode_leaf_edit(mount, edited, staged.expected, &new_leaf)?;
+    let readback = scratch.bytes_mut().get_mut(..PAGE).ok_or(euclean())?;
+    for (&offset, page) in new_path.iter().zip(pages) {
+        // SAFETY: The transaction pins the device and owns the readback buffer.
+        kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, readback.as_mut_ptr(), PAGE) })?;
+        if readback != page {
+            return Err(euclean());
+        }
+    }
+    Ok((replace_inode_page_claims(mount, old_path, new_path)?, new_path[0]))
 }
 
 // SAFETY: The caller pins the device, serializes staging, and lends the output.
 unsafe fn prepare_indexed_attrs(
     sb: *mut c_void,
-    mount: &IndexedMount,
-    next: IndexedCheckpoint,
-    expected: InodeRecord,
+    mount: &mut IndexedMount,
+    staged: &IndexedAttributeStage,
+    validate_changed_path: bool,
     scratch: &mut Buffer,
     prepared: *mut *mut IndexedUpdate,
 ) -> Result {
     let current = mount.checkpoint;
+    let (next, expected) = (staged.next, staged.expected);
     let edited = mount.inode_index(expected.number)?;
     let old_leaf = mount.inodes[edited].leaf;
     let mut new_leaf = None;
     let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
     let geometry = extent_wire::Geometry::new(START, next.capacity, next.sequence)?;
+    let mut claim_cache = core::mem::take(&mut mount.claim_cache);
     let started = super::monotonic::now_ns();
     let checked = (|| -> Result<_> {
-        let mut inode_pages = KVVec::new();
-        let mut seen = 0;
-        namespace_tree::walk(
-            next.inode_root,
-            Index::Inode,
-            geometry,
-            scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
-            |offset, page| {
-                // SAFETY: The device is pinned and the walker exclusively borrows this page.
-                kernel::error::to_result(unsafe {
-                    cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE)
-                })
-            },
-            |address, page| {
-                inode_pages.push(
-                    PagedClaim::metadata(address, Index::Inode as u32),
-                    GFP_KERNEL,
-                )?;
-                if let Some(page) = page {
-                    let leaf = InodeLeaf::decode(page, address, START, next.capacity)
-                        .map_err(|_| euclean())?;
-                    for record in leaf.records() {
-                        let cached = mount.inodes.get(seen).ok_or(euclean())?;
-                        let wanted = if seen == edited {
-                            expected
-                        } else {
-                            cached.record
-                        };
-                        if record != wanted || leaf.fits_timestamps() != cached.fits_timestamps {
-                            return Err(euclean());
-                        }
-                        if cached.leaf == old_leaf {
-                            if *new_leaf.get_or_insert(address) != address {
+        let mut inode_pages = if validate_changed_path {
+            let (pages, leaf) = validate_indexed_attr_path(sb, mount, staged, edited, scratch)?;
+            new_leaf = Some(leaf);
+            pages
+        } else {
+            let mut inode_pages = KVVec::new();
+            let mut seen = 0;
+            namespace_tree::walk(
+                next.inode_root,
+                Index::Inode,
+                geometry,
+                scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
+                |offset, page| {
+                    // SAFETY: The device is pinned and the walker exclusively borrows this page.
+                    kernel::error::to_result(unsafe {
+                        cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE)
+                    })
+                },
+                |address, page| {
+                    inode_pages.push(
+                        PagedClaim::metadata(address, Index::Inode as u32),
+                        GFP_KERNEL,
+                    )?;
+                    if let Some(page) = page {
+                        let leaf = InodeLeaf::decode(page, address, START, next.capacity)
+                            .map_err(|_| euclean())?;
+                        for record in leaf.records() {
+                            let cached = mount.inodes.get(seen).ok_or(euclean())?;
+                            let wanted = if seen == edited {
+                                expected
+                            } else {
+                                cached.record
+                            };
+                            if record != wanted || leaf.fits_timestamps() != cached.fits_timestamps {
                                 return Err(euclean());
                             }
-                        } else if cached.leaf != address {
-                            return Err(euclean());
+                            if cached.leaf == old_leaf {
+                                if *new_leaf.get_or_insert(address) != address {
+                                    return Err(euclean());
+                                }
+                            } else if cached.leaf != address {
+                                return Err(euclean());
+                            }
+                            seen += 1;
                         }
-                        seen += 1;
                     }
-                }
-                Ok::<_, kernel::error::Error>(())
-            },
-        )?;
-        if seen != mount.inodes.len() {
-            return Err(euclean());
-        }
+                    Ok::<_, kernel::error::Error>(())
+                },
+            )?;
+            if seen != mount.inodes.len() {
+                return Err(euclean());
+            }
+            inode_pages
+        };
         sort_paged_claims(&mut inode_pages);
         let expected_claims = current_claims.sorted.len()
             .checked_sub(mount.inode_pages.len()).ok_or(euclean())?
             .checked_add(inode_pages.len()).ok_or(EOVERFLOW)?;
-        let mut claims = PagedClaims {
-            sorted: KVVec::with_capacity(expected_claims, GFP_KERNEL)?,
-            payload: current_claims.payload,
-        };
+        // SAFETY: The pinned predecessor stays separate from the spare output map.
+        let sorted = unsafe { reserve_claim_map(sb, Some(&mut claim_cache), expected_claims) }?;
+        let mut claims = PagedClaims { sorted, payload: current_claims.payload };
+        let mut delta = ClaimDelta::default();
         merge_verified_claims(
             &[],
             current_claims,
             &mount.inode_pages,
             &[],
             &inode_pages,
+            validate_changed_path.then_some(&mut delta),
             |run| {
                 claims.sorted.extend_from_slice(run, GFP_KERNEL)?;
                 Ok(())
@@ -1712,11 +2214,12 @@ unsafe fn prepare_indexed_attrs(
         }
         // SAFETY: The device is pinned for checkpoint validation.
         let (space, gaps) =
-            unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity) }?;
+            unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity, validate_changed_path.then_some(&delta)) }?;
         Ok((claims, gaps, space, inode_pages))
     })();
     // SAFETY: The caller pins the device until accounting and publication complete.
     unsafe { super::cfs_account_indexed_checkpoint(sb, started, true) };
+    mount.claim_cache = claim_cache;
     let (claims, gaps, space, inode_pages) = checked?;
     let new_leaf = new_leaf.ok_or(euclean())?;
     let staged = KBox::new(IndexedUpdate {
@@ -1724,7 +2227,7 @@ unsafe fn prepare_indexed_attrs(
         next,
         attribute_roots: mount.attribute_root.map(|root| (root, root)),
         changes: IndexedChanges::Attributes(IndexedAttributeEdits {
-            edited, old_leaf, new_leaf, expected, inode_pages, claims, gaps, space,
+            edited, new_leaf, expected, inode_pages, claims, gaps, space,
         }),
         slot: Buffer::new(PAGE)?,
         deferred_chunks: 0,
@@ -1766,12 +2269,19 @@ unsafe fn validate_indexed_update(
             && next.capacity == current.capacity
             && (next.extent_root == current.extent_root || !extent_edits.is_empty()))
             .then_some(&*mount);
+        // Namespace pages can remain immutable even when the extent or
+        // attribute changes force a fresh allocation census.
+        let prior_namespace = (next.capacity == current.capacity).then_some(&*mount);
         let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
+        // Reused attribute claims are copied with their predecessor. A full
+        // attribute or extent census must use the general overlap check.
+        let mut delta = ClaimDelta::default();
+        let use_delta = verified_mount.is_some() && unsafe { cfs_indexed_cache_namespace_leaves() };
         let tracked_edits = if full_attribute_walk { &[] } else { extent_edits };
         let (mut updated, mut claims) =
             load_namespace(
-                sb, next, true, true, verified_mount,
-                tracked_edits, false, Some(&mut claim_cache), pages,
+                sb, next, true, true, verified_mount, prior_namespace,
+                tracked_edits, false, Some(&mut claim_cache), use_delta.then_some(&mut delta), pages,
             )?;
         if reuse_attributes {
             // Check the assumptions that make the existing owners and ACL
@@ -1797,7 +2307,7 @@ unsafe fn validate_indexed_update(
         }
         // SAFETY: The device is pinned for checkpoint validation.
         let (space, gaps) =
-            unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity) }?;
+            unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity, use_delta.then_some(&delta)) }?;
         updated.space = space;
         updated.allocator = Some((claims, gaps));
         updated.update_totals();
@@ -1812,6 +2322,19 @@ unsafe fn validate_indexed_update(
     unsafe { super::cfs_account_indexed_checkpoint(sb, started, true) };
     mount.claim_cache = claim_cache;
     checked
+}
+
+unsafe extern "C" {
+    fn cfs_indexed_claim_cache_bytes() -> usize;
+}
+
+fn recycle_claim_map(cache: &mut KVVec<PagedClaim>, mut old: KVVec<PagedClaim>) {
+    // SAFETY: The budget is immutable after module load.
+    let limit = unsafe { cfs_indexed_claim_cache_bytes() } / core::mem::size_of::<PagedClaim>();
+    if old.capacity() <= limit && old.capacity() > cache.capacity() {
+        old.truncate(0);
+        *cache = old;
+    }
 }
 
 fn apply_indexed_update(mount: &mut IndexedMount, mut updated: IndexedMount) {
@@ -1829,11 +2352,7 @@ fn apply_indexed_update(mount: &mut IndexedMount, mut updated: IndexedMount) {
     }
     updated.claim_cache = core::mem::take(&mut mount.claim_cache);
     if let Some((claims, _)) = mount.allocator.take() {
-        let mut old = claims.sorted;
-        if old.capacity() <= CLAIM_CACHE_LIMIT && old.capacity() > updated.claim_cache.capacity() {
-            old.truncate(0);
-            updated.claim_cache = old;
-        }
+        recycle_claim_map(&mut updated.claim_cache, claims.sorted);
     }
     updated.encoder = core::mem::take(&mut mount.encoder);
     updated.encode_output = mount.encode_output.take();
@@ -1906,7 +2425,6 @@ struct IndexedUpdate {
 
 struct IndexedAttributeEdits {
     edited: usize,
-    old_leaf: u64,
     new_leaf: u64,
     expected: InodeRecord,
     inode_pages: KVVec<PagedClaim>,
@@ -1915,10 +2433,187 @@ struct IndexedAttributeEdits {
     space: PagedSpace,
 }
 
+struct IndexedWriteEdits {
+    inode: MountedInode,
+    metadata: IndexedAttributeEdits,
+    totals: Option<(u64, u64)>,
+    orphan_bytes: u64,
+    candidates: Option<KVVec<u64>>,
+}
+
 enum IndexedChanges {
     Replace(IndexedMount),
     Attributes(IndexedAttributeEdits),
+    Write(IndexedWriteEdits),
     Reclaim { gaps: PagedGaps, space: PagedSpace },
+}
+
+// SAFETY: The caller pins the device and holds the checkpoint slot and snapshot lock.
+unsafe fn prepare_indexed_write_delta(
+    sb: *mut c_void,
+    mount: &mut IndexedMount,
+    next: IndexedCheckpoint,
+    expected: InodeRecord,
+    edits: &[IndexedExtentEdit],
+    scratch: &mut Buffer,
+) -> Result<IndexedWriteEdits> {
+    let started = super::monotonic::now_ns();
+    let checked = (|| -> Result<_> {
+        let current = mount.checkpoint;
+        if next.directory_root != current.directory_root
+            || next.next_inode != current.next_inode
+            || next.capacity != current.capacity
+            || edits.is_empty()
+        {
+            return Err(euclean());
+        }
+        let verified = verify_indexed_write_inode(
+            sb, mount, next, expected, scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
+        )?;
+        let prior = mount.inodes[verified.index];
+        let mut inode = prior;
+        // Verify the delta preserves inode identity, namespace and ACL inputs.
+        inode.record = InodeRecord {
+            size: expected.size, allocated: expected.allocated,
+            mtime_ns: expected.mtime_ns, ctime_ns: expected.ctime_ns, ..prior.record
+        };
+        if inode.record != expected || expected.size < prior.record.size || expected.size < prior.payload_end {
+            return Err(euclean());
+        }
+        let old_path = &verified.replaced[..verified.height];
+        let new_path = &verified.added[..verified.height];
+        let mut inode_pages = replace_inode_page_claims(mount, old_path, new_path)?;
+        sort_paged_claims(&mut inode_pages);
+        let mut removed = [PagedClaim::node(0); WALK_PAGES];
+        let mut added = [PagedClaim::node(0); WALK_PAGES];
+        for (claim, &offset) in removed.iter_mut().zip(old_path) {
+            *claim = PagedClaim::metadata(offset, Index::Inode as u32);
+        }
+        for (claim, &offset) in added.iter_mut().zip(new_path) {
+            *claim = PagedClaim::metadata(offset, Index::Inode as u32);
+        }
+        let removed = &mut removed[..verified.height];
+        let added = &mut added[..verified.height];
+        sort_paged_claims(removed);
+        sort_paged_claims(added);
+
+        let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
+        let mut payload = current_claims.payload;
+        for edit in edits {
+            let (key, extent) = edit.payload.as_payload().ok_or(euclean())?;
+            if key.0 != expected.number {
+                return Err(euclean());
+            }
+            if let Some(replaced) = edit.replaced {
+                let (old_key, old) = replaced.as_payload().ok_or(euclean())?;
+                if old_key != key || extent.visible < old.visible {
+                    return Err(euclean());
+                }
+                let old = extent_wire::PayloadTotals::from_extent(old);
+                inode.payload.remove(old)?;
+                payload.remove(old)?;
+            }
+            payload.add(inode.account_extent(key, extent)?)?;
+        }
+        if inode.payload.allocated != expected.allocated {
+            return Err(euclean());
+        }
+
+        let mut capacity = current_claims.sorted.len();
+        for edit in edits {
+            capacity = capacity.checked_add(edit.reservation.metadata().len() + 1)
+                .ok_or(EOVERFLOW)?
+                .checked_sub(edit.obsolete_count + usize::from(edit.replaced.is_some()))
+                .ok_or(euclean())?;
+        }
+        // SAFETY: The validation pass pins the device and borrows the spare map exclusively.
+        let sorted = unsafe { reserve_claim_map(sb, Some(&mut mount.claim_cache), capacity) }?;
+        let mut claims = PagedClaims { sorted, payload };
+        let merge_start = super::monotonic::now_ns();
+        let mut delta = ClaimDelta::default();
+        let merged = merge_verified_claims(edits, current_claims, removed, &[], added, Some(&mut delta), |run| {
+            claims.sorted.extend_from_slice(run, GFP_KERNEL)?;
+            Ok(())
+        });
+        // SAFETY: The superblock is pinned for validation.
+        unsafe { super::cfs_account_indexed_claims(sb, merge_start, false) };
+        merged?;
+        if claims.sorted.len() != capacity {
+            return Err(euclean());
+        }
+        // SAFETY: The published predecessor and new claims remain pinned until validation ends.
+        let (space, gaps) = unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity, Some(&delta)) }?;
+        let (logical, allocated) = mount.totals.ok_or(euclean())?;
+        let logical = logical.checked_sub(prior.record.size).ok_or(euclean())?
+            .checked_add(expected.size);
+        let allocated = allocated.checked_sub(prior.record.allocated).ok_or(euclean())?
+            .checked_add(expected.allocated);
+        let totals = logical.zip(allocated);
+        let orphan_bytes = if inode.links == 0 {
+            mount.orphans.allocated_bytes.checked_sub(prior.record.allocated)
+                .and_then(|bytes| bytes.checked_add(expected.allocated)).ok_or(euclean())?
+        } else {
+            mount.orphans.allocated_bytes
+        };
+        let candidates = update_write_recompress_candidates(mount, edits, inode.links != 0)?;
+        if mount.attribute_root.is_some_and(|root| root != 0) {
+            // SAFETY: The unchanged attribute tree and its device remain pinned.
+            unsafe { super::cfs_account_indexed_attribute_validation(sb, 0, true) };
+        }
+        Ok(IndexedWriteEdits {
+            inode,
+            metadata: IndexedAttributeEdits {
+                edited: verified.index, new_leaf: verified.leaf, expected, inode_pages, claims, gaps, space,
+            },
+            totals,
+            orphan_bytes,
+            candidates,
+        })
+    })();
+    // SAFETY: The superblock stays live through the validation call.
+    unsafe { super::cfs_account_indexed_checkpoint(sb, started, true) };
+    checked
+}
+
+fn update_write_recompress_candidates(
+    mount: &IndexedMount,
+    edits: &[IndexedExtentEdit],
+    linked: bool,
+) -> Result<Option<KVVec<u64>>> {
+    // A one-block payload cannot save an allocation block by recompression.
+    let candidate = |claim: PagedClaim| claim.allocated() > PAGE as u64;
+    if edits.iter().all(|edit| !candidate(edit.payload) && edit.replaced.is_none_or(|old| !candidate(old))) {
+        return Ok(None);
+    }
+    let prior = mount.recompressible_offsets.as_ref().ok_or(euclean())?;
+    let capacity = prior.len().checked_add(edits.len()).ok_or(EOVERFLOW)?;
+    let mut offsets = KVVec::with_capacity(capacity, GFP_KERNEL)?;
+    for &offset in prior {
+        if !edits.iter().any(|edit| edit.replaced.is_some_and(|old| old.offset == offset)) {
+            offsets.push(offset, GFP_KERNEL)?;
+        }
+    }
+    if linked {
+        for edit in edits.iter().filter(|edit| candidate(edit.payload)) {
+            offsets.push(edit.payload.offset, GFP_KERNEL)?;
+        }
+    }
+    Ok(Some(offsets))
+}
+
+fn install_inode_checkpoint(mount: &mut IndexedMount, next: IndexedCheckpoint, attrs: IndexedAttributeEdits) {
+    mount.checkpoint = next;
+    mount.inode_pages = attrs.inode_pages;
+    mount.inodes[attrs.edited].record = attrs.expected;
+    let leaf = inode_leaf_range(mount, attrs.edited);
+    for inode in &mut mount.inodes[leaf] {
+        inode.leaf = attrs.new_leaf;
+    }
+    if let Some((old_claims, _)) = mount.allocator.replace((attrs.claims, attrs.gaps)) {
+        recycle_claim_map(&mut mount.claim_cache, old_claims.sorted);
+    }
+    mount.space = attrs.space;
+    mount.roots = 2;
 }
 
 // SAFETY: The caller pins the device and mount, serializes staging, and
@@ -2238,6 +2933,7 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
     length: usize,
     now_ns: i64,
     defer_raw: bool,
+    validate_changed_path: bool,
     logical: *mut u64,
     allocated: *mut u64,
     written: *mut usize,
@@ -2333,17 +3029,29 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
                 last = Some(next);
             }
             let chunk = last.ok_or(euclean())?;
-            // SAFETY: Every edit was built from the published root or the
-            // preceding private root. The full allocation map is checked
-            // against the published predecessor before any slot is written.
-            let updated = unsafe {
-                validate_indexed_update(state.sb, mount, chunk.checkpoint, mount.attribute_root, &edits, scratch)?
+            let mounted = &mount.inodes[mount.inode_index(number)?];
+            let changes = if validate_changed_path && mounted.fits_timestamps
+                && mount.totals.is_some() && mount.recompressible_offsets.is_some()
+            {
+                let record = InodeRecord {
+                    size: chunk.size, allocated: chunk.allocated,
+                    mtime_ns: now_ns, ctime_ns: now_ns, ..mounted.record
+                };
+                // SAFETY: Edits and the checkpoint slot stay pinned through validation.
+                IndexedChanges::Write(unsafe {
+                    prepare_indexed_write_delta(state.sb, mount, chunk.checkpoint, record, &edits, scratch)?
+                })
+            } else {
+                // SAFETY: Edits and the checkpoint slot stay pinned through validation.
+                IndexedChanges::Replace(unsafe {
+                    validate_indexed_update(state.sb, mount, chunk.checkpoint, mount.attribute_root, &edits, scratch)?
+                })
             };
             let staged = KBox::new(IndexedUpdate {
                 current,
-                next: updated.checkpoint,
+                next: chunk.checkpoint,
                 attribute_roots: mount.attribute_root.map(|root| (root, root)),
-                changes: IndexedChanges::Replace(updated),
+                changes,
                 slot: Buffer::new(PAGE)?,
                 deferred_chunks,
                 deferred_bytes,
@@ -2392,18 +3100,17 @@ unsafe extern "C" fn cfs_apply_update_indexed(
         let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
         match changes {
             IndexedChanges::Replace(updated) => apply_indexed_update(mount, updated),
-            IndexedChanges::Attributes(attrs) => {
-                mount.checkpoint = next;
-                mount.inode_pages = attrs.inode_pages;
-                mount.inodes[attrs.edited].record = attrs.expected;
-                for inode in &mut mount.inodes {
-                    if inode.leaf == attrs.old_leaf {
-                        inode.leaf = attrs.new_leaf;
-                    }
+            IndexedChanges::Attributes(attrs) => install_inode_checkpoint(mount, next, attrs),
+            IndexedChanges::Write(write) => {
+                let index = write.metadata.edited;
+                install_inode_checkpoint(mount, next, write.metadata);
+                mount.inodes[index].payload = write.inode.payload;
+                mount.inodes[index].payload_end = write.inode.payload_end;
+                mount.totals = write.totals;
+                mount.orphans.allocated_bytes = write.orphan_bytes;
+                if write.candidates.is_some() {
+                    mount.recompressible_offsets = write.candidates;
                 }
-                mount.allocator = Some((attrs.claims, attrs.gaps));
-                mount.space = attrs.space;
-                mount.roots = 2;
             }
             IndexedChanges::Reclaim { gaps, space } => {
                 // Preparation verified the allocator, and the reserved slot
@@ -3190,26 +3897,42 @@ fn pack_inodes(
     mut put: impl FnMut(u64, &extent_wire::Page) -> Result,
 ) -> Result<u64> {
     let mut children = KVVec::new();
-    for records in inodes.chunks(inode_page::MAX_RECORDS) {
-        let address = if let Some(address) = mount.unchanged_inode_leaf(records) {
-            address
-        } else {
+    let mut prior = &mount.inodes[..];
+    let mut remaining = inodes;
+    while !remaining.is_empty() {
+        let old_count = prior.first().map_or(0, |first| {
+            prior.partition_point(|inode| inode.leaf == first.leaf)
+        });
+        let (old_leaf, later) = prior.split_at(old_count);
+        prior = later;
+        // Retain the successor's lower key so retiring an early inode does
+        // not move every later inode into a different leaf.
+        let end = prior.first().map_or(remaining.len(), |next| {
+            remaining.partition_point(|record| record.number < next.record.number)
+        });
+        let (mut window, rest) = remaining.split_at(end);
+        remaining = rest;
+        if !old_leaf.is_empty()
+            && (old_leaf.len() == window.len() || old_leaf.len() >= inode_page::MAX_RECORDS)
+            && window.get(..old_leaf.len()).is_some_and(|records| {
+                old_leaf.iter().zip(records).all(|(inode, record)| inode.record == *record)
+            })
+        {
+            children.push(Child {
+                lower: Key { number: window[0].number, name: &[] },
+                address: old_leaf[0].leaf,
+            }, GFP_KERNEL)?;
+            window = &window[old_leaf.len()..];
+        }
+        for records in window.chunks(inode_page::MAX_RECORDS) {
             let address = reserve()?;
             InodeLeaf::encode(page, address, START, geometry.capacity, records)
                 .map_err(|_| euclean())?;
             put(address, page)?;
-            address
-        };
-        children.push(
-            Child {
-                lower: Key {
-                    number: records[0].number,
-                    name: &[],
-                },
-                address,
-            },
-            GFP_KERNEL,
-        )?;
+            children.push(Child {
+                lower: Key { number: records[0].number, name: &[] }, address,
+            }, GFP_KERNEL)?;
+        }
     }
     pack_branches(
         children,
@@ -3222,47 +3945,248 @@ fn pack_inodes(
     )
 }
 
-fn pack_namespace(
+#[derive(Clone, Copy)]
+struct DirectoryEdit<'a> {
+    row: DirectoryRecord<'a>,
+    remove: bool,
+}
+
+fn directory_leaf_len(entries: &[Name]) -> usize {
+    entries.first().map_or(0, |first| {
+        entries[..entries.len().min(directory_page::MAX_RECORDS)]
+            .partition_point(|entry| entry.leaf == first.leaf)
+    })
+}
+
+enum NamespaceInodes<'a> {
+    All(&'a [InodeRecord]),
+    Create { parent: InodeRecord, inode: InodeRecord },
+}
+
+/// Copy only the path to the edited parent and the rightmost insertion path.
+/// Inode numbers are monotonically assigned, so every split adds a right sibling.
+fn stage_created_inode(
+    current_root: u64,
+    geometry: extent_wire::Geometry,
+    parent: InodeRecord,
+    inode: InodeRecord,
+    pages: &mut [extent_wire::Page],
+    mut read: impl FnMut(u64, &mut extent_wire::Page) -> Result,
+    mut reserve: impl FnMut() -> Result<u64>,
+    mut put: impl FnMut(u64, &extent_wire::Page) -> Result,
+) -> Result<u64> {
+    struct Edit {
+        geometry: extent_wire::Geometry,
+        parent: InodeRecord,
+        inode: InodeRecord,
+    }
+
+    fn descend(
+        address: u64,
+        level: Option<u8>,
+        parent: bool,
+        append: bool,
+        edit: &Edit,
+        pages: &mut [extent_wire::Page],
+        read: &mut impl FnMut(u64, &mut extent_wire::Page) -> Result,
+        reserve: &mut impl FnMut() -> Result<u64>,
+        put: &mut impl FnMut(u64, &extent_wire::Page) -> Result,
+    ) -> Result<(u64, Option<Child<'static>>, u8, u64)> {
+        let (page, rest) = pages.split_first_mut().ok_or(euclean())?;
+        let geometry = edit.geometry;
+        read(address, page)?;
+        if level != Some(0) && namespace_tree::is_branch(page) {
+            let branch = Branch::decode(page, Index::Inode, geometry, address)?;
+            let height = branch.level;
+            if level.is_some_and(|level| level != height) {
+                return Err(euclean());
+            }
+            let mut children = KVVec::new();
+            let mut old = branch.children().peekable();
+            let first = old.peek().ok_or(euclean())?.lower.number;
+            let mut edited_parent = false;
+            while let Some(child) = old.next() {
+                let next = old.peek();
+                let update = parent && child.lower.number <= edit.parent.number
+                    && next.is_none_or(|next| edit.parent.number < next.lower.number);
+                let insert = append && next.is_none();
+                let mut replacement = child.address;
+                let mut sibling = None;
+                if update || insert {
+                    let (address, split, _, lower) = descend(
+                        child.address, Some(height - 1), update, insert,
+                        edit, rest, read, reserve, put,
+                    )?;
+                    if child.lower.number != lower {
+                        return Err(euclean());
+                    }
+                    replacement = address;
+                    sibling = split;
+                    edited_parent |= update;
+                }
+                children.push(Child {
+                    lower: Key { number: child.lower.number, name: &[] },
+                    address: replacement,
+                }, GFP_KERNEL)?;
+                if let Some(sibling) = sibling {
+                    children.push(sibling, GFP_KERNEL)?;
+                }
+            }
+            drop(old);
+            if parent && !edited_parent {
+                return Err(euclean());
+            }
+            let count = Branch::fit(&children);
+            let (left, right) = children.split_at(count);
+            let replacement = reserve()?;
+            Branch::encode(page, Index::Inode, geometry, replacement, height, left)?;
+            put(replacement, page)?;
+            let split = if let Some(child) = right.first() {
+                let address = reserve()?;
+                Branch::encode(page, Index::Inode, geometry, address, height, right)?;
+                put(address, page)?;
+                Some(Child { lower: Key { number: child.lower.number, name: &[] }, address })
+            } else {
+                None
+            };
+            return Ok((replacement, split, height, first));
+        }
+
+        if level.is_some_and(|level| level != 0) {
+            return Err(euclean());
+        }
+        let leaf = InodeLeaf::decode(page, address, START, geometry.capacity).map_err(|_| euclean())?;
+        let first = leaf.records().next().ok_or(euclean())?.number;
+        if append && leaf.records().next_back().is_none_or(|row| row.number >= edit.inode.number) {
+            return Err(euclean());
+        }
+        let fits_append = leaf.records().len() < inode_page::MAX_RECORDS;
+        let mut replacement = address;
+        if parent || (append && fits_append) {
+            let found = !parent || leaf.lookup(edit.parent.number).is_some();
+            if !found || !leaf.fits_timestamps() {
+                return Err(euclean());
+            }
+            let mut rows = KVVec::with_capacity(leaf.records().len() + usize::from(append && fits_append), GFP_KERNEL)?;
+            for row in leaf.records() {
+                rows.push(if parent && row.number == edit.parent.number { edit.parent } else { row }, GFP_KERNEL)?;
+            }
+            if append && fits_append {
+                rows.push(edit.inode, GFP_KERNEL)?;
+            }
+            replacement = reserve()?;
+            InodeLeaf::encode(page, replacement, START, geometry.capacity, &rows).map_err(|_| euclean())?;
+            put(replacement, page)?;
+        }
+        let split = if append && !fits_append {
+            let address = reserve()?;
+            InodeLeaf::encode(page, address, START, geometry.capacity, core::slice::from_ref(&edit.inode))
+                .map_err(|_| euclean())?;
+            put(address, page)?;
+            Some(Child { lower: Key { number: edit.inode.number, name: &[] }, address })
+        } else {
+            None
+        };
+        Ok((replacement, split, 0, first))
+    }
+
+    let edit = Edit { geometry, parent, inode };
+    let (root, split, level, lower) = descend(
+        current_root, None, true, true, &edit, pages, &mut read, &mut reserve, &mut put,
+    )?;
+    if let Some(right) = split {
+        let page = pages.first_mut().ok_or(euclean())?;
+        let address = reserve()?;
+        let left = Child { lower: Key { number: lower, name: &[] }, address: root };
+        Branch::encode(page, Index::Inode, geometry, address, level + 1, &[left, right])?;
+        put(address, page)?;
+        Ok(address)
+    } else {
+        Ok(root)
+    }
+}
+
+fn pack_directory(
     mount: &IndexedMount,
     geometry: extent_wire::Geometry,
-    inodes: &[InodeRecord],
-    entries: &[DirectoryRecord<'_>],
+    mut edits: &[DirectoryEdit<'_>],
     page: &mut extent_wire::Page,
     mut read: impl FnMut(u64, &mut extent_wire::Page) -> Result,
     mut reserve: impl FnMut() -> Result<u64>,
     mut put: impl FnMut(u64, &extent_wire::Page) -> Result,
-) -> Result<(u64, u64)> {
-    let inode_root = pack_inodes(mount, geometry, inodes, page, &mut reserve, &mut put)?;
+) -> Result<u64> {
     let mut children = KVVec::new();
-    let mut remaining = entries;
-    while !remaining.is_empty() {
-        let count = DirectoryLeaf::fit(remaining);
-        if count == 0 {
-            return Err(euclean());
+    if edits.is_empty() {
+        return Ok(mount.checkpoint.directory_root);
+    }
+    let mut prior = &mount.entries[..];
+    let mut rows = KVVec::new();
+    while !prior.is_empty() || !edits.is_empty() {
+        let old_count = directory_leaf_len(prior);
+        let (old_leaf, later) = prior.split_at(old_count);
+        prior = later;
+        // Route edits to the old leaf's key range so unrelated leaves keep
+        // their original addresses even when an edited leaf splits.
+        let end = later.first().map_or(edits.len(), |next| {
+            let upper = mount.directory_record(next).key();
+            edits.partition_point(|edit| edit.row.key() < upper)
+        });
+        let (changes, remaining) = edits.split_at(end);
+        edits = remaining;
+        if changes.is_empty() {
+            let first = mount.directory_record(&old_leaf[0]);
+            children.push(Child {
+                lower: Key { number: first.parent, name: first.name },
+                address: old_leaf[0].leaf,
+            }, GFP_KERNEL)?;
+            continue;
         }
-        let (group, rest) = remaining.split_at(count);
-        let address = if let Some(address) = mount.unchanged_directory_leaf(group) {
-            address
-        } else {
+
+        rows.truncate(0);
+        let mut old = old_leaf.iter().map(|entry| mount.directory_record(entry)).peekable();
+        for change in changes {
+            let key = change.row.key();
+            while old.peek().is_some_and(|row| row.key() < key) {
+                rows.push(old.next().ok_or(euclean())?, GFP_KERNEL)?;
+            }
+            let replaced = old.next_if(|row| row.key() == key);
+            if change.remove {
+                if replaced.is_none() {
+                    return Err(euclean());
+                }
+            } else {
+                rows.push(change.row, GFP_KERNEL)?;
+            }
+        }
+        for row in old {
+            rows.push(row, GFP_KERNEL)?;
+        }
+
+        let mut window = &rows[..];
+        while !window.is_empty() {
+            let mut count = DirectoryLeaf::fit(window);
+            if count == 0 {
+                return Err(euclean());
+            }
+            // Spread rows between both pages when a full leaf splits in two.
+            let half = window.len() / 2;
+            if count < window.len() && half < count
+                && DirectoryLeaf::fit(&window[half..]) == window.len() - half
+            {
+                count = half;
+            }
             let address = reserve()?;
-            DirectoryLeaf::encode(page, address, START, geometry.capacity, group)
+            DirectoryLeaf::encode(page, address, START, geometry.capacity, &window[..count])
                 .map_err(|_| EINVAL)?;
             put(address, page)?;
-            address
-        };
-        children.push(
-            Child {
-                lower: Key {
-                    number: group[0].parent,
-                    name: group[0].name,
-                },
+            children.push(Child {
+                lower: Key { number: window[0].parent, name: window[0].name },
                 address,
-            },
-            GFP_KERNEL,
-        )?;
-        remaining = rest;
+            }, GFP_KERNEL)?;
+            window = &window[count..];
+        }
     }
-    let directory_root = pack_branches(
+    pack_branches(
         children,
         Index::Directory,
         geometry,
@@ -3278,8 +4202,7 @@ fn pack_namespace(
         },
         &mut reserve,
         &mut put,
-    )?;
-    Ok((inode_root, directory_root))
+    )
 }
 
 impl IndexedMount {
@@ -3288,47 +4211,16 @@ impl IndexedMount {
             .binary_search_by(|record| (record.parent, self.label(record)).cmp(&(parent, name)))
     }
 
+    fn has_directory_entries(&self, parent: u64) -> bool {
+        let slot = self.entries.partition_point(|row| row.parent < parent);
+        self.entries.get(slot).is_some_and(|row| row.parent == parent)
+    }
+
     fn directory_branch(&self, level: u8, lower: Key<'_>) -> Option<u64> {
         let first = self.directory_slot(lower.number, lower.name).ok()?;
         let branches = &self.directory_branches[usize::from(level - 1)];
         let index = branches.binary_search_by_key(&first, |branch| branch.first_entry).ok()?;
         Some(branches[index].address)
-    }
-
-    fn unchanged_inode_leaf(&self, records: &[InodeRecord]) -> Option<u64> {
-        let start = self.inode_index(records.first()?.number).ok()?;
-        let end = start.checked_add(records.len())?;
-        let address = self.inodes[start].leaf;
-        if (start > 0 && self.inodes[start - 1].leaf == address)
-            || self.inodes.get(end).is_some_and(|inode| inode.leaf == address)
-        {
-            return None;
-        }
-        self.inodes
-            .get(start..end)?
-            .iter()
-            .zip(records)
-            .all(|(inode, record)| inode.leaf == address && inode.record == *record)
-            .then_some(address)
-    }
-
-    // The staged group must cover the entire verified leaf in the current root.
-    fn unchanged_directory_leaf(&self, group: &[DirectoryRecord<'_>]) -> Option<u64> {
-        let first = group.first()?;
-        let start = self.directory_slot(first.parent, first.name).ok()?;
-        let end = start.checked_add(group.len())?;
-        let address = self.entries[start].leaf;
-        if (start > 0 && self.entries[start - 1].leaf == address)
-            || self.entries.get(end).is_some_and(|entry| entry.leaf == address)
-        {
-            return None;
-        }
-        self.entries
-            .get(start..end)?
-            .iter()
-            .zip(group)
-            .all(|(entry, record)| entry.leaf == address && self.directory_record(entry) == *record)
-            .then_some(address)
     }
 
     fn directory_record(&self, entry: &Name) -> DirectoryRecord<'_> {
@@ -3346,15 +4238,18 @@ impl IndexedMount {
 unsafe fn stage_namespace(
     sb: *mut c_void,
     mount: &IndexedMount,
-    inodes: &[InodeRecord],
-    entries: &[DirectoryRecord<'_>],
+    inodes: NamespaceInodes<'_>,
+    edits: &[DirectoryEdit<'_>],
     attributes: Option<&[super::attribute_page::Attribute<'_>]>,
     scratch: &mut Buffer,
     free: &mut impl Iterator<Item = u64>,
 ) -> Result<(u64, u64, Option<u64>)> {
-    let [page, staging @ ..] = scratch.bytes_mut().as_chunks_mut::<PAGE>().0 else {
-        return Err(euclean());
+    let path_pages = match inodes {
+        NamespaceInodes::All(_) => 1,
+        NamespaceInodes::Create { .. } => WALK_PAGES,
     };
+    let (pages, staging) = scratch.bytes_mut().as_chunks_mut::<PAGE>().0
+        .split_at_mut_checked(path_pages).ok_or(euclean())?;
     let storage = IndexedBatchStorage::Borrowed(
         staging.get_mut(..INDEXED_METADATA_BATCH_PAGES).ok_or(euclean())?,
     );
@@ -3366,24 +4261,31 @@ unsafe fn stage_namespace(
         // SAFETY: Every page is reserved outside the retained roots.
         unsafe { batch.queue_metadata(sb, offset, page) }
     };
-    let (inode_root, directory_root) = pack_namespace(
-        mount,
-        geometry,
-        inodes,
-        entries,
-        page,
-        |offset, page| {
-            // SAFETY: The current root pins this verified directory branch.
-            kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
-        },
-        &mut reserve,
-        &mut put,
+    let pack_start = super::monotonic::now_ns();
+    let mut read = |offset, page: &mut extent_wire::Page| {
+        // SAFETY: The mounted checkpoint pins the old namespace pages.
+        kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
+    };
+    let inode_root = match inodes {
+        NamespaceInodes::All(inodes) => {
+            pack_inodes(mount, geometry, inodes, &mut pages[0], &mut reserve, &mut put)?
+        }
+        NamespaceInodes::Create { parent, inode } => {
+            stage_created_inode(current.inode_root, geometry, parent, inode, pages,
+                &mut read, &mut reserve, &mut put)?
+        }
+    };
+    let page = &mut pages[0];
+    let directory_root = pack_directory(
+        mount, geometry, edits, page, &mut read, &mut reserve, &mut put,
     )?;
     let attribute_root = attributes.map(|records| {
         pack_attributes(geometry, records, page, &mut reserve, &mut put)
     }).transpose()?;
     // SAFETY: The device and all reserved buffers remain live through I/O.
     unsafe { batch.submit(sb)? };
+    // SAFETY: The caller pins the device for the entire staging pass.
+    unsafe { cfs_account_indexed_layout_phase(sb, pack_start, IndexedLayoutPhase::NamespacePack) };
     Ok((inode_root, directory_root, attribute_root))
 }
 
@@ -3424,8 +4326,7 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
 ) -> i32 {
     // SAFETY: The caller holds the exclusive snapshot lock and pins the mount.
     let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
-    let pages = WALK_PAGES
-        .max(1 + INDEXED_METADATA_BATCH_PAGES)
+    let pages = (WALK_PAGES + INDEXED_METADATA_BATCH_PAGES)
         .max(2 + usize::from(extent_wire::MAX_LEVEL));
     let result = mount.with_write_scratch(pages, |mount, scratch| -> Result {
         // SAFETY: C pins the VFS entry through the call.
@@ -3486,61 +4387,59 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
             number.checked_add(1).ok_or(ENOSPC)?
         };
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
-        if !directory(mount.inode(parent)?) {
+        let mounted_parent = &mount.inodes[mount.inode_index(parent)?];
+        if !directory(mounted_parent.record) {
             return Err(EINVAL);
         }
-        let mut inodes = KVVec::new();
-        for inode in &mount.inodes {
-            let mut record = inode.record;
-            if (record.number == parent && !link && entry.directory)
-                || (record.number == number && link)
-            {
-                record.links = record.links.checked_add(1).ok_or(ENOSPC)?;
-            }
-            if record.number == parent && name.is_some() {
-                record.mtime_ns = entry.ctime_ns as i64;
-                record.ctime_ns = entry.ctime_ns as i64;
-            } else if link && record.number == number {
-                record.ctime_ns = entry.ctime_ns as i64;
-            }
-            inodes.push(record, GFP_KERNEL)?;
-        }
-        if !link {
-            inodes.push(
-                InodeRecord {
-                    number,
-                    mode: entry.mode,
-                    uid: entry.uid,
-                    gid: entry.gid,
-                    links: if entry.directory { 2 } else { u32::from(name.is_some()) },
-                    size: target.len() as u64,
-                    allocated: if symlink { PAGE as u64 } else { 0 },
-                    atime_ns: entry.atime_ns as i64,
-                    mtime_ns: entry.mtime_ns as i64,
-                    ctime_ns: entry.ctime_ns as i64,
-                },
-                GFP_KERNEL,
-            )?;
-        }
-        let slot = match name.map(|name| mount.directory_slot(parent, name)) {
-            Some(Ok(_)) => return Err(EEXIST),
-            Some(Err(slot)) => slot,
-            None => mount.entries.len(),
+        let edit_start = super::monotonic::now_ns();
+        let new_inode = InodeRecord {
+            number,
+            mode: entry.mode,
+            uid: entry.uid,
+            gid: entry.gid,
+            links: if entry.directory { 2 } else { u32::from(name.is_some()) },
+            size: target.len() as u64,
+            allocated: if symlink { PAGE as u64 } else { 0 },
+            atime_ns: entry.atime_ns as i64,
+            mtime_ns: entry.mtime_ns as i64,
+            ctime_ns: entry.ctime_ns as i64,
         };
-        let record = |entry: &Name| mount.directory_record(entry);
-        let mut entries = KVVec::new();
-        for row in mount.entries[..slot]
-            .iter()
-            .map(record)
-            .chain(name.map(|name| DirectoryRecord {
-                parent,
-                inode: number,
-                name,
-            }))
-            .chain(mount.entries[slot..].iter().map(record))
-        {
-            entries.push(row, GFP_KERNEL)?;
+        let mut parent_record = mounted_parent.record;
+        if !link && entry.directory {
+            parent_record.links = parent_record.links.checked_add(1).ok_or(ENOSPC)?;
         }
+        if name.is_some() {
+            parent_record.mtime_ns = entry.ctime_ns as i64;
+            parent_record.ctime_ns = entry.ctime_ns as i64;
+        }
+        let mut all_inodes = KVVec::new();
+        let inodes = if !link && name.is_some() && mounted_parent.fits_timestamps {
+            NamespaceInodes::Create { parent: parent_record, inode: new_inode }
+        } else {
+            all_inodes.reserve(mount.inodes.len().checked_add(usize::from(!link)).ok_or(EOVERFLOW)?, GFP_KERNEL)?;
+            for inode in &mount.inodes {
+                let mut record = inode.record;
+                if record.number == parent {
+                    record = parent_record;
+                } else if link && record.number == number {
+                    record.links = record.links.checked_add(1).ok_or(ENOSPC)?;
+                    record.ctime_ns = entry.ctime_ns as i64;
+                }
+                all_inodes.push(record, GFP_KERNEL)?;
+            }
+            if !link {
+                all_inodes.push(new_inode, GFP_KERNEL)?;
+            }
+            NamespaceInodes::All(&all_inodes)
+        };
+        if name.is_some_and(|name| mount.directory_slot(parent, name).is_ok()) {
+            return Err(EEXIST);
+        }
+        let edit = name.map(|name| DirectoryEdit {
+            row: DirectoryRecord { parent, inode: number, name },
+            remove: false,
+        });
+        let edits = edit.as_slice();
         let mut extent_root = current.extent_root;
         let mut extent_edit = None;
         if symlink {
@@ -3624,8 +4523,10 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
         // SAFETY: The snapshot lock serializes reservations and the iterator
         // excludes the target and extent pages staged above.
         let attribute_records = (!inherited_acls.is_null()).then(|| attribute_rows.records()).transpose()?;
+        // SAFETY: The device remains pinned as the edit moves to namespace packing.
+        unsafe { cfs_account_indexed_layout_phase(sb, edit_start, IndexedLayoutPhase::NamespaceEdit) };
         let (inode_root, directory_root, staged_attributes) = unsafe {
-            stage_namespace(sb, mount, &inodes, &entries, attribute_records.as_deref(), scratch, &mut free)?
+            stage_namespace(sb, mount, inodes, edits, attribute_records.as_deref(), scratch, &mut free)?
         };
         let attribute_root = staged_attributes.or(attribute_root);
         drop(free);
@@ -3637,7 +4538,6 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
             extent_root,
             ..current
         };
-        drop(entries);
         // SAFETY: C pins the device, serializes staging, and lends the output.
         unsafe { prepare_indexed_root_update(sb, mount, next, attribute_root, extent_edit.as_ref().map_or(&[], core::slice::from_ref), scratch, prepared)? };
         Ok(())
@@ -3678,10 +4578,10 @@ unsafe extern "C" fn cfs_prepare_indexed_rename(
             .directory_slot(old_parent, old_name)
             .map_err(|_| ENOENT)?;
         let number = mount.entries[source_slot].inode;
-        let (target_slot, other) = match (exchange, mount.directory_slot(new_parent, new_name)) {
-            (_, Ok(slot)) => (slot, Some(mount.entries[slot].inode)),
+        let other = match (exchange, mount.directory_slot(new_parent, new_name)) {
+            (_, Ok(slot)) => Some(mount.entries[slot].inode),
             (true, Err(_)) => return Err(ENOENT),
-            (false, Err(slot)) => (slot, None),
+            (false, Err(_)) => None,
         };
         let current = mount.checkpoint;
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
@@ -3695,10 +4595,7 @@ unsafe extern "C" fn cfs_prepare_indexed_rename(
                 return Err(EINVAL);
             }
             if target_is_dir
-                && mount
-                    .entries
-                    .iter()
-                    .any(|entry| Some(entry.parent) == other)
+                && other.is_some_and(|inode| mount.has_directory_entries(inode))
             {
                 return Err(enotempty());
             }
@@ -3706,7 +4603,8 @@ unsafe extern "C" fn cfs_prepare_indexed_rename(
         let moving_dir = i32::from(old_parent != new_parent && source_is_dir);
         let exchanging_dir = i32::from(old_parent != new_parent && exchange && target_is_dir);
         let replaced_dir = i32::from(!exchange && target_is_dir);
-        let mut inodes = KVVec::new();
+        let edit_start = super::monotonic::now_ns();
+        let mut inodes = KVVec::with_capacity(mount.inodes.len(), GFP_KERNEL)?;
         for inode in mount.inodes.iter() {
             let mut record = inode.record;
             if !exchange && Some(record.number) == other {
@@ -3734,43 +4632,34 @@ unsafe extern "C" fn cfs_prepare_indexed_rename(
             }
             inodes.push(record, GFP_KERNEL)?;
         }
-        let moved = DirectoryRecord {
-            parent: new_parent,
-            name: new_name,
-            inode: number,
+        let moved = DirectoryEdit {
+            row: DirectoryRecord { parent: new_parent, name: new_name, inode: number },
+            remove: false,
         };
-        let mut entries = KVVec::new();
-        for (slot, row) in mount.entries.iter().enumerate() {
-            if slot == target_slot {
-                entries.push(moved, GFP_KERNEL)?;
-                if other.is_some() {
-                    continue;
-                }
-            }
-            let mut record = mount.directory_record(row);
-            if slot == source_slot {
-                let Some(other) = other.filter(|_| exchange) else {
-                    continue;
-                };
-                record.inode = other;
-            }
-            entries.push(record, GFP_KERNEL)?;
-        }
-        if target_slot == mount.entries.len() {
-            entries.push(moved, GFP_KERNEL)?;
-        }
+        let source = DirectoryEdit {
+            row: DirectoryRecord { parent: old_parent, name: old_name, inode: other.unwrap_or(number) },
+            remove: !exchange,
+        };
+        let mut edits = [moved, source];
+        let edits = if moved.row.key() == source.row.key() {
+            &edits[..1]
+        } else {
+            edits.sort_unstable_by_key(|edit| edit.row.key());
+            &edits[..]
+        };
         // SAFETY: The snapshot lock serializes reservations and sb is pinned.
         let retired_attributes = other.filter(|_| !exchange && target_is_dir)
             .map(|inode| attributes_after_retirement(sb, mount, inode, scratch))
             .transpose()?.flatten();
         let attribute_records = retired_attributes.as_ref().map(AttributeRows::records).transpose()?;
         let mut free = mount.free_offsets()?;
+        // SAFETY: The device remains pinned as the edit moves to namespace packing.
+        unsafe { cfs_account_indexed_layout_phase(sb, edit_start, IndexedLayoutPhase::NamespaceEdit) };
         let (inode_root, directory_root, staged_attributes) = unsafe {
-            stage_namespace(sb, mount, &inodes, &entries, attribute_records.as_deref(), scratch, &mut free)?
+            stage_namespace(sb, mount, NamespaceInodes::All(&inodes), edits, attribute_records.as_deref(), scratch, &mut free)?
         };
         let attribute_root = staged_attributes.or(mount.attribute_root);
         drop(free);
-        drop(entries);
         let next = IndexedCheckpoint {
             sequence,
             inode_root,
@@ -3803,12 +4692,13 @@ unsafe extern "C" fn cfs_prepare_indexed_remove(
         let slot = mount.directory_slot(parent, name).map_err(|_| ENOENT)?;
         let number = mount.entries[slot].inode;
         let is_dir = directory(mount.inode(number)?);
-        if is_dir && mount.entries.iter().any(|row| row.parent == number) {
+        if is_dir && mount.has_directory_entries(number) {
             return Err(enotempty());
         }
         let current = mount.checkpoint;
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
-        let mut inodes = KVVec::new();
+        let edit_start = super::monotonic::now_ns();
+        let mut inodes = KVVec::with_capacity(mount.inodes.len(), GFP_KERNEL)?;
         for inode in mount.inodes.iter() {
             let mut record = inode.record;
             if record.number == number {
@@ -3827,24 +4717,23 @@ unsafe extern "C" fn cfs_prepare_indexed_remove(
             }
             inodes.push(record, GFP_KERNEL)?;
         }
-        let mut entries = KVVec::new();
-        for (index, row) in mount.entries.iter().enumerate() {
-            if index != slot {
-                entries.push(mount.directory_record(row), GFP_KERNEL)?;
-            }
-        }
+        let edits = &[DirectoryEdit {
+            row: DirectoryRecord { parent, name, inode: number },
+            remove: true,
+        }];
         // SAFETY: The device is pinned and reservations are serialized.
         let retired_attributes = is_dir.then_some(number)
             .map(|inode| attributes_after_retirement(sb, mount, inode, scratch))
             .transpose()?.flatten();
         let attribute_records = retired_attributes.as_ref().map(AttributeRows::records).transpose()?;
         let mut free = mount.free_offsets()?;
+        // SAFETY: The device remains pinned as the edit moves to namespace packing.
+        unsafe { cfs_account_indexed_layout_phase(sb, edit_start, IndexedLayoutPhase::NamespaceEdit) };
         let (inode_root, directory_root, staged_attributes) = unsafe {
-            stage_namespace(sb, mount, &inodes, &entries, attribute_records.as_deref(), scratch, &mut free)?
+            stage_namespace(sb, mount, NamespaceInodes::All(&inodes), edits, attribute_records.as_deref(), scratch, &mut free)?
         };
         let attribute_root = staged_attributes.or(mount.attribute_root);
         drop(free);
-        drop(entries);
         let next = IndexedCheckpoint {
             sequence,
             inode_root,
@@ -3917,7 +4806,7 @@ unsafe extern "C" fn cfs_prepare_reap_indexed(
                 },
             )?.root
         };
-        let mut inodes = KVVec::new();
+        let mut inodes = KVVec::with_capacity(mount.inodes.len().saturating_sub(1), GFP_KERNEL)?;
         for inode in mount
             .inodes
             .iter()

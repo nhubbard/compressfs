@@ -794,6 +794,11 @@ qemu_args=(
   -kernel "$KERNEL_IMAGE" -initrd "$work/initramfs.gz"
 )
 cmdline="console=ttyS0 rdinit=/init panic=-1 ${VM_CMDLINE:-}"
+case "${VM_INDEXED_SAFETY_LEVEL:-}" in
+  '') ;;
+  2|3) cmdline+=" compressfs_test_indexed_safety=$VM_INDEXED_SAFETY_LEVEL" ;;
+  *) printf 'VM_INDEXED_SAFETY_LEVEL must be 2 or 3\n' >&2; exit 2 ;;
+esac
 if (( fault_v4 )); then cmdline+=" compressfs_fault_v4=1"; fi
 if [[ "$nvme_payload" == wide ]]; then
   cmdline+=" compressfs_nvme_wide=1"

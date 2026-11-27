@@ -68,10 +68,22 @@ static int open_file(const char *path)
 
 static void load(const char *path, const char *args)
 {
+	char options[256];
 	int fd = open_file(path);
 
-	if (getenv("COMPRESSFS_MOUNT_TRACE") && !strcmp(path, "/compressfs.ko") && !*args)
-		args = "dyndbg=+p";
+	if (!strcmp(path, "/compressfs.ko")) {
+		const char *level = getenv("compressfs_test_indexed_safety");
+
+		if (getenv("COMPRESSFS_MOUNT_TRACE") && !*args)
+			args = "dyndbg=+p";
+		if (level) {
+			int length = snprintf(options, sizeof(options), "%s indexed_safety_level=%s",
+					      args, level);
+
+			check(length >= 0 && (size_t)length < sizeof(options), "module options fit");
+			args = options;
+		}
+	}
 	check(syscall(SYS_finit_module, fd, args, 0) == 0, path);
 	close(fd);
 }
@@ -3144,6 +3156,67 @@ static void verify_indexed(void)
 	      "indexed replacement and its remaining hard link survive remount");
 	close(fd);
 	check(umount(ROOT) == 0, "unmount indexed replacement readback");
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount indexed namespace for a prefix insertion");
+	char prefix[sizeof(ROOT "/") + 255];
+	memcpy(prefix, ROOT "/", sizeof(ROOT "/") - 1);
+	memset(prefix + sizeof(ROOT "/") - 1, '!', 255);
+	prefix[sizeof(prefix) - 1] = '\0';
+	root = open_file(ROOT);
+	uint64_t prefix_writes = io_metric(root, "write_bytes");
+	uint64_t prefix_packing = io_metric(root, "indexed_prepare_namespace_pack_ns");
+	uint64_t prefix_walk = io_metric(root, "indexed_prepare_directory_walk_ns");
+	uint64_t prefix_deltas = io_metric(root, "indexed_retained_delta_merges");
+	fd = open(prefix, O_CREAT | O_EXCL | O_RDWR, 0600);
+	check(fd >= 0 && close(fd) == 0 &&
+	      io_metric(root, "write_bytes") - prefix_writes < 12 * 4096 &&
+	      stat(path, &left) == 0 && left.st_ino == 251,
+	      "prefix insertion keeps later indexed directory leaves in place");
+	check(io_metric(root, "indexed_prepare_namespace_pack_ns") > prefix_packing &&
+	      io_metric(root, "indexed_prepare_directory_walk_ns") > prefix_walk,
+	      "account namespace packing and directory validation separately");
+	const char *safety = getenv("compressfs_test_indexed_safety");
+	if (safety && !strcmp(safety, "2"))
+		check(io_metric(root, "indexed_inode_leaf_reuses") > 0 &&
+		      io_metric(root, "indexed_directory_leaf_reuses") > 0 &&
+		      io_metric(root, "indexed_retained_delta_merges") > prefix_deltas,
+		      "prefix insertion reuses verified leaves and merges changed claims");
+	check(stat(prefix, &right) == 0 &&
+	      syscall(SYS_renameat2, AT_FDCWD, prefix, AT_FDCWD, path, RENAME_EXCHANGE) == 0 &&
+	      stat(prefix, &left) == 0 && left.st_ino == 251 &&
+	      stat(path, &left) == 0 && left.st_ino == right.st_ino &&
+	      syscall(SYS_renameat2, AT_FDCWD, path, AT_FDCWD, prefix, RENAME_EXCHANGE) == 0,
+	      "exchange names across indexed directory leaves in either key order");
+	close(root);
+	check(umount(ROOT) == 0 &&
+	      mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0 &&
+	      stat(prefix, &left) == 0 && stat(path, &left) == 0 && left.st_ino == 251,
+	      "verify both ends of the indexed directory after the prefix insertion");
+	check(umount(ROOT) == 0, "unmount indexed prefix insertion fixture");
+	check(mount(LOOP, ROOT, "compressfs", 0, "verify_allocations") == 0,
+	      "mount indexed fixture for early inode retirement");
+	root = open_file(ROOT);
+	fd = open(other_path, O_RDWR);
+	check(fd >= 0 && pwrite(fd, "x", 1, 0) == 1 &&
+	      unlink(other_path) == 0 && report_metric(root, STATS_XATTR, "orphan_inodes") == 1,
+	      "keep the early inode and its extent while its descriptor is open");
+	uint64_t before_retire = io_metric(root, "indexed_inode_leaf_reuses");
+	uint64_t directory_before_retire = io_metric(root, "indexed_directory_page_reads");
+	check(close(fd) == 0, "close the unlinked early inode");
+	for (int attempt = 0; attempt < 100 &&
+	     report_metric(root, STATS_XATTR, "orphan_inodes"); attempt++)
+		usleep(20000);
+	check(report_metric(root, STATS_XATTR, "orphan_inodes") == 0 &&
+	      stat(path, &left) == 0 && left.st_ino == 251 &&
+	      io_metric(root, "indexed_directory_page_reads") == directory_before_retire,
+	      "retire the early inode while preserving later inode identities");
+	if (safety && !strcmp(safety, "2"))
+		check(io_metric(root, "indexed_inode_leaf_reuses") > before_retire,
+		      "reuse verified inode leaves even when retirement rebuilds extent claims");
+	close(root);
+	check(umount(ROOT) == 0, "unmount indexed inode retirement fixture");
+	if (getenv("compressfs_fsck"))
+		expect_fsck_status("-n", 0);
 	verify_indexed_unaligned_batch();
 	detach(loop);
 	const char *const damaged_roots[] = {"indexed-bad-newest-root", "indexed-bad-older-root"};

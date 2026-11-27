@@ -185,7 +185,7 @@ impl<'a> InodeLeaf<'a> {
         self.row_size == ROW || self.records().len() <= MAX_RECORDS
     }
 
-    pub fn records(&self) -> impl ExactSizeIterator<Item = InodeRecord> + '_ {
+    pub fn records(&self) -> impl DoubleEndedIterator + ExactSizeIterator<Item = InodeRecord> + '_ {
         self.rows.chunks_exact(self.row_size).map(record)
     }
 

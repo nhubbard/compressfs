@@ -95,6 +95,59 @@ module_param_cb(indexed_write_batch_chunks, &cfs_indexed_write_batch_ops,
 MODULE_PARM_DESC(indexed_write_batch_chunks,
 		 "Indexed write transaction size in 128 KiB chunks (1-64, default 8)");
 
+static unsigned int indexed_claim_cache_mib = 8;
+
+static int cfs_set_indexed_claim_cache(const char *value, const struct kernel_param *param)
+{
+	unsigned int mib;
+	int ret = kstrtouint(value, 0, &mib);
+
+	if (ret)
+		return ret;
+	if (mib > 256)
+		return -EINVAL;
+	*(unsigned int *)param->arg = mib;
+	return 0;
+}
+
+static const struct kernel_param_ops cfs_indexed_claim_cache_ops = {
+	.set = cfs_set_indexed_claim_cache,
+	.get = param_get_uint,
+};
+module_param_cb(indexed_claim_cache_mib, &cfs_indexed_claim_cache_ops,
+		&indexed_claim_cache_mib, 0444);
+MODULE_PARM_DESC(indexed_claim_cache_mib,
+		 "MiB of spare allocation-claim map storage per indexed mount (0-256, default 8)");
+
+size_t cfs_indexed_claim_cache_bytes(void)
+{
+	return (size_t)indexed_claim_cache_mib * 1024 * 1024;
+}
+
+static unsigned int indexed_safety_level = 3;
+
+static int cfs_set_indexed_safety_level(const char *value, const struct kernel_param *param)
+{
+	unsigned int level;
+	int ret = kstrtouint(value, 0, &level);
+
+	if (ret)
+		return ret;
+	if (level != 2 && level != 3)
+		return -EINVAL;
+	*(unsigned int *)param->arg = level;
+	return 0;
+}
+
+static const struct kernel_param_ops cfs_indexed_safety_level_ops = {
+	.set = cfs_set_indexed_safety_level,
+	.get = param_get_uint,
+};
+module_param_cb(indexed_safety_level, &cfs_indexed_safety_level_ops,
+		&indexed_safety_level, 0444);
+MODULE_PARM_DESC(indexed_safety_level,
+		 "Indexed validation level (2: check changed inode paths, 3: default)");
+
 enum cfs_metric {
 	CFS_READ_WORKSPACE_INITS,
 	CFS_READ_WORKSPACE_FALLBACKS,
@@ -124,7 +177,10 @@ enum cfs_metric {
 	CFS_INDEXED_VALIDATION_CALLS,
 	CFS_INDEXED_VALIDATION_NS,
 	CFS_INDEXED_RETAINED_MERGE_NS,
+	CFS_INDEXED_RETAINED_DELTA_MERGES,
 	CFS_INDEXED_DIRECTORY_PAGE_READS,
+	CFS_INDEXED_INODE_LEAF_REUSES,
+	CFS_INDEXED_DIRECTORY_LEAF_REUSES,
 	CFS_INDEXED_ATTRIBUTE_VALIDATION_PAGES,
 	CFS_INDEXED_ATTRIBUTE_CLAIM_REUSES,
 	CFS_INDEXED_CLAIM_RESERVE_NS,
@@ -154,6 +210,13 @@ enum cfs_metric {
 	CFS_INDEXED_PREPARE_VALIDATION_NS,
 	CFS_INDEXED_PREPARE_READ_NS,
 	CFS_INDEXED_PREPARE_WRITE_NS,
+	CFS_INDEXED_PREPARE_NAMESPACE_PACK_NS,
+	CFS_INDEXED_PREPARE_INODE_WALK_NS,
+	CFS_INDEXED_PREPARE_DIRECTORY_WALK_NS,
+	CFS_INDEXED_PREPARE_LINK_CHECK_NS,
+	CFS_INDEXED_PREPARE_CLAIM_SORT_NS,
+	CFS_INDEXED_PREPARE_EXTENT_ACCOUNTING_NS,
+	CFS_INDEXED_PREPARE_NAMESPACE_EDIT_NS,
 	CFS_INDEXED_ATTR_WRITE_UNLOCKED_CALLS,
 	CFS_INDEXED_ATTR_WRITE_UNLOCKED_NS,
 	CFS_DISCARD_CALLS,
@@ -844,7 +907,29 @@ static int cfs_wait_write_buffers(struct buffer_head **buffers, unsigned int cou
 	return ret;
 }
 
-static int cfs_read_window(struct super_block *sb, u64 offset, u8 *dst, size_t len)
+static int cfs_read_block(struct super_block *sb, u64 offset, u8 *dst, size_t len)
+{
+	struct cfs_sb *s = sb->s_fs_info;
+	struct buffer_head *bh;
+	int ret;
+
+	ret = cfs_pin_buffers(sb, offset / CFS_BLOCK, &bh, 1, GFP_NOFS | __GFP_MOVABLE);
+	if (ret)
+		return ret;
+	if (buffer_uptodate(bh)) {
+		atomic64_inc(&s->metrics[CFS_READ_BUFFER_HITS]);
+	} else {
+		atomic64_inc(&s->metrics[CFS_READ_BUFFER_MISSES]);
+		ret = bh_read(bh, 0);
+	}
+	if (!ret)
+		memcpy(dst, bh->b_data + offset % CFS_BLOCK, len);
+	brelse(bh);
+	return ret;
+}
+
+/* Keep the batch array off the stack during nested metadata page reads. */
+static noinline int cfs_read_window(struct super_block *sb, u64 offset, u8 *dst, size_t len)
 {
 	struct cfs_sb *s = sb->s_fs_info;
 	struct buffer_head *buffers[CFS_READ_BATCH_BLOCKS];
@@ -901,7 +986,9 @@ int cfs_read_bytes(struct super_block *sb, u64 offset, u8 *dst, size_t len)
 		size_t limit = CFS_READ_BATCH_BLOCKS * CFS_BLOCK - (offset % CFS_BLOCK);
 		size_t count = min(len, limit);
 		u64 start = ktime_get_ns();
-		int ret = cfs_read_window(sb, offset, dst, count);
+		int ret = count <= CFS_BLOCK - (offset % CFS_BLOCK)
+			? cfs_read_block(sb, offset, dst, count)
+			: cfs_read_window(sb, offset, dst, count);
 		u64 elapsed = ktime_get_ns() - start;
 
 		atomic64_inc(&s->metrics[CFS_READ_WINDOWS]);
@@ -946,11 +1033,30 @@ void cfs_account_indexed_prepare_payload(struct super_block *sb, u64 start)
 		atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_INDEXED_PREPARE_PAYLOAD_NS]);
 }
 
-void cfs_account_indexed_retained_merge(struct super_block *sb, u64 start)
+void cfs_account_indexed_layout_phase(struct super_block *sb, u64 start, u32 phase)
+{
+	static const enum cfs_metric metrics[] = {
+		[CFS_LAYOUT_NAMESPACE_PACK] = CFS_INDEXED_PREPARE_NAMESPACE_PACK_NS,
+		[CFS_LAYOUT_INODE_WALK] = CFS_INDEXED_PREPARE_INODE_WALK_NS,
+		[CFS_LAYOUT_DIRECTORY_WALK] = CFS_INDEXED_PREPARE_DIRECTORY_WALK_NS,
+		[CFS_LAYOUT_LINK_CHECK] = CFS_INDEXED_PREPARE_LINK_CHECK_NS,
+		[CFS_LAYOUT_CLAIM_SORT] = CFS_INDEXED_PREPARE_CLAIM_SORT_NS,
+		[CFS_LAYOUT_EXTENT_ACCOUNTING] = CFS_INDEXED_PREPARE_EXTENT_ACCOUNTING_NS,
+		[CFS_LAYOUT_NAMESPACE_EDIT] = CFS_INDEXED_PREPARE_NAMESPACE_EDIT_NS,
+	};
+	struct cfs_sb *s = sb->s_fs_info;
+
+	if (phase < ARRAY_SIZE(metrics) && cfs_measuring_indexed_prepare(s))
+		atomic64_add(ktime_get_ns() - start, &s->metrics[metrics[phase]]);
+}
+
+void cfs_account_indexed_retained_merge(struct super_block *sb, u64 start, bool used_delta)
 {
 	struct cfs_sb *s = sb->s_fs_info;
 
 	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_INDEXED_RETAINED_MERGE_NS]);
+	if (used_delta)
+		atomic64_inc(&s->metrics[CFS_INDEXED_RETAINED_DELTA_MERGES]);
 }
 
 void cfs_account_indexed_attribute_validation(struct super_block *sb, u64 pages, bool reused)
@@ -960,6 +1066,21 @@ void cfs_account_indexed_attribute_validation(struct super_block *sb, u64 pages,
 	atomic64_add(pages, &s->metrics[CFS_INDEXED_ATTRIBUTE_VALIDATION_PAGES]);
 	if (reused)
 		atomic64_inc(&s->metrics[CFS_INDEXED_ATTRIBUTE_CLAIM_REUSES]);
+}
+
+bool cfs_indexed_cache_namespace_leaves(void)
+{
+	return indexed_safety_level == 2;
+}
+
+void cfs_account_indexed_leaf_reuse(struct super_block *sb, u64 inodes, u64 directories)
+{
+	struct cfs_sb *s = sb->s_fs_info;
+
+	if (inodes)
+		atomic64_add(inodes, &s->metrics[CFS_INDEXED_INODE_LEAF_REUSES]);
+	if (directories)
+		atomic64_add(directories, &s->metrics[CFS_INDEXED_DIRECTORY_LEAF_REUSES]);
 }
 
 void cfs_account_indexed_directory_reads(struct super_block *sb, u64 pages)
@@ -2139,7 +2260,7 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 		down_write(&s->snapshot_lock);
 		ret = cfs_measure_indexed_prepare_time(s,
 			cfs_finish_staged_indexed_attrs(inode->i_sb, s->metadata, staged,
-							write_status, &prepared));
+							write_status, indexed_safety_level == 2, &prepared));
 		if (ret < 0) {
 			WRITE_ONCE(s->private_checkpoint, false);
 			cfs_checkpoint_slot_released(s);
@@ -2339,7 +2460,7 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 			ret = cfs_measure_indexed_prepare(s,
 				cfs_prepare_write_indexed(&s->read, s->metadata, inode->i_ino, offset,
 						input, len, now_ns, s->cold_seconds != 0,
-					&logical, &allocated, &written, &prepared));
+					indexed_safety_level == 2, &logical, &allocated, &written, &prepared));
 		} else {
 			logical = punch_end ? old_size : offset;
 			ret = cfs_measure_indexed_prepare(s,
@@ -3863,7 +3984,10 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_INDEXED_VALIDATION_CALLS] = "indexed_validation_calls",
 		[CFS_INDEXED_VALIDATION_NS] = "indexed_validation_ns",
 		[CFS_INDEXED_RETAINED_MERGE_NS] = "indexed_retained_merge_ns",
+		[CFS_INDEXED_RETAINED_DELTA_MERGES] = "indexed_retained_delta_merges",
 		[CFS_INDEXED_DIRECTORY_PAGE_READS] = "indexed_directory_page_reads",
+		[CFS_INDEXED_INODE_LEAF_REUSES] = "indexed_inode_leaf_reuses",
+		[CFS_INDEXED_DIRECTORY_LEAF_REUSES] = "indexed_directory_leaf_reuses",
 		[CFS_INDEXED_ATTRIBUTE_VALIDATION_PAGES] = "indexed_attribute_validation_pages",
 		[CFS_INDEXED_ATTRIBUTE_CLAIM_REUSES] = "indexed_attribute_claim_reuses",
 		[CFS_INDEXED_CLAIM_RESERVE_NS] = "indexed_claim_reserve_ns",
@@ -3893,6 +4017,13 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_INDEXED_PREPARE_VALIDATION_NS] = "indexed_prepare_validation_ns",
 		[CFS_INDEXED_PREPARE_READ_NS] = "indexed_prepare_read_ns",
 		[CFS_INDEXED_PREPARE_WRITE_NS] = "indexed_prepare_write_ns",
+		[CFS_INDEXED_PREPARE_NAMESPACE_PACK_NS] = "indexed_prepare_namespace_pack_ns",
+		[CFS_INDEXED_PREPARE_INODE_WALK_NS] = "indexed_prepare_inode_walk_ns",
+		[CFS_INDEXED_PREPARE_DIRECTORY_WALK_NS] = "indexed_prepare_directory_walk_ns",
+		[CFS_INDEXED_PREPARE_LINK_CHECK_NS] = "indexed_prepare_link_check_ns",
+		[CFS_INDEXED_PREPARE_CLAIM_SORT_NS] = "indexed_prepare_claim_sort_ns",
+		[CFS_INDEXED_PREPARE_EXTENT_ACCOUNTING_NS] = "indexed_prepare_extent_accounting_ns",
+		[CFS_INDEXED_PREPARE_NAMESPACE_EDIT_NS] = "indexed_prepare_namespace_edit_ns",
 		[CFS_INDEXED_ATTR_WRITE_UNLOCKED_CALLS] = "indexed_attr_write_unlocked_calls",
 		[CFS_INDEXED_ATTR_WRITE_UNLOCKED_NS] = "indexed_attr_write_unlocked_ns",
 		[CFS_DISCARD_CALLS] = "discard_calls",

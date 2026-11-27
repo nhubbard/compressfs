@@ -12,6 +12,7 @@ mod disk_v2;
 pub mod extent_tree;
 #[path = "../format/extent_tree.rs"]
 mod extent_wire;
+mod checksum;
 #[cfg_attr(not(test), allow(dead_code, reason = "kernel-only read helpers"))]
 #[path = "../format/v1.rs"]
 mod format;

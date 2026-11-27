@@ -18,6 +18,11 @@ const CRC: usize = PAGE_SIZE - 4;
 const PREFIX: usize = 17;
 pub const MAX_LEVEL: u8 = 8;
 
+#[allow(dead_code, reason = "used by the indexed kernel writer")]
+pub(crate) fn is_branch(page: &Page) -> bool {
+    page.starts_with(MAGIC)
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Index {
     Inode = 1,
@@ -200,6 +205,15 @@ impl Reference<'_> {
     fn validate<'a>(self, mut keys: impl Iterator<Item = Key<'a>>) -> Result<(), Invalid> {
         let first = keys.next().ok_or(Invalid("empty namespace page"))?;
         let last = keys.last().unwrap_or(first);
+        self.validate_bounds(first, last)
+    }
+
+    fn validate_leaf<'a>(self, mut keys: impl DoubleEndedIterator<Item = Key<'a>>) -> Result<(), Invalid> {
+        let first = keys.next().ok_or(Invalid("empty namespace page"))?;
+        self.validate_bounds(first, keys.next_back().unwrap_or(first))
+    }
+
+    fn validate_bounds(self, first: Key<'_>, last: Key<'_>) -> Result<(), Invalid> {
         if self.lower.is_some_and(|bound| first != bound)
             || self.upper.is_some_and(|bound| last >= bound)
         {
@@ -207,6 +221,20 @@ impl Reference<'_> {
         }
         Ok(())
     }
+}
+
+#[allow(dead_code, reason = "decoded records are consumed by the kernel namespace loader")]
+pub(crate) enum DecodedLeaf<'a> {
+    Inode(InodeLeaf<'a>),
+    Directory(DirectoryLeaf<'a>),
+    Attribute,
+    Cached(core::ops::Range<usize>),
+}
+
+pub(crate) struct CachedLeaf<'a> {
+    pub first: Key<'a>,
+    pub last: Key<'a>,
+    pub rows: core::ops::Range<usize>,
 }
 
 /// Walk ordered leaves with one caller-supplied page per level. The visitor
@@ -219,21 +247,25 @@ pub(crate) fn walk<E: From<Invalid>>(
     read: impl FnMut(u64, &mut Page) -> Result<(), E>,
     mut visit: impl FnMut(u64, Option<&Page>) -> Result<(), E>,
 ) -> Result<(), E> {
-    walk_nodes(root, index, geometry, scratch, read, |address, _, leaf| {
-        visit(address, leaf)
+    walk_selected(root, index, geometry, None, scratch, read, |_, _| None, |address, _, leaf| {
+        visit(address, leaf.map(|(page, _)| page))
     })
 }
 
 /// Visit branches before their children with the verified level of each node.
-pub(crate) fn walk_nodes<E: From<Invalid>>(
+#[allow(dead_code, reason = "used by the kernel namespace loader")]
+pub(crate) fn walk_nodes<'cache, E: From<Invalid>>(
     root: u64,
     index: Index,
     geometry: Geometry,
     scratch: &mut [Page],
     read: impl FnMut(u64, &mut Page) -> Result<(), E>,
-    visit: impl FnMut(u64, u8, Option<&Page>) -> Result<(), E>,
+    cached: impl FnMut(u64, Key<'_>) -> Option<CachedLeaf<'cache>>,
+    mut visit: impl FnMut(u64, u8, Option<DecodedLeaf<'_>>) -> Result<(), E>,
 ) -> Result<(), E> {
-    walk_selected(root, index, geometry, None, scratch, read, visit)
+    walk_selected(root, index, geometry, None, scratch, read, cached, |address, level, leaf| {
+        visit(address, level, leaf.map(|(_, decoded)| decoded))
+    })
 }
 
 /// Read directory leaves whose key ranges may contain entries for `parent`.
@@ -253,7 +285,8 @@ pub(crate) fn walk_directory<E: From<Invalid>>(
         Some(Selection::Number(parent)),
         scratch,
         read,
-        |address, _, leaf| leaf.map_or(Ok(()), |page| visit(address, page)),
+        |_, _| None,
+        |address, _, leaf| leaf.map_or(Ok(()), |(page, _)| visit(address, page)),
     )
 }
 
@@ -271,8 +304,8 @@ pub(crate) fn walk_attributes<E: From<Invalid>>(
     let selection = name.map_or(Selection::Number(inode), |name| {
         Selection::Exact(Key { number: inode, name })
     });
-    walk_selected(root, Index::Attribute, geometry, Some(selection), scratch, read,
-        |address, _, leaf| leaf.map_or(Ok(()), |page| visit(address, page)))
+    walk_selected(root, Index::Attribute, geometry, Some(selection), scratch, read, |_, _| None,
+        |address, _, leaf| leaf.map_or(Ok(()), |(page, _)| visit(address, page)))
 }
 
 #[derive(Clone, Copy)]
@@ -281,23 +314,25 @@ enum Selection<'a> {
     Exact(Key<'a>),
 }
 
-fn walk_selected<E: From<Invalid>>(
+fn walk_selected<'cache, E: From<Invalid>>(
     root: u64,
     index: Index,
     geometry: Geometry,
     selection: Option<Selection<'_>>,
     scratch: &mut [Page],
     mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
-    mut visit: impl FnMut(u64, u8, Option<&Page>) -> Result<(), E>,
+    mut cached: impl FnMut(u64, Key<'_>) -> Option<CachedLeaf<'cache>>,
+    mut visit: impl FnMut(u64, u8, Option<(&Page, DecodedLeaf<'_>)>) -> Result<(), E>,
 ) -> Result<(), E> {
-    fn descend<E: From<Invalid>>(
+    fn descend<'cache, E: From<Invalid>>(
         reference: Reference<'_>,
         index: Index,
         geometry: Geometry,
         selection: Option<Selection<'_>>,
         scratch: &mut [Page],
         read: &mut impl FnMut(u64, &mut Page) -> Result<(), E>,
-        visit: &mut impl FnMut(u64, u8, Option<&Page>) -> Result<(), E>,
+        cached: &mut impl FnMut(u64, Key<'_>) -> Option<CachedLeaf<'cache>>,
+        visit: &mut impl FnMut(u64, u8, Option<(&Page, DecodedLeaf<'_>)>) -> Result<(), E>,
     ) -> Result<(), E> {
         if !geometry.contains_page(reference.address) {
             return Err(Invalid("namespace page outside volume").into());
@@ -305,6 +340,12 @@ fn walk_selected<E: From<Invalid>>(
         let (page, remaining) = scratch
             .split_first_mut()
             .ok_or(Invalid("namespace walk scratch exhausted"))?;
+        if reference.level == Some(0) {
+            if let Some(leaf) = reference.lower.and_then(|lower| cached(reference.address, lower)) {
+                reference.validate_bounds(leaf.first, leaf.last)?;
+                return visit(reference.address, 0, Some((page, DecodedLeaf::Cached(leaf.rows))));
+            }
+        }
         read(reference.address, page)?;
         if page.starts_with(MAGIC) {
             let branch = Branch::decode(page, index, geometry, reference.address)?;
@@ -348,6 +389,7 @@ fn walk_selected<E: From<Invalid>>(
                     selection,
                     remaining,
                     read,
+                    cached,
                     visit,
                 )?;
             }
@@ -355,7 +397,7 @@ fn walk_selected<E: From<Invalid>>(
             if reference.level.is_some_and(|level| level != 0) {
                 return Err(Invalid("namespace leaf level mismatch").into());
             }
-            match index {
+            let decoded = match index {
                 Index::Inode => {
                     let leaf = InodeLeaf::decode(
                         page,
@@ -364,10 +406,11 @@ fn walk_selected<E: From<Invalid>>(
                         geometry.capacity,
                     )
                     .map_err(|_| Invalid("invalid inode index leaf"))?;
-                    reference.validate(leaf.records().map(|inode| Key {
+                    reference.validate_leaf(leaf.records().map(|inode| Key {
                         number: inode.number,
                         name: &[],
                     }))?;
+                    DecodedLeaf::Inode(leaf)
                 }
                 Index::Directory => {
                     let leaf = DirectoryLeaf::decode(
@@ -377,21 +420,23 @@ fn walk_selected<E: From<Invalid>>(
                         geometry.capacity,
                     )
                     .map_err(|_| Invalid("invalid directory index leaf"))?;
-                    reference.validate(leaf.records().map(|entry| Key {
+                    reference.validate_leaf(leaf.records().map(|entry| Key {
                         number: entry.parent,
                         name: entry.name,
                     }))?;
+                    DecodedLeaf::Directory(leaf)
                 }
                 Index::Attribute => {
                     let leaf = AttributeLeaf::decode(page, reference.address, geometry)
                         .ok_or(Invalid("invalid attribute index leaf"))?;
-                    reference.validate(leaf.records().map(|entry| Key {
+                    reference.validate_leaf(leaf.records().map(|entry| Key {
                         number: entry.inode,
                         name: entry.name,
                     }))?;
+                    DecodedLeaf::Attribute
                 }
-            }
-            visit(reference.address, 0, Some(page))?;
+            };
+            visit(reference.address, 0, Some((page, decoded)))?;
         }
         Ok(())
     }
@@ -408,6 +453,7 @@ fn walk_selected<E: From<Invalid>>(
             selection,
             scratch,
             &mut read,
+            &mut cached,
             &mut visit,
         )?;
     }
