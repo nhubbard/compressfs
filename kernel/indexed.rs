@@ -366,9 +366,13 @@ impl IndexedMount {
         inode_runs: &[CarriedInodes],
         directory_runs: &[CarriedInodes],
     ) -> Result<bool> {
-        if self.inodes.len() < prior.inodes.len() {
-            return Ok(false);
-        }
+        let common = self.inodes.len().min(prior.inodes.len());
+        let retired = match &prior.inodes[common..] {
+            [] => None,
+            [inode] if directory(inode.record) && inode.links == 2
+                && inode.rooted() && !prior.has_directory_entries(inode.record.number) => Some(inode),
+            _ => return Ok(false),
+        };
         let mut cursor = 0;
         for run in inode_runs {
             if run.start != run.prior.start
@@ -378,12 +382,14 @@ impl IndexedMount {
             }
             cursor = run.prior.end;
         }
-        if !same_inode_slots(&self.inodes[cursor..prior.inodes.len()], &prior.inodes[cursor..]) {
+        if !same_inode_slots(&self.inodes[cursor..common], &prior.inodes[cursor..common]) {
             return Ok(false);
         }
 
         let mut removed = KVVec::new();
         let mut added = KVVec::new();
+        let mut new_directory = None;
+        let mut removed_directory_parent = None;
         let end = CarriedInodes {
             prior: prior.entries.len()..prior.entries.len(),
             start: self.entries.len(),
@@ -403,26 +409,45 @@ impl IndexedMount {
                 if before.zip(after).is_some_and(|(a, b)| a.inode == b.inode) {
                     continue;
                 }
-                for (entry, links) in [(before, &mut removed), (after, &mut added)] {
+                for (is_add, entry, links) in [(false, before, &mut removed), (true, after, &mut added)] {
                     let Some(entry) = entry else { continue };
-                    let index = self.inode_index_from_hint(entry.inode, entry.inode_slot)?;
-                    if directory(self.inodes[index].record) {
-                        // Directory edge changes can change ancestry and parent counts.
-                        return Ok(false);
-                    }
                     let parent = self.inode_index_from_hint(entry.parent, entry.parent_slot)?;
                     if !directory(self.inodes[parent].record) {
                         return Err(euclean());
                     }
-                    links.push(index, GFP_KERNEL)?;
+                    if !is_add && retired.is_some_and(|inode| inode.record.number == entry.inode) {
+                        if parent >= common || retired.and_then(MountedInode::parent_slot) != Some(parent)
+                            || removed_directory_parent.replace(parent).is_some()
+                        {
+                            return Ok(false);
+                        }
+                        continue;
+                    }
+                    let index = self.inode_index_from_hint(entry.inode, entry.inode_slot)?;
+                    if directory(self.inodes[index].record) {
+                        // A fresh empty directory may attach only to an existing
+                        // rooted parent. Other directory edge edits need the
+                        // full ancestry and link scan.
+                        if !is_add || index < common || parent >= common
+                            || !prior.inodes[parent].rooted() || self.has_directory_entries(entry.inode)
+                            || new_directory.replace((parent, index)).is_some()
+                        {
+                            return Ok(false);
+                        }
+                    } else {
+                        links.push(index, GFP_KERNEL)?;
+                    }
                 }
             }
             old_cursor = run.prior.end;
             new_cursor = run.start + run.prior.len();
         }
+        if retired.is_some() != removed_directory_parent.is_some() {
+            return Ok(false);
+        }
         let mut cursor = 0;
         for end in inode_runs.iter().map(|run| (run.start, run.prior.end))
-            .chain(core::iter::once((prior.inodes.len(), prior.inodes.len())))
+            .chain(core::iter::once((common, common)))
         {
             for (next, old) in self.inodes[cursor..end.0].iter_mut().zip(&prior.inodes[cursor..end.0]) {
                 next.links = old.links;
@@ -438,6 +463,16 @@ impl IndexedMount {
         for &index in &added {
             let inode = &mut self.inodes[index];
             inode.links = inode.links.checked_add(1).ok_or(euclean())?;
+        }
+        if let Some(parent) = removed_directory_parent {
+            self.inodes[parent].links = self.inodes[parent].links.checked_sub(1).ok_or(euclean())?;
+            removed.push(parent, GFP_KERNEL)?;
+        }
+        if let Some((parent, index)) = new_directory {
+            self.account_link_to_child(parent, index)?;
+            self.inodes[index].set_rooted(true);
+            added.push(parent, GFP_KERNEL)?;
+            added.push(index, GFP_KERNEL)?;
         }
         removed.extend_from_slice(&added, GFP_KERNEL)?;
         // Changed directory edges can affect inodes in otherwise reused leaves.
@@ -6360,7 +6395,7 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
             return Ok(());
         }
         // SAFETY: C pins the device, serializes staging, and lends the output.
-        unsafe { prepare_indexed_root_update(sb, mount, next, attribute_root, extent_edit.as_ref().map_or(&[], core::slice::from_ref), !entry.directory, scratch, prepared)? };
+        unsafe { prepare_indexed_root_update(sb, mount, next, attribute_root, extent_edit.as_ref().map_or(&[], core::slice::from_ref), true, scratch, prepared)? };
         Ok(())
     });
     result.map_or_else(|error| error.to_errno(), |()| 0)
@@ -6562,7 +6597,7 @@ unsafe extern "C" fn cfs_prepare_indexed_remove(
             ..current
         };
         // SAFETY: C pins the device, serializes staging, and lends the output.
-        unsafe { prepare_indexed_root_update(sb, mount, next, attribute_root, &[], !is_dir, scratch, prepared)? };
+        unsafe { prepare_indexed_root_update(sb, mount, next, attribute_root, &[], true, scratch, prepared)? };
         Ok(())
     });
     result.map_or_else(|error| error.to_errno(), |()| 0)
