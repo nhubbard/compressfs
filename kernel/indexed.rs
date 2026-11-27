@@ -1299,8 +1299,20 @@ fn scan_inode_layout(
                 }
                 Some(namespace_tree::DecodedLeaf::Cached(rows)) => {
                     let prior = cache.ok_or(euclean())?;
-                    for inode in &prior[rows] {
-                        layout.inodes.push(mounted_inode(checkpoint, inode.record, address, inode.fits_timestamps)?, GFP_KERNEL)?;
+                    let cached = &prior[rows];
+                    // Cached immutable records passed format and host-size
+                    // checks in the predecessor. Its inode numbers are ordered.
+                    if cached.last().is_none_or(|inode| inode.record.number >= checkpoint.next_inode) {
+                        return Err(euclean());
+                    }
+                    let start = layout.inodes.len();
+                    layout.inodes.extend_from_slice(cached, GFP_KERNEL)?;
+                    for inode in &mut layout.inodes[start..] {
+                        inode.parent = None;
+                        inode.links = if directory(inode.record) { 2 } else { 0 };
+                        inode.rooted = inode.record.number == 1;
+                        inode.payload = extent_wire::PayloadTotals::default();
+                        inode.payload_end = 0;
                     }
                     layout.reuses += 1;
                 }
@@ -1330,7 +1342,10 @@ fn load_namespace(
     pages: &mut [extent_wire::Page],
 ) -> Result<(IndexedMount, PagedClaims)> {
     // SAFETY: The read-only policy is fixed when the module loads.
-    let cache = prior_namespace.filter(|_| unsafe { cfs_indexed_cache_namespace_leaves() });
+    let cache = prior_namespace.filter(|prior| {
+        prior.checkpoint.format == checkpoint.format
+            && unsafe { cfs_indexed_cache_namespace_leaves() }
+    });
     let mut directory_reuses = 0;
     let mut claims = PagedClaims::default();
     let mut mount = IndexedMount {
