@@ -199,6 +199,38 @@ impl<'a> Branch<'a> {
     }
 }
 
+/// Replace one verified directory child while keeping its separator.
+#[allow(dead_code, reason = "used by the indexed kernel writer")]
+pub(crate) fn retarget_directory_child(
+    page: &mut Page,
+    geometry: Geometry,
+    old_address: u64,
+    new_address: u64,
+    old_child: u64,
+    new_child: u64,
+    key: Key<'_>,
+) -> Result<(), Invalid> {
+    let branch = Branch::decode(page, Index::Directory, geometry, old_address)?;
+    if !geometry.contains_page(new_address) || !geometry.contains_page(new_child)
+        || new_address == old_address || new_address == new_child
+    {
+        return Err(Invalid("invalid directory path reservation"));
+    }
+    let mut offset = HEADER;
+    let mut selected = None;
+    for child in branch.children().take_while(|child| child.lower <= key) {
+        selected = Some((offset, child.address));
+        offset += PREFIX + child.lower.name.len();
+    }
+    let (offset, _) = selected.filter(|&(_, address)| address == old_child)
+        .ok_or(Invalid("missing directory path child"))?;
+    page[offset + 8..offset + 16].copy_from_slice(&new_child.to_le_bytes());
+    page[8..16].copy_from_slice(&new_address.to_le_bytes());
+    let checksum = crc32(&page[..CRC]);
+    page[CRC..].copy_from_slice(&checksum.to_le_bytes());
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 struct Reference<'a> {
     address: u64,

@@ -5057,6 +5057,88 @@ fn namespace_inode_updates<'a>(
     Ok(NamespaceInodes::Paths { updates: rows, append: None, remove })
 }
 
+fn merge_directory_rows<'a>(
+    mount: &'a IndexedMount,
+    leaf: &[Name],
+    edits: &[DirectoryEdit<'a>],
+    rows: &mut KVVec<DirectoryRecord<'a>>,
+) -> Result {
+    rows.truncate(0);
+    let mut old = leaf.iter().map(|entry| mount.directory_record(entry)).peekable();
+    for change in edits {
+        let key = change.row.key();
+        while old.peek().is_some_and(|row| row.key() < key) {
+            rows.push(old.next().ok_or(euclean())?, GFP_KERNEL)?;
+        }
+        let replaced = old.next_if(|row| row.key() == key);
+        if change.remove {
+            if replaced.is_none() {
+                return Err(euclean());
+            }
+        } else {
+            rows.push(change.row, GFP_KERNEL)?;
+        }
+    }
+    for row in old {
+        rows.push(row, GFP_KERNEL)?;
+    }
+    Ok(())
+}
+
+/// Stage one leaf and its ancestors when neither its separator nor shape changes.
+#[inline(never)]
+fn stage_directory_leaf(
+    mount: &IndexedMount,
+    geometry: extent_wire::Geometry,
+    edits: &[DirectoryEdit<'_>],
+    page: &mut extent_wire::Page,
+    mut read: impl FnMut(u64, &mut extent_wire::Page) -> Result,
+    mut reserve: impl FnMut() -> Result<u64>,
+    mut put: impl FnMut(u64, &extent_wire::Page) -> Result,
+) -> Result<Option<u64>> {
+    let first = edits.first().ok_or(euclean())?.row;
+    let slot = mount.directory_slot(first.parent, first.name).unwrap_or_else(|slot| slot);
+    let Some(previous) = slot.checked_sub(1) else { return Ok(None) };
+    let leaf = mount.entries[previous].leaf;
+    let before = mount.entries[..previous].iter().rev().take_while(|row| row.leaf == leaf).count();
+    let start = previous - before;
+    let key = mount.directory_record(&mount.entries[start]).key();
+    let end = start + directory_leaf_len(&mount.entries[start..]);
+    let last = edits.last().ok_or(euclean())?.row.key();
+    if mount.entries.get(end).is_some_and(|row| mount.directory_record(row).key() <= last) {
+        return Ok(None);
+    }
+    let mut rows = KVVec::new();
+    merge_directory_rows(mount, &mount.entries[start..end], edits, &mut rows)?;
+    if rows.first().is_none_or(|row| row.key() != key) || DirectoryLeaf::fit(&rows) != rows.len() {
+        return Ok(None);
+    }
+    let key = Key { number: key.0, name: key.1 };
+    let mut ancestors = [0; namespace_tree::MAX_LEVEL as usize];
+    let mut depth = 0;
+    let mut address = mount.checkpoint.directory_root;
+    while address != leaf {
+        let ancestor = ancestors.get_mut(depth).ok_or(euclean())?;
+        *ancestor = address;
+        depth += 1;
+        read(address, page)?;
+        let branch = Branch::decode(page, Index::Directory, geometry, address)?;
+        address = branch.children().take_while(|child| child.lower <= key)
+            .last().ok_or(euclean())?.address;
+    }
+    let mut replacement = reserve()?;
+    DirectoryLeaf::encode(page, replacement, START, geometry.capacity, &rows).map_err(|_| EINVAL)?;
+    put(replacement, page)?;
+    for &parent in ancestors[..depth].iter().rev() {
+        read(parent, page)?;
+        let next = reserve()?;
+        namespace_tree::retarget_directory_child(page, geometry, parent, next, address, replacement, key)?;
+        put(next, page)?;
+        (address, replacement) = (parent, next);
+    }
+    Ok(Some(replacement))
+}
+
 fn pack_directory(
     mount: &IndexedMount,
     geometry: extent_wire::Geometry,
@@ -5069,6 +5151,9 @@ fn pack_directory(
     let mut children = KVVec::new();
     if edits.is_empty() {
         return Ok(mount.checkpoint.directory_root);
+    }
+    if let Some(root) = stage_directory_leaf(mount, geometry, edits, page, &mut read, &mut reserve, &mut put)? {
+        return Ok(root);
     }
     let mut prior = &mount.entries[..];
     let mut rows = KVVec::new();
@@ -5093,26 +5178,7 @@ fn pack_directory(
             continue;
         }
 
-        rows.truncate(0);
-        let mut old = old_leaf.iter().map(|entry| mount.directory_record(entry)).peekable();
-        for change in changes {
-            let key = change.row.key();
-            while old.peek().is_some_and(|row| row.key() < key) {
-                rows.push(old.next().ok_or(euclean())?, GFP_KERNEL)?;
-            }
-            let replaced = old.next_if(|row| row.key() == key);
-            if change.remove {
-                if replaced.is_none() {
-                    return Err(euclean());
-                }
-            } else {
-                rows.push(change.row, GFP_KERNEL)?;
-            }
-        }
-        for row in old {
-            rows.push(row, GFP_KERNEL)?;
-        }
-
+        merge_directory_rows(mount, old_leaf, changes, &mut rows)?;
         let mut window = &rows[..];
         while !window.is_empty() {
             let mut count = DirectoryLeaf::fit(window);
