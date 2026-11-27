@@ -1262,6 +1262,65 @@ fn emit_claim_run<'a>(
     record(rows)
 }
 
+fn sort_namespace_claims(claims: &mut [PagedClaim]) -> Result {
+    const MIN_PACKED_NAMESPACE_CLAIMS: usize = 4096;
+    if claims.len() < MIN_PACKED_NAMESPACE_CLAIMS {
+        sort_paged_claims(claims);
+        return Ok(());
+    }
+    const KIND_BITS: u32 = 2;
+    const BUCKETS: usize = 256;
+    const BLOCK_SHIFT: u32 = PAGE.trailing_zeros();
+    let Some(capacity) = claims.len().checked_mul(2).and_then(|len| len.checked_add(BUCKETS)) else {
+        sort_paged_claims(claims);
+        return Ok(());
+    };
+    let Ok(mut scratch) = KVVec::with_capacity(capacity, GFP_NOWAIT) else {
+        sort_paged_claims(claims);
+        return Ok(());
+    };
+    let mut used_bits = 0;
+    for claim in claims.iter() {
+        let kind = claim.node_kind();
+        // An aligned metadata offset leaves room for the exact kind.
+        // Keep the full-claim sort if any row cannot round-trip.
+        if claim.offset & (PAGE as u64 - 1) != 0
+            || !matches!(kind, 1 | 2)
+            || *claim != PagedClaim::metadata(claim.offset, kind)
+        {
+            sort_paged_claims(claims);
+            return Ok(());
+        }
+        let key = (claim.offset >> BLOCK_SHIFT << KIND_BITS) | u64::from(kind);
+        used_bits |= key;
+        scratch.push(key, GFP_KERNEL)?;
+    }
+    scratch.resize(capacity, 0, GFP_KERNEL)?;
+    let (mut keys, workspace) = scratch.split_at_mut(claims.len());
+    let (mut output, counts) = workspace.split_at_mut(claims.len());
+    for shift in (0..u64::BITS - used_bits.leading_zeros()).step_by(8) {
+        let bucket = |key: u64| ((key >> shift) & 255) as usize;
+        counts.fill(0);
+        for &key in &*keys {
+            counts[bucket(key)] += 1;
+        }
+        let mut prefix = 0;
+        for count in &mut *counts {
+            prefix += core::mem::replace(count, prefix);
+        }
+        for &key in &*keys {
+            let slot = &mut counts[bucket(key)];
+            output[*slot as usize] = key;
+            *slot += 1;
+        }
+        core::mem::swap(&mut keys, &mut output);
+    }
+    for (claim, &key) in claims.iter_mut().zip(&*keys) {
+        *claim = PagedClaim::metadata(key >> KIND_BITS << BLOCK_SHIFT, (key & 3) as u32);
+    }
+    Ok(())
+}
+
 fn sort_payload_claims(sb: *mut c_void, payload: &mut [PagedClaim]) -> Result {
     const MIN_COMPACT_SORT_CLAIMS: usize = 4096;
     if payload.is_sorted_by_key(|claim| claim.offset) {
@@ -2407,7 +2466,7 @@ fn load_namespace(
         if writable {
             // Only the writable snapshot can become a transaction predecessor.
             // SAFETY: The device remains pinned while staging allocation claims.
-            unsafe { measure_layout(sb, IndexedLayoutPhase::ClaimSort, || sort_paged_claims(&mut namespace)) };
+            unsafe { measure_layout(sb, IndexedLayoutPhase::ClaimSort, || sort_namespace_claims(&mut namespace)) }?;
             for claim in &namespace {
                 if claim.node_kind() == Index::Inode as u32 {
                     mount.inode_pages.push(*claim, GFP_KERNEL)?;
