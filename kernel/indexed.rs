@@ -1626,6 +1626,38 @@ fn collect_extent_claims(
     Ok((payload, nodes))
 }
 
+// The verified predecessor describes all the unchanged extents. If every
+// inode entering or leaving the orphan set owns only single-block extents,
+// the recompression queue is unaffected by the link transitions.
+fn orphan_changes_keep_recompress_candidates(previous: &IndexedMount, next: &[u64]) -> bool {
+    let mut old = &previous.orphan_numbers[..];
+    let mut new = next;
+    while !old.is_empty() || !new.is_empty() {
+        let number = match (old, new) {
+            ([left, rest @ ..], [right, tail @ ..]) if left == right => {
+                old = rest;
+                new = tail;
+                continue;
+            }
+            ([left, rest @ ..], _) if new.first().is_none_or(|right| left < right) => {
+                old = rest;
+                *left
+            }
+            (_, [right, rest @ ..]) => {
+                new = rest;
+                *right
+            }
+            _ => return false,
+        };
+        let Ok(index) = previous.inode_index(number) else { return false };
+        let payload = previous.inodes[index].payload;
+        if (payload.raw + payload.zstd).checked_mul(PAGE as u64) != Some(payload.allocated) {
+            return false;
+        }
+    }
+    true
+}
+
 fn load_namespace(
     sb: *mut c_void,
     checkpoint: IndexedCheckpoint,
@@ -1850,6 +1882,8 @@ fn load_namespace(
     let prior_candidates = verified_mount
         .filter(|previous| {
             previous.orphan_numbers[..] == mount.orphan_numbers[..]
+                || (extent_edits.is_empty()
+                    && orphan_changes_keep_recompress_candidates(previous, &mount.orphan_numbers))
         })
         .and_then(|previous| previous.recompressible_offsets.as_ref());
     let rebuild_candidates = writable && prior_candidates.is_none();
