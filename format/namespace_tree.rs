@@ -227,6 +227,16 @@ impl Branch<'_> {
     }
 }
 
+/// Check worst-case branch growth before any replacement pages are reserved.
+#[allow(dead_code, reason = "used by the indexed kernel writer")]
+pub(crate) fn directory_children_fit(edits: &[(DirectoryChildSlot, u64, Option<Key<'_>>)]) -> bool {
+    let Some((first, _, _)) = edits.first() else { return false };
+    let growth: usize = edits.iter().map(|(slot, _, lower)| {
+        lower.map_or(0, |key| key.name.len().saturating_sub(slot.name_len))
+    }).sum();
+    first.records_end + growth <= CRC
+}
+
 /// Replace child pointers in a directory branch already checked by the caller.
 #[allow(dead_code, reason = "used by the indexed kernel writer")]
 pub(crate) fn retarget_directory_children(
@@ -246,7 +256,10 @@ pub(crate) fn retarget_directory_children(
             return Err(Invalid("unordered directory child edits"));
         }
     }
-    // Shrinking a row shifts later rows. Work right to left so the decoded
+    if !directory_children_fit(edits) {
+        return Err(Invalid("no room for directory separator growth"));
+    }
+    // Resizing a row shifts later rows. Work right to left so the decoded
     // offsets for the remaining edits stay valid.
     let mut records_end = edits[0].0.records_end;
     for &(slot, new_child, lower) in edits.iter().rev() {
@@ -258,9 +271,6 @@ pub(crate) fn retarget_directory_children(
         }
         if let Some(lower) = lower {
             let length = lower.name.len();
-            if length > slot.name_len {
-                return Err(Invalid("directory separator grew"));
-            }
             page[slot.offset..slot.offset + 8].copy_from_slice(&lower.number.to_le_bytes());
             let name = slot.offset + PREFIX;
             if length < slot.name_len {
@@ -271,8 +281,14 @@ pub(crate) fn retarget_directory_children(
                 let end = records_end - shrink;
                 page[end..records_end].fill(0);
                 records_end = end;
-                page[slot.offset + 16] = length as u8;
+            } else if length > slot.name_len {
+                let growth = length - slot.name_len;
+                for source in (name + slot.name_len..records_end).rev() {
+                    page[source + growth] = page[source];
+                }
+                records_end += growth;
             }
+            page[slot.offset + 16] = length as u8;
             page[name..name + length].copy_from_slice(lower.name);
         }
         page[slot.offset + 8..slot.offset + 16].copy_from_slice(&new_child.to_le_bytes());
@@ -674,6 +690,43 @@ pub(crate) fn update_inode<E: From<Invalid>>(
 mod tests {
     use super::*;
     use crate::directory_page::DirectoryRecord;
+
+    #[test]
+    fn growing_a_directory_separator_preserves_following_children_and_checks_space() {
+        let start = 8192;
+        let root = start + 256 * PAGE_SIZE as u64;
+        let successor = root + PAGE_SIZE as u64;
+        let geometry = Geometry::new(start, successor + PAGE_SIZE as u64, 0).unwrap();
+        let count = (CRC - HEADER) / (PREFIX + 1);
+        let mut children: Vec<_> = (0..count).map(|index| Child {
+            lower: Key { number: index as u64 + 1, name: b"a" },
+            address: start + index as u64 * PAGE_SIZE as u64,
+        }).collect();
+        let mut page = [0; PAGE_SIZE];
+        Branch::encode(&mut page, Index::Directory, geometry, root, 1, &children).unwrap();
+        let first = Branch::decode(&page, Index::Directory, geometry, root).unwrap()
+            .directory_child_slot(children[0].lower).unwrap();
+        let grown = Key { number: 1, name: b"a-longer-directory-separator" };
+        let replacement = start + 255 * PAGE_SIZE as u64;
+        assert!(!directory_children_fit(&[(first, replacement, Some(grown))]));
+        let full = page;
+        assert!(retarget_directory_children(&mut page, geometry, root, successor,
+            &[(first, replacement, Some(grown))]).is_err());
+        assert_eq!(page, full);
+
+        children.truncate(3);
+        Branch::encode(&mut page, Index::Directory, geometry, root, 1, &children).unwrap();
+        let branch = Branch::decode(&page, Index::Directory, geometry, root).unwrap();
+        let first = branch.directory_child_slot(children[0].lower).unwrap();
+        let last = branch.directory_child_slot(children[2].lower).unwrap();
+        let last_address = replacement - PAGE_SIZE as u64;
+        retarget_directory_children(&mut page, geometry, root, successor,
+            &[(first, replacement, Some(grown)), (last, last_address, None)]).unwrap();
+        children[0] = Child { lower: grown, address: replacement };
+        children[2].address = last_address;
+        let branch = Branch::decode(&page, Index::Directory, geometry, successor).unwrap();
+        assert!(branch.children().eq(children));
+    }
 
     #[test]
     fn branches_walk_ordered_leaves_and_reject_mismatched_separators() {

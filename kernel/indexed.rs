@@ -5481,7 +5481,7 @@ fn plan_directory_leaf<'a>(
     let mut rows = KVVec::new();
     merge_directory_rows(mount, &mount.entries[start..end], edits, &mut rows)?;
     let Some(first) = rows.first() else { return Ok(None) };
-    if first.name.len() > key.1.len() || DirectoryLeaf::fit(&rows) != rows.len() {
+    if DirectoryLeaf::fit(&rows) != rows.len() {
         return Ok(None);
     }
     let lower = Key { number: key.0, name: key.1 };
@@ -5504,18 +5504,22 @@ fn stage_directory_paths(
         address: u64,
         geometry: extent_wire::Geometry,
         plans: &[DirectoryLeafPlan<'a>],
+        stage: bool,
         pages: &mut [extent_wire::Page],
         read: &mut impl FnMut(u64, &mut extent_wire::Page) -> Result,
         reserve: &mut impl FnMut() -> Result<u64>,
         put: &mut impl FnMut(u64, &extent_wire::Page) -> Result,
-    ) -> Result<(u64, Option<Key<'a>>)> {
+    ) -> Result<Option<(u64, Option<Key<'a>>)>> {
         let (page, rest) = pages.split_first_mut().ok_or(euclean())?;
         if let [plan] = plans {
             if address == plan.address {
+                if !stage {
+                    return Ok(Some((address, plan.new_lower)));
+                }
                 let next = reserve()?;
                 DirectoryLeaf::encode(page, next, START, geometry.capacity, &plan.rows).map_err(|_| EINVAL)?;
                 put(next, page)?;
-                return Ok((next, plan.new_lower));
+                return Ok(Some((next, plan.new_lower)));
             }
         }
         read(address, page)?;
@@ -5528,21 +5532,49 @@ fn stage_directory_paths(
         };
         let split = right.filter(|right| right.address != left.address);
         let left_plans = if split.is_some() { &plans[..1] } else { plans };
-        let (next_left, left_lower) = rewrite(left.address, geometry, left_plans, rest, read, reserve, put)?;
-        let next = reserve()?;
+        let Some((next_left, left_lower)) =
+            rewrite(left.address, geometry, left_plans, stage, rest, read, reserve, put)?
+        else {
+            return Ok(None);
+        };
         let left_edit = (left, next_left, left_lower);
-        if let Some(right) = split {
-            let (next_right, right_lower) = rewrite(right.address, geometry, &plans[1..], rest, read, reserve, put)?;
-            namespace_tree::retarget_directory_children(page, geometry, address, next, &[left_edit, (right, next_right, right_lower)])?;
+        let mut edits = [left_edit; 2];
+        let count = if let Some(right) = split {
+            let Some((next_right, right_lower)) =
+                rewrite(right.address, geometry, &plans[1..], stage, rest, read, reserve, put)?
+            else {
+                return Ok(None);
+            };
+            edits[1] = (right, next_right, right_lower);
+            2
         } else {
-            namespace_tree::retarget_directory_children(page, geometry, address, next, &[left_edit])?;
+            1
+        };
+        let edits = &edits[..count];
+        let lower = if left.first { left_lower } else { None };
+        if !stage {
+            return Ok(namespace_tree::directory_children_fit(edits).then_some((address, lower)));
         }
+        let next = reserve()?;
+        namespace_tree::retarget_directory_children(page, geometry, address, next, edits)?;
         put(next, page)?;
-        Ok((next, if left.first { left_lower } else { None }))
+        Ok(Some((next, lower)))
     }
+
     let root = mount.checkpoint.directory_root;
+    let mut stage_plans = |plans: &[DirectoryLeafPlan<'_>]| -> Result<Option<u64>> {
+        let grows = plans.iter().any(|plan| plan.new_lower.is_some_and(|key| {
+            key.name.len() > plan.lower.name.len()
+        }));
+        if grows && rewrite(root, geometry, plans, false, pages, &mut read, &mut reserve, &mut put)?.is_none() {
+            return Ok(None);
+        }
+        let (next, _) = rewrite(root, geometry, plans, true, pages, &mut read, &mut reserve, &mut put)?
+            .ok_or(euclean())?;
+        Ok(Some(next))
+    };
     if let Some(plan) = plan_directory_leaf(mount, edits)? {
-        return rewrite(root, geometry, &[plan], pages, &mut read, &mut reserve, &mut put).map(|(root, _)| Some(root));
+        return stage_plans(&[plan]);
     }
     if edits.len() != 2 {
         return Ok(None);
@@ -5552,7 +5584,7 @@ fn stage_directory_paths(
     if left.address == right.address {
         return Ok(None);
     }
-    rewrite(root, geometry, &[left, right], pages, &mut read, &mut reserve, &mut put).map(|(root, _)| Some(root))
+    stage_plans(&[left, right])
 }
 
 fn pack_directory(
