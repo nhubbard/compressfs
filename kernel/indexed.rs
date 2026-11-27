@@ -2735,6 +2735,12 @@ fn load_namespace(
             // Only the writable snapshot can become a transaction predecessor.
             // SAFETY: The device remains pinned while staging allocation claims.
             unsafe { measure_layout(sb, IndexedLayoutPhase::ClaimSort, || sort_namespace_claims(&mut namespace)) }?;
+            if let Some(prior) = prior_namespace {
+                // A copy-on-write path can split a few nodes, while the
+                // rest of each page list remains close to the prior census.
+                let _ = mount.inode_pages.reserve(prior.inode_pages.len().saturating_add(WALK_PAGES), GFP_NOWAIT);
+                let _ = mount.directory_pages.reserve(prior.directory_pages.len().saturating_add(WALK_PAGES), GFP_NOWAIT);
+            }
             for claim in &namespace {
                 if claim.node_kind() == Index::Inode as u32 {
                     mount.inode_pages.push(*claim, GFP_KERNEL)?;
