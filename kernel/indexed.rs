@@ -990,8 +990,7 @@ fn load_namespace(
                 .and_then(|count| count.checked_add(additions))
                 .ok_or(EOVERFLOW)?
                 .checked_sub(removals).ok_or(euclean())?;
-            // SAFETY: The clock takes no arguments and sb remains pinned for validation.
-            let started = unsafe { super::cfs_measure_start() };
+            let started = super::monotonic::now_ns();
             let reserved = if let Some(cache) = claim_cache.filter(|cache| cache.capacity() >= capacity) {
                 // SAFETY: Validation owns a live superblock for metric accounting.
                 unsafe { super::cfs_account_indexed_claim_reuse(sb) };
@@ -1083,8 +1082,7 @@ fn load_namespace(
         };
         if let Some(previous) = verified_mount {
             let prior_claims = verified_extents.ok_or(euclean())?;
-            // SAFETY: The clock takes no arguments and sb remains pinned for validation.
-            let started = unsafe { super::cfs_measure_start() };
+            let started = super::monotonic::now_ns();
             let staged = merge_verified_claims(
                 extent_edits,
                 prior_claims,
@@ -1433,6 +1431,12 @@ unsafe extern "C" fn cfs_load_indexed(
     result.map_or_else(|e| e.to_errno(), |()| 0)
 }
 
+struct IndexedAttributeStage {
+    batch: IndexedWriteBatch<'static>,
+    next: IndexedCheckpoint,
+    expected: InodeRecord,
+}
+
 #[no_mangle]
 unsafe extern "C" fn cfs_prepare_set_indexed_attrs(
     sb: *mut c_void,
@@ -1449,6 +1453,7 @@ unsafe extern "C" fn cfs_prepare_set_indexed_attrs(
     acl: *const u8,
     acl_len: usize,
     prepared: *mut *mut IndexedUpdate,
+    staged: *mut *mut IndexedAttributeStage,
 ) -> i32 {
     let result = (|| -> Result<i32> {
         // SAFETY: The caller pins the mount and holds the snapshot lock for write.
@@ -1481,13 +1486,18 @@ unsafe extern "C" fn cfs_prepare_set_indexed_attrs(
             return Ok(0);
         }
         let repack = update_times && !mounted_inode.fits_timestamps;
+        let full_validation = repack || (mount.enforce_acl && inode.mode & 0o777 != mode & 0o777);
         mount.with_write_scratch(WALK_PAGES + INDEXED_METADATA_BATCH_PAGES, |mount, scratch| {
             let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
             let current = mount.checkpoint;
             let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
             let (pages, staging) = scratch.bytes_mut().as_chunks_mut::<PAGE>().0.split_at_mut(WALK_PAGES);
             let staging = &mut staging[..INDEXED_METADATA_BATCH_PAGES];
-            let mut batch = IndexedWriteBatch::from_storage(IndexedBatchStorage::Borrowed(staging), None)?;
+            let mut batch = if full_validation {
+                IndexedWriteBatch::from_storage(IndexedBatchStorage::Borrowed(staging), None)?
+            } else {
+                IndexedWriteBatch::new(usize::from(mount.inode_height), None)?
+            };
             let mut free = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
             let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
             let edit = |inode: &mut InodeRecord| {
@@ -1513,31 +1523,79 @@ unsafe extern "C" fn cfs_prepare_set_indexed_attrs(
                 },
                 || free.next().ok_or(ENOSPC),
                 |offset, page| {
-                    // SAFETY: The allocator reserved the page outside the retained roots.
-                    unsafe { batch.queue_metadata(sb, offset, page) }
+                    if full_validation {
+                        // SAFETY: The allocator reserved the page outside the retained roots.
+                        unsafe { batch.queue_metadata(sb, offset, page) }
+                    } else {
+                        batch.push(offset, page)
+                    }
                 },
             )?;
-            // SAFETY: The pinned device and reservations cover all staged pages.
-            unsafe { batch.submit(sb)? };
             let next = IndexedCheckpoint {
                 sequence,
                 inode_root,
                 ..current
             };
-            // SAFETY: The caller pins the device and serializes the transaction.
-            unsafe {
-                if repack || (mount.enforce_acl && inode.mode & 0o777 != mode & 0o777) {
+            if full_validation {
+                // SAFETY: The caller pins the device and serializes the transaction.
+                unsafe {
+                    batch.submit(sb)?;
                     prepare_indexed_update(sb, mount, next, &[], scratch, prepared)?;
-                } else {
-                    let mut expected = inode;
-                    edit(&mut expected);
-                    prepare_indexed_attrs(sb, mount, next, expected, scratch, prepared)?;
                 }
+            } else {
+                let mut expected = inode;
+                edit(&mut expected);
+                let IndexedBatchStorage::Owned(buffer) = batch.staged else {
+                    return Err(euclean());
+                };
+                let stage = KBox::new(IndexedAttributeStage {
+                    batch: IndexedWriteBatch {
+                        payload: None,
+                        staged: IndexedBatchStorage::Owned(buffer),
+                        offsets: batch.offsets,
+                        count: batch.count,
+                    },
+                    next,
+                    expected,
+                }, GFP_KERNEL)?;
+                // SAFETY: C exclusively lends the output slot and takes ownership.
+                unsafe { staged.write(KBox::into_raw(stage)) };
             }
             Ok(1)
         })
     })();
     result.unwrap_or_else(|error| error.to_errno())
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_write_staged_indexed_attrs(
+    sb: *mut c_void,
+    staged: *const IndexedAttributeStage,
+) -> i32 {
+    // SAFETY: The caller pins the device, batch, and every reserved block until completion.
+    unsafe { (*staged).batch.submit(sb) }.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_finish_staged_indexed_attrs(
+    sb: *mut c_void,
+    metadata: *mut u8,
+    staged: *mut IndexedAttributeStage,
+    write_status: i32,
+    prepared: *mut *mut IndexedUpdate,
+) -> i32 {
+    // SAFETY: C transfers the unique staged allocation back even if I/O failed.
+    let staged = unsafe { KBox::from_raw(staged) };
+    if write_status != 0 {
+        return write_status;
+    }
+    // SAFETY: C reacquired the exclusive snapshot lock and still owns the checkpoint slot.
+    let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
+    let result = mount.with_write_scratch(WALK_PAGES, |mount, scratch| {
+        // SAFETY: The completed writes and reserved blocks still belong to this transaction.
+        unsafe { prepare_indexed_attrs(sb, mount, staged.next, staged.expected, scratch, prepared) }
+    });
+    result.map_or_else(|error| error.to_errno(), |()| 1)
 }
 
 // SAFETY: The caller pins the device and serializes validation and publication.
@@ -1548,8 +1606,7 @@ unsafe fn verify_retained_claims(
     capacity: u64,
 ) -> Result<(PagedSpace, PagedGaps)> {
     let mut gaps = PagedGaps::new();
-    // SAFETY: The clock needs no arguments and the device remains live.
-    let started = unsafe { super::cfs_measure_start() };
+    let started = super::monotonic::now_ns();
     let space = merge_paged_claims(next, &current.sorted, capacity, |gap| {
         gaps.push(gap, GFP_KERNEL)?;
         Ok(())
@@ -1574,8 +1631,7 @@ unsafe fn prepare_indexed_attrs(
     let mut new_leaf = None;
     let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
     let geometry = extent_wire::Geometry::new(START, next.capacity, next.sequence)?;
-    // SAFETY: The timestamp helper takes no pointers.
-    let started = unsafe { super::cfs_measure_start() };
+    let started = super::monotonic::now_ns();
     let checked = (|| -> Result<_> {
         let mut inode_pages = KVVec::new();
         let mut seen = 0;
@@ -1685,8 +1741,7 @@ unsafe fn validate_indexed_update(
         return Err(euclean());
     }
     let mut claim_cache = core::mem::take(&mut mount.claim_cache);
-    // SAFETY: The measurement helper takes no pointers.
-    let started = unsafe { super::cfs_measure_start() };
+    let started = super::monotonic::now_ns();
     let checked = (|| -> Result<IndexedMount> {
         let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
         // The prior totals cover unchanged extent claims. A path edit supplies
@@ -1799,16 +1854,13 @@ unsafe fn publish_indexed_checkpoint(
         .ok_or(euclean())?;
     let mut final_flush = false;
     let mut reached_final_flush = false;
-    // SAFETY: The measurement helper takes no pointers.
-    let started = unsafe { super::cfs_measure_start() };
-    let write = |offset, page: &[u8; PAGE]| {
-        // SAFETY: The device is pinned and the checkpoint slot is aligned.
-        unsafe { super::write_blocks(sb, offset, page) }
-    };
+    let started = super::monotonic::now_ns();
+    // SAFETY: The caller pins the live device for sleepable publication.
+    let io = unsafe { super::BlockIo::from_raw(sb) };
+    let write = |offset, page: &[u8; PAGE]| io.write(offset, page);
     let flush = || {
         reached_final_flush = final_flush;
-        // SAFETY: The transaction pins the block device.
-        let result = kernel::error::to_result(unsafe { super::cfs_flush(sb, final_flush) });
+        let result = io.flush(final_flush);
         final_flush = true;
         result
     };
@@ -2021,6 +2073,7 @@ unsafe fn stage_indexed_chunk(
     if free_blocks <= metadata_pages {
         return Err(ENOSPC);
     }
+    let payload_start = super::monotonic::now_ns();
     let mut merged;
     let data = if within == 0 && length >= old_visible {
         input
@@ -2090,6 +2143,8 @@ unsafe fn stage_indexed_chunk(
         codec,
         crc: kernel_crc32(&payload[..stored]),
     };
+    // SAFETY: The transaction keeps the superblock pinned for accounting.
+    unsafe { super::cfs_account_indexed_prepare_payload(sb, payload_start) };
     let size = inode.size.max(end);
     let total = inode
         .allocated
@@ -2375,8 +2430,7 @@ unsafe fn encode_indexed_payload(
         *output = Some(Buffer::new(disk_v2::blocks(format::MAX_STORED as u64) as usize)?);
     }
     let buffer = output.as_mut().ok_or(euclean())?;
-    // SAFETY: The timing helper takes no pointers.
-    let started = unsafe { super::cfs_measure_start() };
+    let started = super::monotonic::now_ns();
     let workspace = encoder.workspace_bytes();
     let result = encoder.encode_chunk(data, buffer.bytes_mut());
     // SAFETY: The caller pins sb until accounting completes.
@@ -2494,9 +2548,9 @@ impl<'a> IndexedWriteBatch<'a> {
         if count == 0 {
             return Ok(());
         }
-        kernel::error::to_result(unsafe {
-            super::cfs_write_segments(sb, segments.as_ptr(), count)
-        })
+        // SAFETY: The caller pins the live device in a sleepable transaction.
+        let io = unsafe { super::BlockIo::from_raw(sb) };
+        io.write_segments(&segments[..count])
     }
 }
 
@@ -3374,7 +3428,7 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
         } else if entry.directory {
             (0o040000, 0o3777)
         } else {
-            (0o100000, 0o777)
+            (0o100000, 0o1777)
         };
         if !link && entry.mode & !permission_mask != kind {
             return Err(EINVAL);

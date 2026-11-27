@@ -117,6 +117,19 @@ enum cfs_metric {
 	CFS_WRITEBACK_FSYNC_WAIT_NS,
 	CFS_CHECKPOINT_SLOT_WAITS,
 	CFS_CHECKPOINT_SLOT_WAIT_NS,
+	CFS_CHECKPOINT_ADMISSION_WAITS,
+	CFS_CHECKPOINT_ADMISSION_WAIT_NS,
+	CFS_CHECKPOINT_PUBLISHER_RETRIES,
+	CFS_CHECKPOINT_PUBLISHER_SNAPSHOT_NS,
+	CFS_CHECKPOINT_PUBLISHER_SLOT_NS,
+	CFS_INDEXED_PREPARE_CALLS,
+	CFS_INDEXED_PREPARE_NS,
+	CFS_INDEXED_PREPARE_PAYLOAD_NS,
+	CFS_INDEXED_PREPARE_VALIDATION_NS,
+	CFS_INDEXED_PREPARE_READ_NS,
+	CFS_INDEXED_PREPARE_WRITE_NS,
+	CFS_INDEXED_ATTR_WRITE_UNLOCKED_CALLS,
+	CFS_INDEXED_ATTR_WRITE_UNLOCKED_NS,
 	CFS_DISCARD_CALLS,
 	CFS_DISCARD_BYTES,
 	CFS_DISCARD_NS,
@@ -194,8 +207,10 @@ struct cfs_sb {
 	struct cfs_space_stats space_stats;
 	u64 space_stats_sequence;
 	bool space_stats_valid;
+	struct mutex checkpoint_admission;
 	wait_queue_head_t checkpoint_wait;
 	bool private_checkpoint;
+	struct task_struct *indexed_prepare_task;
 	u8 *metadata;
 	size_t length;
 	struct cfs_mount_info info;
@@ -330,6 +345,27 @@ static int cfs_publish_checkpoint(struct cfs_sb *s, struct cfs_prepared *prepare
 	return ret;
 }
 
+/* Attribute synchronous I/O to the task preparing under snapshot_lock. */
+#define cfs_measure_indexed_prepare_time(s, prepare) ({ \
+	u64 cfs_prepare_start = ktime_get_ns(); \
+	int cfs_prepare_result; \
+	WRITE_ONCE((s)->indexed_prepare_task, current); \
+	cfs_prepare_result = (prepare); \
+	WRITE_ONCE((s)->indexed_prepare_task, NULL); \
+	atomic64_add(ktime_get_ns() - cfs_prepare_start, &(s)->metrics[CFS_INDEXED_PREPARE_NS]); \
+	cfs_prepare_result; \
+})
+
+#define cfs_measure_indexed_prepare(s, prepare) ({ \
+	atomic64_inc(&(s)->metrics[CFS_INDEXED_PREPARE_CALLS]); \
+	cfs_measure_indexed_prepare_time(s, prepare); \
+})
+
+static bool cfs_measuring_indexed_prepare(const struct cfs_sb *s)
+{
+	return READ_ONCE(s->indexed_prepare_task) == current;
+}
+
 static int cfs_publish_indexed_update(struct cfs_sb *s, struct cfs_indexed_update *prepared,
 				      u32 *failure_stage);
 
@@ -361,7 +397,8 @@ static void cfs_recompress_reclaim(struct cfs_sb *s)
 			struct cfs_indexed_update *update;
 			u32 failure_stage = 0;
 
-			ret = cfs_prepare_reclaim_indexed(s->metadata, &update);
+			ret = cfs_measure_indexed_prepare(s,
+				cfs_prepare_reclaim_indexed(s->metadata, &update));
 			if (ret > 0)
 				ret = cfs_publish_indexed_update(s, update, &failure_stage) ?: ret;
 			if (ret > 0)
@@ -730,14 +767,9 @@ void cfs_account_encode(struct super_block *sb, size_t bytes, size_t old_workspa
 	}
 }
 
-u8 *cfs_alloc_zeroed(size_t len, bool nofs)
+u8 *cfs_alloc_zeroed_nofs(size_t len)
 {
-	return kvzalloc(len, nofs ? GFP_NOFS : GFP_KERNEL);
-}
-
-void cfs_free(u8 *ptr)
-{
-	kvfree(ptr);
+	return kvzalloc(len, GFP_NOFS);
 }
 
 /* Both directions use the same block-device buffer cache. */
@@ -844,9 +876,12 @@ int cfs_read_bytes(struct super_block *sb, u64 offset, u8 *dst, size_t len)
 		size_t count = min(len, limit);
 		u64 start = ktime_get_ns();
 		int ret = cfs_read_window(sb, offset, dst, count);
+		u64 elapsed = ktime_get_ns() - start;
 
 		atomic64_inc(&s->metrics[CFS_READ_WINDOWS]);
-		atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_READ_NS]);
+		atomic64_add(elapsed, &s->metrics[CFS_READ_NS]);
+		if (cfs_measuring_indexed_prepare(s))
+			atomic64_add(elapsed, &s->metrics[CFS_INDEXED_PREPARE_READ_NS]);
 		if (ret) {
 			atomic64_inc(&s->metrics[CFS_READ_ERRORS]);
 			return ret;
@@ -866,18 +901,23 @@ void cfs_account_chunk_cache(struct super_block *sb, bool hit)
 	atomic64_inc(&s->metrics[hit ? CFS_CHUNK_CACHE_HITS : CFS_CHUNK_CACHE_MISSES]);
 }
 
-u64 cfs_measure_start(void)
-{
-	return ktime_get_ns();
-}
-
 void cfs_account_indexed_checkpoint(struct super_block *sb, u64 start, bool validation)
 {
 	struct cfs_sb *s = sb->s_fs_info;
+	u64 elapsed = ktime_get_ns() - start;
 
 	atomic64_inc(&s->metrics[validation ? CFS_INDEXED_VALIDATION_CALLS : CFS_CHECKPOINT_IO_CALLS]);
-	atomic64_add(ktime_get_ns() - start,
-		     &s->metrics[validation ? CFS_INDEXED_VALIDATION_NS : CFS_CHECKPOINT_IO_NS]);
+	atomic64_add(elapsed, &s->metrics[validation ? CFS_INDEXED_VALIDATION_NS : CFS_CHECKPOINT_IO_NS]);
+	if (validation && cfs_measuring_indexed_prepare(s))
+		atomic64_add(elapsed, &s->metrics[CFS_INDEXED_PREPARE_VALIDATION_NS]);
+}
+
+void cfs_account_indexed_prepare_payload(struct super_block *sb, u64 start)
+{
+	struct cfs_sb *s = sb->s_fs_info;
+
+	if (cfs_measuring_indexed_prepare(s))
+		atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_INDEXED_PREPARE_PAYLOAD_NS]);
 }
 
 void cfs_account_indexed_retained_merge(struct super_block *sb, u64 start)
@@ -1011,6 +1051,7 @@ int cfs_write_segments(struct super_block *sb, const struct cfs_write_segment *s
 	segment = 0;
 	while (segment < count) {
 		u64 start = ktime_get_ns();
+		u64 elapsed;
 		unsigned int pinned = 0;
 		int ret = 0;
 
@@ -1036,8 +1077,11 @@ int cfs_write_segments(struct super_block *sb, const struct cfs_write_segment *s
 		if (!ret)
 			ret = cfs_submit_write_window(buffers, sources, pinned);
 		cfs_put_buffers(buffers, pinned);
+		elapsed = ktime_get_ns() - start;
 		atomic64_inc(&s->metrics[CFS_WRITE_WINDOWS]);
-		atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_WRITE_NS]);
+		atomic64_add(elapsed, &s->metrics[CFS_WRITE_NS]);
+		if (cfs_measuring_indexed_prepare(s))
+			atomic64_add(elapsed, &s->metrics[CFS_INDEXED_PREPARE_WRITE_NS]);
 		if (ret) {
 			atomic64_inc(&s->metrics[CFS_WRITE_ERRORS]);
 			return ret;
@@ -1047,21 +1091,23 @@ int cfs_write_segments(struct super_block *sb, const struct cfs_write_segment *s
 	return 0;
 }
 
-int cfs_flush(struct super_block *sb, bool final)
+struct block_device *cfs_backing_device(struct super_block *sb)
+{
+	return sb->s_bdev;
+}
+
+void cfs_account_flush(struct super_block *sb, u64 start, bool final, bool failed)
 {
 	struct cfs_sb *s = sb->s_fs_info;
-	u64 start = ktime_get_ns();
-	int ret = blkdev_issue_flush(sb->s_bdev);
 	u64 elapsed = ktime_get_ns() - start;
 
 	atomic64_inc(&s->metrics[CFS_FLUSH_CALLS]);
 	atomic64_add(elapsed, &s->metrics[CFS_FLUSH_NS]);
 	atomic64_add(elapsed, &s->metrics[final ? CFS_FINAL_FLUSH_NS : CFS_PREFLUSH_NS]);
-	if (ret) {
+	if (failed) {
 		atomic64_inc(&s->metrics[CFS_FLUSH_ERRORS]);
 		atomic64_inc(&s->metrics[final ? CFS_FINAL_FLUSH_ERRORS : CFS_PREFLUSH_ERRORS]);
 	}
-	return ret;
 }
 
 static void cfs_writeback_work(struct work_struct *work)
@@ -1128,26 +1174,55 @@ static bool cfs_checkpoint_busy(struct cfs_sb *s)
 	return s->private_checkpoint || (s->pending && !s->commit.frozen);
 }
 
-static void cfs_wait_checkpoint(struct cfs_sb *s, u32 generation)
+static u64 cfs_wait_checkpoint(struct cfs_sb *s, u32 generation)
 {
 	u64 start = ktime_get_ns();
+	u64 elapsed;
 
 	wait_event(s->checkpoint_wait, READ_ONCE(s->checkpoint_generation) != generation);
+	elapsed = ktime_get_ns() - start;
 	atomic64_inc(&s->metrics[CFS_CHECKPOINT_SLOT_WAITS]);
-	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_CHECKPOINT_SLOT_WAIT_NS]);
+	atomic64_add(elapsed, &s->metrics[CFS_CHECKPOINT_SLOT_WAIT_NS]);
+	return elapsed;
 }
 
 /* Return with the snapshot lock held and no checkpoint publisher active. */
 static void cfs_lock_checkpoint(struct cfs_sb *s)
 {
-	down_write(&s->snapshot_lock);
-	while (cfs_checkpoint_busy(s)) {
-		u32 generation = s->checkpoint_generation;
+	u64 snapshot_ns = 0, slot_ns = 0;
+	bool waited = false;
 
-		up_write(&s->snapshot_lock);
-		cfs_wait_checkpoint(s, generation);
-		down_write(&s->snapshot_lock);
+	/*
+	 * Only the head publisher competes for snapshot_lock after a slot
+	 * release. Completion and its observers do not take admission.
+	 */
+	if (!mutex_trylock(&s->checkpoint_admission)) {
+		u64 start = ktime_get_ns();
+
+		mutex_lock(&s->checkpoint_admission);
+		atomic64_inc(&s->metrics[CFS_CHECKPOINT_ADMISSION_WAITS]);
+		atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_CHECKPOINT_ADMISSION_WAIT_NS]);
 	}
+	for (;;) {
+		u64 start = ktime_get_ns();
+		u32 generation;
+
+	down_write(&s->snapshot_lock);
+		snapshot_ns += ktime_get_ns() - start;
+		if (!cfs_checkpoint_busy(s))
+			break;
+		if (waited)
+			atomic64_inc(&s->metrics[CFS_CHECKPOINT_PUBLISHER_RETRIES]);
+
+		generation = s->checkpoint_generation;
+		up_write(&s->snapshot_lock);
+		slot_ns += cfs_wait_checkpoint(s, generation);
+		waited = true;
+	}
+	mutex_unlock(&s->checkpoint_admission);
+	atomic64_add(snapshot_ns, &s->metrics[CFS_CHECKPOINT_PUBLISHER_SNAPSHOT_NS]);
+	if (waited)
+		atomic64_add(slot_ns, &s->metrics[CFS_CHECKPOINT_PUBLISHER_SLOT_NS]);
 }
 
 /*
@@ -1206,7 +1281,8 @@ static int cfs_reap_indexed_orphans(struct cfs_sb *s, bool recovering)
 				continue;
 			}
 		}
-		ret = cfs_prepare_reap_indexed(s->read.sb, s->metadata, number, &prepared);
+		ret = cfs_measure_indexed_prepare(s,
+			cfs_prepare_reap_indexed(s->read.sb, s->metadata, number, &prepared));
 		if (!ret)
 			ret = cfs_publish_indexed_update(s, prepared, &failure_stage);
 		if (ret) {
@@ -1933,6 +2009,7 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 				     ATTR_KILL_SUID | ATTR_KILL_SGID | ATTR_ATIME_SET |
 				     ATTR_MTIME_SET | ATTR_TIMES_SET | ATTR_TOUCH;
 	struct cfs_indexed_update *prepared;
+	struct cfs_indexed_attr_stage *staged = NULL;
 	struct timespec64 atime, mtime, ctime;
 	bool set_atime = attr->ia_valid & ATTR_ATIME;
 	bool set_mtime = attr->ia_valid & ATTR_MTIME;
@@ -2015,10 +2092,33 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	else if (s->commit.frozen)
 		ret = -EIO;
 	else
-		ret = cfs_prepare_set_indexed_attrs(inode->i_sb, s->metadata, inode->i_ino,
+		ret = cfs_measure_indexed_prepare(s,
+			cfs_prepare_set_indexed_attrs(inode->i_sb, s->metadata, inode->i_ino,
 						    mode, uid, gid, set_atime, set_mtime,
 						    atime_ns, mtime_ns, ctime_ns,
-						    acl_value, acl_len, &prepared);
+				acl_value, acl_len, &prepared, &staged));
+	if (staged) {
+		u64 start;
+		int write_status;
+
+		/* The stage owns its buffers. Keep the slot reserved until
+		 * validation and publication finish, or the stage is discarded.
+		 */
+		WRITE_ONCE(s->private_checkpoint, true);
+		up_write(&s->snapshot_lock);
+		start = ktime_get_ns();
+		write_status = cfs_write_staged_indexed_attrs(inode->i_sb, staged);
+		atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_INDEXED_ATTR_WRITE_UNLOCKED_NS]);
+		atomic64_inc(&s->metrics[CFS_INDEXED_ATTR_WRITE_UNLOCKED_CALLS]);
+		down_write(&s->snapshot_lock);
+		ret = cfs_measure_indexed_prepare_time(s,
+			cfs_finish_staged_indexed_attrs(inode->i_sb, s->metadata, staged,
+							write_status, &prepared));
+		if (ret < 0) {
+			WRITE_ONCE(s->private_checkpoint, false);
+			cfs_checkpoint_slot_released(s);
+		}
+	}
 	if (ret > 0)
 		ret = cfs_publish_indexed_update(s, prepared, &failure_stage) ?: ret;
 	if (ret > 0) {
@@ -2107,24 +2207,7 @@ static int cfs_fiemap(struct inode *inode, struct fiemap_extent_info *info,
 		goto out;
 	}
 	/* User copies may fault. The mapping snapshot is already staged. */
-	for (u32 i = 0; i < count; ++i) {
-		const struct cfs_fiemap_extent *extent = &records[i];
-		u32 flags = extent->encoded ? FIEMAP_EXTENT_ENCODED : 0;
-
-		if (extent->delalloc)
-			flags |= FIEMAP_EXTENT_DELALLOC | FIEMAP_EXTENT_UNKNOWN;
-		if (extent->last)
-			flags |= FIEMAP_EXTENT_LAST;
-		if ((extent->physical | extent->length) % CFS_BLOCK)
-			flags |= FIEMAP_EXTENT_NOT_ALIGNED;
-		ret = fiemap_fill_next_extent(info, extent->logical, extent->physical,
-					      extent->length, flags);
-		if (ret) {
-			if (ret > 0)
-				ret = 0;
-			break;
-		}
-	}
+	ret = cfs_emit_fiemap(info, records, count);
 out:
 	kvfree(records);
 	return ret;
@@ -2227,14 +2310,15 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 		now = current_time(inode);
 		now_ns = timespec64_to_ns(&now);
 		if (input) {
-			ret = cfs_prepare_write_indexed(&s->read, s->metadata, inode->i_ino, offset,
+			ret = cfs_measure_indexed_prepare(s,
+				cfs_prepare_write_indexed(&s->read, s->metadata, inode->i_ino, offset,
 						input, len, now_ns, s->cold_seconds != 0,
-						&logical, &allocated, &written, &prepared);
+					&logical, &allocated, &written, &prepared));
 		} else {
 			logical = punch_end ? old_size : offset;
-			ret = cfs_prepare_resize_indexed(&s->read, s->metadata, inode->i_ino,
-							 offset, punch_end, now_ns, &allocated,
-							 &prepared);
+			ret = cfs_measure_indexed_prepare(s,
+				cfs_prepare_resize_indexed(&s->read, s->metadata, inode->i_ino,
+					offset, punch_end, now_ns, &allocated, &prepared));
 		}
 		if (!ret)
 			ret = cfs_publish_indexed_update(s, prepared, &failure_stage);
@@ -2914,9 +2998,10 @@ static int cfs_indexed_create_node(struct mnt_idmap *idmap, struct inode *dir,
 	entry.mode = inode->i_mode;
 	entry.uid = i_uid_read(inode);
 	entry.gid = i_gid_read(inode);
-	ret = cfs_prepare_indexed_name(sb, s->metadata, dir->i_ino, &entry, false, false,
+	ret = cfs_measure_indexed_prepare(s,
+		cfs_prepare_indexed_name(sb, s->metadata, dir->i_ino, &entry, false, false,
 				 target, target_len,
-				 acls.access || acls.default_acl ? &acls : NULL, &prepared);
+			acls.access || acls.default_acl ? &acls : NULL, &prepared));
 	if (!ret)
 		ret = cfs_publish_indexed_update(s, prepared, &failure_stage);
 	if (!ret) {
@@ -3066,8 +3151,9 @@ static int cfs_indexed_rename(struct inode *old_dir, struct dentry *old,
 	else if (s->commit.frozen)
 		ret = -EIO;
 	else
-		ret = cfs_prepare_indexed_rename(sb, s->metadata, old_dir->i_ino, new_dir->i_ino,
-					 &source, &target, exchange, &prepared);
+		ret = cfs_measure_indexed_prepare(s,
+			cfs_prepare_indexed_rename(sb, s->metadata, old_dir->i_ino, new_dir->i_ino,
+				&source, &target, exchange, &prepared));
 	if (!ret)
 		ret = cfs_publish_indexed_update(s, prepared, &failure_stage);
 	if (!ret) {
@@ -3204,8 +3290,9 @@ static int cfs_remove_name(struct inode *dir, struct dentry *dentry)
 		entry.name = dentry->d_name.name;
 		entry.len = dentry->d_name.len;
 		ret = s->commit.frozen ? -EIO :
-			cfs_prepare_indexed_remove(dir->i_sb, s->metadata, dir->i_ino, &entry,
-					   &prepared);
+			cfs_measure_indexed_prepare(s,
+				cfs_prepare_indexed_remove(dir->i_sb, s->metadata, dir->i_ino, &entry,
+					&prepared));
 		if (!ret)
 			ret = cfs_publish_indexed_update(s, prepared, &failure_stage);
 		if (!ret) {
@@ -3272,9 +3359,10 @@ static int cfs_indexed_link(struct dentry *source, struct inode *dir, struct den
 	else if (s->commit.frozen)
 		ret = -EIO;
 	else
-		ret = cfs_prepare_indexed_name(sb, s->metadata, dir->i_ino, &entry, true,
+		ret = cfs_measure_indexed_prepare(s,
+			cfs_prepare_indexed_name(sb, s->metadata, dir->i_ino, &entry, true,
 					   inode_state_read_once(inode) & I_LINKABLE,
-					   NULL, 0, NULL, &prepared);
+				NULL, 0, NULL, &prepared));
 	if (!ret)
 		ret = cfs_publish_indexed_update(s, prepared, &failure_stage);
 	if (!ret) {
@@ -3313,20 +3401,16 @@ static const struct inode_operations cfs_indexed_dir_iops = {
 #endif
 };
 
-static int cfs_discard_range(struct cfs_sb *s, u64 offset, u64 length)
+void cfs_account_discard(struct super_block *sb, u64 start, u64 length, bool failed)
 {
-	u64 start = ktime_get_ns();
-	int ret;
+	struct cfs_sb *s = sb->s_fs_info;
 
-	ret = blkdev_issue_discard(s->read.sb->s_bdev, offset >> SECTOR_SHIFT,
-				    length >> SECTOR_SHIFT, GFP_NOFS);
 	atomic64_inc(&s->metrics[CFS_DISCARD_CALLS]);
 	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_DISCARD_NS]);
-	if (ret)
+	if (failed)
 		atomic64_inc(&s->metrics[CFS_DISCARD_ERRORS]);
 	else
 		atomic64_add(length, &s->metrics[CFS_DISCARD_BYTES]);
-	return ret;
 }
 
 static int cfs_trim(struct cfs_sb *s, struct fstrim_range *range)
@@ -3366,7 +3450,7 @@ static int cfs_trim(struct cfs_sb *s, struct fstrim_range *range)
 		length = min(length, CFS_DISCARD_BATCH_BYTES);
 		WRITE_ONCE(s->private_checkpoint, true);
 		up_write(&s->snapshot_lock);
-		ret = cfs_discard_range(s, offset, length);
+		ret = cfs_discard_range(s->read.sb, offset, length, GFP_NOFS);
 		down_write(&s->snapshot_lock);
 		WRITE_ONCE(s->private_checkpoint, false);
 		cfs_checkpoint_slot_released(s);
@@ -3772,6 +3856,19 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_WRITEBACK_FSYNC_WAIT_NS] = "writeback_fsync_wait_ns",
 		[CFS_CHECKPOINT_SLOT_WAITS] = "checkpoint_slot_waits",
 		[CFS_CHECKPOINT_SLOT_WAIT_NS] = "checkpoint_slot_wait_ns",
+		[CFS_CHECKPOINT_ADMISSION_WAITS] = "checkpoint_admission_waits",
+		[CFS_CHECKPOINT_ADMISSION_WAIT_NS] = "checkpoint_admission_wait_ns",
+		[CFS_CHECKPOINT_PUBLISHER_RETRIES] = "checkpoint_publisher_retries",
+		[CFS_CHECKPOINT_PUBLISHER_SNAPSHOT_NS] = "checkpoint_publisher_snapshot_ns",
+		[CFS_CHECKPOINT_PUBLISHER_SLOT_NS] = "checkpoint_publisher_slot_ns",
+		[CFS_INDEXED_PREPARE_CALLS] = "indexed_prepare_calls",
+		[CFS_INDEXED_PREPARE_NS] = "indexed_prepare_ns",
+		[CFS_INDEXED_PREPARE_PAYLOAD_NS] = "indexed_prepare_payload_ns",
+		[CFS_INDEXED_PREPARE_VALIDATION_NS] = "indexed_prepare_validation_ns",
+		[CFS_INDEXED_PREPARE_READ_NS] = "indexed_prepare_read_ns",
+		[CFS_INDEXED_PREPARE_WRITE_NS] = "indexed_prepare_write_ns",
+		[CFS_INDEXED_ATTR_WRITE_UNLOCKED_CALLS] = "indexed_attr_write_unlocked_calls",
+		[CFS_INDEXED_ATTR_WRITE_UNLOCKED_NS] = "indexed_attr_write_unlocked_ns",
 		[CFS_DISCARD_CALLS] = "discard_calls",
 		[CFS_DISCARD_BYTES] = "discard_bytes",
 		[CFS_DISCARD_NS] = "discard_ns",
@@ -3954,9 +4051,10 @@ static int cfs_indexed_set_acl(struct mnt_idmap *idmap, struct dentry *dentry,
 	else if (s->commit.frozen)
 		ret = -EIO;
 	else
-		ret = cfs_prepare_indexed_acl(sb, s->metadata, inode->i_ino,
+		ret = cfs_measure_indexed_prepare(s,
+			cfs_prepare_indexed_acl(sb, s->metadata, inode->i_ino,
 					     type == ACL_TYPE_DEFAULT, value, size, mode,
-					     (s64)ctime_ns, &prepared);
+				(s64)ctime_ns, &prepared));
 	if (!ret)
 		ret = cfs_publish_indexed_update(s, prepared, &failure_stage);
 	if (!ret) {
@@ -4018,10 +4116,11 @@ static int cfs_set_indexed_xattr(const struct xattr_handler *handler, struct mnt
 	else if (s->commit.frozen)
 		ret = -EIO;
 	else
-		ret = cfs_prepare_indexed_xattr(inode->i_sb, s->metadata, inode->i_ino,
+		ret = cfs_measure_indexed_prepare(s,
+			cfs_prepare_indexed_xattr(inode->i_sb, s->metadata, inode->i_ino,
 						    name, strlen(name), handler->flags, value, size,
 						    flags & XATTR_CREATE, flags & XATTR_REPLACE,
-						    (s64)ctime_ns, &prepared);
+				(s64)ctime_ns, &prepared));
 	if (!ret)
 		ret = cfs_publish_indexed_update(s, prepared, &failure_stage);
 	if (!ret) {
@@ -4132,7 +4231,7 @@ static void cfs_free_read_state(struct cfs_read_state *state)
 	cfs_decoder_destroy(state->decoder);
 }
 
-static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
+int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 {
 	const struct cfs_mount_options *opts = fc->fs_private;
 	bool verify = opts->verify_allocations || !sb_rdonly(sb);
@@ -4141,6 +4240,9 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	u64 size = bdev_nr_bytes(sb->s_bdev);
 	u64 magic = 0;
 	int ret;
+
+	pr_debug("compressfs mount (%s): fill_super begin, ro=%d bytes=%llu\n",
+		 sb->s_id, !!sb_rdonly(sb), size);
 
 	if (!sb_set_blocksize(sb, CFS_BLOCK) || size < CFS_BLOCK)
 		return -EINVAL;
@@ -4158,6 +4260,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	for (unsigned int i = 0; i < CFS_METRICS; i++)
 		atomic64_set(&s->metrics[i], 0);
 
+	pr_debug("compressfs mount (%s): probing disk format\n", sb->s_id);
 	ret = cfs_load_v1(sb, s, size, &magic);
 	if (ret == -EUCLEAN || (ret == -EIO && sb_rdonly(sb))) {
 		bool probe_io_error = ret == -EIO;
@@ -4184,11 +4287,14 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		probe_io_error |= ret == -EIO;
 		if ((ret == -EUCLEAN || (ret == -EIO && sb_rdonly(sb))) &&
 		    size >= 3 * CFS_BLOCK) {
+			pr_debug("compressfs mount (%s): loading indexed checkpoints, verify=%d\n",
+				 sb->s_id, verify);
 			ret = cfs_load_indexed(sb, size, !sb_rdonly(sb), verify,
 					       IS_ENABLED(CONFIG_FS_POSIX_ACL),
 					       &s->metadata, &s->length,
 					       &s->info, s->commit.uuid, &s->commit.sequence,
 					       &s->commit.degraded, &s->indexed_fallback_error);
+			pr_debug("compressfs mount (%s): indexed load returned %d\n", sb->s_id, ret);
 			if (!ret) {
 				s->commit.version = CFS_INDEXED_VERSION;
 				if (cfs_indexed_has_attribute_index(s->metadata)) {
@@ -4201,6 +4307,8 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		if (ret == -EUCLEAN && probe_io_error)
 			ret = -EIO;
 	}
+	pr_debug("compressfs mount (%s): format probe returned %d, version=%u sequence=%llu\n",
+		 sb->s_id, ret, s->commit.version, s->commit.sequence);
 	if (ret)
 		return ret;
 
@@ -4225,7 +4333,9 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (s->info.chunk_size < PAGE_SIZE || s->info.chunk_size % PAGE_SIZE)
 		return -EINVAL;
 
+	pr_debug("compressfs mount (%s): setting up read workspaces\n", sb->s_id);
 	init_rwsem(&s->snapshot_lock);
+	mutex_init(&s->checkpoint_admission);
 	init_waitqueue_head(&s->checkpoint_wait);
 	s->mounted_writable = !sb_rdonly(sb);
 	atomic_set(&s->foreground, 0);
@@ -4256,6 +4366,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 				    (s->v2 && s->commit.version >= 3))) {
 		unsigned int nofs = memalloc_nofs_save();
 
+		pr_debug("compressfs mount (%s): starting orphan recovery\n", sb->s_id);
 		down_write(&s->snapshot_lock);
 		if (s->commit.version == CFS_PAGED_VERSION)
 			ret = cfs_reap_paged_orphan(s);
@@ -4265,6 +4376,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			ret = cfs_reap_orphans(s, NULL, 0);
 		up_write(&s->snapshot_lock);
 		memalloc_nofs_restore(nofs);
+		pr_debug("compressfs mount (%s): orphan recovery returned %d\n", sb->s_id, ret);
 		if (ret && !(ret == -ENOSPC && s->commit.version == CFS_INDEXED_VERSION))
 			return ret;
 		if (s->commit.version != CFS_INDEXED_VERSION &&
@@ -4275,6 +4387,7 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		s->orphan_initialized = true;
 	}
 
+	pr_debug("compressfs mount (%s): creating root inode\n", sb->s_id);
 	sb->s_magic = CFS_MAGIC;
 	sb->s_op = &cfs_super_ops;
 	sb->s_xattr = cfs_xattrs;
@@ -4294,7 +4407,9 @@ static int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_root = d_make_root(root);
 	if (!sb->s_root)
 		return -ENOMEM;
+	pr_debug("compressfs mount (%s): root ready, configuring recompression\n", sb->s_id);
 	ret = cfs_start_recompress(s, opts ? opts->cold_seconds : 0);
+	pr_debug("compressfs mount (%s): fill_super returned %d\n", sb->s_id, ret);
 	if (!ret && s->indexed_fallback_error)
 		pr_warn("compressfs (%s): mounted degraded indexed checkpoint sequence %llu, peer verification error %d\n",
 			sb->s_id, s->commit.sequence, s->indexed_fallback_error);
@@ -4327,9 +4442,12 @@ static void cfs_stop_orphans(struct cfs_sb *s)
 	s->orphan_stopped = true;
 }
 
-static void cfs_kill_super(struct super_block *sb)
+struct cfs_sb *cfs_prepare_unmount(struct super_block *sb)
 {
 	struct cfs_sb *s = sb->s_fs_info;
+
+	pr_debug("compressfs mount (%s): VFS requested teardown, root=%d\n",
+		 sb->s_id, !!sb->s_root);
 
 	if (s) {
 		cfs_stop_recompress(s);
@@ -4347,8 +4465,11 @@ static void cfs_kill_super(struct super_block *sb)
 			s->pending_inode = NULL;
 		}
 	}
-	kill_block_super(sb);
-	if (s) {
+	return s;
+}
+
+void cfs_release_mount(struct cfs_sb *s)
+{
 		percpu_counter_destroy(&s->read_iter_bytes);
 		cfs_encoder_destroy(s->encoder);
 		vfree(s->compress_output);
@@ -4373,17 +4494,17 @@ static void cfs_kill_super(struct super_block *sb)
 		kvfree(s->commit.previous_ranges.base);
 		kfree(s);
 	}
-}
 
-static int cfs_get_tree(struct fs_context *fc)
+int cfs_check_mounted_options(struct fs_context *fc)
 {
 	const struct cfs_mount_options *opts = fc->fs_private;
 	struct cfs_sb *s;
-	int ret = get_tree_bdev(fc, cfs_fill_super);
 
-	if (ret || !opts)
-		return ret;
+	if (!opts)
+		return 0;
 	s = fc->root->d_sb->s_fs_info;
+	pr_debug("compressfs mount (%s): VFS root acquired, checking options\n",
+		 fc->root->d_sb->s_id);
 	if ((opts->verify_allocations && !s->verify_allocations) ||
 	    (opts->recompress_set && READ_ONCE(s->cold_seconds) != opts->cold_seconds) ||
 	    (opts->writeback && !s->writeback) ||
@@ -4559,6 +4680,7 @@ static const struct fs_context_operations cfs_context_ops = {
 
 static int cfs_init_context(struct fs_context *fc)
 {
+	pr_debug("compressfs mount: initializing VFS context\n");
 	fc->fs_private = kzalloc(sizeof(struct cfs_mount_options), GFP_KERNEL);
 	if (!fc->fs_private)
 		return -ENOMEM;
@@ -4577,7 +4699,7 @@ static struct file_system_type cfs_type = {
 
 MODULE_ALIAS_FS("compressfs");
 
-int cfs_register(void)
+struct file_system_type *cfs_init_fs_type(void)
 {
 	cfs_ro_fops = generic_ro_fops;
 	cfs_ro_fops.llseek = cfs_file_llseek;
@@ -4590,10 +4712,5 @@ int cfs_register(void)
 	cfs_indexed_fops.fallocate = cfs_fallocate;
 	cfs_indexed_fops.write_iter = cfs_rw_write;
 	cfs_indexed_fops.splice_write = iter_file_splice_write;
-	return register_filesystem(&cfs_type);
-}
-
-void cfs_unregister(void)
-{
-	unregister_filesystem(&cfs_type);
+	return &cfs_type;
 }

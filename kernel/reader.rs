@@ -15,6 +15,15 @@ use kernel::{
     prelude::*,
 };
 
+mod block_device;
+mod block_io;
+use block_io::{BlockIo, WriteSegment};
+
+mod checksum;
+mod kvbuffer;
+mod monotonic;
+use kvbuffer::ZeroedBuffer;
+
 mod compat_errno;
 use compat_errno::{enotempty, euclean};
 
@@ -45,7 +54,12 @@ impl From<extent_wire::Invalid> for kernel::error::Error {
     }
 }
 
+mod fiemap;
+mod vfs;
 mod zstd;
+mod zstd_decode;
+#[cfg(CONFIG_ZSTD_COMPRESS)]
+mod zstd_encode;
 #[path = "../format/zstd.rs"]
 mod zstd_frame;
 #[path = "../format/slotted_leaf.rs"]
@@ -65,41 +79,83 @@ module! {
     license: "GPL",
 }
 
-struct CompressFs;
+struct CompressFs {
+    _registration: vfs::Registration,
+}
 
 impl kernel::Module for CompressFs {
     fn init(_module: &'static ThisModule) -> Result<Self> {
-        // SAFETY: Module initialization runs once before any filesystem callbacks.
-        kernel::error::to_result(unsafe { cfs_register() })?;
-        Ok(Self)
+        // SAFETY: Module initialization exclusively prepares the descriptor once.
+        let fs_type = NonNull::new(unsafe { cfs_init_fs_type() }).ok_or(EINVAL)?;
+        // SAFETY: The descriptor is static, unregistered, and owned by this module.
+        let registration = unsafe { vfs::Registration::register(fs_type) }?;
+        Ok(Self {
+            _registration: registration,
+        })
     }
 }
 
-impl Drop for CompressFs {
-    fn drop(&mut self) {
-        // SAFETY: VFS module references keep mounts alive until teardown completes.
-        unsafe { cfs_unregister() };
+// SAFETY: cfs_fill_super initializes the root on success. Both complete and
+// partial mounts can be quiesced, and the private state survives VFS shutdown.
+unsafe impl vfs::BlockMount for CompressFs {
+    type UnmountState = Option<NonNull<c_void>>;
+
+    fn fill_super(
+        sb: &mut vfs::SuperBlock<'_, Self, vfs::New>,
+        context: &mut vfs::MountContext<'_, Self, vfs::FillTree>,
+    ) -> Result {
+        // SAFETY: VFS lends the live context and new superblock to this callback.
+        kernel::error::to_result(unsafe { cfs_fill_super(sb.as_raw(), context.as_raw()) })
     }
+
+    fn prepare_unmount(sb: &mut vfs::SuperBlock<'_, Self, vfs::Unmounting>) -> Self::UnmountState {
+        // SAFETY: VFS lends the superblock for teardown, including failed mounts.
+        NonNull::new(unsafe { cfs_prepare_unmount(sb.as_raw()) })
+    }
+
+    fn finish_unmount(state: Self::UnmountState) {
+        if let Some(state) = state {
+            // SAFETY: Preparation detached workers, and VFS no longer uses this state.
+            unsafe { cfs_release_mount(state.as_ptr()) };
+        }
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_get_tree(context: *mut vfs::RawFsContext) -> i32 {
+    // SAFETY: VFS lends the context exclusively to the sleepable get_tree callback.
+    let context = unsafe { vfs::MountContext::<CompressFs>::from_raw(context) };
+    let result = context.get_tree_bdev().and_then(|mut context| {
+        // SAFETY: A successful get_tree call populated the context's root dentry.
+        kernel::error::to_result(unsafe { cfs_check_mounted_options(context.as_raw()) })
+    });
+    result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_kill_super(sb: *mut vfs::RawSuperBlock) {
+    // SAFETY: VFS invokes kill_sb on the live block-backed superblock.
+    unsafe { vfs::kill_block_mount::<CompressFs>(sb) };
 }
 
 unsafe extern "C" {
-    fn cfs_register() -> i32;
-    fn cfs_unregister();
-    fn cfs_alloc_zeroed(len: usize, nofs: bool) -> *mut u8;
-    fn cfs_free(ptr: *mut u8);
-    fn cfs_write_segments(sb: *mut c_void, segments: *const WriteSegment, count: usize) -> i32;
-    fn cfs_flush(sb: *mut c_void, final_flush: bool) -> i32;
+    fn cfs_init_fs_type() -> *mut vfs::RawFileSystemType;
+    fn cfs_fill_super(sb: *mut vfs::RawSuperBlock, context: *mut vfs::RawFsContext) -> i32;
+    fn cfs_check_mounted_options(context: *mut vfs::RawFsContext) -> i32;
+    fn cfs_prepare_unmount(sb: *mut vfs::RawSuperBlock) -> *mut c_void;
+    fn cfs_release_mount(state: *mut c_void);
+    fn cfs_alloc_zeroed_nofs(len: usize) -> *mut u8;
     fn cfs_recompress_cold(sb: *mut c_void, index: u64, level: u32) -> bool;
     fn cfs_recompress_probe(sb: *mut c_void, index: u64, level: u32) -> i32;
     fn cfs_read_bytes(sb: *mut c_void, offset: u64, dst: *mut u8, len: usize) -> i32;
     fn cfs_account_chunk_cache(sb: *mut c_void, hit: bool);
-    fn cfs_measure_start() -> u64;
     fn cfs_account_encode(
         sb: *mut c_void, bytes: usize, old_workspace: usize, workspace: usize, start: u64,
         simple: bool,
     );
     fn cfs_account_paged_raw_deferral(sb: *mut c_void, bytes: usize);
     fn cfs_account_indexed_raw_deferral(sb: *mut c_void, chunks: usize, bytes: usize);
+    fn cfs_account_indexed_prepare_payload(sb: *mut c_void, start: u64);
     fn cfs_account_indexed_checkpoint(sb: *mut c_void, start: u64, validation: bool);
     fn cfs_account_indexed_directory_reads(sb: *mut c_void, pages: u64);
     fn cfs_account_indexed_attribute_validation(sb: *mut c_void, pages: u64, reused: bool);
@@ -112,13 +168,10 @@ unsafe extern "C" {
     fn cfs_account_decode(
         sb: *mut c_void, start: u64, len: usize, failed: bool, initialized: bool, simple: bool,
     );
-    fn crc32_le(crc: u32, data: *const c_void, len: usize) -> u32;
 }
 
 fn kernel_crc32(data: &[u8]) -> u32 {
-    // SAFETY: The kernel CRC routine reads exactly len bytes without retaining
-    // the pointer. The initial seed and final complement match the disk format.
-    !unsafe { crc32_le(!0, data.as_ptr().cast(), data.len()) }
+    !checksum::crc32_le(!0, data)
 }
 
 #[repr(C)]
@@ -361,6 +414,42 @@ struct FiemapExtent {
     encoded: bool,
     last: bool,
     delalloc: bool,
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_emit_fiemap(
+    info: *mut fiemap::RawExtentInfo,
+    records: *const FiemapExtent,
+    count: u32,
+) -> i32 {
+    if count == 0 {
+        return 0;
+    }
+    // SAFETY: C passes the exclusive result after dropping the snapshot and inode locks.
+    let mut output = unsafe { fiemap::ExtentWriter::from_raw(info) };
+    // SAFETY: The C caller keeps the staged allocation live and initialized for count records.
+    let records = unsafe { slice::from_raw_parts(records, count as usize) };
+    for extent in records {
+        let mut flags = fiemap::ExtentFlags::empty();
+        if extent.encoded {
+            flags |= fiemap::ExtentFlags::ENCODED;
+        }
+        if extent.delalloc {
+            flags |= fiemap::ExtentFlags::DELALLOC | fiemap::ExtentFlags::UNKNOWN;
+        }
+        if extent.last {
+            flags |= fiemap::ExtentFlags::LAST;
+        }
+        if (extent.physical | extent.length) % disk_v2::BLOCK != 0 {
+            flags |= fiemap::ExtentFlags::NOT_ALIGNED;
+        }
+        match output.emit(extent.logical, extent.physical, extent.length, flags) {
+            Ok(fiemap::Emission::Continue) => {}
+            Ok(fiemap::Emission::Complete) => break,
+            Err(error) => return error.to_errno(),
+        }
+    }
+    0
 }
 
 #[no_mangle]
@@ -983,8 +1072,7 @@ unsafe extern "C" fn cfs_overwrite_paged(
                 mount.index.gaps.iter().cloned(), raw_bytes, path.required(),
             ).is_some();
         let stored = if raw_bytes > disk_v2::BLOCK && !defer {
-            // SAFETY: The caller pins sb, and the timing helper takes no pointers.
-            let start = unsafe { cfs_measure_start() };
+            let start = monotonic::now_ns();
             let old_workspace = mount.encoder.workspace_bytes();
             let result = mount.encoder.encode_chunk(input, packed.bytes_mut());
             // SAFETY: The same caller keeps sb alive for the accounting update.
@@ -1054,20 +1142,17 @@ unsafe fn publish_paged_extent(
     replacement.offset = plan.payload_range().start;
     let mut obsolete = [0; extent_wire::MAX_LEVEL as usize + 1];
     let mut obsolete_count = 0;
-    let mut segments = [WriteSegment::new(replacement.offset, payload); extent_wire::MAX_UPDATE_PAGES + 1];
+    let mut offsets = [0; extent_wire::MAX_UPDATE_PAGES];
     let mut count = 1;
+    // SAFETY: The caller pins the live device in a sleepable transaction.
+    let io = unsafe { BlockIo::from_raw(sb) };
     let extent_root = path.replace(
         replacement, extent_wire::EditGeneration::Successor, plan.metadata(), sibling,
-        |offset, page| {
-            // SAFETY: The caller keeps the live device pinned and page writable.
-            kernel::error::to_result(unsafe {
-                cfs_read_bytes(sb, offset, page.as_mut_ptr(), page.len())
-            })
-        },
+        |offset, page| io.read(offset, page),
         |offset, page| {
             let buffer = staged.get_mut(count - 1).ok_or(euclean())?;
             buffer.copy_from_slice(page);
-            segments[count] = WriteSegment::new(offset, buffer);
+            offsets[count - 1] = offset;
             count += 1;
             Ok::<_, kernel::error::Error>(())
         },
@@ -1087,9 +1172,13 @@ unsafe fn publish_paged_extent(
         &index.current_claims, &obsolete[..obsolete_count], plan.metadata(),
         old.map(|extent| PagedClaim::payload(key, extent)), PagedClaim::payload(key, replacement),
     )?;
-    // SAFETY: The device and all aligned segment buffers remain live until
-    // the block layer finishes. None is reachable from a retained checkpoint.
-    kernel::error::to_result(unsafe { cfs_write_segments(sb, segments.as_ptr(), count) })?;
+    let mut segments = [WriteSegment::new(replacement.offset, payload); extent_wire::MAX_UPDATE_PAGES + 1];
+    for ((segment, &offset), page) in segments[1..count]
+        .iter_mut().zip(&offsets[..count - 1]).zip(&staged[..count - 1])
+    {
+        *segment = WriteSegment::new(offset, page);
+    }
+    io.write_segments(&segments[..count])?;
     // SAFETY: The same lock and device pin cover publication and installation.
     unsafe { finish_paged(sb, index, updated, Some(claims), sibling, failure_stage) }
 }
@@ -1127,13 +1216,13 @@ unsafe fn finish_paged(
     next.current = updated;
     let mut final_flush = false;
     let mut reached_final_flush = false;
+    // SAFETY: The caller pins the live device throughout sleepable publication.
+    let io = unsafe { BlockIo::from_raw(sb) };
     if let Err(failure) = paged_wire::publish(&updated, page, |offset, page| {
-        // SAFETY: Publication supplies an aligned checkpoint slot and page.
-        unsafe { write_blocks(sb, offset, page) }
+        io.write(offset, page)
     }, || {
-        // SAFETY: The caller pins the block device throughout publication.
         reached_final_flush = final_flush;
-        let result = kernel::error::to_result(unsafe { cfs_flush(sb, final_flush) });
+        let result = io.flush(final_flush);
         final_flush = true;
         result
     }) {
@@ -1348,9 +1437,9 @@ unsafe extern "C" fn cfs_truncate_paged(
                 {
                     *segment = WriteSegment::new(address, page);
                 }
-                // SAFETY: C pins the device and completes the batch before returning.
-                // The aligned staged pages are live and outside both retained roots.
-                kernel::error::to_result(unsafe { cfs_write_segments(sb, segments.as_ptr(), count) })?;
+                // SAFETY: C pins the live device for the sleepable transaction.
+                let io = unsafe { BlockIo::from_raw(sb) };
+                io.write_segments(&segments[..count])?;
             }
             inode.allocated_bytes = None;
         }
@@ -1375,7 +1464,7 @@ impl From<extent_wire::ReplaceError> for kernel::error::Error {
 }
 
 #[no_mangle]
-extern "C" fn cfs_reject_conflicting_formats(
+unsafe extern "C" fn cfs_reject_conflicting_formats(
     sb: *mut c_void,
     capacity: u64,
     readonly: bool,
@@ -1391,10 +1480,9 @@ extern "C" fn cfs_reject_conflicting_formats(
             return Ok(());
         };
         let mut alternate = [0u8; 8];
-        // SAFETY: Mount holds the superblock and the destination is writable for eight bytes.
-        let read = kernel::error::to_result(unsafe {
-            cfs_read_bytes(sb, SIZE as u64, alternate.as_mut_ptr(), alternate.len())
-        });
+        // SAFETY: C pins the live device for the sleepable mount callback.
+        let io = unsafe { BlockIo::from_raw(sb) };
+        let read = io.read(SIZE as u64, &mut alternate);
         if let Err(error) = read {
             return if readonly { Ok(()) } else { Err(error) };
         }
@@ -1408,7 +1496,7 @@ extern "C" fn cfs_reject_conflicting_formats(
         // families need complete header validation at this stage.
         let mut scratch = Buffer::new(SIZE)?;
         for (slot, family) in [(0, first), (1, second)] {
-            if let Err(error) = scratch.read(sb, slot * SIZE as u64) {
+            if let Err(error) = io.read(slot * SIZE as u64, scratch.bytes_mut()) {
                 return if readonly { Ok(()) } else { Err(error) };
             }
             if !family.intact(scratch.bytes().try_into().map_err(|_| euclean())?, slot) {
@@ -1436,8 +1524,10 @@ unsafe extern "C" fn cfs_load_paged(
     let result = (|| -> Result {
         let mut left = Buffer::new(extent_wire::PAGE_SIZE)?;
         let mut right = Buffer::new(extent_wire::PAGE_SIZE)?;
-        left.read(sb, 0)?;
-        right.read(sb, extent_wire::PAGE_SIZE as u64)?;
+        // SAFETY: C pins the live device for the sleepable mount callback.
+        let io = unsafe { BlockIo::from_raw(sb) };
+        io.read(0, left.bytes_mut())?;
+        io.read(extent_wire::PAGE_SIZE as u64, right.bytes_mut())?;
         let alternate_blank = right.bytes().iter().all(|&byte| byte == 0);
         let decode = |buffer: &Buffer, slot| {
             paged_wire::Checkpoint::decode_wire(buffer.bytes().try_into().map_err(|_| euclean())?,
@@ -1993,8 +2083,7 @@ unsafe fn fill_chunk(state: &mut ReadState, ext: ChunkRead) -> Result {
     })?;
     // SAFETY: A successful block read initialized exactly ext.stored bytes.
     let stored = unsafe { slice::from_raw_parts(target, ext.stored) };
-    // SAFETY: The clock helper has no lifetime requirements.
-    let start = unsafe { cfs_measure_start() };
+    let start = monotonic::now_ns();
     let bad_crc = kernel_crc32(stored) != ext.crc;
     // SAFETY: The live mount owns the counters and start uses the same clock.
     unsafe { cfs_account_payload_crc(state.sb, start, stored.len(), bad_crc) };
@@ -2010,8 +2099,7 @@ unsafe fn fill_chunk(state: &mut ReadState, ext: ChunkRead) -> Result {
                 slice::from_raw_parts_mut(state.decoded.cast::<MaybeUninit<u8>>(), ext.logical),
             )
         };
-        // SAFETY: The clock helper takes no arguments and has no lifetime requirements.
-        let start = unsafe { cfs_measure_start() };
+        let start = monotonic::now_ns();
         let was_initialized = decoder.initialized();
         let decoded = decoder.decode(stored, output);
         // SAFETY: The mount is live and start came from the matching clock.
@@ -2029,56 +2117,46 @@ unsafe fn fill_chunk(state: &mut ReadState, ext: ChunkRead) -> Result {
     Ok(())
 }
 
-struct Buffer {
-    base: NonNull<u8>,
-    len: usize,
-}
+struct Buffer(ZeroedBuffer);
 
 impl Buffer {
     fn new(len: usize) -> Result<Self> {
-        Self::allocate(len, false)
+        ZeroedBuffer::new(len, core::mem::align_of::<Range>().max(8), GFP_KERNEL).map(Self)
     }
 
     fn new_nofs(len: usize) -> Result<Self> {
-        Self::allocate(len, true)
-    }
-
-    fn allocate(len: usize, nofs: bool) -> Result<Self> {
-        // SAFETY: The allocator takes a size and returns an aligned, zeroed buffer.
-        let base = NonNull::new(unsafe { cfs_alloc_zeroed(len.max(1), nofs) }).ok_or(ENOMEM)?;
-        Ok(Self { base, len })
+        if len > isize::MAX as usize {
+            return Err(ENOMEM);
+        }
+        // SAFETY: The C shim takes a size and returns a zeroed kvfree allocation.
+        let base = NonNull::new(unsafe { cfs_alloc_zeroed_nofs(len.max(1)) }).ok_or(ENOMEM)?;
+        // SAFETY: The allocation is initialized, uniquely owned, and slice-sized.
+        let buffer = Self(unsafe { ZeroedBuffer::from_raw_zeroed(base, len) });
+        if buffer.bytes().as_ptr().align_offset(core::mem::align_of::<Range>().max(8)) != 0 {
+            return Err(EIO);
+        }
+        Ok(buffer)
     }
 
     fn bytes(&self) -> &[u8] {
-        // SAFETY: The allocation is initialized and borrowed for self's lifetime.
-        unsafe { slice::from_raw_parts(self.base.as_ptr(), self.len) }
+        self.0.as_slice()
     }
 
     fn bytes_mut(&mut self) -> &mut [u8] {
-        // SAFETY: The allocation is initialized and uniquely borrowed.
-        unsafe { slice::from_raw_parts_mut(self.base.as_ptr(), self.len) }
+        self.0.as_mut_slice()
+    }
+
+    fn into_raw_parts(self) -> (*mut u8, usize) {
+        self.0.into_raw_parts()
     }
 
     fn ranges(&mut self) -> &mut [Range] {
-        // SAFETY: The allocation is aligned and zeroed, and Range contains only
-        // integers. All callers allocate an exact multiple of Range's size.
+        let bytes = self.bytes_mut();
+        // SAFETY: Range contains only integers, and both constructors ensure
+        // its alignment. The returned slice stays within the allocation.
         unsafe {
-            slice::from_raw_parts_mut(self.base.as_ptr().cast(), self.len / size_of::<Range>())
+            slice::from_raw_parts_mut(bytes.as_mut_ptr().cast(), bytes.len() / size_of::<Range>())
         }
-    }
-
-    fn read(&mut self, sb: *mut c_void, offset: u64) -> Result {
-        // SAFETY: The caller owns the live superblock for the duration of mount.
-        kernel::error::to_result(unsafe {
-            cfs_read_bytes(sb, offset, self.base.as_ptr(), self.len)
-        })
-    }
-}
-
-impl Drop for Buffer {
-    fn drop(&mut self) {
-        // SAFETY: This buffer owns the unique deallocation responsibility.
-        unsafe { cfs_free(self.base.as_ptr()) };
     }
 }
 
@@ -2089,9 +2167,9 @@ struct Root {
 }
 
 fn load_root(
-    sb: *mut c_void, device: u64, slot: u64, header: &mut Buffer, readonly: bool,
+    io: &BlockIo<'_>, device: u64, slot: u64, header: &mut Buffer, readonly: bool,
 ) -> Result<Option<Root>> {
-    header.read(sb, slot * disk_v2::BLOCK)?;
+    io.read(slot * disk_v2::BLOCK, header.bytes_mut())?;
     let header = header.bytes().try_into().map_err(|_| EIO)?;
     let Ok(checkpoint) = Checkpoint::decode(header, slot, u64::MAX) else {
         return Ok(None);
@@ -2102,7 +2180,7 @@ fn load_root(
         return if readonly { Ok(None) } else { Err(euclean()) };
     }
     let mut data = Buffer::new(checkpoint.length)?;
-    data.read(sb, checkpoint.bank())?;
+    io.read(checkpoint.bank(), data.bytes_mut())?;
     let Ok(view) = View::open(data.bytes(), &checkpoint) else {
         return Ok(None);
     };
@@ -2117,13 +2195,13 @@ fn load_root(
     }))
 }
 
-fn select_v2(sb: *mut c_void, device: u64, readonly: bool) -> Result<(Root, Option<Root>, bool)> {
+fn select_v2(io: &BlockIo<'_>, device: u64, readonly: bool) -> Result<(Root, Option<Root>, bool)> {
     if device < disk_v2::DATA + disk_v2::BLOCK {
         return Err(euclean());
     }
     let mut header = Buffer::new(disk_v2::BLOCK as usize)?;
     let mut read_error = false;
-    let mut load = |slot, header: &mut Buffer| match load_root(sb, device, slot, header, readonly) {
+    let mut load = |slot, header: &mut Buffer| match load_root(io, device, slot, header, readonly) {
         Err(error) if readonly && error == EIO => {
             read_error = true;
             Ok(None)
@@ -2195,7 +2273,9 @@ unsafe extern "C" fn cfs_load_v2(
     commit: *mut CommitState,
 ) -> i32 {
     let result = (|| -> Result {
-        let (mut root, mut previous, degraded) = select_v2(sb, device, readonly)?;
+        // SAFETY: C pins the live device for the sleepable mount callback.
+        let io = unsafe { BlockIo::from_raw(sb) };
+        let (mut root, mut previous, degraded) = select_v2(&io, device, readonly)?;
         let capacity = root.checkpoint.capacity;
         let allocation = allocation_space(
             root.sorted.ranges(),
@@ -2229,7 +2309,7 @@ unsafe extern "C" fn cfs_load_v2(
             write_batch: MAX_BATCH_CHUNKS * CHUNK,
             name_max: format::NAME_MAX,
         };
-        let data = core::mem::ManuallyDrop::new(root.data);
+        let (data, data_len) = root.data.into_raw_parts();
         let mut retained = CommitState {
             uuid: root.checkpoint.uuid,
             sequence: root.checkpoint.sequence,
@@ -2246,17 +2326,15 @@ unsafe extern "C" fn cfs_load_v2(
         };
         if let Some(previous) = previous {
             retained.previous_ranges = RangeIndex::from_buffer(previous.sorted);
-            let previous = core::mem::ManuallyDrop::new(previous.data);
-            retained.previous = previous.base.as_ptr();
-            retained.previous_len = previous.len;
+            (retained.previous, retained.previous_len) = previous.data.into_raw_parts();
         }
         // SAFETY: C lends the result slots exclusively and assumes ownership
         // of the returned metadata allocation on success.
         unsafe {
             info.write(mount);
             commit.write(retained);
-            metadata.write(data.base.as_ptr());
-            length.write(data.len);
+            metadata.write(data);
+            length.write(data_len);
         }
         Ok(())
     })();
@@ -2278,11 +2356,8 @@ impl RangeIndex {
     }
 
     fn from_buffer(buffer: Buffer) -> Self {
-        let buffer = core::mem::ManuallyDrop::new(buffer);
-        Self {
-            base: buffer.base.as_ptr(),
-            count: buffer.len / size_of::<Range>(),
-        }
+        let (base, len) = buffer.into_raw_parts();
+        Self { base, count: len / size_of::<Range>() }
     }
 
     fn ranges(&self) -> &[Range] {
@@ -2393,29 +2468,12 @@ fn build_snapshot(
     Ok((snapshot, len))
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct WriteSegment {
-    offset: u64,
-    src: *const u8,
-    len: usize,
-}
-
-impl WriteSegment {
-    fn new(offset: u64, bytes: &[u8]) -> Self {
-        Self {
-            offset,
-            src: bytes.as_ptr(),
-            len: bytes.len(),
-        }
-    }
-}
-
-// SAFETY: The device is live and the segment borrows aligned data for the call.
+/// # Safety
+///
+/// The caller must pin the live device in a sleepable context.
 unsafe fn write_blocks(sb: *mut c_void, offset: u64, data: &[u8]) -> Result {
-    let segment = WriteSegment::new(offset, data);
-    // SAFETY: The C shim consumes the descriptor and data synchronously.
-    kernel::error::to_result(unsafe { cfs_write_segments(sb, &segment, 1) })
+    // SAFETY: The caller guarantees the live device and sleepable context.
+    unsafe { BlockIo::from_raw(sb) }.write(offset, data)
 }
 
 #[no_mangle]
@@ -2619,7 +2677,7 @@ fn prepare_snapshot(
     let allocation = allocation_space(ranges.ranges(), previous, capacity, commit.version);
     let reserved_blocks = payloads
         .iter()
-        .map(|payload| payload.data.len as u64 / disk_v2::BLOCK)
+        .map(|payload| payload.data.bytes().len() as u64 / disk_v2::BLOCK)
         .sum();
     Ok(Prepared {
         checkpoint,
@@ -2662,43 +2720,35 @@ unsafe fn write_prepared(
     let snapshot = prepared.snapshot.as_ref().ok_or(EIO)?;
     let len = checkpoint.length;
 
-    // SAFETY: The allocated payload, bank, and checkpoint are block-aligned.
-    unsafe {
-        if !prepared.payloads.is_empty() {
-            *stage = CheckpointStage::Payload;
-            let mut segments = [WriteSegment::new(0, &[]); MAX_BATCH_CHUNKS];
-            for (segment, payload) in segments.iter_mut().zip(prepared.payloads.iter()) {
-                *segment = WriteSegment::new(payload.record.extent.offset, payload.data.bytes());
-            }
-            kernel::error::to_result(cfs_write_segments(
-                sb,
-                segments.as_ptr(),
-                prepared.payloads.len(),
-            ))?;
+    // SAFETY: The caller pins the live device and can sleep during commit.
+    let io = unsafe { BlockIo::from_raw(sb) };
+    if !prepared.payloads.is_empty() {
+        *stage = CheckpointStage::Payload;
+        let mut segments = [WriteSegment::new(0, &[]); MAX_BATCH_CHUNKS];
+        for (segment, payload) in segments.iter_mut().zip(prepared.payloads.iter()) {
+            *segment = WriteSegment::new(payload.record.extent.offset, payload.data.bytes());
         }
-        *stage = CheckpointStage::Metadata;
-        let padded = &snapshot.bytes()[..disk_v2::blocks(len as u64) as usize];
-        if commit.inactive.is_null() {
-            write_blocks(sb, checkpoint.bank(), padded)?;
-        } else {
-            // The inactive image is the checkpoint two generations behind
-            // current. Its bank is the one selected by the next checkpoint.
-            let old = slice::from_raw_parts(commit.inactive, commit.inactive_len);
-            for run in disk_v2::changed_bank_runs(old, padded) {
-                write_blocks(sb, checkpoint.bank() + run.start as u64, &padded[run])?;
-            }
-        }
-        *stage = CheckpointStage::Preflush;
-        kernel::error::to_result(cfs_flush(sb, false))?;
-        *stage = CheckpointStage::Slot;
-        write_blocks(
-            sb,
-            checkpoint.slot() * disk_v2::BLOCK,
-            prepared.block.bytes(),
-        )?;
-        *stage = CheckpointStage::FinalFlush;
-        kernel::error::to_result(cfs_flush(sb, true))?;
+        io.write_segments(&segments[..prepared.payloads.len()])?;
     }
+    *stage = CheckpointStage::Metadata;
+    let padded = &snapshot.bytes()[..disk_v2::blocks(len as u64) as usize];
+    if commit.inactive.is_null() {
+        io.write(checkpoint.bank(), padded)?;
+    } else {
+        // The inactive image is the checkpoint two generations behind
+        // current. Its bank is the one selected by the next checkpoint.
+        // SAFETY: The caller pins inactive metadata for the duration of commit.
+        let old = unsafe { slice::from_raw_parts(commit.inactive, commit.inactive_len) };
+        for run in disk_v2::changed_bank_runs(old, padded) {
+            io.write(checkpoint.bank() + run.start as u64, &padded[run])?;
+        }
+    }
+    *stage = CheckpointStage::Preflush;
+    io.flush(false)?;
+    *stage = CheckpointStage::Slot;
+    io.write(checkpoint.slot() * disk_v2::BLOCK, prepared.block.bytes())?;
+    *stage = CheckpointStage::FinalFlush;
+    io.flush(true)?;
     Ok(())
 }
 
@@ -2711,22 +2761,23 @@ unsafe fn install_prepared(
 ) -> Result {
     let checkpoint = &prepared.checkpoint;
     let len = checkpoint.length;
-    let snapshot = core::mem::ManuallyDrop::new(prepared.snapshot.take().ok_or(EIO)?);
+    let snapshot = prepared.snapshot.take().ok_or(EIO)?;
     let current_ranges = RangeIndex::from_buffer(prepared.ranges.take().ok_or(EIO)?);
+    let (snapshot, _) = snapshot.into_raw_parts();
     // SAFETY: No slice is used after changing the metadata. The previous
     // buffer is retired under the lock, and ownership of snapshot transfers to C.
     unsafe {
-        cfs_free(commit.inactive);
+        ZeroedBuffer::free_raw(commit.inactive);
         if commit.version >= 4 {
             commit.inactive = commit.previous;
             commit.inactive_len = commit.previous_len;
         } else {
-            cfs_free(commit.previous);
+            ZeroedBuffer::free_raw(commit.previous);
         }
-        cfs_free(commit.previous_ranges.base);
+        ZeroedBuffer::free_raw(commit.previous_ranges.base);
         commit.previous = *metadata;
         commit.previous_len = *length;
-        *metadata = snapshot.base.as_ptr();
+        *metadata = snapshot;
         *length = len;
     }
     commit.previous_ranges = core::mem::replace(&mut commit.current_ranges, current_ranges);
@@ -3268,7 +3319,7 @@ unsafe extern "C" fn cfs_pending_span(
                 .data
                 .bytes()
                 .get(within..)
-                .map_or(payload.data.base.as_ptr(), |v| v.as_ptr()),
+                .map_or(payload.data.bytes().as_ptr(), |v| v.as_ptr()),
         );
     }
     len as isize
@@ -3329,8 +3380,7 @@ unsafe fn build_write(
         }
         let logical = (old_size.max(at + count as u64) - base).min(CHUNK as u64) as usize;
         let length = logical as u64;
-        // SAFETY: This helper only reads the kernel clock.
-        let started = unsafe { cfs_measure_start() };
+        let started = monotonic::now_ns();
         let scan = scan.get_or_insert_with(|| {
             disk_v2::AllocationScan::new(current, previous, capacity, allocation_start)
         });

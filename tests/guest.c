@@ -70,6 +70,8 @@ static void load(const char *path, const char *args)
 {
 	int fd = open_file(path);
 
+	if (getenv("COMPRESSFS_MOUNT_TRACE") && !strcmp(path, "/compressfs.ko") && !*args)
+		args = "dyndbg=+p";
 	check(syscall(SYS_finit_module, fd, args, 0) == 0, path);
 	close(fd);
 }
@@ -2871,8 +2873,14 @@ static void verify_indexed(void)
 	      report_metric(root, STATS_XATTR, "retained_only_bytes") == retained_metadata,
 	      "indexed chmod retains the older inode leaf and branch in mounted accounting");
 	usleep(20000);
+	uint64_t unlocked = io_metric(root, "indexed_attr_write_unlocked_calls");
+	uint64_t locked_write_ns = io_metric(root, "indexed_prepare_write_ns");
 	check(chmod(path, 0644) == 0 && report_metric(root, STATS_XATTR, "sequence") == sequence + 2,
 	      "unchanged indexed mode checkpoints the updated ctime");
+	check(io_metric(root, "indexed_attr_write_unlocked_calls") == unlocked + 1 &&
+	      io_metric(root, "indexed_attr_write_unlocked_ns") > 0 &&
+	      io_metric(root, "indexed_prepare_write_ns") == locked_write_ns,
+	      "indexed chmod writes the private inode batch outside the snapshot lock");
 	check(pread(fd, bytes, sizeof(bytes), CHUNK - 4) == sizeof(bytes) &&
 	      !memcmp(bytes, "WWWWlast", sizeof(bytes)), "indexed chmod preserves open file data");
 	check(pwrite(fd, "XXla", 4, CHUNK - 2) == 4 &&

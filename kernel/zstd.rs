@@ -2,37 +2,13 @@
 
 //! Slice-based access to the in-kernel Zstd implementation.
 
-use crate::{zstd_frame, Buffer};
+use crate::{zstd_decode, zstd_frame, Buffer};
 use core::{mem::MaybeUninit, ptr, slice};
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox},
     error::code::EIO,
     prelude::*,
 };
-
-unsafe extern "C" {
-    #[cfg(CONFIG_XXHASH)]
-    fn xxh64(input: *const core::ffi::c_void, len: usize, seed: u64) -> u64;
-    fn cfs_zstd_decoder_capacity() -> usize;
-    fn cfs_zstd_decode(
-        workspace: *mut u8,
-        workspace_len: usize,
-        src: *const u8,
-        src_len: usize,
-        dst: *mut u8,
-        dst_len: usize,
-    ) -> i32;
-    fn cfs_zstd_encoder_capacity(src_len: usize, level: u32) -> usize;
-    fn cfs_zstd_encode(
-        workspace: *mut u8,
-        workspace_len: usize,
-        src: *const u8,
-        src_len: usize,
-        dst: *mut u8,
-        dst_len: usize,
-        level: u32,
-    ) -> usize;
-}
 
 pub(crate) struct Decoder {
     workspace: Option<Buffer>,
@@ -53,36 +29,27 @@ impl Decoder {
             zstd_frame::SimpleDecode::Decoded { checksum: None } => return Ok(true),
             #[cfg(CONFIG_XXHASH)]
             zstd_frame::SimpleDecode::Decoded { checksum: Some(expected) } => {
-                // SAFETY: Decoded means the entire output was initialized. The
-                // kernel hash reads it synchronously and retains no pointer.
-                let actual = unsafe { xxh64(dst.as_ptr().cast(), dst.len(), 0) } as u32;
+                // SAFETY: Decoded means the entire output was initialized.
+                let decoded = unsafe { slice::from_raw_parts(dst.as_ptr().cast(), dst.len()) };
+                let actual = super::checksum::xxh64(decoded, 0) as u32;
                 return if actual == expected { Ok(true) } else { Err(EIO) };
             }
             _ => {}
         }
         if self.workspace.is_none() {
-            // SAFETY: The C query is a pure calculation and takes no arguments.
-            let capacity = unsafe { cfs_zstd_decoder_capacity() };
+            let capacity = zstd_decode::workspace_size();
             if capacity == 0 {
                 return Err(EIO);
             }
             self.workspace = Some(Buffer::new_nofs(capacity)?);
         }
         let workspace = self.workspace.as_mut().ok_or(EIO)?;
-        // SAFETY: Rust enforces disjoint live slices and an exclusive workspace
-        // allocated to the size and alignment required by the kernel codec.
-        // The C function returns success only after initializing all of dst.
-        kernel::error::to_result(unsafe {
-            cfs_zstd_decode(
-                workspace.base.as_ptr(),
-                workspace.len,
-                src.as_ptr(),
-                src.len(),
-                dst.as_mut_ptr().cast(),
-                dst.len(),
-            )
-        })
-        .map(|()| false)
+        let expected = dst.len();
+        let output = zstd_decode::decompress(workspace.bytes_mut(), src, dst).map_err(|_| EIO)?;
+        if output.len() != expected {
+            return Err(EIO);
+        }
+        Ok(false)
     }
 }
 
@@ -93,7 +60,7 @@ pub(crate) struct Encoder {
 
 impl Encoder {
     pub(crate) fn workspace_bytes(&self) -> usize {
-        self.workspace.as_ref().map_or(0, |buffer| buffer.len)
+        self.workspace.as_ref().map_or(0, |buffer| buffer.bytes().len())
     }
 
     pub(crate) fn encode_chunk(&mut self, src: &[u8], dst: &mut [u8]) -> Result<(usize, bool)> {
@@ -107,32 +74,32 @@ impl Encoder {
         if let Some(stored) = zstd_frame::encode_simple(src, dst) {
             return Ok((stored, true));
         }
-        // SAFETY: The capacity query takes validated scalar parameters.
-        let required = unsafe { cfs_zstd_encoder_capacity(src.len(), level) };
-        if required == 0 {
+        #[cfg(not(CONFIG_ZSTD_COMPRESS))]
+        return Ok((0, false));
+        #[cfg(CONFIG_ZSTD_COMPRESS)]
+        self.encode_with_kernel(src, dst, level as i32)
+    }
+
+    #[cfg(CONFIG_ZSTD_COMPRESS)]
+    fn encode_with_kernel(&mut self, src: &[u8], dst: &mut [u8], level: i32) -> Result<(usize, bool)> {
+        const MAX_WORKSPACE: usize = 32 * 1024 * 1024;
+
+        let Some(plan) = super::zstd_encode::CompressionPlan::new(level, src.len()) else {
+            return Ok((0, false));
+        };
+        let required = plan.workspace_size();
+        if required > MAX_WORKSPACE {
             return Ok((0, false));
         }
         if self
             .workspace
             .as_ref()
-            .is_none_or(|buffer| buffer.len < required)
+            .is_none_or(|buffer| buffer.bytes().len() < required)
         {
             self.workspace = Some(Buffer::new(required)?);
         }
-        let workspace = self.workspace.as_mut().ok_or(EIO)?;
-        // SAFETY: All buffers are live and disjoint. The exclusive workspace
-        // meets the codec's size requirement for this input and level.
-        let stored = unsafe {
-            cfs_zstd_encode(
-                workspace.base.as_ptr(),
-                workspace.len,
-                src.as_ptr(),
-                src.len(),
-                dst.as_mut_ptr(),
-                dst.len(),
-                level,
-            )
-        };
+        let workspace = self.workspace.as_mut().ok_or(EIO)?.bytes_mut();
+        let stored = plan.compress(workspace, src, dst).unwrap_or(0);
         let Some(frame) = dst.get(..stored) else {
             return Ok((0, false));
         };

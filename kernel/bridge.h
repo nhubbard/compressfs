@@ -5,6 +5,10 @@
 #include <linux/types.h>
 
 struct super_block;
+struct block_device;
+struct file_system_type;
+struct fs_context;
+struct cfs_sb;
 struct cfs_prepared;
 struct cfs_decoder;
 
@@ -54,6 +58,8 @@ struct cfs_fiemap_extent {
 	bool last;
 	bool delalloc;
 };
+struct fiemap_extent_info;
+int cfs_emit_fiemap(struct fiemap_extent_info *info, const struct cfs_fiemap_extent *records, u32 count);
 int cfs_fiemap_v1(const u8 *metadata, size_t metadata_len, u64 capacity, size_t index,
 		  u64 start, u64 end, struct cfs_fiemap_extent *records, u32 limit, u32 *count);
 int cfs_fiemap_fixed(u32 version, const u8 *metadata, size_t metadata_len,
@@ -65,11 +71,17 @@ int cfs_fiemap_tree(struct super_block *sb, const u8 *metadata, bool indexed, u6
 s64 cfs_seek_indexed(struct super_block *sb, const u8 *metadata, u64 number,
 		      u64 offset, bool data);
 struct cfs_indexed_update;
+struct cfs_indexed_attr_stage;
 int cfs_prepare_set_indexed_attrs(struct super_block *sb, u8 *metadata, u64 number,
 				  u16 mode, u32 uid, u32 gid, bool set_atime, bool set_mtime,
 				  s64 atime_ns, s64 mtime_ns, s64 ctime_ns,
 				  const u8 *acl, size_t acl_len,
-				  struct cfs_indexed_update **prepared);
+				  struct cfs_indexed_update **prepared,
+				  struct cfs_indexed_attr_stage **staged);
+int cfs_write_staged_indexed_attrs(struct super_block *sb, const struct cfs_indexed_attr_stage *staged);
+int cfs_finish_staged_indexed_attrs(struct super_block *sb, u8 *metadata,
+				    struct cfs_indexed_attr_stage *staged, int write_status,
+				    struct cfs_indexed_update **prepared);
 int cfs_indexed_next_inode(const u8 *metadata, u64 *number);
 struct cfs_inherited_acls {
 	const u8 *access;
@@ -203,16 +215,20 @@ int cfs_prepare_recompress(struct super_block *sb, const struct cfs_commit_state
 			   const struct cfs_recompress_candidate *candidate,
 			   const u8 *encoded, size_t stored, struct cfs_prepared **output,
 			   struct cfs_recompress_attempt *attempts);
-int cfs_register(void);
-void cfs_unregister(void);
-u8 *cfs_alloc_zeroed(size_t len, bool nofs);
-void cfs_free(u8 *ptr);
+struct file_system_type *cfs_init_fs_type(void);
+int cfs_get_tree(struct fs_context *fc);
+int cfs_fill_super(struct super_block *sb, struct fs_context *fc);
+int cfs_check_mounted_options(struct fs_context *fc);
+void cfs_kill_super(struct super_block *sb);
+struct cfs_sb *cfs_prepare_unmount(struct super_block *sb);
+void cfs_release_mount(struct cfs_sb *s);
+u8 *cfs_alloc_zeroed_nofs(size_t len);
 u64 cfs_find_trim_range(const struct cfs_commit_state *commit, u64 capacity,
 			u64 start, u64 length, u64 minlen, u64 resume, u64 *offset);
 /* The output is usable only on success. A failed read may initialize a prefix. */
 int cfs_read_bytes(struct super_block *sb, u64 offset, u8 *dst, size_t len);
 void cfs_account_chunk_cache(struct super_block *sb, bool hit);
-u64 cfs_measure_start(void);
+void cfs_account_indexed_prepare_payload(struct super_block *sb, u64 start);
 void cfs_account_indexed_checkpoint(struct super_block *sb, u64 start, bool validation);
 void cfs_account_indexed_directory_reads(struct super_block *sb, u64 pages);
 void cfs_account_indexed_attribute_validation(struct super_block *sb, u64 pages, bool reused);
@@ -235,7 +251,10 @@ void cfs_account_paged_raw_deferral(struct super_block *sb, size_t bytes);
 void cfs_account_indexed_raw_deferral(struct super_block *sb, size_t chunks, size_t bytes);
 void cfs_account_encode(struct super_block *sb, size_t bytes, size_t old_workspace,
 			size_t workspace, u64 start, bool simple);
-int cfs_flush(struct super_block *sb, bool final);
+struct block_device *cfs_backing_device(struct super_block *sb);
+void cfs_account_flush(struct super_block *sb, u64 start, bool final, bool failed);
+int cfs_discard_range(struct super_block *sb, u64 offset, u64 length, gfp_t gfp_mask);
+void cfs_account_discard(struct super_block *sb, u64 start, u64 length, bool failed);
 struct cfs_decoder *cfs_decoder_create(void);
 void cfs_decoder_destroy(struct cfs_decoder *decoder);
 struct cfs_encoder;
@@ -243,12 +262,8 @@ struct cfs_encoder *cfs_encoder_create(void);
 void cfs_encoder_destroy(struct cfs_encoder *encoder);
 ssize_t cfs_encode_frame(struct cfs_encoder *encoder, const u8 *src, size_t src_len,
 			 u8 *dst, size_t dst_len, u32 level, size_t *workspace_bytes, bool *simple);
-size_t cfs_zstd_decoder_capacity(void);
-int cfs_zstd_decode(void *workspace, size_t workspace_len, const u8 *src,
-		    size_t src_len, u8 *dst, size_t dst_len);
-size_t cfs_zstd_encoder_capacity(size_t src_len, u32 level);
-size_t cfs_zstd_encode(void *workspace, size_t workspace_len, const u8 *src,
-		       size_t src_len, u8 *dst, size_t dst_len, u32 level);
+size_t rust_helper_zstd_with_params(int level, size_t src_len,
+				   size_t (*encode)(void *, const void *), void *data);
 int cfs_header(const u8 *bytes, size_t length, u64 device, size_t *metadata_len);
 int cfs_validate(const u8 *bytes, size_t length, u64 device,
 		 struct cfs_mount_info *info);
