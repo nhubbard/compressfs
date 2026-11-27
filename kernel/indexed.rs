@@ -478,7 +478,7 @@ impl IndexedMount {
         Ok(true)
     }
 
-    fn add_cached_entries(&mut self, prior: &Self, rows: &[Name], resolve: bool) -> Result {
+    fn add_cached_entries(&mut self, sb: *mut c_void, prior: &Self, rows: &[Name], resolve: bool) -> Result {
         let (first, last) = (rows.first().ok_or(euclean())?, rows.last().ok_or(euclean())?);
         let end = last.start.checked_add(usize::from(last.len)).ok_or(euclean())?;
         let bytes = prior.names.get(first.start..end).ok_or(euclean())?;
@@ -489,8 +489,21 @@ impl IndexedMount {
             let slots = &mut self.entries.spare_capacity_mut()[..rows.len()];
             // Rebase into the copied byte range even when the new base is lower.
             let shift = base.wrapping_sub(first.start);
-            for (slot, row) in slots.iter_mut().zip(rows.iter().copied()) {
-                slot.write(Name { start: row.start.wrapping_add(shift), ..row });
+            let fill = |slots: &mut [core::mem::MaybeUninit<Name>], rows: &[Name]| {
+                for (slot, row) in slots.iter_mut().zip(rows.iter().copied()) {
+                    slot.write(Name { start: row.start.wrapping_add(shift), ..row });
+                }
+                Ok(())
+            };
+            const PARALLEL_DIRECTORY_RUN: usize = 131_072;
+            // SAFETY: The capability query only reads the kernel CPU mask.
+            if rows.len() >= PARALLEL_DIRECTORY_RUN && unsafe { cfs_indexed_can_split_scan() } {
+                let middle = rows.len() / 2;
+                let (left, right) = slots.split_at_mut(middle);
+                let (first, second) = rows.split_at(middle);
+                indexed_parallel(sb, false, || fill(left, first), || fill(right, second))?;
+            } else {
+                fill(slots, rows)?;
             }
             // SAFETY: Every slot in the reserved run has been initialized.
             unsafe { self.entries.inc_len(rows.len()) };
@@ -2125,6 +2138,7 @@ fn load_namespace(
             }
             let mut reads = 0;
             let mut cached_row = 0;
+            let mut pending: Option<core::ops::Range<usize>> = None;
             let walked = namespace_tree::walk_nodes(
                 checkpoint.directory_root,
                 Index::Directory,
@@ -2144,13 +2158,17 @@ fn load_namespace(
                     }
                     match page {
                         Some(namespace_tree::DecodedLeaf::Directory(leaf)) => {
+                            if let Some(run) = pending.take() {
+                                let prior = cache.ok_or(euclean())?;
+                                mount.add_cached_entries(sb, prior, &prior.entries[run], false)?;
+                            }
                             for entry in leaf.records() {
                                 mount.add_entry(address, entry, resolve)?;
                             }
                         }
                         Some(namespace_tree::DecodedLeaf::Cached(rows)) => {
                             let prior = cache.ok_or(euclean())?;
-                            let successor_start = mount.entries.len();
+                            let successor_start = mount.entries.len() + pending.as_ref().map_or(0, |run| run.len());
                             if level > 0 {
                                 for (old, new) in prior.directory_branches[..usize::from(level)]
                                     .iter().zip(&mut mount.directory_branches)
@@ -2177,7 +2195,7 @@ fn load_namespace(
                                     directory_runs.push(CarriedInodes { prior: rows.clone(), start: successor_start }, GFP_KERNEL)?;
                                 }
                             }
-                            let entries = &prior.entries[rows];
+                            let entries = &prior.entries[rows.clone()];
                             let mut remaining = entries;
                             while let Some(first) = remaining.first() {
                                 let count = directory_leaf_len(remaining);
@@ -2187,12 +2205,18 @@ fn load_namespace(
                                 directory_reuses += 1;
                                 remaining = &remaining[count..];
                             }
-                            mount.add_cached_entries(prior, entries, resolve)?;
+                            if resolve {
+                                mount.add_cached_entries(sb, prior, entries, true)?;
+                            } else if let Some(run) = pending.as_mut().filter(|run| run.end == rows.start) {
+                                run.end = rows.end;
+                            } else if let Some(run) = pending.replace(rows) {
+                                mount.add_cached_entries(sb, prior, &prior.entries[run], false)?;
+                            }
                         }
                         None if writable => {
                             // Preorder traversal reaches each branch before its first entry.
                             mount.directory_branches[usize::from(level - 1)].push(
-                                NamespaceBranch { first_entry: mount.entries.len(), address },
+                                NamespaceBranch { first_entry: mount.entries.len() + pending.as_ref().map_or(0, |run| run.len()), address },
                                 GFP_KERNEL,
                             )?;
                         }
@@ -2205,6 +2229,10 @@ fn load_namespace(
             // SAFETY: The caller pins the superblock across namespace validation.
             unsafe { super::cfs_account_indexed_directory_reads(sb, reads) };
             walked?;
+            if let Some(run) = pending {
+                let prior = cache.ok_or(euclean())?;
+                mount.add_cached_entries(sb, prior, &prior.entries[run], false)?;
+            }
         }
         // SAFETY: The device is pinned for the whole verification pass.
         unsafe { cfs_account_indexed_layout_phase(sb, directory_start, IndexedLayoutPhase::DirectoryWalk) };
