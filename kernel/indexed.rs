@@ -1815,6 +1815,38 @@ struct SpareInodes {
     sequence: u64,
 }
 
+impl SpareInodes {
+    fn advance(&mut self, previous: u64, next: u64, changed: core::ops::Range<usize>) {
+        if self.sequence != previous || previous.checked_add(1) != Some(next) {
+            self.matches.truncate(0);
+            return;
+        }
+        if !changed.is_empty() {
+            let mut count = 0;
+            for index in 0..self.matches.len() {
+                let mut range = self.matches[index].clone();
+                if range.start < changed.end && changed.start < range.end {
+                    // Keep the larger unaffected side without allocating
+                    // or splitting descriptors during publication.
+                    let left = changed.start.saturating_sub(range.start);
+                    let right = range.end.saturating_sub(changed.end);
+                    if left >= right {
+                        range.end = range.start + left;
+                    } else {
+                        range.start = range.end - right;
+                    }
+                }
+                if !range.is_empty() {
+                    self.matches[count] = range;
+                    count += 1;
+                }
+            }
+            self.matches.truncate(count);
+        }
+        self.sequence = next;
+    }
+}
+
 struct InodeLayout {
     written: usize,
     inodes: KVVec<MountedInode>,
@@ -4156,6 +4188,7 @@ fn install_inode_checkpoint(
     attrs: IndexedAttributeEdits,
     appended: Option<MountedInode>,
 ) {
+    let previous_sequence = mount.checkpoint.sequence;
     mount.checkpoint = next;
     mount.inode_pages = attrs.inode_pages;
     if attrs.inode_path.len() == usize::from(mount.inode_height) {
@@ -4175,6 +4208,7 @@ fn install_inode_checkpoint(
         mount.inodes[attrs.edited].record = attrs.expected;
     }
     let leaf = inode_leaf_range(mount, attrs.edited);
+    mount.spare_inodes.advance(previous_sequence, next.sequence, leaf.clone());
     for inode in &mut mount.inodes[leaf] {
         inode.set_leaf(attrs.new_leaf);
     }
@@ -4726,6 +4760,7 @@ unsafe extern "C" fn cfs_apply_update_indexed(
                 if let Some((_, old_gaps)) = mount.allocator.as_mut() {
                     *old_gaps = gaps;
                 }
+                mount.spare_inodes.advance(mount.checkpoint.sequence, next.sequence, 0..0);
                 mount.checkpoint = next;
                 mount.space = space;
                 mount.roots = 2;
