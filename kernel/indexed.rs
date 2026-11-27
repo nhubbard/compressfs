@@ -53,7 +53,7 @@ struct MountedInode {
     record: InodeRecord,
     leaf: u64,
     fits_timestamps: bool,
-    parent: Option<usize>,
+    parent: Option<core::num::NonZeroU32>,
     links: u32,
     rooted: bool,
     payload: extent_wire::PayloadTotals,
@@ -61,6 +61,15 @@ struct MountedInode {
 }
 
 impl MountedInode {
+    fn parent_slot(&self) -> Option<usize> {
+        self.parent.map(|parent| (parent.get() - 1) as usize)
+    }
+
+    fn encode_parent(slot: usize) -> Result<core::num::NonZeroU32> {
+        u32::try_from(slot).ok().and_then(|slot| slot.checked_add(1))
+            .and_then(core::num::NonZeroU32::new).ok_or(euclean())
+    }
+
     fn account_extent(
         &mut self,
         key: extent_wire::Key,
@@ -237,7 +246,7 @@ impl IndexedMount {
             return Err(euclean());
         }
         if directory(self.inodes[target].record) {
-            if self.inodes[target].parent.replace(parent).is_some() {
+            if self.inodes[target].parent.replace(MountedInode::encode_parent(parent)?).is_some() {
                 return Err(euclean());
             }
             self.inodes[parent].links = self.inodes[parent].links.checked_add(1).ok_or(euclean())?;
@@ -366,14 +375,14 @@ impl IndexedMount {
                 old_inodes.next();
             }
             if let Some(old) = old_inodes.next_if(|old| old.record.number == number) {
-                let parent = old.parent.map(|slot| {
+                let parent = old.parent_slot().map(|slot| {
                     let identity = prior.inodes[slot].record.number;
                     if self.inodes.get(slot).is_some_and(|inode| inode.record.number == identity) {
                         Ok(slot)
                     } else {
                         self.inode_index(identity)
                     }
-                }).transpose()?;
+                }).transpose()?.map(MountedInode::encode_parent).transpose()?;
                 let new = &mut self.inodes[index];
                 new.parent = parent;
                 new.links = old.links;
@@ -408,7 +417,7 @@ impl IndexedMount {
                 if self.inodes[ancestor].rooted {
                     break;
                 }
-                ancestor = self.inodes[ancestor].parent.ok_or(euclean())?;
+                ancestor = self.inodes[ancestor].parent_slot().ok_or(euclean())?;
             }
             if !self.inodes[ancestor].rooted {
                 return Err(euclean());
@@ -416,7 +425,7 @@ impl IndexedMount {
             let mut ancestor = index;
             while !self.inodes[ancestor].rooted {
                 self.inodes[ancestor].rooted = true;
-                ancestor = self.inodes[ancestor].parent.ok_or(euclean())?;
+                ancestor = self.inodes[ancestor].parent_slot().ok_or(euclean())?;
             }
         }
         Ok(())
@@ -1281,9 +1290,15 @@ fn append_cached_inodes(
     let start = layout.inodes.len();
     layout.inodes.extend_from_slice(&prior[rows.clone()], GFP_KERNEL)?;
     for inode in &mut layout.inodes[start..] {
-        inode.parent = None;
-        inode.links = if directory(inode.record) { 2 } else { 0 };
-        inode.rooted = inode.record.number == 1;
+        if directory(inode.record) {
+            inode.parent = None;
+            inode.links = 2;
+            inode.rooted = inode.record.number == 1;
+        } else {
+            // The verified predecessor never assigned a parent slot or
+            // directory reachability to non-directory records.
+            inode.links = 0;
+        }
         if !carry_payload {
             inode.payload = extent_wire::PayloadTotals::default();
             inode.payload_end = 0;
