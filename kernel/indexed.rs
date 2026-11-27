@@ -333,13 +333,17 @@ impl IndexedMount {
     }
 
     fn reuse_directory_links(&mut self, prior: &Self) -> Result {
-        if self.inodes.len() == prior.inodes.len()
-            && self.inodes.iter().zip(&prior.inodes).all(|(new, old)| {
+        let common = self.inodes.len().min(prior.inodes.len());
+        // A suffix of new inodes has no names in the unchanged tree.
+        // A removed suffix cannot contain a directory or any named inode
+        // if its verified link counts were zero.
+        if prior.inodes[common..].iter().all(|inode| inode.links == 0)
+            && self.inodes[..common].iter().zip(&prior.inodes[..common]).all(|(new, old)| {
                 new.record.number == old.record.number
                     && new.record.mode & 0o170000 == old.record.mode & 0o170000
             })
         {
-            for (new, old) in self.inodes.iter_mut().zip(&prior.inodes) {
+            for (new, old) in self.inodes[..common].iter_mut().zip(&prior.inodes[..common]) {
                 new.parent = old.parent;
                 new.links = old.links;
                 new.rooted = old.rooted;

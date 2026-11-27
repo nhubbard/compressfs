@@ -514,6 +514,8 @@ a volume sample.
 - At both indexed safety levels, an unchanged directory root reuses the
   mounted directory walk. Inode-only edits retain link accounting when
   inode identities and types match and removed inodes have no links.
+  Appending inodes or retiring an unlinked suffix can reuse the matching
+  inode prefix directly.
 - Validation of a changed namespace can scan the inode tree on one
   worker while the caller decodes the directory tree. The scans own
   separate scratch buffers and finish before link and allocation checks.
