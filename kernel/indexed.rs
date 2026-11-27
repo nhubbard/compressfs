@@ -934,6 +934,26 @@ struct ClaimSegment {
 struct ClaimSegments(KVVec<ClaimSegment>);
 
 impl ClaimSegments {
+    fn runs<'a>(&'a self, mut base: &'a [PagedClaim], mut emit: impl FnMut(&'a [PagedClaim]) -> Result) -> Result {
+        for segment in &self.0 {
+            let first = base.partition_point(|row| row.offset >> CLAIM_SEGMENT_SHIFT < segment.number);
+            let end = base.partition_point(|row| row.offset >> CLAIM_SEGMENT_SHIFT <= segment.number);
+            emit(&base[..first])?;
+            emit(&segment.rows)?;
+            base = &base[end..];
+        }
+        emit(base)
+    }
+
+    fn len(&self, base: &[PagedClaim]) -> usize {
+        let mut len = 0;
+        self.runs(base, |run| {
+            len += run.len();
+            Ok(())
+        }).expect("claim length counting cannot fail");
+        len
+    }
+
     fn rows<'a>(&'a self, base: &'a [PagedClaim], number: u64) -> &'a [PagedClaim] {
         if let Ok(index) = self.0.binary_search_by_key(&number, |segment| segment.number) {
             return &self.0[index].rows;
@@ -1003,23 +1023,13 @@ impl IndexedMount {
             return Ok(());
         }
         let (claims, _) = self.allocator.as_mut().ok_or(EROFS)?;
-        let mut length = claims.sorted.len();
-        for segment in &self.claim_segments.0 {
-            let first = claims.sorted.partition_point(|row| row.offset >> CLAIM_SEGMENT_SHIFT < segment.number);
-            let end = claims.sorted.partition_point(|row| row.offset >> CLAIM_SEGMENT_SHIFT <= segment.number);
-            length = length - (end - first) + segment.rows.len();
-        }
+        let length = self.claim_segments.len(&claims.sorted);
         // SAFETY: This transaction pins the device and owns the spare map.
         let mut sorted = unsafe { reserve_claim_map(sb, Some(&mut self.claim_cache), length) }?;
-        let mut rest = &claims.sorted[..];
-        for segment in &self.claim_segments.0 {
-            let first = rest.partition_point(|row| row.offset >> CLAIM_SEGMENT_SHIFT < segment.number);
-            let end = rest.partition_point(|row| row.offset >> CLAIM_SEGMENT_SHIFT <= segment.number);
-            sorted.extend_from_slice(&rest[..first], GFP_KERNEL)?;
-            sorted.extend_from_slice(&segment.rows, GFP_KERNEL)?;
-            rest = &rest[end..];
-        }
-        sorted.extend_from_slice(rest, GFP_KERNEL)?;
+        self.claim_segments.runs(&claims.sorted, |run| {
+            sorted.extend_from_slice(run, GFP_KERNEL)?;
+            Ok(())
+        })?;
         recycle_claim_map(&mut self.claim_cache, core::mem::replace(&mut claims.sorted, sorted));
         self.claim_segments.0.truncate(0);
         Ok(())
@@ -1034,6 +1044,7 @@ fn merge_verified_claims(
     namespace: &[PagedClaim],
     delta: Option<&mut ClaimDelta>,
     segments: Option<&ClaimSegments>,
+    delta_only: bool,
     mut record: impl FnMut(&[PagedClaim]) -> Result,
 ) -> Result {
     let prior = &previous.sorted[..];
@@ -1153,31 +1164,54 @@ fn merge_verified_claims(
             }
         }
     }
-    if segments.is_some() {
+    if delta_only {
         return Ok(());
     }
-    let mut start = 0;
-    for stop in skipped.iter().map(|offset| prior.partition_point(|claim| claim.offset < *offset))
-        .chain(core::iter::once(prior.len()))
-    {
-        let mut run = prior.get(start..stop).ok_or(euclean())?;
-        while let Some(claim) = pending.peek() {
-            let split = run.partition_point(|old| old.offset < claim.offset);
-            if split == run.len() {
-                break;
+    let mut skipped = skipped.iter().copied().peekable();
+    let mut emit = |mut rows: &[PagedClaim]| -> Result {
+        let Some(last) = rows.last() else { return Ok(()) };
+        while let Some(offset) = skipped.next_if(|offset| *offset <= last.offset) {
+            let stop = rows.partition_point(|claim| claim.offset < offset);
+            let (run, tail) = rows.split_at(stop);
+            emit_claim_run(run, &mut pending, &mut record)?;
+            let Some((removed, rest)) = tail.split_first() else { return Err(euclean()) };
+            if removed.offset != offset {
+                return Err(euclean());
             }
-            record(&run[..split])?;
-            record(core::slice::from_ref(*claim))?;
-            pending.next();
-            run = &run[split..];
+            rows = rest;
         }
-        record(run)?;
-        start = stop + 1;
+        emit_claim_run(rows, &mut pending, &mut record)
+    };
+    if let Some(segments) = segments {
+        segments.runs(prior, &mut emit)?;
+    } else {
+        emit(prior)?;
+    }
+    if skipped.next().is_some() {
+        return Err(euclean());
     }
     for claim in pending {
         record(core::slice::from_ref(claim))?;
     }
     Ok(())
+}
+
+fn emit_claim_run<'a>(
+    mut rows: &[PagedClaim],
+    pending: &mut core::iter::Peekable<impl Iterator<Item = &'a PagedClaim>>,
+    record: &mut impl FnMut(&[PagedClaim]) -> Result,
+) -> Result {
+    while let Some(claim) = pending.peek() {
+        let split = rows.partition_point(|old| old.offset < claim.offset);
+        if split == rows.len() {
+            break;
+        }
+        record(&rows[..split])?;
+        record(core::slice::from_ref(*claim))?;
+        pending.next();
+        rows = &rows[split..];
+    }
+    record(rows)
 }
 
 fn sort_payload_claims(sb: *mut c_void, payload: &mut [PagedClaim]) -> Result {
@@ -2328,7 +2362,7 @@ fn load_namespace(
                 .map(|edit| edit.obsolete_count + usize::from(edit.replaced.is_some()))
                 .sum();
             let old_namespace = prior_mount.inode_pages.len() + prior_mount.directory_pages.len();
-            let capacity = previous.sorted.len().checked_sub(old_namespace).ok_or(euclean())?
+            let capacity = prior_mount.claim_segments.len(&previous.sorted).checked_sub(old_namespace).ok_or(euclean())?
                 .checked_add(namespace.len())
                 .and_then(|count| count.checked_add(additions))
                 .ok_or(EOVERFLOW)?
@@ -2437,7 +2471,8 @@ fn load_namespace(
                 old_directory,
                 edited_namespace,
                 delta,
-                None,
+                Some(&previous.claim_segments),
+                false,
                 |batch| {
                     account_claims(batch, &mut claims.payload)?;
                     claims.sorted.extend_from_slice(batch, GFP_KERNEL)?;
@@ -2981,6 +3016,7 @@ unsafe fn verify_retained_claims(
     capacity: u64,
     delta: Option<&ClaimDelta>,
     current_gaps: Option<&PagedGaps>,
+    segments: &ClaimSegments,
 ) -> Result<(PagedSpace, PagedGaps, Option<PagedGaps>)> {
     let started = super::monotonic::now_ns();
     let mut used_delta = false;
@@ -2990,20 +3026,34 @@ unsafe fn verify_retained_claims(
             let predecessor = if let Some(gaps) = current_gaps {
                 gaps
             } else {
+                if !segments.0.is_empty() {
+                    return Err(euclean());
+                }
                 merge_paged_claims(current, &[], capacity, |gap| {
                     initial.push(gap, GFP_KERNEL)?;
                     Ok(())
                 })?;
                 &initial
             };
-            if let Some(result) = merge_retained_gaps(predecessor, |claim| current.sorted.binary_search_by_key(&claim.offset, |old| old.offset)
-                .is_ok_and(|index| claim.same_allocation(&current.sorted[index])), delta, next.payload, capacity)? {
+            if let Some(result) = merge_retained_gaps(predecessor, |claim| segments.lookup(&current.sorted, claim.offset)
+                .is_some_and(|old| claim.same_allocation(old)), delta, next.payload, capacity)? {
                 used_delta = true;
                 return Ok(result);
             }
         }
+        let mut materialized = KVVec::new();
+        let previous = if segments.0.is_empty() {
+            &current.sorted[..]
+        } else {
+            materialized.reserve(segments.len(&current.sorted), GFP_KERNEL)?;
+            segments.runs(&current.sorted, |run| {
+                materialized.extend_from_slice(run, GFP_KERNEL)?;
+                Ok(())
+            })?;
+            &materialized[..]
+        };
         let mut gaps = PagedGaps::new();
-        let space = merge_paged_claims(next, &current.sorted, capacity, |gap| {
+        let space = merge_paged_claims(next, previous, capacity, |gap| {
             gaps.push(gap, GFP_KERNEL)?;
             Ok(())
         })?;
@@ -3227,6 +3277,7 @@ unsafe fn prepare_indexed_attrs(
             &inode_pages,
             validate_changed_path.then_some(&mut delta),
             None,
+            false,
             |run| {
                 claims.sorted.extend_from_slice(run, GFP_KERNEL)?;
                 Ok(())
@@ -3237,7 +3288,7 @@ unsafe fn prepare_indexed_attrs(
         }
         // SAFETY: The device is pinned for checkpoint validation.
         let (space, gaps, current_gaps) =
-            unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity, validate_changed_path.then_some(&delta), mount.current_gaps.as_ref()) }?;
+            unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity, validate_changed_path.then_some(&delta), mount.current_gaps.as_ref(), &mount.claim_segments) }?;
         Ok((claims, gaps, current_gaps, space, inode_pages))
     })();
     // SAFETY: The caller pins the device until accounting and publication complete.
@@ -3297,7 +3348,6 @@ unsafe fn validate_indexed_update(
     allow_link_delta: bool,
     scratch: &mut Buffer,
 ) -> Result<KBox<IndexedMount>> {
-    mount.flatten_claim_segments(sb)?;
     let current = mount.checkpoint;
     if mount.attribute_root.is_some() != attribute_root.is_some() {
         return Err(euclean());
@@ -3352,7 +3402,7 @@ unsafe fn validate_indexed_update(
         }
         // SAFETY: The device is pinned for checkpoint validation.
         let (space, gaps, current_gaps) =
-            unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity, use_delta.then_some(&delta), mount.current_gaps.as_ref()) }?;
+            unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity, use_delta.then_some(&delta), mount.current_gaps.as_ref(), &mount.claim_segments) }?;
         updated.space = space;
         updated.allocator = Some((claims, gaps));
         updated.current_gaps = current_gaps;
@@ -3686,7 +3736,7 @@ unsafe fn prepare_indexed_write_delta(
                 let started = super::monotonic::now_ns();
                 let mut delta = ClaimDelta::default();
                 merge_verified_claims(edits, current_claims, removed, &[], added, Some(&mut delta),
-                    Some(&mount.claim_segments), |_| Ok(()))?;
+                    Some(&mount.claim_segments), true, |_| Ok(()))?;
                 let retained = merge_retained_gaps(current_gaps, |claim| {
                     mount.claim_segments.lookup(&current_claims.sorted, claim.offset)
                         .is_some_and(|old| claim.same_allocation(old))
@@ -3716,7 +3766,7 @@ unsafe fn prepare_indexed_write_delta(
             let mut claims = PagedClaims { sorted, payload };
             let merge_start = super::monotonic::now_ns();
             let mut delta = ClaimDelta::default();
-            let merged = merge_verified_claims(edits, current_claims, removed, &[], added, Some(&mut delta), None, |run| {
+            let merged = merge_verified_claims(edits, current_claims, removed, &[], added, Some(&mut delta), None, false, |run| {
                 claims.sorted.extend_from_slice(run, GFP_KERNEL)?;
                 Ok(())
             });
@@ -3727,7 +3777,7 @@ unsafe fn prepare_indexed_write_delta(
                 return Err(euclean());
             }
             // SAFETY: The published predecessor and new claims remain pinned until validation ends.
-            let (space, gaps, current_gaps) = unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity, Some(&delta), mount.current_gaps.as_ref()) }?;
+            let (space, gaps, current_gaps) = unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity, Some(&delta), mount.current_gaps.as_ref(), &mount.claim_segments) }?;
             (Some(claims), space, gaps, current_gaps)
         };
         let (logical, allocated) = mount.totals.ok_or(euclean())?;
