@@ -3926,22 +3926,24 @@ unsafe fn stage_indexed_last_extent(
         payload: replacement.map(|extent| PagedClaim::payload(key, extent)),
     };
     // SAFETY: Both checkpoint roots, including the old payload, remain pinned.
-    unsafe { finish_indexed_resize(sb, mount, next, expected, core::slice::from_ref(&edit), scratch) }
+    unsafe { stage_indexed_inode_delta(sb, mount, next, expected, core::slice::from_ref(&edit), InodeDeltaKind::Update, scratch) }
 }
 
 // SAFETY: The caller pins the device and serializes validation and publication.
-unsafe fn finish_indexed_resize(
+#[inline(never)]
+unsafe fn stage_indexed_inode_delta(
     sb: *mut c_void,
     mount: &mut IndexedMount,
     next: IndexedCheckpoint,
     expected: InodeRecord,
     edits: &[IndexedExtentEdit],
+    kind: InodeDeltaKind,
     scratch: &mut Buffer,
 ) -> Result<KBox<IndexedUpdate>> {
     let current = mount.checkpoint;
     // SAFETY: Both checkpoint roots, including the old payload, remain pinned.
     let changes = IndexedChanges::Write(unsafe {
-        prepare_indexed_write_delta(sb, mount, next, expected, edits, InodeDeltaKind::Update, scratch)?
+        prepare_indexed_write_delta(sb, mount, next, expected, edits, kind, scratch)?
     });
     Ok(KBox::new(IndexedUpdate {
         current, next, changes,
@@ -4146,7 +4148,7 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
                 let expected = InodeRecord {
                     size, allocated: total, mtime_ns: now_ns, ctime_ns: now_ns, ..inode
                 };
-                let staged = finish_indexed_resize(sb, mount, next, expected, &[], scratch)?;
+                let staged = stage_indexed_inode_delta(sb, mount, next, expected, &[], InodeDeltaKind::Update, scratch)?;
                 prepared.write(KBox::into_raw(staged));
             } else {
                 prepare_indexed_update(sb, mount, next, &[], scratch, prepared)?;
@@ -5036,6 +5038,57 @@ struct InheritedAcls {
     default_len: usize,
 }
 
+// Keep symlink allocation and I/O scratch off the regular create stack.
+// SAFETY: The snapshot lock pins the mount and serializes free-space changes.
+#[inline(never)]
+unsafe fn stage_indexed_symlink(
+    sb: *mut c_void,
+    mount: &IndexedMount,
+    number: u64,
+    sequence: u64,
+    target: &[u8],
+    scratch: &mut Buffer,
+) -> Result<(u64, IndexedExtentEdit)> {
+    let current = mount.checkpoint;
+    let mut payload = Buffer::new(PAGE)?;
+    payload.bytes_mut()[..target.len()].copy_from_slice(target);
+    let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+    let [page, sibling, ancestors @ ..] = scratch.bytes_mut().as_chunks_mut::<PAGE>().0 else {
+        return Err(euclean());
+    };
+    let path = extent_wire::update_path::<kernel::error::Error>(
+        current.extent_root, geometry, (number, 0), true, page, ancestors,
+        |offset, page| {
+            // SAFETY: The caller pins the device and lends exclusive scratch.
+            kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
+        },
+    )?;
+    if path.old().is_some() {
+        return Err(euclean());
+    }
+    let extent = extent_wire::Extent {
+        offset: 0,
+        generation: sequence,
+        stored: target.len() as u32,
+        logical: target.len() as u32,
+        visible: target.len() as u32,
+        codec: super::disk_v2::RAW,
+        crc: super::kernel_crc32(target),
+    };
+    let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
+    let plan = extent_wire::Reservation::plan(
+        gaps.iter().cloned(), payload.bytes().len() as u64, path.required(),
+    ).ok_or(ENOSPC)?;
+    // SAFETY: The device and reservations remain pinned under the checkpoint lock.
+    let (root, edit, batch) = unsafe {
+        stage_indexed_extent(sb, plan, path, extent_wire::EditGeneration::Successor,
+            sibling, extent, payload.bytes(), 0)?
+    };
+    // SAFETY: The aligned payload and staged metadata are reserved through completion.
+    unsafe { batch.submit(sb)? };
+    Ok((root, edit))
+}
+
 #[no_mangle]
 unsafe extern "C" fn cfs_prepare_indexed_name(
     sb: *mut c_void,
@@ -5174,42 +5227,10 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
         let mut extent_root = current.extent_root;
         let mut extent_edit = None;
         if symlink {
-            let mut payload = Buffer::new(PAGE)?;
-            payload.bytes_mut()[..target.len()].copy_from_slice(target);
-            let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
-            let [page, sibling, ancestors @ ..] = scratch.bytes_mut().as_chunks_mut::<PAGE>().0 else {
-                return Err(euclean());
+            // SAFETY: The snapshot lock pins the old roots and reservations.
+            let (root, edit) = unsafe {
+                stage_indexed_symlink(sb, mount, number, sequence, target, scratch)?
             };
-            let path = extent_wire::update_path::<kernel::error::Error>(
-                extent_root, geometry, (number, 0), true, page, ancestors,
-                |offset, page| {
-                    // SAFETY: The caller pins the device and lends exclusive scratch.
-                    kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
-                },
-            )?;
-            if path.old().is_some() {
-                return Err(euclean());
-            }
-            let extent = extent_wire::Extent {
-                offset: 0,
-                generation: sequence,
-                stored: target_len as u32,
-                logical: target_len as u32,
-                visible: target_len as u32,
-                codec: super::disk_v2::RAW,
-                crc: super::kernel_crc32(target),
-            };
-            let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
-            let plan = extent_wire::Reservation::plan(
-                gaps.iter().cloned(), payload.bytes().len() as u64, path.required(),
-            ).ok_or(ENOSPC)?;
-            // SAFETY: The device and reservations remain pinned under the checkpoint lock.
-            let (root, edit, batch) = unsafe {
-                stage_indexed_extent(sb, plan, path, extent_wire::EditGeneration::Successor,
-                    sibling, extent, payload.bytes(), 0)?
-            };
-            // SAFETY: The aligned payload and staged metadata are reserved through completion.
-            unsafe { batch.submit(sb)? };
             extent_root = root;
             extent_edit = Some(edit);
         }
@@ -5278,16 +5299,9 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
             && unsafe { cfs_indexed_cache_namespace_leaves() };
         if local_tmpfile {
             // SAFETY: The checkpoint slot and snapshot lock pin both paths.
-            let changes = IndexedChanges::Write(unsafe {
-                prepare_indexed_write_delta(sb, mount, next, new_inode, &[], InodeDeltaKind::Append, scratch)?
-            });
-            let staged = KBox::new(IndexedUpdate {
-                current, next, changes,
-                attribute_roots: mount.attribute_root.map(|root| (root, root)),
-                slot: Buffer::new(PAGE)?,
-                deferred_chunks: 0,
-                deferred_bytes: 0,
-            }, GFP_KERNEL)?;
+            let staged = unsafe {
+                stage_indexed_inode_delta(sb, mount, next, new_inode, &[], InodeDeltaKind::Append, scratch)?
+            };
             // SAFETY: The caller owns the exclusive output slot.
             unsafe { prepared.write(KBox::into_raw(staged)) };
             return Ok(());
@@ -5610,16 +5624,9 @@ unsafe extern "C" fn cfs_prepare_reap_indexed(
             && unsafe { cfs_indexed_cache_namespace_leaves() };
         if local_retire {
             // SAFETY: The checkpoint slot and snapshot lock pin both paths.
-            let changes = IndexedChanges::Write(unsafe {
-                prepare_indexed_write_delta(sb, mount, next, orphan.record, &[], InodeDeltaKind::Retire, scratch)?
-            });
-            let staged = KBox::new(IndexedUpdate {
-                current, next, changes,
-                attribute_roots: mount.attribute_root.map(|root| (root, root)),
-                slot: Buffer::new(PAGE)?,
-                deferred_chunks: 0,
-                deferred_bytes: 0,
-            }, GFP_KERNEL)?;
+            let staged = unsafe {
+                stage_indexed_inode_delta(sb, mount, next, orphan.record, &[], InodeDeltaKind::Retire, scratch)?
+            };
             // SAFETY: The caller owns the exclusive output slot.
             unsafe { prepared.write(KBox::into_raw(staged)) };
             return Ok(());
