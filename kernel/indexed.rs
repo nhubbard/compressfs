@@ -699,6 +699,7 @@ unsafe fn reserve_claim_map(
 #[derive(Default)]
 struct ClaimDelta {
     added: KVVec<PagedClaim>,
+    shared_offsets: KVVec<u64>,
     retained_payload_bytes: u64,
     retained_metadata_bytes: u64,
 }
@@ -812,6 +813,14 @@ fn merge_verified_claims(
         }
         for &index in &skipped {
             let claim = prior.get(index).ok_or(euclean())?;
+            // Visibility-only edits replace a verified claim but keep the
+            // allocation shared by both checkpoints.
+            if delta.added.binary_search_by_key(&claim.offset, |added| added.offset)
+                .is_ok_and(|index| delta.added[index].same_allocation(claim))
+            {
+                delta.shared_offsets.push(claim.offset, GFP_KERNEL)?;
+                continue;
+            }
             if claim.is_payload() {
                 delta.retained_payload_bytes = delta.retained_payload_bytes
                     .checked_add(claim.allocated()).ok_or(euclean())?;
@@ -2372,14 +2381,20 @@ fn merge_retained_delta(
     for added in &delta.added {
         let count = prior.partition_point(|claim| claim.offset < added.offset);
         let (before, after) = prior.split_at(count);
-        if after.first().is_some_and(|claim| claim.offset == added.offset) {
-            // The general validator handles exact sharing and rejects two
-            // claims that describe different allocations at the same offset.
-            return Ok(None);
-        }
+        prior = if let Some((old, remaining)) = after.split_first()
+            .filter(|(claim, _)| claim.offset == added.offset)
+        {
+            if delta.shared_offsets.binary_search(&added.offset).is_err()
+                || !added.same_allocation(old)
+            {
+                return Ok(None);
+            }
+            remaining
+        } else {
+            after
+        };
         account(before)?;
         account(core::slice::from_ref(added))?;
-        prior = after;
     }
     account(prior)?;
     if cursor < capacity {

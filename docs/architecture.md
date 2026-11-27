@@ -486,6 +486,8 @@ a volume sample.
   At indexed safety level 2, incremental transactions can merge just
   their added claims with the already-verified predecessor map.
   `indexed_retained_delta_merges` counts successful uses of that path.
+  A visibility-only replacement keeps the payload allocation shared
+  after checking that all storage fields match the predecessor.
   Mount verification and transactions without a complete claim delta
   use the full check.
 - `indexed_claim_buffer_reuses` counts staged claim maps built in a

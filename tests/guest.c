@@ -3215,13 +3215,15 @@ static void verify_indexed(void)
 		      "reuse verified inode leaves even when retirement rebuilds extent claims");
 	fd = open(path, O_RDWR);
 	uint64_t clip_inode_walk = io_metric(root, "indexed_prepare_inode_walk_ns");
+	uint64_t clip_delta_merges = io_metric(root, "indexed_retained_delta_merges");
 	check(fd >= 0 && fstat(fd, &left) == 0 &&
 	      ftruncate(fd, CHUNK + 1) == 0 && fstat(fd, &right) == 0 &&
 	      right.st_size == CHUNK + 1 && right.st_blocks == left.st_blocks,
 	      "clip the last extent without changing its allocation");
 	if (safety && !strcmp(safety, "2"))
-		check(io_metric(root, "indexed_prepare_inode_walk_ns") == clip_inode_walk,
-		      "verify a single-extent clip from its changed paths");
+		check(io_metric(root, "indexed_prepare_inode_walk_ns") == clip_inode_walk &&
+		      io_metric(root, "indexed_retained_delta_merges") == clip_delta_merges + 1,
+		      "verify the clipped extent and its shared allocation from the delta");
 	check(ftruncate(fd, CHUNK + 3) == 0 && fsync(fd) == 0 &&
 	      pread(fd, bytes, 3, CHUNK) == 3 && !memcmp(bytes, "l\0\0", 3) &&
 	      close(fd) == 0,
