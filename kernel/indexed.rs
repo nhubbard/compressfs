@@ -154,7 +154,11 @@ struct Name {
     parent_slot: u32,
     inode_slot: u32,
     len: u8,
+    // Cached rows preserve their original leaf, even when rebased.
+    leaf_remaining: u8,
 }
+
+const _: () = assert!(directory_page::MAX_RECORDS <= u8::MAX as usize);
 
 #[derive(Default)]
 struct SpareDirectory {
@@ -327,7 +331,7 @@ impl IndexedMount {
         Ok(())
     }
 
-    fn add_entry(&mut self, leaf: u64, entry: DirectoryRecord<'_>, resolve: bool, cursor: &mut DirectoryCursor) -> Result {
+    fn add_entry(&mut self, leaf: u64, leaf_remaining: u8, entry: DirectoryRecord<'_>, resolve: bool, cursor: &mut DirectoryCursor) -> Result {
         let (parent, target) = if resolve {
             let parent = self.inode_index(entry.parent)?;
             let target = self.inode_index(entry.inode)?;
@@ -342,6 +346,7 @@ impl IndexedMount {
             leaf, parent: entry.parent, inode: entry.inode, start,
             parent_slot: parent, inode_slot: target,
             len: u8::try_from(entry.name.len()).map_err(|_| euclean())?,
+            leaf_remaining,
         };
         if let Some(slot) = self.entries.get_mut(cursor.rows) {
             *slot = row;
@@ -2461,8 +2466,10 @@ fn load_namespace(
                                 let prior = cache.ok_or(euclean())?;
                                 mount.flush_cached_directory(sb, prior, run, &mut cursor, &matches)?;
                             }
-                            for entry in leaf.records() {
-                                mount.add_entry(address, entry, resolve, &mut cursor)?;
+                            let records = leaf.records();
+                            let count = records.len();
+                            for (index, entry) in records.enumerate() {
+                                mount.add_entry(address, (count - index) as u8, entry, resolve, &mut cursor)?;
                             }
                         }
                         Some(namespace_tree::DecodedLeaf::Cached(rows)) => {
@@ -5895,10 +5902,7 @@ struct DirectoryEdit<'a> {
 }
 
 fn directory_leaf_len(entries: &[Name]) -> usize {
-    entries.first().map_or(0, |first| {
-        entries[..entries.len().min(directory_page::MAX_RECORDS)]
-            .partition_point(|entry| entry.leaf == first.leaf)
-    })
+    entries.first().map_or(0, |first| entries.len().min(usize::from(first.leaf_remaining)))
 }
 
 enum NamespaceInodes<'a> {
