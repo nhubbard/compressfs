@@ -1020,7 +1020,7 @@ impl ClaimSegments {
         rows.binary_search_by_key(&offset, |row| row.offset).ok().map(|i| &rows[i])
     }
 
-    fn stage(&mut self, base: &[PagedClaim], delta: &ClaimDelta) -> Result<KVVec<ClaimSegment>> {
+    fn stage(&self, base: &[PagedClaim], delta: &ClaimDelta) -> Result<KVVec<ClaimSegment>> {
         let mut numbers = KVVec::new();
         for range in &delta.retired {
             numbers.push(range.start >> CLAIM_SEGMENT_SHIFT, GFP_KERNEL)?;
@@ -1047,8 +1047,6 @@ impl ClaimSegments {
             }
             staged.push(ClaimSegment { number, rows }, GFP_KERNEL)?;
         }
-        // Publication may insert at most one descriptor per staged segment.
-        self.0.reserve(staged.len(), GFP_KERNEL)?;
         Ok(staged)
     }
 
@@ -2489,15 +2487,13 @@ fn load_namespace(
                 .and_then(|count| count.checked_add(additions))
                 .ok_or(EOVERFLOW)?
                 .checked_sub(removals).ok_or(euclean())?;
-            // SAFETY: The validation pass pins the device and borrows the spare map exclusively.
-            claims.sorted = unsafe { reserve_claim_map(sb, claim_cache, capacity) }?;
             expected_claims = Some(capacity);
         } else if let Some(prior) = prior_namespace.filter(|_| scanned_extents.is_none()) {
             // Full census still reads and validates every extent. The old
             // claim count is just a capacity hint for the new map.
             let (previous, _) = prior.allocator.as_ref().ok_or(euclean())?;
             // SAFETY: This scan exclusively owns the spare map and pins the device.
-            claims.sorted = unsafe { reserve_claim_map(sb, claim_cache, previous.sorted.len()) }?;
+            claims.sorted = unsafe { reserve_claim_map(sb, claim_cache.as_deref_mut(), previous.sorted.len()) }?;
         }
         let extent_start = super::monotonic::now_ns();
         if let Some(previous) = verified_mount {
@@ -2586,27 +2582,65 @@ fn load_namespace(
                     (&previous.directory_pages[..], &namespace[..])
                 };
             let started = super::monotonic::now_ns();
-            let staged = merge_verified_claims(
-                extent_edits,
-                prior_claims,
-                &previous.inode_pages,
-                old_directory,
-                edited_namespace,
-                delta,
-                Some(&previous.claim_segments),
-                false,
-                |batch| {
-                    account_claims(batch, &mut claims.payload)?;
-                    claims.sorted.extend_from_slice(batch, GFP_KERNEL)?;
-                    Ok(())
-                },
-            );
+            let capacity = expected_claims.ok_or(euclean())?;
+            if delta.is_some() && !rebuild_candidates && capacity >= 131_072
+                && previous.claim_segments.0.len() < 128
+            {
+                if let Some(current_gaps) = &previous.current_gaps {
+                    let mut patch = ClaimDelta::default();
+                    merge_verified_claims(extent_edits, prior_claims, &previous.inode_pages,
+                        old_directory, edited_namespace, Some(&mut patch), Some(&previous.claim_segments),
+                        true, |_| Ok(()))?;
+                    let successor_count = previous.claim_segments.len(&prior_claims.sorted)
+                        .checked_sub(patch.retired.len() + patch.shared_offsets.len())
+                        .and_then(|count| count.checked_add(patch.added.len()));
+                    if successor_count != Some(capacity) {
+                        return Err(euclean());
+                    }
+                    let retained_start = super::monotonic::now_ns();
+                    let retained = merge_retained_gaps(current_gaps, |claim| {
+                        previous.claim_segments.lookup(&prior_claims.sorted, claim.offset)
+                            .is_some_and(|old| claim.same_allocation(old))
+                    }, &patch, claims.payload, checkpoint.capacity)?;
+                    if let Some((space, gaps, Some(next_gaps))) = retained {
+                        let segments = previous.claim_segments.stage(&prior_claims.sorted, &patch)?;
+                        if !segments.is_empty() {
+                            // SAFETY: The validation pins the device for accounting.
+                            unsafe { super::cfs_account_indexed_retained_merge(sb, retained_start, true) };
+                            // The staged mount owns only the replacement
+                            // segments until publication transfers the base.
+                            mount.claim_segments = ClaimSegments(segments);
+                            mount.space = space;
+                            mount.current_gaps = Some(next_gaps);
+                            mount.allocator = Some((PagedClaims::default(), gaps));
+                        }
+                    }
+                }
+            }
+            if mount.claim_segments.0.is_empty() {
+                // SAFETY: Validation owns the spare map and pins the device.
+                claims.sorted = unsafe { reserve_claim_map(sb, claim_cache, capacity) }?;
+                merge_verified_claims(
+                    extent_edits,
+                    prior_claims,
+                    &previous.inode_pages,
+                    old_directory,
+                    edited_namespace,
+                    delta,
+                    Some(&previous.claim_segments),
+                    false,
+                    |batch| {
+                        account_claims(batch, &mut claims.payload)?;
+                        claims.sorted.extend_from_slice(batch, GFP_KERNEL)?;
+                        Ok(())
+                    },
+                )?;
+                if claims.sorted.len() != capacity {
+                    return Err(euclean());
+                }
+            }
             // SAFETY: Validation owns a live superblock for metric accounting.
             unsafe { super::cfs_account_indexed_claims(sb, started, false) };
-            staged?;
-            if expected_claims != Some(claims.sorted.len()) {
-                return Err(euclean());
-            }
         } else if let Some((payload, nodes)) = scanned_extents {
             account_claims(&payload, &mut claims.payload)?;
             namespace.extend_from_slice(&nodes, GFP_KERNEL)?;
@@ -3522,12 +3556,20 @@ unsafe fn validate_indexed_update(
             load_attribute_claims(sb, attribute_root, mount.enforce_acl, &mut updated, &mut claims, pages)?;
             verify_retained_attribute_values(&updated.attribute_allocations, &mount.attribute_allocations)?;
         }
-        // SAFETY: The device is pinned for checkpoint validation.
-        let (space, gaps, current_gaps) =
-            unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity, use_delta.then_some(&delta), mount.current_gaps.as_ref(), &mount.claim_segments) }?;
-        updated.space = space;
-        updated.allocator = Some((claims, gaps));
-        updated.current_gaps = current_gaps;
+        if updated.claim_segments.0.is_empty() {
+            // SAFETY: The device is pinned for checkpoint validation.
+            let (space, gaps, current_gaps) =
+                unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity, use_delta.then_some(&delta), mount.current_gaps.as_ref(), &mount.claim_segments) }?;
+            updated.space = space;
+            updated.allocator = Some((claims, gaps));
+            updated.current_gaps = current_gaps;
+        } else {
+            // Reserve all descriptors before publication. The predecessor's
+            // rows stay unchanged until the durable checkpoint is installed.
+            mount.claim_segments.0.reserve(updated.claim_segments.0.len(), GFP_KERNEL)?;
+            let (staged, _) = updated.allocator.as_mut().ok_or(euclean())?;
+            staged.payload = claims.payload;
+        }
         if updated.totals.is_none() {
             updated.update_totals();
         }
@@ -3589,7 +3631,14 @@ fn apply_indexed_update(mount: &mut IndexedMount, mut updated: KBox<IndexedMount
         updated.spare_inodes = core::mem::take(&mut mount.inodes);
     }
     updated.claim_cache = core::mem::take(&mut mount.claim_cache);
-    if let Some((claims, _)) = mount.allocator.take() {
+    if !updated.claim_segments.0.is_empty() {
+        let (old, _) = mount.allocator.take().expect("verified indexed allocator");
+        let (next, _) = updated.allocator.as_mut().expect("staged indexed allocator");
+        next.sorted = old.sorted;
+        let patch = core::mem::take(&mut updated.claim_segments.0);
+        updated.claim_segments = core::mem::take(&mut mount.claim_segments);
+        updated.claim_segments.publish(patch);
+    } else if let Some((claims, _)) = mount.allocator.take() {
         recycle_claim_map(&mut updated.claim_cache, claims.sorted);
     }
     updated.encoder = core::mem::take(&mut mount.encoder);
@@ -3865,6 +3914,7 @@ unsafe fn prepare_indexed_write_delta(
                 }, &delta, payload, next.capacity)?;
                 if let Some((space, gaps, Some(next_gaps))) = retained {
                     claim_patch = mount.claim_segments.stage(&current_claims.sorted, &delta)?;
+                    mount.claim_segments.0.reserve(claim_patch.len(), GFP_KERNEL)?;
                     segmented = Some((None, space, gaps, Some(next_gaps)));
                 }
                 // SAFETY: The checkpoint validation owns a live device.
