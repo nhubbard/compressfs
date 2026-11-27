@@ -3253,6 +3253,24 @@ unsafe extern "C" fn cfs_load_indexed(
                 mount.allocator = Some((claims, gaps));
             }
         }
+        // The older namespace has completed retained-root validation.
+        // Reuse its buffers as empty scratch for the first transaction.
+        if writable {
+            if let Some((mut older, _)) = previous {
+                if older.inodes.capacity() <= INODE_SPARE_MAX_BYTES / size_of::<MountedInode>() {
+                    older.inodes.truncate(0);
+                    mount.spare_inodes.rows = core::mem::take(&mut older.inodes);
+                }
+                let directory_bytes = older.entries.capacity().saturating_mul(size_of::<Name>())
+                    .saturating_add(older.names.capacity());
+                if directory_bytes <= DIRECTORY_SPARE_MAX_BYTES {
+                    older.entries.truncate(0);
+                    older.names.truncate(0);
+                    mount.spare_directory.entries = core::mem::take(&mut older.entries);
+                    mount.spare_directory.names = core::mem::take(&mut older.names);
+                }
+            }
+        }
         let free_blocks = mount.space.free_bytes / PAGE as u64;
         // SAFETY: The outputs are distinct writable slots owned by the mount caller.
         unsafe {
