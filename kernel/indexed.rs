@@ -833,10 +833,24 @@ unsafe fn reserve_claim_map(
     capacity: usize,
 ) -> Result<KVVec<PagedClaim>> {
     let started = super::monotonic::now_ns();
-    let result = if let Some(cache) = cache.filter(|cache| cache.capacity() >= capacity) {
-        // SAFETY: The caller pins the superblock for accounting.
-        unsafe { super::cfs_account_indexed_claim_reuse(sb) };
-        Ok(core::mem::take(cache))
+    let result = if let Some(cache) = cache {
+        if cache.capacity() >= capacity {
+            // SAFETY: The caller pins the superblock for accounting.
+            unsafe { super::cfs_account_indexed_claim_reuse(sb) };
+            Ok(core::mem::take(cache))
+        } else {
+            // A successor can gain a few claims even when the older spare
+            // buffer could hold the current map. Leave room for that growth.
+            // SAFETY: The module's cache budget is immutable.
+            let limit = unsafe { cfs_indexed_claim_cache_bytes() } / size_of::<PagedClaim>();
+            let padded = capacity.saturating_add((capacity / 64).clamp(64, 4096)).min(limit);
+            if padded > capacity {
+                KVVec::with_capacity(padded, GFP_NOWAIT)
+                    .or_else(|_| KVVec::with_capacity(capacity, GFP_KERNEL))
+            } else {
+                KVVec::with_capacity(capacity, GFP_KERNEL)
+            }
+        }
     } else {
         KVVec::with_capacity(capacity, GFP_KERNEL)
     };
