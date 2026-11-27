@@ -181,6 +181,23 @@ struct IndexedReport {
 // Keep in sync with CFS_INDEXED_WRITE_BATCH_MAX.
 const MAX_INDEXED_WRITE_BATCH_CHUNKS: usize = 64;
 
+const DIRECTORY_SPARE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+fn reserve_large_directory<T>(rows: &mut KVVec<T>, required: usize, limit: usize) -> Result {
+    if rows.capacity() < required {
+        // A large empty staging table can be replaced directly. Geometric
+        // growth could otherwise exceed the combined directory cache cap.
+        let padded = required.saturating_add(1024).min(limit);
+        *rows = if padded > required {
+            KVVec::with_capacity(padded, GFP_NOWAIT)
+                .or_else(|_| KVVec::with_capacity(required, GFP_KERNEL))?
+        } else {
+            KVVec::with_capacity(required, GFP_KERNEL)?
+        };
+    }
+    Ok(())
+}
+
 struct IndexedMount {
     verified: bool,
     checkpoint: IndexedCheckpoint,
@@ -1929,8 +1946,20 @@ fn load_namespace(
             mount.reuse_directory_links(previous)?;
         } else {
             if let Some(prior) = prior_namespace {
-                mount.entries.reserve(prior.entries.len().saturating_add(1), GFP_KERNEL)?;
-                mount.names.reserve(prior.names.len().saturating_add(directory_page::NAME_MAX), GFP_KERNEL)?;
+                let entries = prior.entries.len().saturating_add(1);
+                let names = prior.names.len().saturating_add(directory_page::NAME_MAX);
+                let bytes = entries.saturating_mul(size_of::<Name>()).saturating_add(names);
+                if bytes > DIRECTORY_SPARE_MAX_BYTES / 2 {
+                    let entries_limit = DIRECTORY_SPARE_MAX_BYTES
+                        .saturating_sub(names.max(mount.names.capacity())) / size_of::<Name>();
+                    reserve_large_directory(&mut mount.entries, entries, entries_limit)?;
+                    let names_limit = DIRECTORY_SPARE_MAX_BYTES
+                        .saturating_sub(mount.entries.capacity().saturating_mul(size_of::<Name>()));
+                    reserve_large_directory(&mut mount.names, names, names_limit)?;
+                } else {
+                    mount.entries.reserve(entries, GFP_KERNEL)?;
+                    mount.names.reserve(names, GFP_KERNEL)?;
+                }
             }
             let mut reads = 0;
             let mut cached_row = 0;
@@ -3239,7 +3268,6 @@ fn apply_indexed_update(mount: &mut IndexedMount, mut updated: KBox<IndexedMount
         updated.spare_directory = core::mem::take(&mut mount.spare_directory);
     } else {
         // The preceding directory rows can become scratch only after commit.
-        const DIRECTORY_SPARE_MAX_BYTES: usize = 64 * 1024 * 1024;
         let entries_bytes = mount.entries.capacity().saturating_mul(size_of::<Name>());
         if entries_bytes.saturating_add(mount.names.capacity()) <= DIRECTORY_SPARE_MAX_BYTES {
             mount.entries.truncate(0);
