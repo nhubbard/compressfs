@@ -2946,7 +2946,29 @@ unsafe fn prepare_indexed_write_delta(
         }
         let size = if retire { 0 } else { expected.size };
         let clipped = size < prior.payload_end;
-        if clipped {
+        if clipped && size == 0 && edits.len() > 1 {
+            if retire || edits.len() as u64 != prior.payload.raw + prior.payload.zstd {
+                return Err(euclean());
+            }
+            // Each old claim must match the retained map. Count and ordered
+            // keys prove this run covers every mapping of the inode.
+            let mut previous = None;
+            let mut end = 0;
+            for edit in edits {
+                let (key, extent) = edit.replaced.and_then(|claim| claim.as_payload()).ok_or(euclean())?;
+                if key.0 != expected.number || previous.is_some_and(|prior| prior >= key)
+                    || edit.payload.is_some() || !edit.reservation.payload_range().is_empty()
+                {
+                    return Err(euclean());
+                }
+                previous = Some(key);
+                end = u64::from(key.1) * format::CHUNK as u64 + u64::from(extent.visible);
+            }
+            if end != prior.payload_end {
+                return Err(euclean());
+            }
+            inode.payload_end = 0;
+        } else if clipped {
             let [edit] = edits else { return Err(euclean()) };
             let old = edit.replaced.ok_or(euclean())?;
             let (key, old_extent) = old.as_payload().ok_or(euclean())?;
@@ -3957,6 +3979,90 @@ unsafe fn stage_indexed_last_extent(
     unsafe { stage_indexed_inode_delta(sb, mount, next, expected, core::slice::from_ref(&edit), kind, scratch) }
 }
 
+/// Remove all mappings of a small file if they occupy a single extent leaf.
+///
+/// SAFETY: The caller pins the device and serializes allocation and publication.
+#[inline(never)]
+unsafe fn stage_indexed_zero_extent_leaf(
+    sb: *mut c_void,
+    mount: &mut IndexedMount,
+    expected: InodeRecord,
+    count: usize,
+    scratch: &mut Buffer,
+) -> Result<Option<KBox<IndexedUpdate>>> {
+    let current = mount.checkpoint;
+    let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
+    let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+    let read = |offset, page: &mut extent_wire::Page| {
+        // SAFETY: The device is pinned and the walker lends exclusive page storage.
+        kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
+    };
+    let (pages, staging) = scratch.bytes_mut().as_chunks_mut::<PAGE>().0.split_at_mut(WALK_PAGES + 1);
+    let mut first = None;
+    extent_wire::walk_inode(current.extent_root, geometry, (expected.number, 0), pages, read, |key, _| {
+        first.get_or_insert(key);
+        Ok::<_, kernel::error::Error>(())
+    })?;
+    let first = first.ok_or(euclean())?;
+    let [page, ancestors @ ..] = pages else { return Err(euclean()) };
+    let path = extent_wire::update_path::<kernel::error::Error>(
+        current.extent_root, geometry, first, false, page, ancestors, read,
+    )?;
+    if path.inode_rows().count() != count {
+        return Ok(None);
+    }
+
+    let empty = extent_wire::Reservation::metadata_only(core::iter::empty(), 0).ok_or(euclean())?;
+    let mut edits = KVVec::with_capacity(count, GFP_KERNEL)?;
+    for (key, extent) in path.inode_rows() {
+        edits.push(IndexedExtentEdit {
+            reservation: empty,
+            obsolete: [0; extent_wire::MAX_LEVEL as usize + 1],
+            obsolete_count: 0,
+            replaced: Some(PagedClaim::payload(key, extent)),
+            payload: None,
+        }, GFP_KERNEL)?;
+    }
+    let edit = &mut edits[0];
+    let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
+    let mut free = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
+    let storage = IndexedBatchStorage::Borrowed(&mut staging[..INDEXED_METADATA_BATCH_PAGES]);
+    let mut batch = IndexedWriteBatch::from_storage(storage, None)?;
+    let mut written = [0; extent_wire::MAX_UPDATE_PAGES];
+    let mut written_count = 0;
+    let extent_root = path.remove_rows(count, read, |page| {
+        let offset = free.next().ok_or(ENOSPC)?;
+        // SAFETY: The locked allocator owns this page.
+        extent_wire::write_relocated_page(page, offset, &mut |offset, page| unsafe {
+            batch.queue_metadata(sb, offset, page)
+        })?;
+        written[written_count] = offset;
+        written_count += 1;
+        Ok::<_, kernel::error::Error>(offset)
+    }, |offset| {
+        edit.obsolete[edit.obsolete_count] = offset;
+        edit.obsolete_count += 1;
+    })?;
+    edit.reservation = extent_wire::Reservation::metadata_only(
+        written[..written_count].iter().copied(), written_count,
+    ).ok_or(euclean())?;
+    let inode_root = edit_inode_tree(
+        mount, geometry, expected.number, true, |record| *record = expected,
+        pages, read, || free.next().ok_or(ENOSPC),
+        // SAFETY: The inode path uses the remaining exclusive reservations.
+        |offset, page| unsafe { batch.queue_metadata(sb, offset, page) },
+    )?;
+    // SAFETY: The transaction owns all written pages until submission finishes.
+    unsafe { batch.submit(sb)? };
+    let successor = extent_wire::Geometry::new(START, current.capacity, sequence)?;
+    extent_wire::walk_inode(extent_root, successor, (expected.number, 0), pages, read, |_, _| {
+        Err::<(), _>(euclean())
+    })?;
+    let next = IndexedCheckpoint { sequence, inode_root, extent_root, ..current };
+    // SAFETY: Both checkpoint roots remain pinned through validation.
+    unsafe { stage_indexed_inode_delta(sb, mount, next, expected, &edits, InodeDeltaKind::Update, scratch) }.map(Some)
+}
+
 // SAFETY: The caller pins the device and serializes validation and publication.
 #[inline(never)]
 unsafe fn stage_indexed_inode_delta(
@@ -4033,6 +4139,19 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
                 allocated.write(expected.allocated);
             }
             return Ok(());
+        }
+        let mappings = entry.payload.raw + entry.payload.zstd;
+        if local_resize && offset == 0 && (2..=MAX_INDEXED_WRITE_BATCH_CHUNKS as u64).contains(&mappings) {
+            let expected = InodeRecord { size: 0, allocated: 0, mtime_ns: now_ns, ctime_ns: now_ns, ..inode };
+            // SAFETY: The device and mount are pinned under the snapshot lock.
+            if let Some(staged) = unsafe { stage_indexed_zero_extent_leaf(sb, mount, expected, mappings as usize, scratch)? } {
+                // SAFETY: C lends distinct outputs and takes ownership of the staged update.
+                unsafe {
+                    prepared.write(KBox::into_raw(staged));
+                    allocated.write(0);
+                }
+                return Ok(());
+            }
         }
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
         let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;

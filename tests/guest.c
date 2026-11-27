@@ -2943,6 +2943,19 @@ static void verify_indexed(void)
 	if (truncate_safety && !strcmp(truncate_safety, "2"))
 		check(io_metric(root, "indexed_prepare_inode_walk_ns") == removal_walk,
 		      "remove a single extent without a full inode walk");
+	check(pwrite(other_fd, "left", 4, 2 * CHUNK) == 4 &&
+	      pwrite(other_fd, "right", 5, 5 * CHUNK) == 5 && fsync(other_fd) == 0,
+	      "write two sparse indexed extents in the lower inode");
+	removal_walk = io_metric(root, "indexed_prepare_inode_walk_ns");
+	check(ftruncate(other_fd, 0) == 0 && fstat(other_fd, &right) == 0 &&
+	      !right.st_size && !right.st_blocks &&
+	      pread(fd, bytes, 3, 3 * CHUNK) == 3 && !memcmp(bytes, "far", 3),
+	      "remove both sparse extents without disturbing the following inode");
+	if (truncate_safety && !strcmp(truncate_safety, "2"))
+		check(io_metric(root, "indexed_prepare_inode_walk_ns") == removal_walk,
+		      "remove a complete extent-leaf run without a full inode walk");
+	check(ftruncate(other_fd, 6 * CHUNK) == 0 && fsync(other_fd) == 0,
+	      "regrow the truncated file as a hole");
 	close(root);
 	check(ftruncate(fd, CHUNK + 2) == 0 && fstat(fd, &left) == 0 &&
 	      left.st_size == CHUNK + 2 && left.st_blocks == 16,
@@ -2979,6 +2992,13 @@ static void verify_indexed(void)
 		expect_fsck_status("-n", 0);
 	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
 	      "remount indexed truncate");
+	other_fd = open_file(other_path);
+	check(fstat(other_fd, &right) == 0 && right.st_size == 6 * CHUNK && !right.st_blocks &&
+	      pread(other_fd, bytes, sizeof(bytes), 5 * CHUNK) == sizeof(bytes) &&
+	      !memcmp(bytes, "\0\0\0\0\0\0\0\0", sizeof(bytes)) &&
+	      lseek(other_fd, 0, SEEK_DATA) < 0 && errno == ENXIO,
+	      "the regrown file stays sparse after remount");
+	close(other_fd);
 	fd = open_file(path);
 	check(pread(fd, bytes, sizeof(bytes), CHUNK - 4) == sizeof(bytes) &&
 	      !memcmp(bytes, "WWXXla\0\0", sizeof(bytes)) &&

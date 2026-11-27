@@ -754,6 +754,29 @@ impl UpdatePath<'_> {
     #[allow(dead_code, reason = "used by indexed truncation")]
     pub(crate) fn remove<E: From<Invalid>>(
         self,
+        read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+        relocate: impl FnMut(&mut Page) -> Result<u64, E>,
+        obsolete: impl FnMut(u64),
+    ) -> Result<u64, E> {
+        self.remove_rows(1, read, relocate, obsolete)
+    }
+
+    /// Return the consecutive rows for this inode starting at the lookup slot.
+    #[allow(dead_code, reason = "used by indexed truncation")]
+    pub(crate) fn inode_rows(&self) -> impl Iterator<Item = (Key, Extent)> + '_ {
+        let count = u32_at(self.page, 20) as usize;
+        self.page[HEADER..HEADER + count * LEAF_ROW]
+            .chunks_exact(LEAF_ROW)
+            .skip(self.slot)
+            .take_while(|row| key(row).0 == self.target.0)
+            .map(|row| (key(row), decode_extent(row)))
+    }
+
+    /// Remove a consecutive run, dropping any ancestor that becomes empty.
+    #[allow(dead_code, reason = "used by indexed truncation")]
+    pub(crate) fn remove_rows<E: From<Invalid>>(
+        self,
+        rows: usize,
         mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
         mut relocate: impl FnMut(&mut Page) -> Result<u64, E>,
         mut obsolete: impl FnMut(u64),
@@ -761,22 +784,22 @@ impl UpdatePath<'_> {
         if self.old.is_none() {
             return Err(Invalid("missing extent to remove").into());
         }
-        fn remove_row(page: &mut Page, slot: usize, width: usize) -> Result<bool, Invalid> {
+        fn remove_row(page: &mut Page, slot: usize, width: usize, rows: usize) -> Result<bool, Invalid> {
             let count = u32_at(page, 20) as usize;
-            if slot >= count {
+            if rows == 0 || slot.checked_add(rows).is_none_or(|end| end > count) {
                 return Err(Invalid("extent removal slot outside node"));
             }
             let start = HEADER + slot * width;
             let end = HEADER + count * width;
-            page.copy_within(start + width..end, start);
-            page[end - width..end].fill(0);
-            put32(page, 20, (count - 1) as u32);
-            Ok(count > 1)
+            page.copy_within(start + rows * width..end, start);
+            page[end - rows * width..end].fill(0);
+            put32(page, 20, (count - rows) as u32);
+            Ok(count > rows)
         }
 
         let page = self.page;
         obsolete(self.leaf.offset);
-        let mut replacement = if remove_row(page, self.slot, LEAF_ROW)? {
+        let mut replacement = if remove_row(page, self.slot, LEAF_ROW, rows)? {
             let first = key(&page[HEADER..]);
             Some((first, relocate(page)?))
         } else {
@@ -798,7 +821,7 @@ impl UpdatePath<'_> {
                 put_child(&mut page[start..], replacement);
                 true
             } else {
-                remove_row(page, slot, BRANCH_ROW)?
+                remove_row(page, slot, BRANCH_ROW, 1)?
             };
             replacement = if kept {
                 let first = key(&page[HEADER..]);
