@@ -2264,9 +2264,9 @@ fn indexed_formatter_builds_branches_beyond_both_leaf_limits() {
     assert!(!missing.status.success());
     let unsupported = scratch.run_version("--indexed", &["chmod", "branched", "251", "2600"]);
     assert!(!unsupported.status.success());
-    assert!(String::from_utf8_lossy(&unsupported.stderr).contains("sticky or setgid permissions"));
+    assert!(String::from_utf8_lossy(&unsupported.stderr).contains("setgid permissions"));
     assert_eq!(fs::read(scratch.0.join("branched")).unwrap(), bytes);
-    let updated = scratch.run_version("--indexed", &["chmod", "branched", "251", "600"]);
+    let updated = scratch.run_version("--indexed", &["chmod", "branched", "251", "1600"]);
     assert!(
         updated.status.success(),
         "{}",

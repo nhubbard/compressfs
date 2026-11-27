@@ -139,7 +139,7 @@ impl SourceTree {
         };
         let inode = InodeRecord {
             number,
-            mode: (metadata.mode() & if directory { 0o173777 } else { 0o170777 }) as u16,
+            mode: (metadata.mode() & if directory { 0o173777 } else { 0o171777 }) as u16,
             uid: metadata.uid(),
             gid: metadata.gid(),
             links: if directory { 2 } else { 1 },
@@ -697,8 +697,8 @@ fn chmod(path: &Path, number: u64, mode: u16) -> io::Result<()> {
         if inode.is_symlink() {
             return Err(invalid("cannot change indexed symbolic link permissions"));
         }
-        if inode.mode & 0o170000 == 0o100000 && mode & 0o3000 != 0 {
-            return Err(invalid("indexed regular files do not support sticky or setgid permissions"));
+        if inode.mode & 0o170000 == 0o100000 && mode & 0o2000 != 0 {
+            return Err(invalid("indexed regular files do not support setgid permissions"));
         }
         inode.mode = (inode.mode & !0o3777) | mode;
         Ok(())

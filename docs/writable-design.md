@@ -775,7 +775,8 @@ proposed roots, and publishes the new inode root with ordered flushes.
 Mounted permission and ownership changes use the same path-copy
 logic and update the live inode after the final flush. Indexed
 inodes store numeric owners and groups and the nine basic mode bits.
-Directory inodes can also store the sticky and setgid bits. The Linux
+Regular files can also store the sticky bit, which Linux ignores on files.
+Directory inodes can store both sticky and setgid. The Linux
 VFS enforces sticky-directory unlink and rename rules and initializes
 new children with the group of a setgid directory. New subdirectories
 also inherit setgid. Update the module and offline tools before enabling

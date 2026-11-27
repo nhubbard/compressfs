@@ -5345,9 +5345,10 @@ static void verify_partition_shared_directory(bool writable)
 		check(child >= 0, "fork a shared directory visitor");
 		if (!child) {
 			if (setgroups(0, NULL) || setgid(2345) || setuid(1234) ||
-			    unlink(ROOT "/work/sticky/owned") == 0 || errno != EPERM)
+			    unlink(ROOT "/work/sticky/owned") == 0 || errno != EPERM ||
+			    chown(ROOT "/work/sticky/owned", (uid_t)-1, (gid_t)-1))
 				_exit(1);
-			int fd = open(ROOT "/work/sticky/member", O_CREAT | O_EXCL | O_WRONLY, 0644);
+			int fd = open(ROOT "/work/sticky/member", O_CREAT | O_EXCL | O_WRONLY, 01644);
 
 			if (fd < 0 || close(fd) || mkdir(ROOT "/work/sticky/nested", 0755))
 				_exit(1);
@@ -5362,8 +5363,8 @@ static void verify_partition_shared_directory(bool writable)
 		      "sticky directory protects another owner's file and permits creation");
 	}
 	check(stat(ROOT "/work/sticky/member", &info) == 0 &&
-	      info.st_uid == 1234 && info.st_gid == 3456 && !(info.st_mode & S_ISGID),
-	      "new regular file inherits the group");
+	      info.st_uid == 1234 && info.st_gid == 3456 && (info.st_mode & 07777) == 01644,
+	      "new regular file inherits the group and stores its sticky bit");
 	check(stat(ROOT "/work/sticky/nested", &info) == 0 &&
 	      info.st_uid == 1234 && info.st_gid == 3456 && (info.st_mode & S_ISGID),
 	      "new subdirectory inherits the group and setgid bit");
@@ -6394,8 +6395,9 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	      chmod(ROOT "/work/sticky", 03777) == 0,
 	      "create and update an indexed shared directory");
 	fd = open(ROOT "/work/sticky/owned", O_CREAT | O_EXCL | O_WRONLY, 0644);
-	check(fd >= 0 && fchmod(fd, 01644) < 0 && errno == EOPNOTSUPP &&
-	      close(fd) == 0, "reject the sticky bit on a regular indexed file");
+	check(fd >= 0 && fchmod(fd, 01644) == 0 && fstat(fd, &dir) == 0 &&
+	      (dir.st_mode & 07777) == 01644 && close(fd) == 0,
+	      "preserve the sticky bit on a regular indexed file");
 	verify_partition_shared_directory(true);
 	partition_range_copy();
 	partition_indexed_model(device);
@@ -6456,6 +6458,15 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	       (after_attrs.st_ctim.tv_sec == before_attrs.st_ctim.tv_sec &&
 		after_attrs.st_ctim.tv_nsec > before_attrs.st_ctim.tv_nsec)),
 	      "chmod with the existing mode advances indexed ctime");
+	before_attrs = after_attrs;
+	usleep(20000);
+	check(chown(ROOT "/work/output", (uid_t)-1, (gid_t)-1) == 0 &&
+	      stat(ROOT "/work/output", &after_attrs) == 0 &&
+	      after_attrs.st_uid == before_attrs.st_uid && after_attrs.st_gid == before_attrs.st_gid &&
+	      (after_attrs.st_ctim.tv_sec > before_attrs.st_ctim.tv_sec ||
+	       (after_attrs.st_ctim.tv_sec == before_attrs.st_ctim.tv_sec &&
+		after_attrs.st_ctim.tv_nsec > before_attrs.st_ctim.tv_nsec)),
+	      "chown without owner changes advances indexed ctime");
 	verify_indexed_tmpfile();
 	verify_indexed_cold_write(device);
 	create_live_indexed_symlink();
@@ -6482,7 +6493,9 @@ static void indexed_format_device(bool recovered, bool repair_in_place)
 	check(stat(ROOT "/work/output", &reopened) == 0 &&
 	      reopened.st_ctim.tv_sec == after_attrs.st_ctim.tv_sec &&
 	      reopened.st_ctim.tv_nsec == after_attrs.st_ctim.tv_nsec,
-	      "remount preserved ctime from chmod with the existing mode");
+	      "remount preserved ctime from chown without owner changes");
+	check(stat(ROOT "/work/sticky/owned", &reopened) == 0 &&
+	      (reopened.st_mode & S_ISVTX), "remount preserved regular file sticky bit");
 	verify_final_partition_artifact();
 	if (access("/opt/lean/bin/lean", X_OK) == 0) {
 		compare_partition_lean_outputs();

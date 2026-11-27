@@ -55,7 +55,7 @@ impl InodeRecord {
             return false;
         }
         match self.mode & 0o170000 {
-            0o100000 => self.number != 1 && self.mode & 0o3000 == 0,
+            0o100000 => self.number != 1 && self.mode & 0o2000 == 0,
             0o040000 => self.size == 0 && self.allocated == 0 && self.links >= 2,
             0o120000 => {
                 self.number != 1

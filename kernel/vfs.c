@@ -1927,8 +1927,9 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 {
 	struct inode *inode = d_inode(dentry);
 	struct cfs_sb *s = inode->i_sb->s_fs_info;
-	const unsigned int changes = ATTR_MODE | ATTR_UID | ATTR_GID | ATTR_ATIME | ATTR_MTIME;
-	const unsigned int allowed = changes | ATTR_CTIME | ATTR_FORCE | ATTR_KILL_PRIV |
+	const unsigned int changes = ATTR_MODE | ATTR_UID | ATTR_GID | ATTR_ATIME | ATTR_MTIME |
+				     ATTR_CTIME;
+	const unsigned int allowed = changes | ATTR_FORCE | ATTR_KILL_PRIV |
 				     ATTR_KILL_SUID | ATTR_KILL_SGID | ATTR_ATIME_SET |
 				     ATTR_MTIME_SET | ATTR_TIMES_SET | ATTR_TOUCH;
 	struct cfs_indexed_update *prepared;
@@ -1937,7 +1938,8 @@ static int cfs_indexed_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	bool set_mtime = attr->ia_valid & ATTR_MTIME;
 	s64 atime_ns, mtime_ns, ctime_ns;
 	unsigned int nofs;
-	u16 mode, permitted_mode = 0777 | (S_ISDIR(inode->i_mode) ? (S_ISVTX | S_ISGID) : 0);
+	u16 mode, permitted_mode = S_ISDIR(inode->i_mode) ? 03777 :
+				   S_ISREG(inode->i_mode) ? 01777 : 0777;
 	uid_t uid;
 	gid_t gid;
 	u32 failure_stage = 0;
@@ -2879,7 +2881,7 @@ static int cfs_indexed_create_node(struct mnt_idmap *idmap, struct inode *dir,
 
 	if (entry.len > s->info.name_max)
 		return -ENAMETOOLONG;
-	if (entry.mode & (S_ISUID | (directory ? 0 : S_ISVTX | S_ISGID)))
+	if (entry.mode & (S_ISUID | (directory ? 0 : S_ISGID)))
 		return -EOPNOTSUPP;
 	nofs = memalloc_nofs_save();
 #ifdef CONFIG_FS_POSIX_ACL
