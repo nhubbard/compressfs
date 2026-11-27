@@ -2864,6 +2864,31 @@ unsafe fn prepare_indexed_attrs(
     Ok(())
 }
 
+fn verify_reused_attribute_owners(mount: &IndexedMount, owners: &[AttributeOwner]) -> Result {
+    // Sparse owners need at most a logarithmic lookup each. For dense
+    // ownership, both inputs are sorted, so scan the inode table once.
+    let probes = mount.inodes.len().max(1).ilog2() as usize + 1;
+    let sparse = owners.len().saturating_mul(probes) < mount.inodes.len();
+    let mut inodes = mount.inodes.iter().peekable();
+    for owner in owners {
+        let mode = if sparse {
+            mount.inode(owner.inode)?.mode
+        } else {
+            while inodes.peek().is_some_and(|inode| inode.record.number < owner.inode) {
+                inodes.next();
+            }
+            inodes.next().filter(|inode| inode.record.number == owner.inode)
+                .ok_or(euclean())?.record.mode
+        };
+        if mode & 0o170000 != owner.kind
+            || owner.access_mode.is_some_and(|bits| mode & 0o777 != bits)
+        {
+            return Err(euclean());
+        }
+    }
+    Ok(())
+}
+
 // SAFETY: The device and current snapshot stay pinned through validation.
 unsafe fn validate_indexed_update(
     sb: *mut c_void,
@@ -2918,19 +2943,7 @@ unsafe fn validate_indexed_update(
         if reuse_attributes {
             // Check the assumptions that make the existing owners and ACL
             // mode validation applicable to the next checkpoint.
-            let mut inodes = updated.inodes.iter().peekable();
-            for owner in &mount.attribute_owners {
-                while inodes.peek().is_some_and(|inode| inode.record.number < owner.inode) {
-                    inodes.next();
-                }
-                let mode = inodes.next().filter(|inode| inode.record.number == owner.inode)
-                    .ok_or(euclean())?.record.mode;
-                if mode & 0o170000 != owner.kind
-                    || owner.access_mode.is_some_and(|bits| mode & 0o777 != bits)
-                {
-                    return Err(euclean());
-                }
-            }
+            verify_reused_attribute_owners(&updated, &mount.attribute_owners)?;
             updated.attribute_root = attribute_root;
             updated.enforce_acl = mount.enforce_acl;
         } else {
