@@ -4048,7 +4048,7 @@ unsafe fn prepare_indexed_write_delta(
             && (expected != prior.record || prior.links != 0
                 || (edits.is_empty() && (prior.record.allocated != 0 || prior.payload_end != 0))
                 || edits.iter().any(|edit| edit.payload.is_some())
-                || (!edits.is_empty() && verified.index + 1 != mount.inodes.len())
+                || (!edits.is_empty() && (edits.len() != 1 || prior.payload.raw + prior.payload.zstd != 1))
                 || !local_inode_retirement(mount, verified.index)
                 || mount.orphan_numbers.binary_search(&expected.number).is_err()
                 || mount.orphans.inodes == 0)
@@ -7020,7 +7020,7 @@ unsafe extern "C" fn cfs_prepare_reap_indexed(
             && local_inode_retirement(mount, index) && mount.totals.is_some()
             // SAFETY: The policy is immutable for this mount.
             && unsafe { cfs_indexed_cache_namespace_leaves() };
-        if local_retire && index + 1 == mount.inodes.len()
+        if local_retire
             && orphan.payload_end != 0 && orphan.payload.raw + orphan.payload.zstd == 1
         {
             let key = (number, ((orphan.payload_end - 1) / format::CHUNK as u64) as u32);
