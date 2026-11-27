@@ -6831,9 +6831,16 @@ static void indexed_tmpfile_powercut(bool recovered)
 	if (!recovered) {
 		check(mount(device, ROOT, "compressfs", 0, "verify_allocations") == 0,
 		      "mount before the tmpfile power cut");
+		root = open_file(ROOT);
+		uint64_t walks = io_metric(root, "indexed_prepare_inode_walk_ns");
 		fd = open(ROOT, O_TMPFILE | O_RDWR, 0600);
-		check(fd >= 0 && fstat(fd, &info) == 0 && info.st_ino == 3 && info.st_nlink == 0 &&
-		      write(fd, "held", 4) == 4 && fsync(fd) == 0,
+		check(fd >= 0 && fstat(fd, &info) == 0 && info.st_ino == 3 && info.st_nlink == 0,
+		      "append an unnamed inode before cutting power");
+		const char *safety = getenv("compressfs_test_indexed_safety");
+		if (safety && !strcmp(safety, "2"))
+			check(io_metric(root, "indexed_prepare_inode_walk_ns") == walks,
+			      "validate the appended inode from the rightmost inode path");
+		check(close(root) == 0 && write(fd, "held", 4) == 4 && fsync(fd) == 0,
 		      "sync an unnamed inode before cutting power");
 		puts("COMPRESSFS_INDEXED_TMPFILE_CUT");
 		for (;;)

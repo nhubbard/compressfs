@@ -1038,9 +1038,14 @@ fn verify_indexed_write_inode(
     mount: &IndexedMount,
     next: IndexedCheckpoint,
     expected: InodeRecord,
+    append: bool,
     scratch: &mut [extent_wire::Page],
 ) -> Result<VerifiedInodeEdit> {
-    let index = mount.inode_index(expected.number)?;
+    let index = if append {
+        mount.inodes.len().checked_sub(1).ok_or(euclean())?
+    } else {
+        mount.inode_index(expected.number)?
+    };
     let geometry = extent_wire::Geometry::new(START, next.capacity, next.sequence)?;
     let [old_page, new_page, ..] = scratch else { return Err(euclean()) };
     let (mut old, mut new) = (mount.checkpoint.inode_root, next.inode_root);
@@ -1070,7 +1075,20 @@ fn verify_indexed_write_inode(
                 return Err(euclean());
             }
             let leaf = InodeLeaf::decode(new_page, new, START, next.capacity).map_err(|_| euclean())?;
-            verify_inode_leaf_edit(mount, index, expected, &leaf)?;
+            if append {
+                let siblings = &mount.inodes[inode_leaf_range(mount, index)];
+                let mut rows = leaf.records();
+                if rows.len() != siblings.len() + 1
+                    || rows.next_back() != Some(expected)
+                    || rows.zip(siblings).any(|(record, cached)| {
+                        record != cached.record || leaf.fits_timestamps() != cached.fits_timestamps
+                    })
+                {
+                    return Err(euclean());
+                }
+            } else {
+                verify_inode_leaf_edit(mount, index, expected, &leaf)?;
+            }
             break;
         }
 
@@ -2833,6 +2851,7 @@ struct IndexedAttributeEdits {
 
 struct IndexedWriteEdits {
     inode: MountedInode,
+    append: bool,
     metadata: IndexedAttributeEdits,
     totals: Option<(u64, u64)>,
     orphan_bytes: u64,
@@ -2853,22 +2872,41 @@ unsafe fn prepare_indexed_write_delta(
     next: IndexedCheckpoint,
     expected: InodeRecord,
     edits: &[IndexedExtentEdit],
+    append: bool,
     scratch: &mut Buffer,
 ) -> Result<IndexedWriteEdits> {
     let started = super::monotonic::now_ns();
     let checked = (|| -> Result<_> {
         let current = mount.checkpoint;
+        let next_inode = if append {
+            if expected.number != current.next_inode || expected.mode & 0o170000 != 0o100000
+                || expected.links != 0 || expected.size != 0 || expected.allocated != 0
+                || !edits.is_empty()
+            {
+                return Err(euclean());
+            }
+            current.next_inode.checked_add(1).ok_or(euclean())?
+        } else {
+            current.next_inode
+        };
         if next.directory_root != current.directory_root
-            || next.next_inode != current.next_inode
+            || next.next_inode != next_inode
             || next.capacity != current.capacity
             || (edits.is_empty() && next.extent_root != current.extent_root)
         {
             return Err(euclean());
         }
         let verified = verify_indexed_write_inode(
-            sb, mount, next, expected, scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
+            sb, mount, next, expected, append, scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
         )?;
-        let prior = mount.inodes[verified.index];
+        let prior = if append {
+            mount.inodes.reserve(1, GFP_KERNEL)?;
+            mount.orphan_numbers.reserve(1, GFP_KERNEL)?;
+            mount.orphans.inodes.checked_add(1).ok_or(euclean())?;
+            mounted_inode(next, expected, verified.leaf, true)?
+        } else {
+            mount.inodes[verified.index]
+        };
         let mut inode = prior;
         // Verify the delta preserves inode identity, namespace and ACL inputs.
         inode.record = InodeRecord {
@@ -2996,6 +3034,7 @@ unsafe fn prepare_indexed_write_delta(
         }
         Ok(IndexedWriteEdits {
             inode,
+            append,
             metadata: IndexedAttributeEdits {
                 edited: verified.index, new_leaf: verified.leaf, expected, inode_pages, claims, gaps, current_gaps, space,
             },
@@ -3035,13 +3074,27 @@ fn update_write_recompress_candidates(
     Ok(Some(offsets))
 }
 
-fn install_inode_checkpoint(mount: &mut IndexedMount, next: IndexedCheckpoint, attrs: IndexedAttributeEdits) {
+fn install_inode_checkpoint(
+    mount: &mut IndexedMount,
+    next: IndexedCheckpoint,
+    attrs: IndexedAttributeEdits,
+    appended: Option<MountedInode>,
+) {
     mount.checkpoint = next;
     mount.inode_pages = attrs.inode_pages;
-    mount.inodes[attrs.edited].record = attrs.expected;
+    if appended.is_none() {
+        mount.inodes[attrs.edited].record = attrs.expected;
+    }
     let leaf = inode_leaf_range(mount, attrs.edited);
     for inode in &mut mount.inodes[leaf] {
         inode.leaf = attrs.new_leaf;
+    }
+    if let Some(inode) = appended {
+        // Preparation reserved one slot in each vector under the
+        // checkpoint slot lock. Publication cannot need an allocation.
+        mount.inodes.push(inode, GFP_KERNEL).expect("reserved indexed inode slot");
+        mount.orphan_numbers.push(inode.record.number, GFP_KERNEL).expect("reserved indexed orphan slot");
+        mount.orphans.inodes += 1;
     }
     if let Some((old_claims, _)) = mount.allocator.replace((attrs.claims, attrs.gaps)) {
         recycle_claim_map(&mut mount.claim_cache, old_claims.sorted);
@@ -3474,7 +3527,7 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
                 };
                 // SAFETY: Edits and the checkpoint slot stay pinned through validation.
                 IndexedChanges::Write(unsafe {
-                    prepare_indexed_write_delta(state.sb, mount, chunk.checkpoint, record, &edits, scratch)?
+                    prepare_indexed_write_delta(state.sb, mount, chunk.checkpoint, record, &edits, false, scratch)?
                 })
             } else {
                 // SAFETY: Edits and the checkpoint slot stay pinned through validation.
@@ -3535,12 +3588,14 @@ unsafe extern "C" fn cfs_apply_update_indexed(
         let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
         match changes {
             IndexedChanges::Replace(updated) => apply_indexed_update(mount, updated),
-            IndexedChanges::Attributes(attrs) => install_inode_checkpoint(mount, next, attrs),
+            IndexedChanges::Attributes(attrs) => install_inode_checkpoint(mount, next, attrs, None),
             IndexedChanges::Write(write) => {
                 let index = write.metadata.edited;
-                install_inode_checkpoint(mount, next, write.metadata);
-                mount.inodes[index].payload = write.inode.payload;
-                mount.inodes[index].payload_end = write.inode.payload_end;
+                install_inode_checkpoint(mount, next, write.metadata, write.append.then_some(write.inode));
+                if !write.append {
+                    mount.inodes[index].payload = write.inode.payload;
+                    mount.inodes[index].payload_end = write.inode.payload_end;
+                }
                 mount.totals = write.totals;
                 mount.orphans.allocated_bytes = write.orphan_bytes;
                 if write.candidates.is_some() {
@@ -3852,7 +3907,7 @@ unsafe fn finish_indexed_resize(
     let current = mount.checkpoint;
     // SAFETY: Both checkpoint roots, including the old payload, remain pinned.
     let changes = IndexedChanges::Write(unsafe {
-        prepare_indexed_write_delta(sb, mount, next, expected, edits, scratch)?
+        prepare_indexed_write_delta(sb, mount, next, expected, edits, false, scratch)?
     });
     Ok(KBox::new(IndexedUpdate {
         current, next, changes,
@@ -5180,6 +5235,29 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
             extent_root,
             ..current
         };
+        let local_tmpfile = name.is_none() && attribute_root == mount.attribute_root
+            && mount.totals.is_some()
+            && mount.inodes.len().checked_sub(1).is_some_and(|last| {
+                inode_leaf_range(mount, last).len() < inode_page::MAX_RECORDS
+            })
+            // SAFETY: The policy is immutable for this mount.
+            && unsafe { cfs_indexed_cache_namespace_leaves() };
+        if local_tmpfile {
+            // SAFETY: The checkpoint slot and snapshot lock pin both paths.
+            let changes = IndexedChanges::Write(unsafe {
+                prepare_indexed_write_delta(sb, mount, next, new_inode, &[], true, scratch)?
+            });
+            let staged = KBox::new(IndexedUpdate {
+                current, next, changes,
+                attribute_roots: mount.attribute_root.map(|root| (root, root)),
+                slot: Buffer::new(PAGE)?,
+                deferred_chunks: 0,
+                deferred_bytes: 0,
+            }, GFP_KERNEL)?;
+            // SAFETY: The caller owns the exclusive output slot.
+            unsafe { prepared.write(KBox::into_raw(staged)) };
+            return Ok(());
+        }
         // SAFETY: C pins the device, serializes staging, and lends the output.
         unsafe { prepare_indexed_root_update(sb, mount, next, attribute_root, extent_edit.as_ref().map_or(&[], core::slice::from_ref), scratch, prepared)? };
         Ok(())

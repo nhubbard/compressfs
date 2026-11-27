@@ -516,6 +516,9 @@ a volume sample.
   inode identities and types match and removed inodes have no links.
   Appending inodes or retiring an unlinked suffix can reuse the matching
   inode prefix directly.
+  At safety level 2, a temporary inode that fits the rightmost leaf can
+  be validated against that path and appended to the mounted table after
+  its checkpoint is durable.
 - Validation of a changed namespace can scan the inode tree on one
   worker while the caller decodes the directory tree. The scans own
   separate scratch buffers and finish before link and allocation checks.
