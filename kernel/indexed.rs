@@ -162,6 +162,7 @@ struct IndexedMount {
     roots: u32,
     allocator: Option<(PagedClaims, PagedGaps)>,
     claim_cache: KVVec<PagedClaim>,
+    spare_inodes: KVVec<MountedInode>,
     encoder: super::zstd::Encoder,
     encode_output: Option<Buffer>,
     write_scratch: Option<Buffer>,
@@ -1172,10 +1173,10 @@ struct InodeScanDevice(*mut c_void);
 unsafe impl Send for InodeScanDevice {}
 
 impl InodeScanDevice {
-    fn scan(self, checkpoint: IndexedCheckpoint, verify: bool, cache: Option<&[MountedInode]>, carry_payload: bool, capacity: usize) -> Result<InodeLayout> {
+    fn scan(self, checkpoint: IndexedCheckpoint, verify: bool, cache: Option<&[MountedInode]>, carry_payload: bool, capacity: usize, spare: KVVec<MountedInode>) -> Result<InodeLayout> {
         let mut scratch = Buffer::new(PAGE * WALK_PAGES)?;
         scan_inode_layout(
-            self.0, checkpoint, verify, cache, carry_payload, capacity,
+            self.0, checkpoint, verify, cache, carry_payload, capacity, spare,
             scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
         )
     }
@@ -1289,11 +1290,13 @@ fn scan_inode_layout(
     cache: Option<&[MountedInode]>,
     carry_payload: bool,
     capacity: usize,
+    mut spare: KVVec<MountedInode>,
     pages: &mut [extent_wire::Page],
 ) -> Result<InodeLayout> {
     let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
+    spare.reserve(capacity, GFP_KERNEL)?;
     let mut layout = InodeLayout {
-        inodes: KVVec::with_capacity(capacity, GFP_KERNEL)?,
+        inodes: spare,
         claims: KVVec::new(),
         height: 0,
         reuses: 0,
@@ -1411,6 +1414,7 @@ fn load_namespace(
     count_claims: bool,
     claim_cache: Option<&mut KVVec<PagedClaim>>,
     delta: Option<&mut ClaimDelta>,
+    spare_inodes: KVVec<MountedInode>,
     pages: &mut [extent_wire::Page],
 ) -> Result<(IndexedMount, PagedClaims)> {
     // SAFETY: The read-only policy is fixed when the module loads.
@@ -1442,6 +1446,7 @@ fn load_namespace(
         roots: 1,
         allocator: None,
         claim_cache: KVVec::new(),
+        spare_inodes: KVVec::new(),
         encoder: super::zstd::Encoder::default(),
         encode_output: None,
         write_scratch: None,
@@ -1533,7 +1538,7 @@ fn load_namespace(
         let device = InodeScanDevice(sb);
         let (layout, ()) = indexed_parallel(
             sb,
-            move || device.scan(checkpoint, verify, inode_cache, carry_payload, inode_capacity),
+            move || device.scan(checkpoint, verify, inode_cache, carry_payload, inode_capacity, spare_inodes),
             || load_directory(&mut mount, &mut claims.sorted, pages, false),
         )?;
         mount.inodes = layout.inodes;
@@ -1544,7 +1549,7 @@ fn load_namespace(
         unsafe { measure_layout(sb, IndexedLayoutPhase::LinkCheck, || mount.resolve_directory_links()) }?;
         (layout.reuses, layout.carried)
     } else {
-        let layout = scan_inode_layout(sb, checkpoint, verify, inode_cache, carry_payload, inode_capacity, pages)?;
+        let layout = scan_inode_layout(sb, checkpoint, verify, inode_cache, carry_payload, inode_capacity, spare_inodes, pages)?;
         mount.inodes = layout.inodes;
         mount.inode_height = layout.height;
         claims.sorted = layout.claims;
@@ -1791,7 +1796,7 @@ fn load_mount_namespace(
     pages: &mut [extent_wire::Page],
 ) -> Result<(KBox<IndexedMount>, PagedClaims)> {
     let (mut mount, mut claims) =
-        load_namespace(sb, checkpoint, verify, writable, None, None, &[], true, None, None, pages)?;
+        load_namespace(sb, checkpoint, verify, writable, None, None, &[], true, None, None, KVVec::new(), pages)?;
     load_attribute_claims(sb, attribute_root, enforce_acl, &mut mount, &mut claims, pages)?;
     Ok((KBox::new(mount, GFP_KERNEL)?, claims))
 }
@@ -2500,6 +2505,7 @@ unsafe fn validate_indexed_update(
         return Err(euclean());
     }
     let mut claim_cache = core::mem::take(&mut mount.claim_cache);
+    let spare_inodes = core::mem::take(&mut mount.spare_inodes);
     let started = super::monotonic::now_ns();
     let checked = (|| -> Result<IndexedMount> {
         let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
@@ -2529,7 +2535,7 @@ unsafe fn validate_indexed_update(
         let (mut updated, mut claims) =
             load_namespace(
                 sb, next, true, true, verified_mount, prior_namespace,
-                tracked_edits, false, Some(&mut claim_cache), use_delta.then_some(&mut delta), pages,
+                tracked_edits, false, Some(&mut claim_cache), use_delta.then_some(&mut delta), spare_inodes, pages,
             )?;
         if reuse_attributes {
             // Check the assumptions that make the existing owners and ACL
@@ -2597,6 +2603,13 @@ fn apply_indexed_update(mount: &mut IndexedMount, mut updated: IndexedMount) {
         updated.entries = core::mem::take(&mut mount.entries);
         updated.names = core::mem::take(&mut mount.names);
         core::mem::swap(&mut updated.directory_branches, &mut mount.directory_branches);
+    }
+    // The old table can be recycled only after durable publication. Cap
+    // idle memory per mount and let an oversized table drop normally.
+    const INODE_SPARE_MAX_BYTES: usize = 128 * 1024 * 1024;
+    if mount.inodes.capacity() <= INODE_SPARE_MAX_BYTES / size_of::<MountedInode>() {
+        mount.inodes.truncate(0);
+        updated.spare_inodes = core::mem::take(&mut mount.inodes);
     }
     updated.claim_cache = core::mem::take(&mut mount.claim_cache);
     if let Some((claims, _)) = mount.allocator.take() {

@@ -493,6 +493,9 @@ a volume sample.
   spare map. The load-time parameter `indexed_claim_cache_mib` sets its
   limit (0–256 MiB, default 8). The old map becomes eligible only after
   the successor checkpoint is durable.
+- Each writable indexed mount can retain one spare inode table up to
+  128 MiB. The table is recycled after its replacement checkpoint is
+  durable, and the next namespace validation can reuse its allocation.
 - `indexed_directory_page_reads` counts directory tree page read attempts
   during indexed checkpoint validation, including the mount walk. Cached
   directory reuse adds zero. Use the backing read counters to measure
