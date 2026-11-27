@@ -271,12 +271,12 @@ impl IndexedMount {
             let parent = match last_parent {
                 Some((number, slot)) if number == row.parent => slot,
                 _ => {
-                    let slot = self.inode_index(row.parent)?;
+                    let slot = self.inode_index_from_hint(row.parent, row.parent_slot)?;
                     last_parent = Some((row.parent, slot));
                     slot
                 }
             };
-            let target = self.inode_index(row.inode)?;
+            let target = self.inode_index_from_hint(row.inode, row.inode_slot)?;
             self.account_directory_link(parent, target)?;
             let row = &mut self.entries[index];
             row.parent_slot = u32::try_from(parent).map_err(|_| euclean())?;
@@ -285,7 +285,7 @@ impl IndexedMount {
         Ok(())
     }
 
-    fn add_cached_entries(&mut self, prior: &Self, rows: &[Name]) -> Result {
+    fn add_cached_entries(&mut self, prior: &Self, rows: &[Name], resolve: bool) -> Result {
         let (first, last) = (rows.first().ok_or(euclean())?, rows.last().ok_or(euclean())?);
         let end = last.start.checked_add(usize::from(last.len)).ok_or(euclean())?;
         let bytes = prior.names.get(first.start..end).ok_or(euclean())?;
@@ -295,21 +295,26 @@ impl IndexedMount {
         for row in rows {
             // Inode insertion or removal may shift a row's old slot. Check
             // identity and fall back to the ordered lookup on a mismatch.
-            let parent = match parent_slot {
-                Some((number, slot)) if number == row.parent => slot,
-                _ => {
-                    let slot = self.inode_index_from_hint(row.parent, row.parent_slot)?;
-                    parent_slot = Some((row.parent, slot));
-                    slot
-                }
+            let (parent, target) = if resolve {
+                let parent = match parent_slot {
+                    Some((number, slot)) if number == row.parent => slot,
+                    _ => {
+                        let slot = self.inode_index_from_hint(row.parent, row.parent_slot)?;
+                        parent_slot = Some((row.parent, slot));
+                        slot
+                    }
+                };
+                let target = self.inode_index_from_hint(row.inode, row.inode_slot)?;
+                self.account_directory_link(parent, target)?;
+                (u32::try_from(parent).map_err(|_| euclean())?, u32::try_from(target).map_err(|_| euclean())?)
+            } else {
+                (row.parent_slot, row.inode_slot)
             };
-            let target = self.inode_index_from_hint(row.inode, row.inode_slot)?;
-            self.account_directory_link(parent, target)?;
             self.entries.push(Name {
                 leaf: row.leaf, parent: row.parent, inode: row.inode,
                 start: base + (row.start - first.start),
-                parent_slot: u32::try_from(parent).map_err(|_| euclean())?,
-                inode_slot: u32::try_from(target).map_err(|_| euclean())?,
+                parent_slot: parent,
+                inode_slot: target,
                 len: row.len,
             }, GFP_KERNEL)?;
         }
@@ -1104,23 +1109,6 @@ unsafe extern "C" {
 }
 
 impl IndexedMount {
-    // The lower key must identify the beginning of the leaf at this physical
-    // address. Only the verified predecessor can supply cached rows.
-    fn cached_inode_leaf(&self, address: u64, lower: Key<'_>) -> Option<namespace_tree::CachedLeaf<'_>> {
-        let start = self.inode_index(lower.number).ok()?;
-        if self.inodes[start].leaf != address
-            || start.checked_sub(1).is_some_and(|index| self.inodes[index].leaf == address)
-        {
-            return None;
-        }
-        let end = start + self.inodes[start..].partition_point(|inode| inode.leaf == address);
-        Some(namespace_tree::CachedLeaf {
-            first: Key { number: self.inodes[start].record.number, name: &[] },
-            last: Key { number: self.inodes[end - 1].record.number, name: &[] },
-            rows: start..end,
-        })
-    }
-
     fn cached_directory_leaf(
         &self,
         address: u64,
@@ -1184,10 +1172,10 @@ struct InodeScanDevice(*mut c_void);
 unsafe impl Send for InodeScanDevice {}
 
 impl InodeScanDevice {
-    fn scan(self, checkpoint: IndexedCheckpoint, verify: bool, capacity: usize) -> Result<InodeLayout> {
+    fn scan(self, checkpoint: IndexedCheckpoint, verify: bool, cache: Option<&[MountedInode]>, capacity: usize) -> Result<InodeLayout> {
         let mut scratch = Buffer::new(PAGE * WALK_PAGES)?;
         scan_inode_layout(
-            self.0, checkpoint, verify, None, capacity,
+            self.0, checkpoint, verify, cache, capacity,
             scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
         )
     }
@@ -1238,11 +1226,38 @@ struct InodeLayout {
     reuses: u64,
 }
 
+fn cached_inode_leaf<'a>(
+    inodes: &'a [MountedInode],
+    address: u64,
+    lower: Key<'_>,
+    cursor: &mut usize,
+) -> Option<namespace_tree::CachedLeaf<'a>> {
+    let start = if inodes.get(*cursor).is_some_and(|inode| {
+        inode.leaf == address && inode.record.number == lower.number
+    }) {
+        *cursor
+    } else {
+        inodes.binary_search_by_key(&lower.number, |inode| inode.record.number).ok()?
+    };
+    if inodes[start].leaf != address
+        || start.checked_sub(1).is_some_and(|index| inodes[index].leaf == address)
+    {
+        return None;
+    }
+    let end = start + inodes[start..].partition_point(|inode| inode.leaf == address);
+    *cursor = end;
+    Some(namespace_tree::CachedLeaf {
+        first: Key { number: inodes[start].record.number, name: &[] },
+        last: Key { number: inodes[end - 1].record.number, name: &[] },
+        rows: start..end,
+    })
+}
+
 fn scan_inode_layout(
     sb: *mut c_void,
     checkpoint: IndexedCheckpoint,
     verify: bool,
-    cache: Option<&IndexedMount>,
+    cache: Option<&[MountedInode]>,
     capacity: usize,
     pages: &mut [extent_wire::Page],
 ) -> Result<InodeLayout> {
@@ -1254,6 +1269,7 @@ fn scan_inode_layout(
         reuses: 0,
     };
     let inode_start = super::monotonic::now_ns();
+    let mut next_cached_row = 0;
     let walked = namespace_tree::walk_nodes(
         checkpoint.inode_root,
         Index::Inode,
@@ -1263,7 +1279,7 @@ fn scan_inode_layout(
             // SAFETY: The caller pins the superblock through the inode walk.
             kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
         },
-        |address, lower| cache?.cached_inode_leaf(address, lower),
+        |address, lower| cached_inode_leaf(cache?, address, lower, &mut next_cached_row),
         |address, level, page| {
             // The root is visited first and its level determines every leaf depth.
             if layout.height == 0 {
@@ -1283,7 +1299,7 @@ fn scan_inode_layout(
                 }
                 Some(namespace_tree::DecodedLeaf::Cached(rows)) => {
                     let prior = cache.ok_or(euclean())?;
-                    for inode in &prior.inodes[rows] {
+                    for inode in &prior[rows] {
                         layout.inodes.push(mounted_inode(checkpoint, inode.record, address, inode.fits_timestamps)?, GFP_KERNEL)?;
                     }
                     layout.reuses += 1;
@@ -1392,7 +1408,7 @@ fn load_namespace(
                         }
                         Some(namespace_tree::DecodedLeaf::Cached(rows)) => {
                             let prior = cache.ok_or(euclean())?;
-                            mount.add_cached_entries(prior, &prior.entries[rows])?;
+                            mount.add_cached_entries(prior, &prior.entries[rows], resolve)?;
                             directory_reuses += 1;
                         }
                         None if writable => {
@@ -1418,7 +1434,8 @@ fn load_namespace(
     };
     let inode_capacity = prior_namespace.map_or(0, |prior| prior.inodes.len().saturating_add(1));
     const PARALLEL_INODE_THRESHOLD: usize = 16_384;
-    let parallel = writable && cache.is_none() && inode_capacity >= PARALLEL_INODE_THRESHOLD
+    let inode_cache = cache.map(|prior| &prior.inodes[..]);
+    let parallel = writable && inode_capacity >= PARALLEL_INODE_THRESHOLD
         && prior_namespace.is_some_and(|prior| prior.checkpoint.directory_root != checkpoint.directory_root)
         // SAFETY: The query touches only the kernel CPU mask.
         && unsafe { cfs_indexed_can_parallel() };
@@ -1426,7 +1443,7 @@ fn load_namespace(
         let device = InodeScanDevice(sb);
         let (layout, ()) = indexed_parallel(
             sb,
-            move || device.scan(checkpoint, verify, inode_capacity),
+            move || device.scan(checkpoint, verify, inode_cache, inode_capacity),
             || load_directory(&mut mount, &mut claims.sorted, pages, false),
         )?;
         mount.inodes = layout.inodes;
@@ -1437,7 +1454,7 @@ fn load_namespace(
         unsafe { measure_layout(sb, IndexedLayoutPhase::LinkCheck, || mount.resolve_directory_links()) }?;
         layout.reuses
     } else {
-        let layout = scan_inode_layout(sb, checkpoint, verify, cache, inode_capacity, pages)?;
+        let layout = scan_inode_layout(sb, checkpoint, verify, inode_cache, inode_capacity, pages)?;
         mount.inodes = layout.inodes;
         mount.inode_height = layout.height;
         claims.sorted = layout.claims;

@@ -504,10 +504,11 @@ a volume sample.
 - At both indexed safety levels, an unchanged directory root reuses the
   mounted directory walk. Inode-only edits retain link accounting when
   inode identities and types match and removed inodes have no links.
-- Full validation of a changed namespace can scan the inode tree on one
+- Validation of a changed namespace can scan the inode tree on one
   worker while the caller decodes the directory tree. The scans own
   separate scratch buffers and finish before link and allocation checks.
-  This path is used on multicore systems for large indexed namespaces.
+  This path is used at both safety levels on multicore systems for large
+  indexed namespaces. Level 2 can reuse verified leaves in both scans.
   `indexed_parallel_scans` counts these validations. Timings for the two
   scans overlap.
 - Namespace edits pass only changed directory records to the packer.
