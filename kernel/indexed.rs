@@ -676,67 +676,59 @@ impl IndexedMount {
     }
 
     fn reuse_directory_links(&mut self, prior: &Self) -> Result {
-        let common = self.inodes.len().min(prior.inodes.len());
-        // A suffix of new inodes has no names in the unchanged tree.
-        // A removed suffix cannot contain a directory or any named inode
-        // if its verified link counts were zero.
-        if prior.inodes[common..].iter().all(|inode| inode.links == 0)
-            && self.inodes[..common].iter().zip(&prior.inodes[..common]).all(|(new, old)| {
-                new.record.number == old.record.number
-                    && new.record.mode & 0o170000 == old.record.mode & 0o170000
-            })
-        {
-            for (new, old) in self.inodes[..common].iter_mut().zip(&prior.inodes[..common]) {
-                new.parent = old.parent;
-                new.links = old.links;
-                new.set_rooted(old.rooted());
-            }
+        if self.carry_unchanged_directory_links(prior)? {
             return Ok(());
         }
-        // An unchanged directory tree can keep its accounting when inode
-        // identities and kinds match and removed inodes had no directory links.
-        let mut old_inodes = prior.inodes.iter().peekable();
-        let compatible = self.inodes.iter().all(|new| {
-            let number = new.record.number;
-            while old_inodes.peek().is_some_and(|old| old.record.number < number) {
-                if old_inodes.next().is_some_and(|old| old.links != 0) {
-                    return false;
-                }
-            }
-            old_inodes.next_if(|old| old.record.number == number)
-                .is_none_or(|old| old.record.mode & 0o170000 == new.record.mode & 0o170000)
-        }) && old_inodes.all(|old| old.links == 0);
-        if !compatible {
-            for entry in &prior.entries {
-                let parent = self.inode_index_from_hint(entry.parent, entry.parent_slot)?;
-                let target = self.inode_index_from_hint(entry.inode, entry.inode_slot)?;
-                self.account_directory_link(parent, target)?;
-            }
-            return Ok(());
+        // The ordered pass may have filled some accounting before it found
+        // an incompatible inode. Start the directory walk from clean counts.
+        for inode in &mut self.inodes {
+            reset_inode_links(inode);
         }
-
-        let mut old_inodes = prior.inodes.iter().peekable();
-        for index in 0..self.inodes.len() {
-            let number = self.inodes[index].record.number;
-            while old_inodes.peek().is_some_and(|old| old.record.number < number) {
-                old_inodes.next();
-            }
-            if let Some(old) = old_inodes.next_if(|old| old.record.number == number) {
-                let parent = old.parent_slot().map(|slot| {
-                    let identity = prior.inodes[slot].record.number;
-                    if self.inodes.get(slot).is_some_and(|inode| inode.record.number == identity) {
-                        Ok(slot)
-                    } else {
-                        self.inode_index(identity)
-                    }
-                }).transpose()?.map(MountedInode::encode_parent).transpose()?;
-                let new = &mut self.inodes[index];
-                new.parent = parent;
-                new.links = old.links;
-                new.set_rooted(old.rooted());
-            }
+        for entry in &prior.entries {
+            let parent = self.inode_index_from_hint(entry.parent, entry.parent_slot)?;
+            let target = self.inode_index_from_hint(entry.inode, entry.inode_slot)?;
+            self.account_directory_link(parent, target)?;
         }
         Ok(())
+    }
+
+    fn carry_unchanged_directory_links(&mut self, prior: &Self) -> Result<bool> {
+        // An unchanged directory root can retain its accounting when all
+        // named inode identities and types survive. Validate and copy in
+        // one pass, including when an unlinked inode shifts later slots.
+        let mut old = &prior.inodes[..];
+        for index in 0..self.inodes.len() {
+            let record = self.inodes[index].record;
+            while let Some((skipped, rest)) = old.split_first().filter(|(row, _)| {
+                row.record.number < record.number
+            }) {
+                if skipped.links != 0 {
+                    return Ok(false);
+                }
+                old = rest;
+            }
+            let Some((matched, rest)) = old.split_first().filter(|(row, _)| {
+                row.record.number == record.number
+            }) else { continue };
+            if matched.record.mode & 0o170000 != record.mode & 0o170000 {
+                return Ok(false);
+            }
+            old = rest;
+            let parent = if let Some(slot) = matched.parent_slot() {
+                let identity = prior.inodes[slot].record.number;
+                let Ok(next_slot) = self.inode_index_from_hint(identity, u32::try_from(slot).map_err(|_| euclean())?) else {
+                    return Ok(false);
+                };
+                Some(MountedInode::encode_parent(next_slot)?)
+            } else {
+                None
+            };
+            let next = &mut self.inodes[index];
+            next.parent = parent;
+            next.links = matched.links;
+            next.set_rooted(matched.rooted());
+        }
+        Ok(old.iter().all(|inode| inode.links == 0))
     }
 
     fn verify_namespace(&mut self, writable: bool) -> Result {
