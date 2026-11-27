@@ -1328,8 +1328,12 @@ fn append_cached_inodes(
     carry_payload: bool,
 ) -> Result {
     let start = layout.inodes.len();
-    layout.inodes.extend_from_slice(&prior[rows.clone()], GFP_KERNEL)?;
-    for inode in &mut layout.inodes[start..] {
+    let source = &prior[rows.clone()];
+    layout.inodes.reserve(source.len(), GFP_KERNEL)?;
+    let destination = &mut layout.inodes.spare_capacity_mut()[..source.len()];
+    // Reset successor-only accounting as each verified row is copied so the
+    // spare table is filled with one pass over its memory.
+    for (slot, mut inode) in destination.iter_mut().zip(source.iter().copied()) {
         if directory(inode.record) {
             inode.parent = None;
             inode.links = 2;
@@ -1343,7 +1347,10 @@ fn append_cached_inodes(
             inode.payload = extent_wire::PayloadTotals::default();
             inode.payload_end = 0;
         }
+        slot.write(inode);
     }
+    // SAFETY: Every new slot was initialized above and reserve covered the run.
+    unsafe { layout.inodes.inc_len(source.len()) };
     if carry_payload {
         layout.carried.push(CarriedInodes { prior: rows, start }, GFP_KERNEL)?;
     }
