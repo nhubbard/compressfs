@@ -69,6 +69,32 @@ static_assert(ENODATA == 61 && ENOTEMPTY == 39 && EUCLEAN == 117 && EOPNOTSUPP =
 #define CFS_READ_WORKSPACES_MAX 32
 #define CFS_MAX_FOLIO_ORDER 2
 
+/* Keep the upper bound in sync with MAX_INDEXED_WRITE_BATCH_CHUNKS. */
+#define CFS_INDEXED_WRITE_BATCH_MAX 64
+static unsigned int indexed_write_batch_chunks = 8;
+
+static int cfs_set_indexed_write_batch(const char *value, const struct kernel_param *param)
+{
+	unsigned int chunks;
+	int ret = kstrtouint(value, 0, &chunks);
+
+	if (ret)
+		return ret;
+	if (!chunks || chunks > CFS_INDEXED_WRITE_BATCH_MAX)
+		return -EINVAL;
+	*(unsigned int *)param->arg = chunks;
+	return 0;
+}
+
+static const struct kernel_param_ops cfs_indexed_write_batch_ops = {
+	.set = cfs_set_indexed_write_batch,
+	.get = param_get_uint,
+};
+module_param_cb(indexed_write_batch_chunks, &cfs_indexed_write_batch_ops,
+		&indexed_write_batch_chunks, 0444);
+MODULE_PARM_DESC(indexed_write_batch_chunks,
+		 "Indexed write transaction size in 128 KiB chunks (1-64, default 8)");
+
 enum cfs_metric {
 	CFS_READ_WORKSPACE_INITS,
 	CFS_READ_WORKSPACE_FALLBACKS,
@@ -4291,7 +4317,7 @@ int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 				 sb->s_id, verify);
 			ret = cfs_load_indexed(sb, size, !sb_rdonly(sb), verify,
 					       IS_ENABLED(CONFIG_FS_POSIX_ACL),
-					       &s->metadata, &s->length,
+					       indexed_write_batch_chunks, &s->metadata, &s->length,
 					       &s->info, s->commit.uuid, &s->commit.sequence,
 					       &s->commit.degraded, &s->indexed_fallback_error);
 			pr_debug("compressfs mount (%s): indexed load returned %d\n", sb->s_id, ret);

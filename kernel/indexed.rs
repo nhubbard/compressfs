@@ -135,6 +135,9 @@ struct IndexedReport {
     extended_format: bool,
 }
 
+// Keep in sync with CFS_INDEXED_WRITE_BATCH_MAX.
+const MAX_INDEXED_WRITE_BATCH_CHUNKS: usize = 64;
+
 struct IndexedMount {
     verified: bool,
     checkpoint: IndexedCheckpoint,
@@ -550,7 +553,7 @@ fn merge_verified_claims(
     let prior = &previous.sorted[..];
     const ADDED: usize = extent_wire::MAX_UPDATE_PAGES + 1;
     const REMOVED: usize = extent_wire::MAX_LEVEL as usize + 2;
-    if edits.len() > super::MAX_BATCH_CHUNKS {
+    if edits.len() > MAX_INDEXED_WRITE_BATCH_CHUNKS {
         return Err(euclean());
     }
     let mut single_added = [PagedClaim::node(0); ADDED];
@@ -1280,6 +1283,7 @@ unsafe extern "C" fn cfs_load_indexed(
     writable: bool,
     verify: bool,
     enforce_acl: bool,
+    write_batch_chunks: u32,
     metadata: *mut *mut u8,
     length: *mut usize,
     info: *mut MountInfo,
@@ -1289,6 +1293,10 @@ unsafe extern "C" fn cfs_load_indexed(
     fallback_error: *mut i32,
 ) -> i32 {
     let result = (|| -> Result {
+        let chunks = write_batch_chunks as usize;
+        if !(1..=MAX_INDEXED_WRITE_BATCH_CHUNKS).contains(&chunks) {
+            return Err(EINVAL);
+        }
         let mut scratch = Buffer::new(PAGE * WALK_PAGES)?;
         let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
         let mut read_error = false;
@@ -1416,7 +1424,7 @@ unsafe extern "C" fn cfs_load_indexed(
                 subdirs: root.links - 2,
                 max_stored: format::MAX_STORED,
                 chunk_size: format::CHUNK,
-                write_batch: super::MAX_BATCH_CHUNKS * format::CHUNK,
+                write_batch: chunks * format::CHUNK,
                 name_max: directory_page::NAME_MAX,
             });
             metadata.write(KBox::into_raw(boxed).cast());
@@ -2236,7 +2244,8 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
     prepared: *mut *mut IndexedUpdate,
 ) -> i32 {
     let within = (offset % format::CHUNK as u64) as usize;
-    if length == 0 || length > super::MAX_BATCH_CHUNKS * format::CHUNK - within {
+    // The write iterator applies the configured limit before calling here.
+    if length == 0 || length > MAX_INDEXED_WRITE_BATCH_CHUNKS * format::CHUNK - within {
         return EINVAL.to_errno();
     }
     // SAFETY: C holds the exclusive snapshot lock and lends the decoder and input.
