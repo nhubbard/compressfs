@@ -356,7 +356,7 @@ a volume sample.
 - `indexed_claim_buffer_reuses` counts staged claim maps built in a
   recycled allocation. Each writable indexed mount keeps at most one
   spare map. The load-time parameter `indexed_claim_cache_mib` sets its
-  limit (0–256 MiB, default 8). The old map becomes eligible only after
+  limit (0–256 MiB, default 64). The old map becomes eligible only after
   the successor checkpoint is durable.
 - Each writable indexed mount can retain one spare inode table up to
   128 MiB. The table is recycled after its replacement checkpoint is

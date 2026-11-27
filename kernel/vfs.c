@@ -96,7 +96,7 @@ module_param_cb(indexed_write_batch_chunks, &cfs_indexed_write_batch_ops,
 MODULE_PARM_DESC(indexed_write_batch_chunks,
 		 "Indexed write transaction size in 128 KiB chunks (1-64, default 8)");
 
-static unsigned int indexed_claim_cache_mib = 8;
+static unsigned int indexed_claim_cache_mib = 64;
 
 static int cfs_set_indexed_claim_cache(const char *value, const struct kernel_param *param)
 {
@@ -118,7 +118,7 @@ static const struct kernel_param_ops cfs_indexed_claim_cache_ops = {
 module_param_cb(indexed_claim_cache_mib, &cfs_indexed_claim_cache_ops,
 		&indexed_claim_cache_mib, 0444);
 MODULE_PARM_DESC(indexed_claim_cache_mib,
-		 "MiB of spare allocation-claim map storage per indexed mount (0-256, default 8)");
+		 "MiB of spare allocation-claim map storage per indexed mount (0-256, default 64)");
 
 size_t cfs_indexed_claim_cache_bytes(void)
 {
