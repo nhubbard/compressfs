@@ -1820,7 +1820,7 @@ fn load_namespace(
     spare_inodes: KVVec<MountedInode>,
     spare_directory: (KVVec<Name>, KVVec<u8>),
     pages: &mut [extent_wire::Page],
-) -> Result<(IndexedMount, PagedClaims)> {
+) -> Result<(KBox<IndexedMount>, PagedClaims)> {
     // SAFETY: The read-only policy is fixed when the module loads.
     let cache = prior_namespace.filter(|prior| {
         prior.checkpoint.format == checkpoint.format
@@ -1830,7 +1830,8 @@ fn load_namespace(
     let mut directory_runs = KVVec::<CarriedInodes>::new();
     let mut claims = PagedClaims::default();
     let (entries, names) = spare_directory;
-    let mut mount = IndexedMount {
+    // Keep the successor off the stack during recursive namespace walks.
+    let mut mount = KBox::new(IndexedMount {
         verified: verify,
         checkpoint,
         attribute_root: None,
@@ -1859,7 +1860,7 @@ fn load_namespace(
         encoder: super::zstd::Encoder::default(),
         encode_output: None,
         write_scratch: None,
-    };
+    }, GFP_KERNEL)?;
     let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
     let read = |offset, page: &mut extent_wire::Page| {
         // SAFETY: The block device and exclusive scratch remain live through I/O.
@@ -2082,6 +2083,7 @@ fn load_namespace(
         mount.recompressible_offsets = Some(candidates);
     }
     if verify {
+        let mount = &mut *mount;
         let verified_extents = verified_mount
             .map(|previous| previous.allocator.as_ref().map(|(claims, _)| claims).ok_or(euclean()))
             .transpose()?;
@@ -2259,7 +2261,7 @@ fn load_namespace(
             return Err(euclean());
         }
         let accounting_base = verified_mount.filter(|_| carry_payload && extent_edits.is_empty());
-        verify_inode_accounting(&mut mount, accounting_base, &carried_inodes)?;
+        verify_inode_accounting(mount, accounting_base, &carried_inodes)?;
     }
     Ok((mount, claims))
 }
@@ -2297,7 +2299,7 @@ fn load_mount_namespace(
     let (mut mount, mut claims) =
         load_namespace(sb, checkpoint, verify, writable, None, None, &[], false, true, None, None, KVVec::new(), Default::default(), pages)?;
     load_attribute_claims(sb, attribute_root, enforce_acl, &mut mount, &mut claims, pages)?;
-    Ok((KBox::new(mount, GFP_KERNEL)?, claims))
+    Ok((mount, claims))
 }
 
 fn load_attribute_claims(
@@ -3072,7 +3074,7 @@ unsafe fn validate_indexed_update(
     extent_edits: &[IndexedExtentEdit],
     allow_link_delta: bool,
     scratch: &mut Buffer,
-) -> Result<IndexedMount> {
+) -> Result<KBox<IndexedMount>> {
     let current = mount.checkpoint;
     if mount.attribute_root.is_some() != attribute_root.is_some() {
         return Err(euclean());
@@ -3085,7 +3087,7 @@ unsafe fn validate_indexed_update(
         core::mem::take(&mut mount.spare_directory)
     };
     let started = super::monotonic::now_ns();
-    let checked = (|| -> Result<IndexedMount> {
+    let checked = (|| -> Result<KBox<IndexedMount>> {
         let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
         // The prior totals cover unchanged extent claims. A path edit supplies
         // the precise removal and insertion; other tree edits require a walk.
@@ -3160,7 +3162,7 @@ fn recycle_claim_map(cache: &mut KVVec<PagedClaim>, mut old: KVVec<PagedClaim>) 
     }
 }
 
-fn apply_indexed_update(mount: &mut IndexedMount, mut updated: IndexedMount) {
+fn apply_indexed_update(mount: &mut IndexedMount, mut updated: KBox<IndexedMount>) {
     if updated.attribute_root == mount.attribute_root {
         // The immutable tree keeps the same external value owners.
         updated.attribute_allocations = core::mem::take(&mut mount.attribute_allocations);
@@ -3203,7 +3205,7 @@ fn apply_indexed_update(mount: &mut IndexedMount, mut updated: IndexedMount) {
     if updated.recompressible_offsets.is_none() {
         updated.recompressible_offsets = mount.recompressible_offsets.take();
     }
-    *mount = updated;
+    *mount = KBox::into_inner(updated);
 }
 
 // SAFETY: The caller pins the device, owns the failure output, and serializes publication.
@@ -3288,7 +3290,7 @@ struct IndexedWriteEdits {
 }
 
 enum IndexedChanges {
-    Replace(IndexedMount),
+    Replace(KBox<IndexedMount>),
     Attributes(IndexedAttributeEdits),
     Write(IndexedWriteEdits),
     Reclaim { gaps: PagedGaps, space: PagedSpace },
