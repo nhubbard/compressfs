@@ -2089,20 +2089,36 @@ fn scan_inode_layout(
             KVVec::with_capacity(capacity, GFP_KERNEL)?
         };
     }
+    let inode_start = super::monotonic::now_ns();
     let mut branches = KVVec::with_capacity(namespace_tree::MAX_LEVEL as usize + 1, GFP_KERNEL)?;
-    for _ in 0..=namespace_tree::MAX_LEVEL {
-        branches.push(KVVec::new(), GFP_KERNEL)?;
+    let mut claim_capacity = 0usize;
+    for level in 0..=namespace_tree::MAX_LEVEL {
+        let prior_count = cache.and_then(|(_, prior)| prior.get(usize::from(level)))
+            .map_or(0, |prior| prior.len());
+        claim_capacity = claim_capacity.saturating_add(prior_count);
+        // A few changed paths can split. Reserve from the verified census
+        // so whole cached subtrees do not repeatedly grow these vectors.
+        let rows = if prior_count != 0 {
+            KVVec::with_capacity(prior_count.saturating_add(2), GFP_NOWAIT).unwrap_or_default()
+        } else {
+            KVVec::new()
+        };
+        branches.push(rows, GFP_KERNEL)?;
     }
+    let claims = if verify && claim_capacity != 0 {
+        KVVec::with_capacity(claim_capacity.saturating_add(8), GFP_NOWAIT).unwrap_or_default()
+    } else {
+        KVVec::new()
+    };
     let mut layout = InodeLayout {
         written: 0,
         inodes: rows,
-        claims: KVVec::new(),
+        claims,
         height: 0,
         branches,
         reuses: 0,
         carried: KVVec::new(),
     };
-    let inode_start = super::monotonic::now_ns();
     let mut next_cached_row = 0;
     let mut pending: Option<core::ops::Range<usize>> = None;
     let walked = namespace_tree::walk_nodes(
