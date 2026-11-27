@@ -750,6 +750,67 @@ impl UpdatePath<'_> {
         self.target
     }
 
+    /// Remove one mapped row, dropping any ancestor that becomes empty.
+    #[allow(dead_code, reason = "used by indexed truncation")]
+    pub(crate) fn remove<E: From<Invalid>>(
+        self,
+        mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+        mut relocate: impl FnMut(&mut Page) -> Result<u64, E>,
+        mut obsolete: impl FnMut(u64),
+    ) -> Result<u64, E> {
+        if self.old.is_none() {
+            return Err(Invalid("missing extent to remove").into());
+        }
+        fn remove_row(page: &mut Page, slot: usize, width: usize) -> Result<bool, Invalid> {
+            let count = u32_at(page, 20) as usize;
+            if slot >= count {
+                return Err(Invalid("extent removal slot outside node"));
+            }
+            let start = HEADER + slot * width;
+            let end = HEADER + count * width;
+            page.copy_within(start + width..end, start);
+            page[end - width..end].fill(0);
+            put32(page, 20, (count - 1) as u32);
+            Ok(count > 1)
+        }
+
+        let page = self.page;
+        obsolete(self.leaf.offset);
+        let mut replacement = if remove_row(page, self.slot, LEAF_ROW)? {
+            let first = key(&page[HEADER..]);
+            Some((first, relocate(page)?))
+        } else {
+            None
+        };
+        let mut child = self.leaf.offset;
+        for (index, &(parent, slot)) in self.parents[..self.depth].iter().enumerate().rev() {
+            if let Some(cached) = self.ancestor_pages.get(index) {
+                page.copy_from_slice(cached);
+            } else {
+                read_node(page, parent, self.geometry, &mut read)?;
+            }
+            let start = HEADER + slot * BRANCH_ROW;
+            if slot >= u32_at(page, 20) as usize || u64_at(page, start + 16) != child {
+                return Err(Invalid("extent parent changed during removal").into());
+            }
+            obsolete(parent.offset);
+            let kept = if let Some(replacement) = replacement {
+                put_child(&mut page[start..], replacement);
+                true
+            } else {
+                remove_row(page, slot, BRANCH_ROW)?
+            };
+            replacement = if kept {
+                let first = key(&page[HEADER..]);
+                Some((first, relocate(page)?))
+            } else {
+                None
+            };
+            child = parent.offset;
+        }
+        Ok(replacement.map_or(0, |(_, address)| address))
+    }
+
     /// Copy the prepared extent path using previously reserved pages.
     /// Insertion splits full nodes and grows the root when necessary.
     pub(crate) fn replace<E: From<Invalid> + From<ReplaceError>>(
@@ -1048,7 +1109,7 @@ impl Reservation {
         offsets: impl IntoIterator<Item = u64>,
         count: usize,
     ) -> Option<Self> {
-        if !(1..=MAX_UPDATE_PAGES).contains(&count) {
+        if count > MAX_UPDATE_PAGES {
             return None;
         }
         let mut pages = [0; MAX_UPDATE_PAGES];

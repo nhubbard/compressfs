@@ -535,6 +535,9 @@ a volume sample.
   checksum. The new extent visibility is checked before publication.
   Resizing a sparse tail without changing mapped bytes checks the inode
   path and reuses the verified extent and directory roots.
+  If the inode has exactly one mapped extent and the new EOF removes
+  it, validation checks the changed paths and keeps the old payload
+  reserved for the retained checkpoint.
 - `indexed_claim_reserve_ns` measures reservation of the staged claim map
   when namespace validation reuses a verified snapshot, including the
   attribute-only fast path.

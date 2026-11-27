@@ -2933,10 +2933,17 @@ static void verify_indexed(void)
 	      "mount indexed volume for truncate");
 	fd = open(path, O_RDWR);
 	other_fd = open(other_path, O_RDWR);
+	root = open_file(ROOT);
+	uint64_t removal_walk = io_metric(root, "indexed_prepare_inode_walk_ns");
 	check(fd >= 0 && other_fd >= 0 && ftruncate(other_fd, 0) == 0 &&
 	      fstat(other_fd, &right) == 0 && !right.st_size && !right.st_blocks &&
 	      pread(fd, bytes, 3, 3 * CHUNK) == 3 && !memcmp(bytes, "far", 3),
 	      "truncate the lower inode without disturbing a following inode");
+	const char *truncate_safety = getenv("compressfs_test_indexed_safety");
+	if (truncate_safety && !strcmp(truncate_safety, "2"))
+		check(io_metric(root, "indexed_prepare_inode_walk_ns") == removal_walk,
+		      "remove a single extent without a full inode walk");
+	close(root);
 	check(ftruncate(fd, CHUNK + 2) == 0 && fstat(fd, &left) == 0 &&
 	      left.st_size == CHUNK + 2 && left.st_blocks == 16,
 	      "indexed truncate drops later extents");
