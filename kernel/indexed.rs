@@ -1985,13 +1985,23 @@ fn load_namespace(
     let mut scanned_extents = None;
     let mut claim_cache = claim_cache;
     let mut links_verified = false;
-    let (inode_reuses, carried_inodes) = if multicore && directory_changed {
-        let device = InodeScanDevice(sb);
-        let (layout, ()) = indexed_parallel(
-            sb,
-            move || device.scan(checkpoint, verify, inode_cache, carry_payload, carry_payload && allow_link_delta, inode_capacity, spare_inodes),
-            || load_directory(&mut mount, &mut claims.sorted, pages, false),
-        )?;
+    let carry_links = carry_payload && allow_link_delta;
+    let (inode_reuses, carried_inodes) = if directory_changed && (multicore || carry_links) {
+        let layout = if multicore {
+            let device = InodeScanDevice(sb);
+            let (layout, ()) = indexed_parallel(
+                sb,
+                move || device.scan(checkpoint, verify, inode_cache, carry_payload, carry_links, inode_capacity, spare_inodes),
+                || load_directory(&mut mount, &mut claims.sorted, pages, false),
+            )?;
+            layout
+        } else {
+            let layout = scan_inode_layout(
+                sb, checkpoint, verify, inode_cache, carry_payload, carry_links, inode_capacity, spare_inodes, pages,
+            )?;
+            load_directory(&mut mount, &mut claims.sorted, pages, false)?;
+            layout
+        };
         mount.inodes = layout.inodes;
         mount.inode_height = layout.height;
         mount.inode_branches = layout.branches;
@@ -1999,7 +2009,7 @@ fn load_namespace(
         // Both trees have passed wire validation. Check the relationships
         // using the successor's inode slots before the checkpoint can publish.
         unsafe { measure_layout(sb, IndexedLayoutPhase::LinkCheck, || {
-            if let Some(prior) = verified_mount.filter(|_| carry_payload && allow_link_delta) {
+            if let Some(prior) = verified_mount.filter(|_| carry_links) {
                 if mount.reuse_edited_directory_links(prior, &layout.carried, &directory_runs)? {
                     links_verified = true;
                     return Ok(());
