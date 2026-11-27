@@ -3224,10 +3224,14 @@ static void verify_indexed(void)
 		check(io_metric(root, "indexed_prepare_inode_walk_ns") == clip_inode_walk &&
 		      io_metric(root, "indexed_retained_delta_merges") == clip_delta_merges + 1,
 		      "verify the clipped extent and its shared allocation from the delta");
+	uint64_t growth_inode_walk = io_metric(root, "indexed_prepare_inode_walk_ns");
 	check(ftruncate(fd, CHUNK + 3) == 0 && fsync(fd) == 0 &&
 	      pread(fd, bytes, 3, CHUNK) == 3 && !memcmp(bytes, "l\0\0", 3) &&
 	      close(fd) == 0,
 	      "extending a clipped extent cannot reveal discarded bytes");
+	if (safety && !strcmp(safety, "2"))
+		check(io_metric(root, "indexed_prepare_inode_walk_ns") == growth_inode_walk,
+		      "verify sparse growth from the changed inode path");
 	close(root);
 	check(umount(ROOT) == 0, "unmount indexed inode retirement fixture");
 	if (getenv("compressfs_fsck"))

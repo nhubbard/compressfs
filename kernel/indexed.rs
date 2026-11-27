@@ -2857,7 +2857,7 @@ unsafe fn prepare_indexed_write_delta(
         if next.directory_root != current.directory_root
             || next.next_inode != current.next_inode
             || next.capacity != current.capacity
-            || edits.is_empty()
+            || (edits.is_empty() && next.extent_root != current.extent_root)
         {
             return Err(euclean());
         }
@@ -2889,7 +2889,7 @@ unsafe fn prepare_indexed_write_delta(
                 return Err(euclean());
             }
             inode.payload_end = expected.size;
-        } else if expected.size < prior.record.size {
+        } else if !edits.is_empty() && expected.size < prior.record.size {
             return Err(euclean());
         }
         let old_path = &verified.replaced[..verified.height];
@@ -3794,8 +3794,22 @@ unsafe fn stage_indexed_clip(
         payload: PagedClaim::payload(key, clipped),
     };
     // SAFETY: Both checkpoint roots, including the old payload, remain pinned.
+    unsafe { finish_indexed_resize(sb, mount, next, expected, core::slice::from_ref(&edit), scratch) }
+}
+
+// SAFETY: The caller pins the device and serializes validation and publication.
+unsafe fn finish_indexed_resize(
+    sb: *mut c_void,
+    mount: &mut IndexedMount,
+    next: IndexedCheckpoint,
+    expected: InodeRecord,
+    edits: &[IndexedExtentEdit],
+    scratch: &mut Buffer,
+) -> Result<KBox<IndexedUpdate>> {
+    let current = mount.checkpoint;
+    // SAFETY: Both checkpoint roots, including the old payload, remain pinned.
     let changes = IndexedChanges::Write(unsafe {
-        prepare_indexed_write_delta(sb, mount, next, expected, core::slice::from_ref(&edit), scratch)?
+        prepare_indexed_write_delta(sb, mount, next, expected, edits, scratch)?
     });
     Ok(KBox::new(IndexedUpdate {
         current, next, changes,
@@ -3833,12 +3847,13 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
             return Err(EINVAL);
         }
         let chunk = format::CHUNK as u64;
-        if punch_end == 0 && edit_extents && offset % chunk != 0
-            && offset / chunk == (payload_end - 1) / chunk
+        let local_resize = punch_end == 0
             && !inode.is_symlink() && entry.fits_timestamps
             && mount.totals.is_some() && mount.recompressible_offsets.is_some()
             // SAFETY: The policy is immutable for this mount.
-            && unsafe { cfs_indexed_cache_namespace_leaves() }
+            && unsafe { cfs_indexed_cache_namespace_leaves() };
+        if local_resize && edit_extents && offset % chunk != 0
+            && offset / chunk == (payload_end - 1) / chunk
         {
             let expected = InodeRecord { size: offset, mtime_ns: now_ns, ctime_ns: now_ns, ..inode };
             // SAFETY: The device and mount are pinned under the snapshot lock.
@@ -3988,7 +4003,15 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
         };
         // SAFETY: C pins the device, serializes staging, and lends distinct writable outputs.
         unsafe {
-            prepare_indexed_update(sb, mount, next, &[], scratch, prepared)?;
+            if local_resize && !edit_extents {
+                let expected = InodeRecord {
+                    size, allocated: total, mtime_ns: now_ns, ctime_ns: now_ns, ..inode
+                };
+                let staged = finish_indexed_resize(sb, mount, next, expected, &[], scratch)?;
+                prepared.write(KBox::into_raw(staged));
+            } else {
+                prepare_indexed_update(sb, mount, next, &[], scratch, prepared)?;
+            }
             allocated.write(total);
         }
         Ok(())

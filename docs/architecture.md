@@ -533,6 +533,8 @@ a volume sample.
 - At safety level 2, shrinking within the last mapped chunk can update
   the inode and extent paths while retaining the stored payload and its
   checksum. The new extent visibility is checked before publication.
+  Resizing a sparse tail without changing mapped bytes checks the inode
+  path and reuses the verified extent and directory roots.
 - `indexed_claim_reserve_ns` measures reservation of the staged claim map
   when namespace validation reuses a verified snapshot, including the
   attribute-only fast path.
