@@ -7,13 +7,22 @@ fail() {
     exit 1
 }
 
+contention=0
 case "${1:-inspect}" in
     inspect) replay=0 ;;
     replay) replay=1 ;;
-    *) fail "Usage: $0 [inspect|replay]" ;;
+    contention) replay=0; contention=1 ;;
+    *) fail "Usage: $0 [inspect|replay|contention]" ;;
 esac
-(( $# <= 1 )) || fail "Usage: $0 [inspect|replay]"
+(( $# <= 1 )) || fail "Usage: $0 [inspect|replay|contention]"
 (( EUID == 0 )) || fail "Run this launcher with sudo."
+workers=${VM_PARTITION_CONTENTION_WORKERS:-4}
+if (( contention )); then
+    case "$workers" in
+        1|2|4) ;;
+        *) fail "VM_PARTITION_CONTENTION_WORKERS must be 1, 2, or 4." ;;
+    esac
+fi
 
 cd -- "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/.."
 pci=0000:c2:00.0
@@ -22,10 +31,12 @@ flock -n 9 || fail "Another VFIO test is using this controller."
 controller="/sys/bus/pci/devices/$pci"
 test_id=26bbc4ec-a06a-40f0-9878-5beb5f941431
 sibling_id=e6cb178a-b5ca-41c7-95ab-9aba13b306fe
+test_link="/dev/disk/by-partuuid/$test_id"
+sibling_link="/dev/disk/by-partuuid/$sibling_id"
 nvme_driver=/sys/bus/pci/drivers/nvme
 vfio_driver=/sys/bus/pci/drivers/vfio-pci
-partition=$(readlink -e "/dev/disk/by-partuuid/$test_id") || fail "Test PARTUUID is unavailable."
-sibling=$(readlink -e "/dev/disk/by-partuuid/$sibling_id") || fail "Sibling PARTUUID is unavailable."
+partition=$(readlink -e "$test_link") || fail "Test PARTUUID is unavailable."
+sibling=$(readlink -e "$sibling_link") || fail "Sibling PARTUUID is unavailable."
 disk=$(lsblk -dnro PKNAME -- "$partition")
 [[ -n "$disk" && "$partition" == "/dev/${disk}p2" && "$sibling" == "/dev/${disk}p1" ]] ||
     fail "Expected both partition IDs on the same NVMe namespace."
@@ -86,6 +97,15 @@ restore_nvme() {
         printf 'VFIO: %s did not return to the host nvme driver.\n' "$pci" >&2
         exit 1
     fi
+    # Namespace probing and udev link creation can outlast driver binding.
+    local deadline=$((SECONDS + 15))
+    until [[ -b "$test_link" && -b "$sibling_link" ]]; do
+        if (( SECONDS >= deadline )); then
+            printf 'VFIO: %s returned to nvme, but its partition links did not reappear.\n' "$pci" >&2
+            exit 1
+        fi
+        sleep 0.1
+    done
     exit "$status"
 }
 
@@ -106,5 +126,7 @@ GUEST_CC="$deps/guest/cc" GUEST_FSCK_RUNTIME="$deps/partition-runtime" \
 WORKLOAD_RUSTC="$deps/tools/rustc" \
 NVME_MODULES="$nvme/common/nvme-keyring.ko.zst:$nvme/common/nvme-auth.ko.zst:$nvme/host/nvme-core.ko.zst:$nvme/host/nvme.ko.zst" \
 VM_VFIO_NVME="$pci" VM_VFIO_PARTITION_BYTES="$bytes" VM_VFIO_REPLAY="$replay" \
+VM_VFIO_CONTENTION="$contention" VM_EMULATED_PARTITION_CONTENTION=0 \
+VM_PARTITION_CONTENTION_WORKERS="$workers" \
 VM_NVME_LOGICAL_SECTOR="$sector" VM_LOG="$log" \
 /usr/bin/bash tests/run-vm.sh --nvme-indexed-mkfs

@@ -3,6 +3,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# QEMU's serial backend must run without reading the caller's terminal.
+exec </dev/null
+
 : "${KERNEL_IMAGE:?set KERNEL_IMAGE to a bzImage or vmlinuz matching the module}"
 mode=${1:-}
 nvme=0
@@ -521,11 +524,10 @@ elif [[ "$mode" == --indexed-mkfs && -n "${VM_VFIO_NVME:-}" ]]; then
   fi
   test "${QEMU_ACCEL:-tcg}" = kvm
   stage_tool "$fsck" /fsck.compressfs
-  if [[ "${VM_VFIO_REPLAY:-0}" == 1 ]]; then
-    "${WORKLOAD_RUSTC:-rustc}" --edition=2021 -O -D warnings tests/partition-workload.rs \
-      -o "$work/partition-workload"
-    stage_tool "$work/partition-workload" /partition-workload
-  fi
+elif [[ "$mode" == --indexed-mkfs && "${VM_EMULATED_PARTITION_CONTENTION:-0}" == 1 ]]; then
+  stage_tool "$mkfs_helper" /mkfs.compressfs
+  stage_tool "$fsck" /fsck.compressfs
+  make_nvme_partition 512
 elif [[ "$mode" == --indexed-mkfs ]]; then
   if [[ "${VM_PARTITION_WORKLOAD:-0}" == 1 ]]; then
     "${WORKLOAD_RUSTC:-rustc}" --edition=2021 -O -D warnings tests/partition-workload.rs \
@@ -774,6 +776,13 @@ else
   [[ "$result" == 1 ]]
   "$fsck" -n "$work/root/fixtures/v2-salvaged" >> "$log"
 fi
+if [[ "$mode" == --indexed-mkfs &&
+      ( "${VM_VFIO_REPLAY:-0}" == 1 || "${VM_VFIO_CONTENTION:-0}" == 1 ||
+        "${VM_EMULATED_PARTITION_CONTENTION:-0}" == 1 ) ]]; then
+  "${WORKLOAD_RUSTC:-rustc}" --edition=2021 -O -D warnings tests/partition-workload.rs \
+    -o "$work/partition-workload"
+  stage_tool "$work/partition-workload" /partition-workload
+fi
 (
   cd "$work/root"
   find . -print0 | cpio --null --quiet -o -H newc | gzip > "$work/initramfs.gz"
@@ -805,6 +814,12 @@ if [[ ( -z "$mode" || "$mode" == --checkpoint-read-fault || "$mode" == --read-fa
   cmdline+=" compressfs_fsck=1"
 fi
 faults='COMPRESSFS_VM_FAIL|BUG:|Oops:|WARNING:|Kernel panic|general protection fault|KASAN:|UBSAN:'
+if [[ "${VM_VFIO_CONTENTION:-0}" == 1 || "${VM_EMULATED_PARTITION_CONTENTION:-0}" == 1 ]]; then
+  case "${VM_PARTITION_CONTENTION_WORKERS:-4}" in
+    1|2|4) cmdline+=" compressfs_contention_workers=${VM_PARTITION_CONTENTION_WORKERS:-4}" ;;
+    *) printf 'VM_PARTITION_CONTENTION_WORKERS must be 1, 2, or 4\n' >&2; exit 2 ;;
+  esac
+fi
 if [[ "$mode" == --indexed-mkfs && -n "${VM_VFIO_NVME:-}" ]]; then
   qemu_args+=(-device "vfio-pci,host=$VM_VFIO_NVME")
   vfio_marker=COMPRESSFS_VFIO_INSPECT_PASS
@@ -812,11 +827,25 @@ if [[ "$mode" == --indexed-mkfs && -n "${VM_VFIO_NVME:-}" ]]; then
     cmdline+=" compressfs_vfio_replay=1"
     vfio_marker=COMPRESSFS_VFIO_REPLAY_PASS
   fi
+  if [[ "${VM_VFIO_CONTENTION:-0}" == 1 ]]; then
+    cmdline+=" compressfs_partition_contention=1"
+    vfio_marker=COMPRESSFS_PARTITION_CONTENTION_PASS
+  fi
   timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
-    -append "$cmdline compressfs_nvme=1 compressfs_nvme_sector=$nvme_sector compressfs_vfio_partition_bytes=$VM_VFIO_PARTITION_BYTES compressfs_io_probe=vfio-inspect" </dev/null 2>&1 | tee "$log"
+    -append "$cmdline compressfs_nvme=1 compressfs_nvme_sector=$nvme_sector compressfs_vfio_partition_bytes=$VM_VFIO_PARTITION_BYTES compressfs_io_probe=vfio-inspect" 2>&1 | tee "$log"
   rg -q "^$vfio_marker[[:space:]]*$" "$log"
   rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"
   if rg -n "$faults" "$log"; then exit 1; fi
+  exit 0
+fi
+if [[ "$mode" == --indexed-mkfs && "${VM_EMULATED_PARTITION_CONTENTION:-0}" == 1 ]]; then
+  attach_nvme "$work/powercut.cfs"
+  timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
+    -append "$cmdline compressfs_io_probe=partition-contention" 2>&1 | tee "$log"
+  rg -q '^COMPRESSFS_PARTITION_CONTENTION_PASS[[:space:]]*$' "$log"
+  rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"
+  if rg -n "$faults" "$log"; then exit 1; fi
+  check_nvme_partition 512
   exit 0
 fi
 if [[ "$mode" == --indexed-format ]]; then
@@ -1742,11 +1771,12 @@ if [[ "$mode" == --indexed-attributes && "$attribute_fault" == *cut ]]; then
   python3 tests/powercut.py "${VM_TIMEOUT:-180}" COMPRESSFS_INDEXED_ATTRIBUTE_CUT \
     "${qemu_args[@]}" -append "$cmdline" 2>&1 | tee -a "$log"
 else
-  if ! timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
-    -append "$cmdline" 2>&1 | tee -a "$log"; then
-    printf 'CompressFS VM did not complete successfully. See %s\n' "$log" >&2
-    exit 1
-  fi
+  timeout --kill-after=10s "${VM_TIMEOUT:-180}" "${qemu_args[@]}" \
+    -append "$cmdline" 2>&1 | tee -a "$log" || {
+    status=$?
+    printf 'CompressFS VM did not complete successfully (exit %s). See %s\n' "$status" "$log" >&2
+    exit "$status"
+  }
   if ! rg -q '^COMPRESSFS_VM_PASS[[:space:]]*$' "$log"; then
     printf 'CompressFS guest did not report a pass. See %s\n' "$log" >&2
     exit 1

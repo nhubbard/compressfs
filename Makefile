@@ -1,12 +1,25 @@
 KDIR ?= /lib/modules/$(shell uname -r)/build
 LLVM ?= 1
-KERNEL_RUSTC ?= $(or $(RUSTC),rustc)
+KERNEL_RUSTC ?= $(or $(RUSTC),$(wildcard $(CURDIR)/build/deps/tools/rustc),rustc)
 CARGO ?= cargo
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 SBINDIR ?= $(PREFIX)/sbin
 REQUIRE_MODULE_SIGNATURE ?= 0
 export TMPDIR ?= $(CURDIR)/build/scratch
+
+KERNEL_MODULE_DIR := $(abspath $(KDIR)/..)
+NVME_MODULE_DIR := $(KERNEL_MODULE_DIR)/kernel/drivers/nvme
+KERNEL_NVME_MODULES := $(NVME_MODULE_DIR)/common/nvme-keyring.ko.zst:$(NVME_MODULE_DIR)/common/nvme-auth.ko.zst:$(NVME_MODULE_DIR)/host/nvme-core.ko.zst:$(NVME_MODULE_DIR)/host/nvme.ko.zst
+
+export KERNEL_IMAGE ?= $(wildcard $(KERNEL_MODULE_DIR)/vmlinuz)
+LOOP_MODULE_PATH := $(KERNEL_MODULE_DIR)/kernel/drivers/block/loop.ko
+export LOOP_MODULE ?= $(firstword $(wildcard $(LOOP_MODULE_PATH) $(addprefix $(LOOP_MODULE_PATH).,zst xz gz)))
+export QEMU ?= $(or $(wildcard $(CURDIR)/build/deps/qemu/qemu),qemu-system-x86_64)
+export GUEST_CC ?= $(or $(wildcard $(CURDIR)/build/deps/guest/cc),cc)
+ifeq ($(words $(wildcard $(subst :, ,$(KERNEL_NVME_MODULES)))),4)
+export NVME_MODULES ?= $(KERNEL_NVME_MODULES)
+endif
 
 .PHONY: all module tools install-tools test vm-test vm-powercut vm-writeback-fault vm-io-trace vm-write-io-trace vm-read-fault vm-checkpoint-read-fault vm-paged-checkpoint-read-fault vm-payload-write-fault vm-punch-fault vm-reclaim-fault check clean
 all: tools module

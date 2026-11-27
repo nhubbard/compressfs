@@ -9081,10 +9081,100 @@ static void verify_namespace_directory_cookies(void)
 	puts("VM: indexed directory cookies resume without missing or duplicating files");
 }
 
+static void run_partition_replay(const char *partition, bool contention)
+{
+	char directory[] = ROOT "/vfio-contention.XXXXXX";
+	char path[sizeof(directory) + sizeof("/workload")] = ROOT "/vfio-replay";
+	char *workers = contention ? getenv("compressfs_contention_workers") : NULL;
+
+	if (!workers)
+		workers = contention ? "4" : "1";
+	char *workload[] = {"/partition-workload", "write", path,
+			    workers, contention ? "8" : "32",
+			    "4", contention ? "8" : "24", NULL};
+
+	check(mount(partition, ROOT, "compressfs", 0, "verify_allocations,pair_readahead") == 0,
+	      "mount the test partition writable");
+	if (contention) {
+		check(mkdtemp(directory) != NULL, "create a unique contention run directory");
+		int length = snprintf(path, sizeof(path), "%s/workload", directory);
+
+		check(length >= 0 && (size_t)length < sizeof(path), "format the contention workload path");
+		printf("VM: contention run directory /%s\n", strrchr(directory, '/') + 1);
+	} else {
+		struct stat existing;
+
+		check(lstat(path, &existing) < 0 && errno == ENOENT, "require a fresh partition workload path");
+	}
+	int root = open_file(ROOT);
+
+	printf("VM: starting the partition write and sync workload with %s worker(s)\n", workers);
+	run_partition_command(workload);
+	if (contention) {
+		unsigned long long snapshots = io_metric(root, "snapshot_read_contentions");
+		unsigned long long snapshot_wait = io_metric(root, "snapshot_read_wait_ns");
+		unsigned long long slots = io_metric(root, "checkpoint_slot_waits");
+		unsigned long long slot_wait = io_metric(root, "checkpoint_slot_wait_ns");
+		unsigned long long admission = io_metric(root, "checkpoint_admission_waits");
+		unsigned long long admission_wait = io_metric(root, "checkpoint_admission_wait_ns");
+		unsigned long long retries = io_metric(root, "checkpoint_publisher_retries");
+		unsigned long long preflush = io_metric(root, "preflush_ns");
+		unsigned long long final_flush = io_metric(root, "final_flush_ns");
+		unsigned long long publisher_snapshot = io_metric(root, "checkpoint_publisher_snapshot_ns");
+		unsigned long long publisher_slot = io_metric(root, "checkpoint_publisher_slot_ns");
+		unsigned long long prepares = io_metric(root, "indexed_prepare_calls");
+		unsigned long long prepare_ns = io_metric(root, "indexed_prepare_ns");
+		unsigned long long payload_ns = io_metric(root, "indexed_prepare_payload_ns");
+		unsigned long long validation_ns = io_metric(root, "indexed_prepare_validation_ns");
+		unsigned long long prepare_read_ns = io_metric(root, "indexed_prepare_read_ns");
+		unsigned long long prepare_write_ns = io_metric(root, "indexed_prepare_write_ns");
+
+		printf("VM: %llu snapshot lock contentions (%llu ns), %llu checkpoint slot waits (%llu ns)\n",
+		       snapshots, snapshot_wait, slots, slot_wait);
+		printf("VM: %llu publisher admission waits (%llu ns), %llu publisher retries\n",
+		       admission, admission_wait, retries);
+		printf("VM: checkpoint phases %llu ns publisher snapshot acquisition, "
+		       "%llu ns publisher slot wait, %llu ns indexed preparation (%llu attempts)\n",
+		       publisher_snapshot, publisher_slot, prepare_ns, prepares);
+		check(publisher_snapshot && publisher_slot <= slot_wait && prepares && prepare_ns,
+		      "account for checkpoint preparation and publisher waits");
+		printf("VM: indexed preparation breakdown %llu ns payload and reservation, "
+		       "%llu ns validation, %llu ns buffered reads, %llu ns staged writes\n",
+		       payload_ns, validation_ns, prepare_read_ns, prepare_write_ns);
+		check(payload_ns && validation_ns && payload_ns + validation_ns <= prepare_ns &&
+		      prepare_read_ns && prepare_write_ns && prepare_read_ns + prepare_write_ns <= prepare_ns,
+		      "account for indexed preparation stages");
+		printf("VM: checkpoint flush time %llu ns preflush, %llu ns final flush\n", preflush, final_flush);
+		if (strcmp(workers, "1"))
+			check(snapshots || slots || admission, "observe filesystem contention");
+	}
+	check(close(root) == 0 && umount(ROOT) == 0, "unmount after partition workload writes");
+	expect_offline_check(partition, "-n", NULL, 0);
+	check(mount(partition, ROOT, "compressfs", MS_RDONLY, "verify_allocations,pair_readahead") == 0,
+	      "remount the test partition read-only after the workload");
+	workload[1] = "verify";
+	run_partition_command(workload);
+	check(umount(ROOT) == 0, "unmount after partition workload verification");
+	puts(contention ? "COMPRESSFS_PARTITION_CONTENTION_PASS" : "COMPRESSFS_VFIO_REPLAY_PASS");
+}
+
+static void emulated_partition_contention(void)
+{
+	const char *partition = "/dev/nvme0n1p1";
+	char *format[] = {"/mkfs.compressfs", "--force", "--attribute-format", (char *)partition, NULL};
+
+	check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0, "contention probe devtmpfs");
+	probe_device();
+	run_partition_command(format);
+	load("/compressfs.ko", "");
+	run_partition_replay(partition, true);
+}
+
 static void inspect_vfio_partition(void)
 {
 	const char *partition = "/dev/nvme0n1p2";
-	bool replay = getenv("compressfs_vfio_replay") != NULL;
+	bool contention = getenv("compressfs_partition_contention") != NULL;
+	bool replay = contention || getenv("compressfs_vfio_replay") != NULL;
 	int read_only = 1;
 	uint64_t capacity = 0;
 
@@ -9119,24 +9209,7 @@ static void inspect_vfio_partition(void)
 	if (!replay)
 		return;
 
-	char *workload[] = {"/partition-workload", "write", ROOT "/vfio-replay",
-			    "1", "32", "4", "24", NULL};
-	puts("VM: VFIO replay mounting writable");
-	check(mount(partition, ROOT, "compressfs", 0, "verify_allocations,pair_readahead") == 0,
-	      "mount the test partition writable for replay");
-	check(access(ROOT "/vfio-replay", F_OK) < 0 && errno == ENOENT,
-	      "require a fresh VFIO replay path");
-	puts("VM: VFIO replay starting the single-worker write and sync workload");
-	run_partition_command(workload);
-	puts("VM: VFIO replay unmounting before offline verification");
-	check(umount(ROOT) == 0, "unmount after VFIO replay writes");
-	expect_offline_check(partition, "-n", NULL, 0);
-	check(mount(partition, ROOT, "compressfs", MS_RDONLY, "verify_allocations,pair_readahead") == 0,
-	      "remount the test partition read-only after replay");
-	workload[1] = "verify";
-	run_partition_command(workload);
-	check(umount(ROOT) == 0, "unmount after VFIO replay verification");
-	puts("COMPRESSFS_VFIO_REPLAY_PASS");
+	run_partition_replay(partition, contention);
 }
 
 static void verify_indexed_mkfs(void)
@@ -10644,6 +10717,8 @@ int main(void)
 			indexed_format_device(false, false);
 		else if (probe && !strcmp(probe, "vfio-inspect"))
 			inspect_vfio_partition();
+		else if (probe && !strcmp(probe, "partition-contention"))
+			emulated_partition_contention();
 		else if (probe && !strcmp(probe, "indexed-partition-recovered"))
 			indexed_format_device(true, false);
 		else if (probe && !strcmp(probe, "indexed-partition-in-place"))
