@@ -20,6 +20,7 @@ tools:
 	$(CARGO) build --release
 
 install-tools: tools
+	install -Dm755 "$${CARGO_TARGET_DIR:-target}/release/compressfs-import" "$(DESTDIR)$(BINDIR)/compressfs-import"
 	install -Dm755 "$${CARGO_TARGET_DIR:-target}/release/mkcompressfs" "$(DESTDIR)$(BINDIR)/mkcompressfs"
 	install -Dm755 "$${CARGO_TARGET_DIR:-target}/release/cfsstat" "$(DESTDIR)$(BINDIR)/cfsstat"
 	install -Dm755 "$${CARGO_TARGET_DIR:-target}/release/mkfs-compressfs" "$(DESTDIR)$(SBINDIR)/mkfs.compressfs"

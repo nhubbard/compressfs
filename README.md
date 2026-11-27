@@ -283,6 +283,69 @@ umount "$MOUNT"
 target/release/fsck-compressfs -n "$DEVICE"
 ```
 
+### Import from a libzstdio mount
+
+Run `make tools` or `make install-tools` to build `compressfs-import`.
+Pass the libzstdio FUSE mount (or a directory within it) and an existing
+directory on a writable indexed CompressFS mount. The importer copies
+the source directory's contents into the destination.
+
+```sh
+target/release/compressfs-import --readers 16 --jobs 2 --buffer-mib 8192 \
+  /path/to/zstdio-mount /path/to/compressfs-mount
+```
+
+Readers decode ahead through the FUSE mount and queue complete files in
+RAM. The default decoded-data budget is 1024 MiB. The queue also has an
+8,192-entry limit. Files larger than the budget stream one write batch
+at a time. The FUSE daemon, kernel page cache, and streaming buffers use
+memory in addition to the read-ahead budget. Destination writers match
+the kernel module's indexed write batch, which defaults to 1 MiB. The tool reports
+end-to-end logical MiB/s after syncing the destination filesystem.
+
+Use a quiescent source and a destination dedicated to the import. The
+tool preserves child directory and file modes and timestamps, and copies
+symbolic links with their timestamps. It copies each regular path
+independently and uses the destination's ownership and attribute
+defaults. Existing destination names cause an error and completed
+entries from the current run remain in place.
+
+Use `--skip-existing` to resume into a tree populated by an earlier
+import or rsync. The importer descends into existing directories and
+skips occupied file and symlink paths before reading their source
+contents. It reports the skipped count. A skip checks path existence,
+so a partial file already present at its final name is skipped as well.
+
+Add `--pre-scan` to inventory the source and check for existing paths
+before creating or writing anything. It prints the number of remaining
+paths and logical bytes. During copying, the terminal shows the
+percentage, logical bytes remaining, and an ETA based on average
+progress since the scan completed. The estimate can shift with the file
+mix, and directory metadata and the final sync take additional time.
+The inventory holds paths in RAM separately from the decoded-data
+budget.
+
+The importer prints each path as it starts writing it. On a terminal,
+the status bar stays below the filenames. It shows processed and
+discovered paths, the skipped count, and separate logical read and
+write rates. The bar shows activity while discovery is ongoing and
+completion once the total is known. Use `--quiet` for the final summary
+alone.
+
+The indexed write batch is a load-time module parameter. For example,
+`modprobe compressfs indexed_write_batch_chunks=32` sets a 4 MiB batch
+when the module loads. The parameter accepts 1–64 chunks of 128 KiB
+(128 KiB–8 MiB) and defaults to eight chunks. Read the active value from
+`/sys/module/compressfs/parameters/indexed_write_batch_chunks`. To change
+it on an already loaded module, unmount its volumes and reload the
+module. For subsequent loads, the same option can be set in a
+`modprobe.d` configuration file.
+
+Read-ahead overlaps FUSE decoding with destination I/O. Indexed writes
+and namespace updates still serialize checkpoint publication, so the
+rate depends on checkpoint latency, file sizes, and source decode speed
+as well as drive bandwidth.
+
 Writable paged and indexed mounts automatically verify allocation ownership.
 Use `-o ro,verify_allocations` to request the same allocation walk on a
 read-only mount.
