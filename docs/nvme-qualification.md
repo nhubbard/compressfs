@@ -15,7 +15,7 @@ The commands below assume the operator has already created the partition,
 selected its persistent device path as `DEVICE`, made an empty mountpoint
 `MOUNT`, and selected a writable results directory `RESULTS`.
 Use the module built for the running kernel. See the installation and
-signature notes in the [README](../README.md#mount-a-partition).
+signature notes in the [operator guide](usage.md#mount-a-partition).
 The formatter checks logical sector compatibility and zeroed checkpoint
 slots under an exclusive device claim. Confirm the partition identity
 and intended contents separately before formatting.

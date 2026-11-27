@@ -2,9 +2,6 @@
 /target/
 /build/
 
-# Test fixture tooling.
-/tests/**/__pycache__/
-
 # External Kbuild output (including Rust and LLVM intermediates).
 /kernel/**/*.o
 /kernel/**/*.ko
@@ -23,3 +20,28 @@
 /kernel/**/.tmp_versions/
 /kernel/**/Module.symvers
 /kernel/**/modules.order
+
+# Local agent state, credentials, and environment files.
+/.agents/
+/.aws/
+/.codex/
+/.env
+/.env.*
+!/.env.example
+
+# Local VM disks, traces, and crash dumps at the repository root.
+/*.cfs
+/*.img
+/*.qcow2
+/*.raw
+/*.log
+/*.trace
+/core
+/core.[0-9]*
+
+# Editor and Python caches.
+*.swp
+*.swo
+*~
+__pycache__/
+.pytest_cache/

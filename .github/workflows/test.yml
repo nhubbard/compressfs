@@ -1,0 +1,22 @@
+name: Userspace tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libzstd-dev libsqlite3-dev
+      - name: Select stable Rust
+        run: rustup update stable
+      - name: Run tests
+        run: cargo +stable test --locked

@@ -1,159 +1,17 @@
 # CompressFS architecture
 
-## Exact build environment
+## Build compatibility
 
-The running kernel reported `7.3.5-2-cachyos` (x86-64). Its installed
-`/lib/modules/$(uname -r)/build` was absent. Installed build trees for
-`7.3.6-1-cachyos` and `6.18.65-1-cachyos-lts` were available. The package
-cache held both signed `7.3.5-2` archives, so the matching kernel image,
-headers, and loop module were extracted into the workspace. The headers
-include `Module.symvers`, a BTF-bearing `vmlinux`, and generated Rust
-metadata and proc macros. The packages omit the C and Rust implementation
-sources used to generate that metadata. Relevant source files were checked
-against the matching CachyOS tag. [CachyOS kernel source](https://github.com/CachyOS/linux/tree/cachyos-7.3.5-2)
+The module uses Rust for Linux and a C bridge for kernel interfaces.
+Build it against the prepared headers and the compiler used for the
+target kernel. Development and QEMU testing have used x86-64 CachyOS
+6.18 LTS and 7.3 kernels. Use the matching GCC toolchain and pass
+`LLVM=` when building for the tested GCC-built LTS kernel.
 
-| Item | Observed |
-|---|---|
-| Kernel config | `CONFIG_MODULES=y`, `CONFIG_MODULE_UNLOAD=y`, `CONFIG_RUST=y`, `CONFIG_BLOCK=y`, `CONFIG_BLK_DEV_LOOP=m`, `CONFIG_ZSTD_DECOMPRESS=y` |
-| Module ABI | `CONFIG_MODVERSIONS` disabled, signature enforcement disabled for the guest, Clang ThinLTO enabled |
-| Compiler | Kernel metadata requires Arch Rust 1.100.0 (`0ef1bc386`), LLVM and Clang 23.1.5, bindgen 0.73.2 |
-| Local default Rust | 1.97.0-nightly, LLVM 22.1.4. Used for the userspace tool and tests |
-| Guest | Matching CachyOS image, QEMU 11.1.3 under TCG, two virtual CPUs, 768 MiB, portable static musl init |
-| Host privileges | No host module loading, loop setup, mounting, system installs, or boot changes |
-
-The module at `ee2e79a` also builds against the installed
-`7.3.6-1-cachyos` headers with the same Rust and Clang toolchain. The
-matching kernel and NVMe drivers passed the two partition qualification
-workloads under QEMU with 512-byte and 4 KiB logical sectors.
-The rerun with the module at `88f8fb5` passed both workloads and the
-staged installation and alias checks. The staged package was unsigned.
-With the attribute changes through `ea09e84`, the installed 7.3.6
-kernel passed the 4 KiB-sector NVMe attribute tools suite and both
-attribute power-cut probes. The staged installation check also passed
-with an attribute-capable image, both checkpoint generations, and an
-offline SQLite sample. The module remained unsigned because the
-distribution headers did not include the signing key.
-
-The VM runner checks input readability and compares a recognizable x86
-bzImage release with module vermagic before generating fixtures.
-A mismatched release aborts even for a test that would otherwise create
-the 21 GiB scale image. QEMU still validates images whose release the
-host utilities cannot identify.
-
-The build selects a compatibility path for 6.18 headers. It adapts the
-block plug and directory headers, `ilookup5_nowait`, mmap descriptor
-flags, and the VFS `create` callback. Rust uses checked errno conversion
-for errno constants absent from the 6.18 API, including `ENODATA`
-for missing xattrs. The C build checks those
-numeric values against the target headers.
-
-For `6.18.65-1-cachyos-lts`, pass `LLVM=` to `make module` and use the
-matching GCC 16.2.1 and Arch Rust 1.100.0 toolchain. For its NVMe guest,
-stage `hkdf.ko` in `NVME_MODULES` before `nvme-auth.ko`. Incremental
-insertion into the batch reservations removed an objtool fall-through
-warning observed with the earlier Rust sort specialization.
-The integrated build passed the loop and block-device smoke suite and
-indexed NVMe partition qualification on both 512-byte and 4 KiB sectors.
-At `3ccf5c7`, all nine NVMe qualification scenarios passed on LTS,
-including delayed sync and freeze recovery, near-full overwrites, and
-the 700 GB logical compressed fixture. Offline fsck verified both
-retained checkpoints after the scale run.
-The rerun at `117c20d` passed `vm-nvme-indexed-format-4kn` and all
-six `vm-nvme-indexed-sync-lifecycle` cases. The 4 KiB readahead trace
-confirmed three read windows with pairing and four without it. The
-lifecycle cases recovered committed data after abrupt shutdown
-following `syncfs`, freeze, and synchronized FIEMAP on both sector sizes.
-At `6630e0b`, the expanded LTS `check-nvme-qualification` completed
-with 17 guest pass markers. This includes the 4 KiB unlink, unnamed file,
-and symlink power-cut probes. Each sector size completed three 256 MiB
-write passes with a 1 MiB fsync cadence, and offline reads verified all
-256 MiB from each retained checkpoint. The 700 GB logical fixture
-passed remount and post-run fsck verified 5,340,587 unique payloads in
-9.582 seconds on the host fixture.
-The full LTS regression matrix also passed after correcting the wide
-readahead test to allow equal command counts across its paired and
-unpaired passes. The indexed partition test still requires coalescing
-of adjacent payload reads.
-The attribute suite also passed on LTS with 4 KiB-sector emulated NVMe,
-including formatting, GNU copy and archive metadata preservation,
-SQLite accounting, and offline fsck. The ACL recovery target passed both
-injected flush failures and an abrupt stop after chmod and fsync.
-The 6.18 ACL serializer uses a caller-allocated buffer. The newer kernel
-API allocates the buffer itself.
-
-The matching signed Arch compiler and signed QEMU packages were unpacked
-locally. `/dev/kvm` was absent, so the VM used TCG. The host's static C
-runtime emitted AVX-512 instructions in guest userspace and faulted at boot
-under TCG. The standalone init linked against the generic Arch musl package
-worked. Compiler, guest kernel, and VM dependencies used here are under
-ignored `build/deps/`. [Rust for Linux build guidance](https://docs.kernel.org/rust/quick-start.html)
-
-The strict staged install check passed on 7.3.5 with a disposable RSA
-key and certificate in a workspace copy of the matching headers. Kbuild
-signed and compressed the module, and the check reported the expected
-signer. The unsigned package failed strict mode. These checks cover
-package contents. Key enrollment and module loading are deployment steps.
-
-For this machine, the local workspace command is:
-
-```sh
-deps="$PWD/build/deps"
-release="$deps/kernel/usr/lib/modules/7.3.5-2-cachyos"
-KERNEL_IMAGE="$release/vmlinuz" LOOP_MODULE="$deps/kernel/loop.ko" \
-QEMU="$deps/qemu/qemu" GUEST_CC="$deps/guest/cc" \
-make check KDIR="$release/build" KERNEL_RUSTC="$deps/tools/rustc"
-```
-
-With the matching NVMe modules and generic guest libraries already
-extracted into the workspace, the complete local regression matrix is:
-
-```sh
-deps="$PWD/build/deps"
-release="$deps/kernel/usr/lib/modules/7.3.5-2-cachyos"
-nvme="$deps/nvme"
-mkdir -p build/scratch
-TMPDIR="$PWD/build/scratch" \
-KERNEL_IMAGE="$release/vmlinuz" LOOP_MODULE="$deps/kernel/loop.ko" \
-QEMU="$deps/qemu/qemu" GUEST_CC="$deps/guest/cc" \
-GUEST_FSCK_RUNTIME="$deps/partition-runtime" \
-GUEST_PARTITION_TOOLS="$deps/partition-tools/usr/bin" \
-NVME_MODULES="$nvme/common/nvme-auth.ko.zst:$nvme/common/nvme-keyring.ko.zst:$nvme/host/nvme-core.ko.zst:$nvme/host/nvme.ko.zst" \
-make check-full KDIR="$release/build" KERNEL_RUSTC="$deps/tools/rustc"
-```
-
-The CachyOS 7.3.5 run based on `c143fab` completed successfully with
-75 guest pass markers. It included the writable and read-only splice
-changes, paired readahead, and SQLite discard timing. The later
-checkpoint compatibility changes were separately checked with the
-block-device suite and the 4 KiB namespace power-cut target.
-
-The complete matrix and the NVMe attribute qualification use the
-partition runtime and guest-compatible tools. The attribute suite
-stages GNU `cp` and tar alongside the SQLite collector.
-
-```sh
-deps="$PWD/build/deps"
-release=/usr/lib/modules/6.18.65-1-cachyos-lts
-nvme="$release/kernel/drivers/nvme"
-hkdf=$(find "$release/kernel" -name 'hkdf.ko.zst' -print -quit)
-test -f "$hkdf" && mkdir -p "$PWD/build/scratch" && \
-TMPDIR="$PWD/build/scratch" KERNEL_IMAGE="$release/vmlinuz" \
-QEMU="$deps/qemu/qemu" GUEST_CC="$deps/guest/cc" \
-GUEST_FSCK_RUNTIME="$deps/partition-runtime" \
-GUEST_PARTITION_TOOLS="$deps/partition-tools/usr/bin" \
-NVME_MODULES="$hkdf:$nvme/common/nvme-keyring.ko.zst:$nvme/common/nvme-auth.ko.zst:$nvme/host/nvme-core.ko.zst:$nvme/host/nvme.ko.zst" \
-VM_LOG_PREFIX=build/lts-nvme-qualification \
-make LLVM= check-nvme-qualification KDIR="$release/build" KERNEL_RUSTC="$deps/tools/rustc"
-```
-
-To recover the kernel files from the local cache, extract the
-`linux-cachyos-headers-7.3.5-2-x86_64_v4.pkg.tar.zst` archive and the
-`usr/lib/modules/7.3.5-2-cachyos/vmlinuz` and
-`usr/lib/modules/7.3.5-2-cachyos/kernel/drivers/block/loop.ko.zst` members
-of the same-release kernel package. `tests/run-vm.sh` accepts the compressed
-loop module directly. For an extracted Arch compiler, wrap `usr/bin/rustc`
-with its extracted `usr/lib` on `LD_LIBRARY_PATH`. A baseline static compiler
-such as a generic `musl-gcc` can serve as `GUEST_CC` on other hosts.
+The VM runner compares the release of a recognizable x86 bzImage with
+the module vermagic before generating test fixtures. See the
+[build and VM test instructions](usage.md#build-the-module-and-run-the-vm-tests)
+for required kernel features, toolchain settings, and test targets.
 
 ## Available interfaces
 
