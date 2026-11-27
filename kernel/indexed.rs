@@ -6958,11 +6958,11 @@ unsafe extern "C" fn cfs_prepare_indexed_remove(
 }
 
 #[no_mangle]
-unsafe extern "C" fn cfs_indexed_next_orphan(metadata: *const u8, after: u64) -> u64 {
+unsafe extern "C" fn cfs_indexed_previous_orphan(metadata: *const u8, before: u64) -> u64 {
     // SAFETY: The caller pins the mount and holds the snapshot lock.
     let mount = unsafe { &*metadata.cast::<IndexedMount>() };
-    let next = mount.orphan_numbers.partition_point(|&number| number <= after);
-    mount.orphan_numbers.get(next).copied().unwrap_or(0)
+    let end = mount.orphan_numbers.partition_point(|&number| number < before);
+    mount.orphan_numbers[..end].last().copied().unwrap_or(0)
 }
 
 #[no_mangle]

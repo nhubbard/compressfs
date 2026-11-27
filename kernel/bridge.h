@@ -106,7 +106,7 @@ int cfs_prepare_indexed_rename(struct super_block *sb, u8 *metadata, u64 old_par
 			       bool exchange, struct cfs_indexed_update **prepared);
 int cfs_prepare_indexed_remove(struct super_block *sb, u8 *metadata, u64 parent,
 			       const struct cfs_entry *entry, struct cfs_indexed_update **prepared);
-u64 cfs_indexed_next_orphan(const u8 *metadata, u64 after);
+u64 cfs_indexed_previous_orphan(const u8 *metadata, u64 before);
 int cfs_prepare_reap_indexed(struct super_block *sb, u8 *metadata, u64 number,
 			     struct cfs_indexed_update **prepared);
 

@@ -320,6 +320,7 @@ struct cfs_sb {
 	spinlock_t orphan_lock;
 	struct delayed_work orphan_work;
 	u64 indexed_retire_hint;
+	u64 indexed_orphan_cursor;
 	u8 orphan_ready[CFS_ORPHAN_SLOTS];
 	struct delayed_work writeback_work;
 	struct cfs_prepared *pending;
@@ -1471,9 +1472,14 @@ static int cfs_reap_paged_orphan(struct cfs_sb *s)
 
 static int cfs_reap_indexed_orphans(struct cfs_sb *s, bool recovering)
 {
-	u64 number = 0;
+	bool resumed = !recovering && s->indexed_orphan_cursor;
+	/* Retiring the highest slots first can keep a whole suffix on the local path. */
+	u64 number = resumed ? s->indexed_orphan_cursor : U64_MAX;
 
-	while (!s->remounting_ro && (number = cfs_indexed_next_orphan(s->metadata, number))) {
+	if (!recovering)
+		s->indexed_orphan_cursor = 0;
+	while (!s->remounting_ro &&
+	       (number = cfs_indexed_previous_orphan(s->metadata, number))) {
 		struct cfs_indexed_update *prepared;
 		u32 failure_stage = 0;
 		int ret;
@@ -1502,10 +1508,13 @@ static int cfs_reap_indexed_orphans(struct cfs_sb *s, bool recovering)
 		 * queued snapshot user run before starting another one.
 		 */
 		if (!recovering && (rwsem_is_contended(&s->snapshot_lock) ||
-			    mutex_is_locked(&s->checkpoint_admission)))
+			    mutex_is_locked(&s->checkpoint_admission))) {
+			s->indexed_orphan_cursor = number;
 			return 1;
+		}
 	}
-	return 0;
+	/* A resumed pass can have missed newly evicted inodes above the cursor. */
+	return resumed ? 1 : 0;
 }
 
 static void cfs_orphan_work(struct work_struct *work)
