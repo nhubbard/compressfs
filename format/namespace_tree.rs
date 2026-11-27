@@ -203,7 +203,10 @@ impl<'a> Branch<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct DirectoryChildSlot {
     pub address: u64,
+    #[allow(dead_code, reason = "used by the indexed kernel writer")]
+    pub first: bool,
     offset: usize,
+    name_len: usize,
 }
 
 #[allow(dead_code, reason = "used by the indexed kernel writer")]
@@ -212,7 +215,10 @@ impl Branch<'_> {
         let mut offset = HEADER;
         let mut slot = None;
         for child in self.children().take_while(|child| child.lower <= key) {
-            slot = Some(DirectoryChildSlot { address: child.address, offset });
+            slot = Some(DirectoryChildSlot {
+                address: child.address, first: offset == HEADER, offset,
+                name_len: child.lower.name.len(),
+            });
             offset += PREFIX + child.lower.name.len();
         }
         slot
@@ -226,19 +232,27 @@ pub(crate) fn retarget_directory_children(
     geometry: Geometry,
     old_address: u64,
     new_address: u64,
-    edits: &[(DirectoryChildSlot, u64)],
+    edits: &[(DirectoryChildSlot, u64, Option<Key<'_>>)],
 ) -> Result<(), Invalid> {
     if u64_at(page, 8) != old_address || !geometry.contains_page(new_address)
         || new_address == old_address || !(1..=2).contains(&edits.len())
     {
         return Err(Invalid("invalid directory path reservation"));
     }
-    for &(slot, new_child) in edits {
+    for &(slot, new_child, lower) in edits {
         if !geometry.contains_page(new_child) || new_address == new_child {
             return Err(Invalid("invalid directory child reservation"));
         }
         if u64_at(page, slot.offset + 8) != slot.address {
             return Err(Invalid("directory path child changed"));
+        }
+        if let Some(lower) = lower {
+            if lower.name.len() != slot.name_len {
+                return Err(Invalid("directory separator length changed"));
+            }
+            page[slot.offset..slot.offset + 8].copy_from_slice(&lower.number.to_le_bytes());
+            let name = slot.offset + PREFIX;
+            page[name..name + slot.name_len].copy_from_slice(lower.name);
         }
         page[slot.offset + 8..slot.offset + 16].copy_from_slice(&new_child.to_le_bytes());
     }
