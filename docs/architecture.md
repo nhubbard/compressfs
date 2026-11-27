@@ -519,8 +519,9 @@ a volume sample.
   At safety level 2, a temporary inode that fits the rightmost leaf can
   be validated against that path and appended to the mounted table after
   its checkpoint is durable.
-  An unlinked final inode without mapped data can be retired from the
-  same path if the leaf remains populated and attributes stay unchanged.
+  An unlinked final inode with at most one mapped extent can be retired
+  from the same path if the leaf remains populated and attributes stay
+  unchanged. Any removed payload is pinned by the retained checkpoint.
 - Validation of a changed namespace can scan the inode tree on one
   worker while the caller decodes the directory tree. The scans own
   separate scratch buffers and finish before link and allocation checks.

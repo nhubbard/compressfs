@@ -2924,9 +2924,11 @@ unsafe fn prepare_indexed_write_delta(
         } else {
             mount.inodes[verified.index]
         };
-        if kind == InodeDeltaKind::Retire
-            && (!edits.is_empty() || expected != prior.record || prior.links != 0
-                || prior.record.allocated != 0 || prior.payload_end != 0
+        let retire = kind == InodeDeltaKind::Retire;
+        if retire
+            && (expected != prior.record || prior.links != 0
+                || (edits.is_empty() && (prior.record.allocated != 0 || prior.payload_end != 0))
+                || edits.iter().any(|edit| edit.payload.is_some())
                 || verified.index + 1 != mount.inodes.len()
                 || mount.orphan_numbers.last() != Some(&expected.number)
                 || mount.orphans.inodes == 0)
@@ -2942,7 +2944,8 @@ unsafe fn prepare_indexed_write_delta(
         if inode.record != expected {
             return Err(euclean());
         }
-        let clipped = expected.size < prior.payload_end;
+        let size = if retire { 0 } else { expected.size };
+        let clipped = size < prior.payload_end;
         if clipped {
             let [edit] = edits else { return Err(euclean()) };
             let old = edit.replaced.ok_or(euclean())?;
@@ -2963,7 +2966,7 @@ unsafe fn prepare_indexed_write_delta(
                 }
                 inode.payload_end = expected.size;
             } else {
-                if expected.size > base || prior.payload.raw + prior.payload.zstd != 1 {
+                if size > base || prior.payload.raw + prior.payload.zstd != 1 {
                     return Err(euclean());
                 }
                 inode.payload_end = 0;
@@ -3013,7 +3016,8 @@ unsafe fn prepare_indexed_write_delta(
                 payload.add(inode.account_extent(key, extent)?)?;
             }
         }
-        if inode.payload.allocated != expected.allocated {
+        let successor_allocated = if retire { 0 } else { expected.allocated };
+        if inode.payload.allocated != successor_allocated {
             return Err(euclean());
         }
 
@@ -3043,13 +3047,13 @@ unsafe fn prepare_indexed_write_delta(
         let (space, gaps, current_gaps) = unsafe { verify_retained_claims(sb, &claims, current_claims, next.capacity, Some(&delta), mount.current_gaps.as_ref()) }?;
         let (logical, allocated) = mount.totals.ok_or(euclean())?;
         let logical = logical.checked_sub(prior.record.size).ok_or(euclean())?
-            .checked_add(if kind == InodeDeltaKind::Retire { 0 } else { expected.size });
+            .checked_add(size);
         let allocated = allocated.checked_sub(prior.record.allocated).ok_or(euclean())?
-            .checked_add(expected.allocated);
+            .checked_add(successor_allocated);
         let totals = logical.zip(allocated);
         let orphan_bytes = if inode.links == 0 {
             mount.orphans.allocated_bytes.checked_sub(prior.record.allocated)
-                .and_then(|bytes| bytes.checked_add(expected.allocated)).ok_or(euclean())?
+                .and_then(|bytes| bytes.checked_add(successor_allocated)).ok_or(euclean())?
         } else {
             mount.orphans.allocated_bytes
         };
@@ -3858,6 +3862,7 @@ unsafe fn stage_indexed_last_extent(
     expected: InodeRecord,
     key: extent_wire::Key,
     remove: bool,
+    kind: InodeDeltaKind,
     scratch: &mut Buffer,
 ) -> Result<KBox<IndexedUpdate>> {
     let current = mount.checkpoint;
@@ -3908,12 +3913,21 @@ unsafe fn stage_indexed_last_extent(
         )?;
         (root, plan, Some(clipped))
     };
-    let inode_root = edit_inode_tree(
-        mount, geometry, expected.number, true, |record| *record = expected,
-        pages, read, || free.next().ok_or(ENOSPC),
-        // SAFETY: The inode path uses the remaining exclusive reservations.
-        |offset, page| unsafe { batch.queue_metadata(sb, offset, page) },
-    )?;
+    let inode_root = if kind == InodeDeltaKind::Retire {
+        stage_inode_paths(
+            current.inode_root, geometry, &[], None, Some(expected.number),
+            pages, read, || free.next().ok_or(ENOSPC),
+            // SAFETY: The inode path uses the remaining exclusive reservations.
+            |offset, page| unsafe { batch.queue_metadata(sb, offset, page) },
+        )?
+    } else {
+        edit_inode_tree(
+            mount, geometry, expected.number, true, |record| *record = expected,
+            pages, read, || free.next().ok_or(ENOSPC),
+            // SAFETY: The inode path uses the remaining exclusive reservations.
+            |offset, page| unsafe { batch.queue_metadata(sb, offset, page) },
+        )?
+    };
     // SAFETY: The device and all reservations are pinned through submission.
     unsafe { batch.submit(sb)? };
     if extent_wire::lookup(extent_root, START, current.capacity, sequence, key, &mut pages[0], read)? != replacement {
@@ -3926,7 +3940,7 @@ unsafe fn stage_indexed_last_extent(
         payload: replacement.map(|extent| PagedClaim::payload(key, extent)),
     };
     // SAFETY: Both checkpoint roots, including the old payload, remain pinned.
-    unsafe { stage_indexed_inode_delta(sb, mount, next, expected, core::slice::from_ref(&edit), InodeDeltaKind::Update, scratch) }
+    unsafe { stage_indexed_inode_delta(sb, mount, next, expected, core::slice::from_ref(&edit), kind, scratch) }
 }
 
 // SAFETY: The caller pins the device and serializes validation and publication.
@@ -3998,7 +4012,7 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
             };
             let key = (number, last_chunk as u32);
             // SAFETY: The device and mount are pinned under the snapshot lock.
-            let staged = unsafe { stage_indexed_last_extent(sb, mount, expected, key, remove_last, scratch)? };
+            let staged = unsafe { stage_indexed_last_extent(sb, mount, expected, key, remove_last, InodeDeltaKind::Update, scratch)? };
             // SAFETY: C lends distinct outputs and takes ownership of the staged update.
             unsafe {
                 prepared.write(KBox::into_raw(staged));
@@ -5532,7 +5546,7 @@ unsafe extern "C" fn cfs_prepare_reap_indexed(
 ) -> i32 {
     // SAFETY: C pins the state, excludes publication, and checked VFS references.
     let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
-    let result = mount.with_write_scratch(WALK_PAGES + INDEXED_METADATA_BATCH_PAGES, |mount, scratch| -> Result {
+    let result = mount.with_write_scratch(WALK_PAGES + INDEXED_METADATA_BATCH_PAGES + 1, |mount, scratch| -> Result {
         let index = mount.inode_index(number)?;
         let orphan = mount.inodes[index];
         if orphan.record.links != 0 {
@@ -5542,6 +5556,21 @@ unsafe extern "C" fn cfs_prepare_reap_indexed(
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
         let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
         let retired_attributes = attributes_after_retirement(sb, mount, number, scratch)?;
+        let local_retire = orphan.fits_timestamps && retired_attributes.is_none()
+            && index + 1 == mount.inodes.len() && inode_leaf_range(mount, index).len() > 1
+            && mount.totals.is_some()
+            // SAFETY: The policy is immutable for this mount.
+            && unsafe { cfs_indexed_cache_namespace_leaves() };
+        if local_retire && orphan.payload_end != 0 && orphan.payload.raw + orphan.payload.zstd == 1 {
+            let key = (number, ((orphan.payload_end - 1) / format::CHUNK as u64) as u32);
+            // SAFETY: Both roots are pinned, and no directory or attribute edits are pending.
+            let staged = unsafe {
+                stage_indexed_last_extent(sb, mount, orphan.record, key, true, InodeDeltaKind::Retire, scratch)?
+            };
+            // SAFETY: C owns the exclusive output slot.
+            unsafe { prepared.write(KBox::into_raw(staged)) };
+            return Ok(());
+        }
         let attribute_records = retired_attributes.as_ref().map(AttributeRows::records).transpose()?;
         let mut offsets = mount.free_offsets()?;
         let mut reserve = || offsets.next().ok_or(ENOSPC);
@@ -5616,13 +5645,7 @@ unsafe extern "C" fn cfs_prepare_reap_indexed(
             extent_root,
             ..current
         };
-        let local_retire = orphan.payload_end == 0 && orphan.record.allocated == 0
-            && orphan.fits_timestamps && attribute_root == mount.attribute_root
-            && index + 1 == mount.inodes.len() && inode_leaf_range(mount, index).len() > 1
-            && mount.totals.is_some()
-            // SAFETY: The policy is immutable for this mount.
-            && unsafe { cfs_indexed_cache_namespace_leaves() };
-        if local_retire {
+        if local_retire && orphan.payload_end == 0 && orphan.record.allocated == 0 {
             // SAFETY: The checkpoint slot and snapshot lock pin both paths.
             let staged = unsafe {
                 stage_indexed_inode_delta(sb, mount, next, orphan.record, &[], InodeDeltaKind::Retire, scratch)?

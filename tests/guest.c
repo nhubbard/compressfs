@@ -6882,6 +6882,10 @@ static void indexed_tmpfile_powercut(bool recovered)
 	      report_metric(root, STATS_XATTR, "retained_payload_bytes") == 4096 &&
 	      fstatfs(root, &space) == 0 && space.f_bavail > 0 && space.f_bavail == space.f_bfree,
 	      "retire the orphan while retaining the preceding checkpoint allocations");
+	const char *safety = getenv("compressfs_test_indexed_safety");
+	if (safety && !strcmp(safety, "2"))
+		check(!io_metric(root, "indexed_prepare_inode_walk_ns"),
+		      "recover the final one-extent orphan from its changed paths");
 	fd = open(ROOT "/replacement", O_CREAT | O_EXCL | O_RDWR, 0644);
 	check(fd >= 0 && fstat(fd, &info) == 0 && info.st_ino == 4 &&
 	      write(fd, "new!", 4) == 4 && fsync(fd) == 0 && close(fd) == 0,
