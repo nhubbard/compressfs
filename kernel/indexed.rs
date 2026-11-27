@@ -4277,7 +4277,7 @@ fn directory_leaf_len(entries: &[Name]) -> usize {
 
 enum NamespaceInodes<'a> {
     All(&'a [InodeRecord]),
-    Paths { updates: &'a [InodeRecord], append: Option<InodeRecord> },
+    Paths { updates: &'a [InodeRecord], append: Option<InodeRecord>, remove: Option<u64> },
 }
 
 /// Copy the union of the affected inode paths. An optional new inode is
@@ -4287,22 +4287,31 @@ fn stage_inode_paths(
     geometry: extent_wire::Geometry,
     updates: &[InodeRecord],
     append: Option<InodeRecord>,
+    remove: Option<u64>,
     pages: &mut [extent_wire::Page],
     mut read: impl FnMut(u64, &mut extent_wire::Page) -> Result,
     mut reserve: impl FnMut() -> Result<u64>,
     mut put: impl FnMut(u64, &extent_wire::Page) -> Result,
 ) -> Result<u64> {
+    struct NodeEdit {
+        first: u64,
+        level: u8,
+        left: Option<Child<'static>>,
+        right: Option<Child<'static>>,
+    }
+
     fn descend(
         address: u64,
         level: Option<u8>,
         updates: &[InodeRecord],
         append: Option<InodeRecord>,
+        remove: Option<u64>,
         geometry: extent_wire::Geometry,
         pages: &mut [extent_wire::Page],
         read: &mut impl FnMut(u64, &mut extent_wire::Page) -> Result,
         reserve: &mut impl FnMut() -> Result<u64>,
         put: &mut impl FnMut(u64, &extent_wire::Page) -> Result,
-    ) -> Result<(u64, Option<Child<'static>>, u8, u64)> {
+    ) -> Result<NodeEdit> {
         let (page, rest) = pages.split_first_mut().ok_or(euclean())?;
         read(address, page)?;
         if level != Some(0) && namespace_tree::is_branch(page) {
@@ -4315,6 +4324,7 @@ fn stage_inode_paths(
             let mut old = branch.children().peekable();
             let first = old.peek().ok_or(euclean())?.lower.number;
             let mut remaining = updates;
+            let mut removal_found = false;
             while let Some(child) = old.next() {
                 let next = old.peek();
                 if remaining.first().is_some_and(|row| row.number < child.lower.number) {
@@ -4326,31 +4336,36 @@ fn stage_inode_paths(
                 let (changes, rest_updates) = remaining.split_at(end);
                 remaining = rest_updates;
                 let insert = append.filter(|_| next.is_none());
-                let mut replacement = child.address;
-                let mut sibling = None;
-                if !changes.is_empty() || insert.is_some() {
-                    let (address, split, _, lower) = descend(
-                        child.address, Some(height - 1), changes, insert,
-                        geometry, rest, read, reserve, put,
-                    )?;
-                    if child.lower.number != lower {
-                        return Err(euclean());
-                    }
-                    replacement = address;
-                    sibling = split;
+                let deletion = remove.filter(|&number| {
+                    child.lower.number <= number
+                        && next.is_none_or(|next| number < next.lower.number)
+                });
+                removal_found |= deletion.is_some();
+                if changes.is_empty() && insert.is_none() && deletion.is_none() {
+                    children.push(Child {
+                        lower: Key { number: child.lower.number, name: &[] },
+                        address: child.address,
+                    }, GFP_KERNEL)?;
+                    continue;
                 }
-                children.push(Child {
-                    lower: Key { number: child.lower.number, name: &[] },
-                    address: replacement,
-                }, GFP_KERNEL)?;
-                if let Some(sibling) = sibling {
-                    children.push(sibling, GFP_KERNEL)?;
+                let edited = descend(
+                    child.address, Some(height - 1), changes, insert, deletion,
+                    geometry, rest, read, reserve, put,
+                )?;
+                if child.lower.number != edited.first {
+                    return Err(euclean());
+                }
+                for replacement in [edited.left, edited.right].into_iter().flatten() {
+                    children.push(replacement, GFP_KERNEL)?;
                 }
             }
             drop(old);
-            if !remaining.is_empty() {
+            if !remaining.is_empty() || (remove.is_some() && !removal_found) {
                 return Err(euclean());
             }
+            let Some(lower) = children.first().map(|child| child.lower) else {
+                return Ok(NodeEdit { first, level: height, left: None, right: None });
+            };
             let count = Branch::fit(&children);
             let (left, right) = children.split_at(count);
             let replacement = reserve()?;
@@ -4364,7 +4379,7 @@ fn stage_inode_paths(
             } else {
                 None
             };
-            return Ok((replacement, split, height, first));
+            return Ok(NodeEdit { first, level: height, left: Some(Child { lower, address: replacement }), right: split });
         }
 
         if level.is_some_and(|level| level != 0) {
@@ -4379,22 +4394,32 @@ fn stage_inode_paths(
         }
         let fits_append = leaf.records().len() < inode_page::MAX_RECORDS;
         let mut replacement = address;
-        if !updates.is_empty() || (append.is_some() && fits_append) {
+        let mut lower = first;
+        if !updates.is_empty() || remove.is_some() || (append.is_some() && fits_append) {
             if !leaf.fits_timestamps() {
                 return Err(euclean());
             }
             let inserted = append.filter(|_| fits_append);
             let mut rows = KVVec::with_capacity(leaf.records().len() + usize::from(inserted.is_some()), GFP_KERNEL)?;
             let mut edits = updates.iter().peekable();
+            let mut removed = false;
             for row in leaf.records() {
+                if remove == Some(row.number) {
+                    removed = true;
+                    continue;
+                }
                 rows.push(edits.next_if(|edit| edit.number == row.number).copied().unwrap_or(row), GFP_KERNEL)?;
             }
-            if edits.next().is_some() {
+            if edits.next().is_some() || (remove.is_some() && !removed) {
                 return Err(euclean());
             }
             if let Some(inode) = inserted {
                 rows.push(inode, GFP_KERNEL)?;
             }
+            let Some(new_first) = rows.first() else {
+                return Ok(NodeEdit { first, level: 0, left: None, right: None });
+            };
+            lower = new_first.number;
             replacement = reserve()?;
             InodeLeaf::encode(page, replacement, START, geometry.capacity, &rows).map_err(|_| euclean())?;
             put(replacement, page)?;
@@ -4408,21 +4433,22 @@ fn stage_inode_paths(
         } else {
             None
         };
-        Ok((replacement, split, 0, first))
+        let left = Child { lower: Key { number: lower, name: &[] }, address: replacement };
+        Ok(NodeEdit { first, level: 0, left: Some(left), right: split })
     }
 
-    let (root, split, level, lower) = descend(
-        current_root, None, updates, append, geometry, pages, &mut read, &mut reserve, &mut put,
+    let edited = descend(
+        current_root, None, updates, append, remove, geometry, pages, &mut read, &mut reserve, &mut put,
     )?;
-    if let Some(right) = split {
+    let left = edited.left.ok_or(euclean())?;
+    if let Some(right) = edited.right {
         let page = pages.first_mut().ok_or(euclean())?;
         let address = reserve()?;
-        let left = Child { lower: Key { number: lower, name: &[] }, address: root };
-        Branch::encode(page, Index::Inode, geometry, address, level + 1, &[left, right])?;
+        Branch::encode(page, Index::Inode, geometry, address, edited.level + 1, &[left, right])?;
         put(address, page)?;
         Ok(address)
     } else {
-        Ok(root)
+        Ok(left.address)
     }
 }
 
@@ -4434,6 +4460,7 @@ fn namespace_inode_updates<'a>(
 ) -> Result<NamespaceInodes<'a>> {
     numbers.sort_unstable();
     let mut previous = 0;
+    let mut remove = None;
     for number in numbers.iter().copied().filter(|&number| number != 0) {
         if number == previous {
             continue;
@@ -4443,9 +4470,10 @@ fn namespace_inode_updates<'a>(
         let updated = edit(inode.record)?;
         if let Some(record) = updated.filter(|_| inode.fits_timestamps) {
             rows.push(record, GFP_KERNEL)?;
+        } else if updated.is_none() && inode.fits_timestamps && remove.is_none() {
+            remove = Some(number);
         } else {
-            // Deleting an inode or expanding a full legacy leaf still
-            // uses the general packer.
+            // Full legacy leaves may require more than one output leaf.
             rows.truncate(0);
             rows.reserve(mount.inodes.len(), GFP_KERNEL)?;
             for inode in &mount.inodes {
@@ -4456,7 +4484,7 @@ fn namespace_inode_updates<'a>(
             return Ok(NamespaceInodes::All(rows));
         }
     }
-    Ok(NamespaceInodes::Paths { updates: rows, append: None })
+    Ok(NamespaceInodes::Paths { updates: rows, append: None, remove })
 }
 
 fn pack_directory(
@@ -4623,8 +4651,8 @@ unsafe fn stage_namespace(
         NamespaceInodes::All(inodes) => {
             pack_inodes(mount, geometry, inodes, &mut pages[0], &mut reserve, &mut put)?
         }
-        NamespaceInodes::Paths { updates, append } => {
-            stage_inode_paths(current.inode_root, geometry, updates, append, pages,
+        NamespaceInodes::Paths { updates, append, remove } => {
+            stage_inode_paths(current.inode_root, geometry, updates, append, remove, pages,
                 &mut read, &mut reserve, &mut put)?
         }
     };
@@ -4767,7 +4795,7 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
         }
         let mut all_inodes = KVVec::new();
         let inodes = if !link && name.is_some() && mounted_parent.fits_timestamps {
-            NamespaceInodes::Paths { updates: core::slice::from_ref(&parent_record), append: Some(new_inode) }
+            NamespaceInodes::Paths { updates: core::slice::from_ref(&parent_record), append: Some(new_inode), remove: None }
         } else {
             all_inodes.reserve(mount.inodes.len().checked_add(usize::from(!link)).ok_or(EOVERFLOW)?, GFP_KERNEL)?;
             for inode in &mount.inodes {
@@ -5159,22 +5187,33 @@ unsafe extern "C" fn cfs_prepare_reap_indexed(
                 },
             )?.root
         };
-        let mut inodes = KVVec::with_capacity(mount.inodes.len().saturating_sub(1), GFP_KERNEL)?;
-        for inode in mount
-            .inodes
-            .iter()
-            .filter(|inode| inode.record.number != number)
-        {
-            inodes.push(inode.record, GFP_KERNEL)?;
-        }
-        let inode_root = pack_inodes(
-            mount,
-            geometry,
-            &inodes,
-            pages.first_mut().ok_or(euclean())?,
-            &mut reserve,
-            &mut put,
-        )?;
+        let inode_root = if orphan.fits_timestamps {
+            stage_inode_paths(
+                current.inode_root, geometry, &[], None, Some(number), pages,
+                |offset, page| {
+                    // SAFETY: The mounted root and read scratch are pinned.
+                    kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
+                },
+                &mut reserve, &mut put,
+            )?
+        } else {
+            let mut inodes = KVVec::with_capacity(mount.inodes.len().saturating_sub(1), GFP_KERNEL)?;
+            for inode in mount
+                .inodes
+                .iter()
+                .filter(|inode| inode.record.number != number)
+            {
+                inodes.push(inode.record, GFP_KERNEL)?;
+            }
+            pack_inodes(
+                mount,
+                geometry,
+                &inodes,
+                pages.first_mut().ok_or(euclean())?,
+                &mut reserve,
+                &mut put,
+            )?
+        };
         let attribute_root = attribute_records.as_deref().map(|records| {
             pack_attributes(
                 geometry, records, pages.first_mut().ok_or(euclean())?, &mut reserve, &mut put,

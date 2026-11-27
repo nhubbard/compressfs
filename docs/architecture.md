@@ -519,9 +519,10 @@ a volume sample.
 - Namespace edits pass only changed directory records to the packer.
   It merges those edits into the affected leaves and reuses the remaining
   leaf addresses. An inode-only edit keeps the existing directory root.
-  Rename and unlink also copy only the affected inode paths when the
-  edited records fit their existing leaves and no inode is removed from
-  the tree.
+  Rename, unlink, rmdir, and orphan retirement also copy only the
+  affected inode paths when the edited records fit their existing
+  leaves. Removing the last record in a leaf drops that leaf and any
+  ancestor that loses its last child.
 - `indexed_claim_reserve_ns` measures reservation of the staged claim map
   when namespace validation reuses a verified snapshot, including the
   attribute-only fast path.
