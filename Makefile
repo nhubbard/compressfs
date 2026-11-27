@@ -425,3 +425,7 @@ vm-nvme-fitrim-4kn: tools module
 .PHONY: vm-nvme-paged-fitrim
 vm-nvme-paged-fitrim: tools module
 	VM_LOG="$${VM_LOG:-build/vm-nvme-paged-fitrim.log}" ./tests/run-vm.sh --nvme-paged-fitrim
+
+.PHONY: vm-filesystem-stress
+vm-filesystem-stress: tools module
+	./tests/run-stress-vm.sh
