@@ -199,32 +199,36 @@ impl<'a> Branch<'a> {
     }
 }
 
-/// Replace one verified directory child while keeping its separator.
+/// Replace verified directory children while keeping their separators.
 #[allow(dead_code, reason = "used by the indexed kernel writer")]
-pub(crate) fn retarget_directory_child(
+pub(crate) fn retarget_directory_children(
     page: &mut Page,
     geometry: Geometry,
     old_address: u64,
     new_address: u64,
-    old_child: u64,
-    new_child: u64,
-    key: Key<'_>,
+    edits: &[(u64, u64, Key<'_>)],
 ) -> Result<(), Invalid> {
     let branch = Branch::decode(page, Index::Directory, geometry, old_address)?;
-    if !geometry.contains_page(new_address) || !geometry.contains_page(new_child)
-        || new_address == old_address || new_address == new_child
-    {
+    if !geometry.contains_page(new_address) || new_address == old_address || edits.len() > 2 {
         return Err(Invalid("invalid directory path reservation"));
     }
-    let mut offset = HEADER;
-    let mut selected = None;
-    for child in branch.children().take_while(|child| child.lower <= key) {
-        selected = Some((offset, child.address));
-        offset += PREFIX + child.lower.name.len();
+    let mut offsets = [0; 2];
+    for (slot, &(old_child, new_child, key)) in offsets.iter_mut().zip(edits) {
+        if !geometry.contains_page(new_child) || new_address == new_child {
+            return Err(Invalid("invalid directory child reservation"));
+        }
+        let mut offset = HEADER;
+        let mut selected = None;
+        for child in branch.children().take_while(|child| child.lower <= key) {
+            selected = Some((offset, child.address));
+            offset += PREFIX + child.lower.name.len();
+        }
+        *slot = selected.filter(|&(_, address)| address == old_child)
+            .ok_or(Invalid("missing directory path child"))?.0;
     }
-    let (offset, _) = selected.filter(|&(_, address)| address == old_child)
-        .ok_or(Invalid("missing directory path child"))?;
-    page[offset + 8..offset + 16].copy_from_slice(&new_child.to_le_bytes());
+    for (&offset, &(_, new_child, _)) in offsets.iter().zip(edits) {
+        page[offset + 8..offset + 16].copy_from_slice(&new_child.to_le_bytes());
+    }
     page[8..16].copy_from_slice(&new_address.to_le_bytes());
     let checksum = crc32(&page[..CRC]);
     page[CRC..].copy_from_slice(&checksum.to_le_bytes());
