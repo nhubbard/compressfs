@@ -2435,6 +2435,21 @@ fn load_namespace(
                 matches.truncate(0);
             }
             if let Some(prior) = prior_namespace {
+                if verify {
+                    let mut count = prior.directory_pages.len();
+                    if claims.is_empty() {
+                        // The parallel walk will append its inode claims here.
+                        count = count.saturating_add(prior.inode_pages.len());
+                    }
+                    let _ = claims.reserve(count.saturating_add(16), GFP_NOWAIT);
+                }
+                if writable {
+                    for (next, old) in mount.directory_branches.iter_mut().zip(&prior.directory_branches) {
+                        if !old.is_empty() {
+                            let _ = next.reserve(old.len().saturating_add(2), GFP_NOWAIT);
+                        }
+                    }
+                }
                 let entries = prior.entries.len().saturating_add(1);
                 let names = prior.names.len().saturating_add(directory_page::NAME_MAX);
                 if mount.entries.capacity() < entries || mount.names.capacity() < names {
