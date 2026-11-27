@@ -8,6 +8,7 @@
 #endif
 #include <linux/capability.h>
 #include <linux/buffer_head.h>
+#include <linux/cpumask.h>
 #include <linux/fs_context.h>
 #include <linux/falloc.h>
 #include <linux/fileattr.h>
@@ -205,6 +206,7 @@ enum cfs_metric {
 	CFS_CHECKPOINT_PUBLISHER_SNAPSHOT_NS,
 	CFS_CHECKPOINT_PUBLISHER_SLOT_NS,
 	CFS_INDEXED_PREPARE_CALLS,
+	CFS_INDEXED_PARALLEL_SCANS,
 	CFS_INDEXED_PREPARE_NS,
 	CFS_INDEXED_PREPARE_PAYLOAD_NS,
 	CFS_INDEXED_PREPARE_VALIDATION_NS,
@@ -300,6 +302,7 @@ struct cfs_sb {
 	wait_queue_head_t checkpoint_wait;
 	bool private_checkpoint;
 	struct task_struct *indexed_prepare_task;
+	struct task_struct *indexed_prepare_worker;
 	u8 *metadata;
 	size_t length;
 	struct cfs_mount_info info;
@@ -452,7 +455,54 @@ static int cfs_publish_checkpoint(struct cfs_sb *s, struct cfs_prepared *prepare
 
 static bool cfs_measuring_indexed_prepare(const struct cfs_sb *s)
 {
-	return READ_ONCE(s->indexed_prepare_task) == current;
+	return READ_ONCE(s->indexed_prepare_task) == current ||
+	       READ_ONCE(s->indexed_prepare_worker) == current;
+}
+
+struct cfs_parallel_job {
+	struct work_struct work;
+	struct cfs_sb *s;
+	void (*run)(void *);
+	void *context;
+	bool measure;
+};
+
+static void cfs_indexed_parallel_worker(struct work_struct *work)
+{
+	struct cfs_parallel_job *job = container_of(work, struct cfs_parallel_job, work);
+	unsigned int nofs = memalloc_nofs_save();
+
+	if (job->measure)
+		WRITE_ONCE(job->s->indexed_prepare_worker, current);
+	job->run(job->context);
+	if (job->measure)
+		WRITE_ONCE(job->s->indexed_prepare_worker, NULL);
+	memalloc_nofs_restore(nofs);
+}
+
+bool cfs_indexed_can_parallel(void)
+{
+	return num_online_cpus() > 1;
+}
+
+void cfs_indexed_parallel(struct super_block *sb, void (*worker)(void *),
+			  void *worker_context, void (*foreground)(void *),
+			  void *foreground_context)
+{
+	struct cfs_sb *s = sb->s_fs_info;
+	struct cfs_parallel_job job = {
+		.s = s,
+		.run = worker,
+		.context = worker_context,
+		.measure = cfs_measuring_indexed_prepare(s),
+	};
+
+	atomic64_inc(&s->metrics[CFS_INDEXED_PARALLEL_SCANS]);
+	INIT_WORK_ONSTACK(&job.work, cfs_indexed_parallel_worker);
+	queue_work(system_unbound_wq, &job.work);
+	foreground(foreground_context);
+	flush_work(&job.work);
+	destroy_work_on_stack(&job.work);
 }
 
 static int cfs_publish_indexed_update(struct cfs_sb *s, struct cfs_indexed_update *prepared,
@@ -4012,6 +4062,7 @@ static int cfs_get_io_stats(const struct xattr_handler *handler, struct dentry *
 		[CFS_CHECKPOINT_PUBLISHER_SNAPSHOT_NS] = "checkpoint_publisher_snapshot_ns",
 		[CFS_CHECKPOINT_PUBLISHER_SLOT_NS] = "checkpoint_publisher_slot_ns",
 		[CFS_INDEXED_PREPARE_CALLS] = "indexed_prepare_calls",
+		[CFS_INDEXED_PARALLEL_SCANS] = "indexed_parallel_scans",
 		[CFS_INDEXED_PREPARE_NS] = "indexed_prepare_ns",
 		[CFS_INDEXED_PREPARE_PAYLOAD_NS] = "indexed_prepare_payload_ns",
 		[CFS_INDEXED_PREPARE_VALIDATION_NS] = "indexed_prepare_validation_ns",

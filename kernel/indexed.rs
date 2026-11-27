@@ -202,6 +202,13 @@ impl IndexedMount {
     }
 
     fn inode_index(&self, number: u64) -> Result<usize> {
+        // Fresh imports assign inode numbers consecutively. Confirm the
+        // direct slot against the actual key so holes retain ordered lookup.
+        if let Some(index) = number.checked_sub(1).and_then(|key| usize::try_from(key).ok()) {
+            if self.inodes.get(index).is_some_and(|inode| inode.record.number == number) {
+                return Ok(index);
+            }
+        }
         self.inodes
             .binary_search_by_key(&number, |inode| inode.record.number)
             .map_err(|_| euclean())
@@ -238,18 +245,43 @@ impl IndexedMount {
         Ok(())
     }
 
-    fn add_entry(&mut self, leaf: u64, entry: DirectoryRecord<'_>) -> Result {
-        let parent = self.inode_index(entry.parent)?;
-        let target = self.inode_index(entry.inode)?;
-        self.account_directory_link(parent, target)?;
+    fn add_entry(&mut self, leaf: u64, entry: DirectoryRecord<'_>, resolve: bool) -> Result {
+        let (parent, target) = if resolve {
+            let parent = self.inode_index(entry.parent)?;
+            let target = self.inode_index(entry.inode)?;
+            self.account_directory_link(parent, target)?;
+            (u32::try_from(parent).map_err(|_| euclean())?, u32::try_from(target).map_err(|_| euclean())?)
+        } else {
+            (0, 0)
+        };
         let start = self.names.len();
         self.names.extend_from_slice(entry.name, GFP_KERNEL)?;
         self.entries.push(Name {
             leaf, parent: entry.parent, inode: entry.inode, start,
-            parent_slot: u32::try_from(parent).map_err(|_| euclean())?,
-            inode_slot: u32::try_from(target).map_err(|_| euclean())?,
+            parent_slot: parent, inode_slot: target,
             len: u8::try_from(entry.name.len()).map_err(|_| euclean())?,
         }, GFP_KERNEL)?;
+        Ok(())
+    }
+
+    fn resolve_directory_links(&mut self) -> Result {
+        let mut last_parent = None;
+        for index in 0..self.entries.len() {
+            let row = &self.entries[index];
+            let parent = match last_parent {
+                Some((number, slot)) if number == row.parent => slot,
+                _ => {
+                    let slot = self.inode_index(row.parent)?;
+                    last_parent = Some((row.parent, slot));
+                    slot
+                }
+            };
+            let target = self.inode_index(row.inode)?;
+            self.account_directory_link(parent, target)?;
+            let row = &mut self.entries[index];
+            row.parent_slot = u32::try_from(parent).map_err(|_| euclean())?;
+            row.inode_slot = u32::try_from(target).map_err(|_| euclean())?;
+        }
         Ok(())
     }
 
@@ -1117,21 +1149,155 @@ impl IndexedMount {
         })
     }
 
-    fn add_loaded_inode(&mut self, record: InodeRecord, leaf: u64, fits_timestamps: bool) -> Result {
-        if (record.is_symlink() && self.checkpoint.format != indexed_checkpoint::IndexedFormat::Extended)
-            || record.number >= self.checkpoint.next_inode
-            || usize::try_from(record.number).is_err()
-        {
-            return Err(euclean());
-        }
-        self.inodes.push(MountedInode {
-            record, leaf, fits_timestamps, parent: None,
-            links: if directory(record) { 2 } else { 0 },
-            rooted: record.number == 1,
-            payload: extent_wire::PayloadTotals::default(), payload_end: 0,
-        }, GFP_KERNEL)?;
-        Ok(())
+}
+
+fn mounted_inode(checkpoint: IndexedCheckpoint, record: InodeRecord, leaf: u64, fits_timestamps: bool) -> Result<MountedInode> {
+    if (record.is_symlink() && checkpoint.format != indexed_checkpoint::IndexedFormat::Extended)
+        || record.number >= checkpoint.next_inode
+        || usize::try_from(record.number).is_err()
+    {
+        return Err(euclean());
     }
+    Ok(MountedInode {
+        record, leaf, fits_timestamps, parent: None,
+        links: if directory(record) { 2 } else { 0 },
+        rooted: record.number == 1,
+        payload: extent_wire::PayloadTotals::default(), payload_end: 0,
+    })
+}
+
+unsafe extern "C" {
+    fn cfs_indexed_can_parallel() -> bool;
+    fn cfs_indexed_parallel(
+        sb: *mut c_void,
+        worker: unsafe extern "C" fn(*mut c_void),
+        worker_context: *mut c_void,
+        foreground: unsafe extern "C" fn(*mut c_void),
+        foreground_context: *mut c_void,
+    );
+}
+
+struct InodeScanDevice(*mut c_void);
+
+// SAFETY: The scoped worker shares only the pinned superblock for buffered
+// reads and atomic accounting. It never borrows the live namespace state.
+unsafe impl Send for InodeScanDevice {}
+
+impl InodeScanDevice {
+    fn scan(self, checkpoint: IndexedCheckpoint, verify: bool, capacity: usize) -> Result<InodeLayout> {
+        let mut scratch = Buffer::new(PAGE * WALK_PAGES)?;
+        scan_inode_layout(
+            self.0, checkpoint, verify, None, capacity,
+            scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
+        )
+    }
+}
+
+// The bridge joins the worker before returning. Only the worker closure and
+// its result cross threads. The foreground keeps its exclusive local borrows.
+fn indexed_parallel<L: Send, R, A: Send, B>(
+    sb: *mut c_void,
+    worker: L,
+    foreground: R,
+) -> Result<(A, B)>
+where
+    L: FnOnce() -> Result<A>,
+    R: FnOnce() -> Result<B>,
+{
+    struct Job<F, T> {
+        run: Option<F>,
+        result: Result<T>,
+    }
+
+    unsafe extern "C" fn invoke<F: FnOnce() -> Result<T>, T>(arg: *mut c_void) {
+        // SAFETY: The bridge calls this once with the matching job and
+        // leaves it exclusively borrowed until the callback returns.
+        let job = unsafe { &mut *arg.cast::<Job<F, T>>() };
+        if let Some(run) = job.run.take() {
+            job.result = run();
+        }
+    }
+
+    let mut worker = Job { run: Some(worker), result: Err(EIO) };
+    let mut foreground = Job { run: Some(foreground), result: Err(EIO) };
+    // SAFETY: The callback arguments refer to distinct live jobs. The
+    // synchronous bridge stops using both jobs before returning.
+    unsafe {
+        cfs_indexed_parallel(
+            sb, invoke::<L, A>, (&mut worker as *mut Job<L, A>).cast(),
+            invoke::<R, B>, (&mut foreground as *mut Job<R, B>).cast(),
+        );
+    }
+    Ok((worker.result?, foreground.result?))
+}
+
+struct InodeLayout {
+    inodes: KVVec<MountedInode>,
+    claims: KVVec<PagedClaim>,
+    height: u8,
+    reuses: u64,
+}
+
+fn scan_inode_layout(
+    sb: *mut c_void,
+    checkpoint: IndexedCheckpoint,
+    verify: bool,
+    cache: Option<&IndexedMount>,
+    capacity: usize,
+    pages: &mut [extent_wire::Page],
+) -> Result<InodeLayout> {
+    let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
+    let mut layout = InodeLayout {
+        inodes: KVVec::with_capacity(capacity, GFP_KERNEL)?,
+        claims: KVVec::new(),
+        height: 0,
+        reuses: 0,
+    };
+    let inode_start = super::monotonic::now_ns();
+    let walked = namespace_tree::walk_nodes(
+        checkpoint.inode_root,
+        Index::Inode,
+        geometry,
+        pages,
+        |offset, page| {
+            // SAFETY: The caller pins the superblock through the inode walk.
+            kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
+        },
+        |address, lower| cache?.cached_inode_leaf(address, lower),
+        |address, level, page| {
+            // The root is visited first and its level determines every leaf depth.
+            if layout.height == 0 {
+                layout.height = level + 1;
+            }
+            if verify {
+                layout.claims.push(
+                    PagedClaim::metadata(address, Index::Inode as u32),
+                    GFP_KERNEL,
+                )?;
+            }
+            match page {
+                Some(namespace_tree::DecodedLeaf::Inode(leaf)) => {
+                    for record in leaf.records() {
+                        layout.inodes.push(mounted_inode(checkpoint, record, address, leaf.fits_timestamps())?, GFP_KERNEL)?;
+                    }
+                }
+                Some(namespace_tree::DecodedLeaf::Cached(rows)) => {
+                    let prior = cache.ok_or(euclean())?;
+                    for inode in &prior.inodes[rows] {
+                        layout.inodes.push(mounted_inode(checkpoint, inode.record, address, inode.fits_timestamps)?, GFP_KERNEL)?;
+                    }
+                    layout.reuses += 1;
+                }
+                None => {}
+                _ => return Err(euclean()),
+            }
+            Ok::<_, kernel::error::Error>(())
+        },
+    );
+    // SAFETY: The device is pinned for the whole verification pass.
+    unsafe { cfs_account_indexed_layout_phase(sb, inode_start, IndexedLayoutPhase::InodeWalk) };
+    walked?;
+    Ok(layout)
 }
 
 fn load_namespace(
@@ -1149,8 +1315,7 @@ fn load_namespace(
 ) -> Result<(IndexedMount, PagedClaims)> {
     // SAFETY: The read-only policy is fixed when the module loads.
     let cache = prior_namespace.filter(|_| unsafe { cfs_indexed_cache_namespace_leaves() });
-    let namespace_source = verified_mount.or(cache);
-    let (mut inode_reuses, mut directory_reuses) = (0, 0);
+    let mut directory_reuses = 0;
     let mut claims = PagedClaims::default();
     let mut mount = IndexedMount {
         verified: verify,
@@ -1159,7 +1324,7 @@ fn load_namespace(
         enforce_acl: false,
         attribute_allocations: KVVec::new(),
         attribute_owners: KVVec::new(),
-        inodes: KVVec::with_capacity(namespace_source.map_or(0, |prior| prior.inodes.len().saturating_add(1)), GFP_KERNEL)?,
+        inodes: KVVec::new(),
         inode_height: 0,
         entries: KVVec::new(),
         directory_branches: core::array::from_fn(|_| KVVec::new()),
@@ -1183,110 +1348,103 @@ fn load_namespace(
         // SAFETY: The block device and exclusive scratch remain live through I/O.
         kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
     };
-    let inode_start = super::monotonic::now_ns();
-    let walked = namespace_tree::walk_nodes(
-        checkpoint.inode_root,
-        Index::Inode,
-        geometry,
-        pages,
-        read,
-        |address, lower| cache?.cached_inode_leaf(address, lower),
-        |address, level, page| {
-            // The root is visited first and its level determines every leaf depth.
-            if mount.inode_height == 0 {
-                mount.inode_height = level + 1;
+    let mut load_directory = |mount: &mut IndexedMount,
+                             claims: &mut KVVec<PagedClaim>,
+                             pages: &mut [extent_wire::Page],
+                             resolve: bool| -> Result {
+        let directory_start = super::monotonic::now_ns();
+        if let Some(previous) = prior_namespace.filter(|previous| {
+            previous.checkpoint.directory_root == checkpoint.directory_root
+        }) {
+            // A verified directory root pins immutable pages. Even a full
+            // allocation census can use those claims and the mounted walk result.
+            claims.extend_from_slice(&previous.directory_pages, GFP_KERNEL)?;
+            mount.reuse_directory_links(previous)?;
+        } else {
+            if let Some(prior) = prior_namespace {
+                mount.entries = KVVec::with_capacity(prior.entries.len().saturating_add(1), GFP_KERNEL)?;
+                mount.names = KVVec::with_capacity(prior.names.len().saturating_add(directory_page::NAME_MAX), GFP_KERNEL)?;
             }
-            if verify {
-                claims.sorted.push(
-                    PagedClaim::metadata(address, Index::Inode as u32),
-                    GFP_KERNEL,
-                )?;
-            }
-            match page {
-                Some(namespace_tree::DecodedLeaf::Inode(leaf)) => {
-                    for record in leaf.records() {
-                        mount.add_loaded_inode(record, address, leaf.fits_timestamps())?;
-                    }
-                }
-                Some(namespace_tree::DecodedLeaf::Cached(rows)) => {
-                    let prior = cache.ok_or(euclean())?;
-                    for inode in &prior.inodes[rows] {
-                        mount.add_loaded_inode(inode.record, address, inode.fits_timestamps)?;
-                    }
-                    inode_reuses += 1;
-                }
-                None => {}
-                _ => return Err(euclean()),
-            }
-            Ok::<_, kernel::error::Error>(())
-        },
-    );
-    // SAFETY: The device is pinned for the whole verification pass.
-    unsafe { cfs_account_indexed_layout_phase(sb, inode_start, IndexedLayoutPhase::InodeWalk) };
-    walked?;
-    mount.inode(1)?;
-    let directory_start = super::monotonic::now_ns();
-    if let Some(previous) = prior_namespace.filter(|previous| {
-        previous.checkpoint.directory_root == checkpoint.directory_root
-    }) {
-        // A verified directory root pins immutable pages. Even a full
-        // allocation census can use those claims and the mounted walk result.
-        claims.sorted.extend_from_slice(&previous.directory_pages, GFP_KERNEL)?;
-        mount.reuse_directory_links(previous)?;
-    } else {
-        if let Some(prior) = namespace_source {
-            mount.entries = KVVec::with_capacity(prior.entries.len().saturating_add(1), GFP_KERNEL)?;
-            mount.names = KVVec::with_capacity(prior.names.len().saturating_add(directory_page::NAME_MAX), GFP_KERNEL)?;
-        }
-        let mut reads = 0;
-        let mut cached_row = 0;
-        let walked = namespace_tree::walk_nodes(
-            checkpoint.directory_root,
-            Index::Directory,
-            geometry,
-            pages,
-            |offset, page| {
-                reads += 1;
-                read(offset, page)
-            },
-            |address, lower| cache?.cached_directory_leaf(address, lower, &mut cached_row),
-            |address, level, page| {
-                if verify {
-                    claims.sorted.push(
-                        PagedClaim::metadata(address, Index::Directory as u32),
-                        GFP_KERNEL,
-                    )?;
-                }
-                match page {
-                    Some(namespace_tree::DecodedLeaf::Directory(leaf)) => {
-                        for entry in leaf.records() {
-                            mount.add_entry(address, entry)?;
-                        }
-                    }
-                    Some(namespace_tree::DecodedLeaf::Cached(rows)) => {
-                        let prior = cache.ok_or(euclean())?;
-                        mount.add_cached_entries(prior, &prior.entries[rows])?;
-                        directory_reuses += 1;
-                    }
-                    None if writable => {
-                        // Preorder traversal reaches each branch before its first entry.
-                        mount.directory_branches[usize::from(level - 1)].push(
-                            DirectoryBranch { first_entry: mount.entries.len(), address },
+            let mut reads = 0;
+            let mut cached_row = 0;
+            let walked = namespace_tree::walk_nodes(
+                checkpoint.directory_root,
+                Index::Directory,
+                geometry,
+                pages,
+                |offset, page| {
+                    reads += 1;
+                    read(offset, page)
+                },
+                |address, lower| cache?.cached_directory_leaf(address, lower, &mut cached_row),
+                |address, level, page| {
+                    if verify {
+                        claims.push(
+                            PagedClaim::metadata(address, Index::Directory as u32),
                             GFP_KERNEL,
                         )?;
                     }
-                    None => {}
-                    _ => return Err(euclean()),
-                }
-                Ok::<_, kernel::error::Error>(())
-            },
-        );
-        // SAFETY: The caller pins the superblock across namespace validation.
-        unsafe { super::cfs_account_indexed_directory_reads(sb, reads) };
-        walked?;
-    }
-    // SAFETY: The device is pinned for the whole verification pass.
-    unsafe { cfs_account_indexed_layout_phase(sb, directory_start, IndexedLayoutPhase::DirectoryWalk) };
+                    match page {
+                        Some(namespace_tree::DecodedLeaf::Directory(leaf)) => {
+                            for entry in leaf.records() {
+                                mount.add_entry(address, entry, resolve)?;
+                            }
+                        }
+                        Some(namespace_tree::DecodedLeaf::Cached(rows)) => {
+                            let prior = cache.ok_or(euclean())?;
+                            mount.add_cached_entries(prior, &prior.entries[rows])?;
+                            directory_reuses += 1;
+                        }
+                        None if writable => {
+                            // Preorder traversal reaches each branch before its first entry.
+                            mount.directory_branches[usize::from(level - 1)].push(
+                                DirectoryBranch { first_entry: mount.entries.len(), address },
+                                GFP_KERNEL,
+                            )?;
+                        }
+                        None => {}
+                        _ => return Err(euclean()),
+                    }
+                    Ok::<_, kernel::error::Error>(())
+                },
+            );
+            // SAFETY: The caller pins the superblock across namespace validation.
+            unsafe { super::cfs_account_indexed_directory_reads(sb, reads) };
+            walked?;
+        }
+        // SAFETY: The device is pinned for the whole verification pass.
+        unsafe { cfs_account_indexed_layout_phase(sb, directory_start, IndexedLayoutPhase::DirectoryWalk) };
+        Ok(())
+    };
+    let inode_capacity = prior_namespace.map_or(0, |prior| prior.inodes.len().saturating_add(1));
+    const PARALLEL_INODE_THRESHOLD: usize = 16_384;
+    let parallel = writable && cache.is_none() && inode_capacity >= PARALLEL_INODE_THRESHOLD
+        && prior_namespace.is_some_and(|prior| prior.checkpoint.directory_root != checkpoint.directory_root)
+        // SAFETY: The query touches only the kernel CPU mask.
+        && unsafe { cfs_indexed_can_parallel() };
+    let inode_reuses = if parallel {
+        let device = InodeScanDevice(sb);
+        let (layout, ()) = indexed_parallel(
+            sb,
+            move || device.scan(checkpoint, verify, inode_capacity),
+            || load_directory(&mut mount, &mut claims.sorted, pages, false),
+        )?;
+        mount.inodes = layout.inodes;
+        mount.inode_height = layout.height;
+        claims.sorted.extend_from_slice(&layout.claims, GFP_KERNEL)?;
+        // Both trees have passed wire validation. Check the relationships
+        // using the successor's inode slots before the checkpoint can publish.
+        unsafe { measure_layout(sb, IndexedLayoutPhase::LinkCheck, || mount.resolve_directory_links()) }?;
+        layout.reuses
+    } else {
+        let layout = scan_inode_layout(sb, checkpoint, verify, cache, inode_capacity, pages)?;
+        mount.inodes = layout.inodes;
+        mount.inode_height = layout.height;
+        claims.sorted = layout.claims;
+        load_directory(&mut mount, &mut claims.sorted, pages, true)?;
+        layout.reuses
+    };
+    mount.inode(1)?;
     // SAFETY: The device remains pinned through namespace validation.
     unsafe { cfs_account_indexed_leaf_reuse(sb, inode_reuses, directory_reuses) };
     // SAFETY: The device remains pinned for the consistency checks.

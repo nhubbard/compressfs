@@ -504,6 +504,12 @@ a volume sample.
 - At both indexed safety levels, an unchanged directory root reuses the
   mounted directory walk. Inode-only edits retain link accounting when
   inode identities and types match and removed inodes have no links.
+- Full validation of a changed namespace can scan the inode tree on one
+  worker while the caller decodes the directory tree. The scans own
+  separate scratch buffers and finish before link and allocation checks.
+  This path is used on multicore systems for large indexed namespaces.
+  `indexed_parallel_scans` counts these validations. Timings for the two
+  scans overlap.
 - Namespace edits pass only changed directory records to the packer.
   It merges those edits into the affected leaves and reuses the remaining
   leaf addresses. An inode-only edit keeps the existing directory root.
