@@ -1403,6 +1403,24 @@ fn carry_extent_owners(
     Ok(())
 }
 
+fn collect_extent_claims(
+    checkpoint: IndexedCheckpoint,
+    geometry: extent_wire::Geometry,
+    pages: &mut [extent_wire::Page],
+    read: impl FnMut(u64, &mut extent_wire::Page) -> Result,
+    mut payload: KVVec<PagedClaim>,
+) -> Result<(KVVec<PagedClaim>, KVVec<PagedClaim>)> {
+    let mut nodes = KVVec::new();
+    extent_wire::walk_items(checkpoint.extent_root, geometry, pages, read, |item| {
+        match item {
+            extent_wire::Item::Node(address) => nodes.push(PagedClaim::node(address), GFP_KERNEL)?,
+            extent_wire::Item::Payload(key, extent) => payload.push(PagedClaim::payload(key, extent), GFP_KERNEL)?,
+        }
+        Ok::<_, kernel::error::Error>(())
+    })?;
+    Ok((payload, nodes))
+}
+
 fn load_namespace(
     sb: *mut c_void,
     checkpoint: IndexedCheckpoint,
@@ -1530,11 +1548,15 @@ fn load_namespace(
     let carry_payload = cache.zip(verified_mount).is_some_and(|(cached, verified)| {
         core::ptr::eq(cached, verified)
     });
-    let parallel = writable && inode_capacity >= PARALLEL_INODE_THRESHOLD
-        && prior_namespace.is_some_and(|prior| prior.checkpoint.directory_root != checkpoint.directory_root)
+    let multicore = writable && inode_capacity >= PARALLEL_INODE_THRESHOLD
         // SAFETY: The query touches only the kernel CPU mask.
         && unsafe { cfs_indexed_can_parallel() };
-    let (inode_reuses, carried_inodes) = if parallel {
+    let directory_changed = prior_namespace.is_some_and(|prior| {
+        prior.checkpoint.directory_root != checkpoint.directory_root
+    });
+    let mut scanned_extents = None;
+    let mut claim_cache = claim_cache;
+    let (inode_reuses, carried_inodes) = if multicore && directory_changed {
         let device = InodeScanDevice(sb);
         let (layout, ()) = indexed_parallel(
             sb,
@@ -1547,6 +1569,24 @@ fn load_namespace(
         // Both trees have passed wire validation. Check the relationships
         // using the successor's inode slots before the checkpoint can publish.
         unsafe { measure_layout(sb, IndexedLayoutPhase::LinkCheck, || mount.resolve_directory_links()) }?;
+        (layout.reuses, layout.carried)
+    } else if multicore && verify && verified_mount.is_none() && !count_claims
+        && checkpoint.extent_root != 0 && prior_namespace.is_some()
+    {
+        let (previous, _) = prior_namespace.and_then(|prior| prior.allocator.as_ref()).ok_or(euclean())?;
+        // SAFETY: A single full census owns the spare map and pins the device.
+        let payload = unsafe { reserve_claim_map(sb, claim_cache.take(), previous.sorted.len()) }?;
+        let device = InodeScanDevice(sb);
+        let (layout, extents) = indexed_parallel(
+            sb,
+            move || device.scan(checkpoint, verify, inode_cache, carry_payload, inode_capacity, spare_inodes),
+            || collect_extent_claims(checkpoint, geometry, pages, read, payload),
+        )?;
+        mount.inodes = layout.inodes;
+        mount.inode_height = layout.height;
+        claims.sorted = layout.claims;
+        load_directory(&mut mount, &mut claims.sorted, pages, true)?;
+        scanned_extents = Some(extents);
         (layout.reuses, layout.carried)
     } else {
         let layout = scan_inode_layout(sb, checkpoint, verify, inode_cache, carry_payload, inode_capacity, spare_inodes, pages)?;
@@ -1627,7 +1667,7 @@ fn load_namespace(
             // SAFETY: The validation pass pins the device and borrows the spare map exclusively.
             claims.sorted = unsafe { reserve_claim_map(sb, claim_cache, capacity) }?;
             expected_claims = Some(capacity);
-        } else if let Some(prior) = prior_namespace {
+        } else if let Some(prior) = prior_namespace.filter(|_| scanned_extents.is_none()) {
             // Full census still reads and validates every extent. The old
             // claim count is just a capacity hint for the new map.
             let (previous, _) = prior.allocator.as_ref().ok_or(euclean())?;
@@ -1675,9 +1715,8 @@ fn load_namespace(
         }
         let (inodes, candidates) = (&mut mount.inodes, &mut mount.recompressible_offsets);
         let mut extent_owner = 0;
-        let mut record_claims = |batch: &[PagedClaim]| -> Result {
+        let mut account_claims = |batch: &[PagedClaim], totals: &mut extent_wire::PayloadTotals| -> Result {
             if verified_mount.is_some() && !rebuild_candidates {
-                claims.sorted.extend_from_slice(batch, GFP_KERNEL)?;
                 return Ok(());
             }
             for claim in batch {
@@ -1701,7 +1740,7 @@ fn load_namespace(
                     };
                     let inode = &mut inodes[index];
                     if verified_mount.is_none() {
-                        claims.payload.add(inode.account_extent(key, extent)?)?;
+                        totals.add(inode.account_extent(key, extent)?)?;
                     }
                     if candidate && inode.links != 0 {
                         if let Some(candidates) = &mut *candidates {
@@ -1710,7 +1749,6 @@ fn load_namespace(
                     }
                 }
             }
-            claims.sorted.extend_from_slice(batch, GFP_KERNEL)?;
             Ok(())
         };
         if let Some(previous) = verified_mount {
@@ -1730,7 +1768,11 @@ fn load_namespace(
                 old_directory,
                 edited_namespace,
                 delta,
-                record_claims,
+                |batch| {
+                    account_claims(batch, &mut claims.payload)?;
+                    claims.sorted.extend_from_slice(batch, GFP_KERNEL)?;
+                    Ok(())
+                },
             );
             // SAFETY: Validation owns a live superblock for metric accounting.
             unsafe { super::cfs_account_indexed_claims(sb, started, false) };
@@ -1738,6 +1780,11 @@ fn load_namespace(
             if expected_claims != Some(claims.sorted.len()) {
                 return Err(euclean());
             }
+        } else if let Some((payload, nodes)) = scanned_extents {
+            account_claims(&payload, &mut claims.payload)?;
+            namespace.extend_from_slice(&nodes, GFP_KERNEL)?;
+            claims.sorted = payload;
+            sort_indexed_claims(sb, &mut claims.sorted, &mut namespace)?;
         } else {
             extent_wire::walk_items(checkpoint.extent_root, geometry, pages, read, |item| {
                 match item {
@@ -1746,7 +1793,10 @@ fn load_namespace(
                         Ok(())
                     }
                     extent_wire::Item::Payload(key, extent) => {
-                        record_claims(core::slice::from_ref(&PagedClaim::payload(key, extent)))
+                        let claim = PagedClaim::payload(key, extent);
+                        account_claims(core::slice::from_ref(&claim), &mut claims.payload)?;
+                        claims.sorted.push(claim, GFP_KERNEL)?;
+                        Ok(())
                     }
                 }
             })?;

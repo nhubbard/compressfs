@@ -512,8 +512,10 @@ a volume sample.
   separate scratch buffers and finish before link and allocation checks.
   This path is used at both safety levels on multicore systems for large
   indexed namespaces. Level 2 can reuse verified leaves in both scans.
-  `indexed_parallel_scans` counts these validations. Timings for the two
-  scans overlap.
+  When the directory is unchanged and the extent tree requires a full
+  scan, extent claim collection can overlap the inode walk instead.
+  Extent ownership and allocation checks run after the scans join.
+  `indexed_parallel_scans` counts both kinds of overlap.
 - Namespace edits pass only changed directory records to the packer.
   It merges those edits into the affected leaves and reuses the remaining
   leaf addresses. An inode-only edit keeps the existing directory root.
