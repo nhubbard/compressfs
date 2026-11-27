@@ -523,6 +523,9 @@ a volume sample.
   affected inode paths when the edited records fit their existing
   leaves. Removing the last record in a leaf drops that leaf and any
   ancestor that loses its last child.
+- At safety level 2, shrinking within the last mapped chunk can update
+  the inode and extent paths while retaining the stored payload and its
+  checksum. The new extent visibility is checked before publication.
 - `indexed_claim_reserve_ns` measures reservation of the staged claim map
   when namespace validation reuses a verified snapshot, including the
   attribute-only fast path.

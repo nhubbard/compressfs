@@ -629,6 +629,9 @@ pub(crate) enum EditGeneration {
     /// The input root is already private to the successor being built.
     #[allow(dead_code, reason = "used by the indexed kernel writer")]
     Staged,
+    /// Shorten visibility while retaining the existing stored payload.
+    #[allow(dead_code, reason = "used by indexed truncation")]
+    Clip,
 }
 
 pub(crate) struct UpdatePath<'a> {
@@ -776,13 +779,21 @@ impl UpdatePath<'_> {
             return Err(Invalid("too many replacement metadata pages").into());
         }
         let sequence = match generation {
-            EditGeneration::Successor => geometry
+            EditGeneration::Successor | EditGeneration::Clip => geometry
                 .sequence
                 .checked_add(1)
                 .ok_or(Invalid("extent checkpoint sequence exhausted"))?,
             EditGeneration::Staged => geometry.sequence,
         };
-        if replacement.generation != sequence {
+        let clip = matches!(generation, EditGeneration::Clip);
+        if clip {
+            if !old.is_some_and(|old| {
+                replacement.visible < old.visible
+                    && replacement == Extent { visible: replacement.visible, ..old }
+            }) {
+                return Err(Invalid("extent clip changes the stored payload").into());
+            }
+        } else if replacement.generation != sequence {
             return Err(Invalid("replacement extent generation does not match edit").into());
         }
         let mut row = [0; LEAF_ROW];
@@ -811,7 +822,7 @@ impl UpdatePath<'_> {
                 let previous_end = previous.offset
                     + u64::from(previous.stored).next_multiple_of(PAGE_SIZE as u64);
                 let previous_payload = previous.offset..previous_end;
-                if (payload.start < previous_payload.end && previous_payload.start < payload.end)
+                if (!clip && payload.start < previous_payload.end && previous_payload.start < payload.end)
                     || metadata.iter().any(|address| previous_payload.contains(address))
                 {
                     return Err(Invalid("replacement reservation overlaps the old payload").into());
@@ -1031,6 +1042,21 @@ impl Reservation {
             }
         }
         None
+    }
+
+    pub(crate) fn metadata_only(
+        offsets: impl IntoIterator<Item = u64>,
+        count: usize,
+    ) -> Option<Self> {
+        if !(1..=MAX_UPDATE_PAGES).contains(&count) {
+            return None;
+        }
+        let mut pages = [0; MAX_UPDATE_PAGES];
+        let mut offsets = offsets.into_iter();
+        for page in &mut pages[..count] {
+            *page = offsets.next()?;
+        }
+        Some(Self { payload: 0, payload_bytes: 0, pages, count })
     }
 
     pub(crate) fn payload_range(&self) -> core::ops::Range<u64> {

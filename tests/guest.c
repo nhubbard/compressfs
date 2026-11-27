@@ -3213,10 +3213,29 @@ static void verify_indexed(void)
 	if (safety && !strcmp(safety, "2"))
 		check(io_metric(root, "indexed_inode_leaf_reuses") > before_retire,
 		      "reuse verified inode leaves even when retirement rebuilds extent claims");
+	fd = open(path, O_RDWR);
+	uint64_t clip_inode_walk = io_metric(root, "indexed_prepare_inode_walk_ns");
+	check(fd >= 0 && fstat(fd, &left) == 0 &&
+	      ftruncate(fd, CHUNK + 1) == 0 && fstat(fd, &right) == 0 &&
+	      right.st_size == CHUNK + 1 && right.st_blocks == left.st_blocks,
+	      "clip the last extent without changing its allocation");
+	if (safety && !strcmp(safety, "2"))
+		check(io_metric(root, "indexed_prepare_inode_walk_ns") == clip_inode_walk,
+		      "verify a single-extent clip from its changed paths");
+	check(ftruncate(fd, CHUNK + 3) == 0 && fsync(fd) == 0 &&
+	      pread(fd, bytes, 3, CHUNK) == 3 && !memcmp(bytes, "l\0\0", 3) &&
+	      close(fd) == 0,
+	      "extending a clipped extent cannot reveal discarded bytes");
 	close(root);
 	check(umount(ROOT) == 0, "unmount indexed inode retirement fixture");
 	if (getenv("compressfs_fsck"))
 		expect_fsck_status("-n", 0);
+	check(mount(LOOP, ROOT, "compressfs", MS_RDONLY, "verify_allocations") == 0,
+	      "remount after clipping and extending the last extent");
+	fd = open_file(path);
+	check(pread(fd, bytes, 3, CHUNK) == 3 && !memcmp(bytes, "l\0\0", 3) &&
+	      close(fd) == 0 && umount(ROOT) == 0,
+	      "the clipped tail remains zero after remount");
 	verify_indexed_unaligned_batch();
 	detach(loop);
 	const char *const damaged_roots[] = {"indexed-bad-newest-root", "indexed-bad-older-root"};
