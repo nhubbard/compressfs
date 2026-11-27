@@ -5481,7 +5481,7 @@ fn plan_directory_leaf<'a>(
     let mut rows = KVVec::new();
     merge_directory_rows(mount, &mount.entries[start..end], edits, &mut rows)?;
     let Some(first) = rows.first() else { return Ok(None) };
-    if first.name.len() != key.1.len() || DirectoryLeaf::fit(&rows) != rows.len() {
+    if first.name.len() > key.1.len() || DirectoryLeaf::fit(&rows) != rows.len() {
         return Ok(None);
     }
     let lower = Key { number: key.0, name: key.1 };

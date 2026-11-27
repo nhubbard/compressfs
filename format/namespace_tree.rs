@@ -207,6 +207,7 @@ pub(crate) struct DirectoryChildSlot {
     pub first: bool,
     offset: usize,
     name_len: usize,
+    records_end: usize,
 }
 
 #[allow(dead_code, reason = "used by the indexed kernel writer")]
@@ -218,6 +219,7 @@ impl Branch<'_> {
             slot = Some(DirectoryChildSlot {
                 address: child.address, first: offset == HEADER, offset,
                 name_len: child.lower.name.len(),
+                records_end: HEADER + self.records.len(),
             });
             offset += PREFIX + child.lower.name.len();
         }
@@ -239,7 +241,15 @@ pub(crate) fn retarget_directory_children(
     {
         return Err(Invalid("invalid directory path reservation"));
     }
-    for &(slot, new_child, lower) in edits {
+    if let [left, right] = edits {
+        if left.0.offset >= right.0.offset {
+            return Err(Invalid("unordered directory child edits"));
+        }
+    }
+    // Shrinking a row shifts later rows. Work right to left so the decoded
+    // offsets for the remaining edits stay valid.
+    let mut records_end = edits[0].0.records_end;
+    for &(slot, new_child, lower) in edits.iter().rev() {
         if !geometry.contains_page(new_child) || new_address == new_child {
             return Err(Invalid("invalid directory child reservation"));
         }
@@ -247,12 +257,23 @@ pub(crate) fn retarget_directory_children(
             return Err(Invalid("directory path child changed"));
         }
         if let Some(lower) = lower {
-            if lower.name.len() != slot.name_len {
-                return Err(Invalid("directory separator length changed"));
+            let length = lower.name.len();
+            if length > slot.name_len {
+                return Err(Invalid("directory separator grew"));
             }
             page[slot.offset..slot.offset + 8].copy_from_slice(&lower.number.to_le_bytes());
             let name = slot.offset + PREFIX;
-            page[name..name + slot.name_len].copy_from_slice(lower.name);
+            if length < slot.name_len {
+                let shrink = slot.name_len - length;
+                for source in name + slot.name_len..records_end {
+                    page[source - shrink] = page[source];
+                }
+                let end = records_end - shrink;
+                page[end..records_end].fill(0);
+                records_end = end;
+                page[slot.offset + 16] = length as u8;
+            }
+            page[name..name + length].copy_from_slice(lower.name);
         }
         page[slot.offset + 8..slot.offset + 16].copy_from_slice(&new_child.to_le_bytes());
     }
