@@ -1497,6 +1497,13 @@ static int cfs_reap_indexed_orphans(struct cfs_sb *s, bool recovering)
 		}
 		s->commit.sequence++;
 		s->info.entries--;
+		/*
+		 * Every published retirement is complete on its own. Let a
+		 * queued snapshot user run before starting another one.
+		 */
+		if (!recovering && (rwsem_is_contended(&s->snapshot_lock) ||
+			    mutex_is_locked(&s->checkpoint_admission)))
+			return 1;
 	}
 	return 0;
 }
@@ -1549,6 +1556,10 @@ unlock:
 	up_write(&s->snapshot_lock);
 	memalloc_nofs_restore(nofs);
 	sb_end_write(sb);
+	if (ret > 0) {
+		queue_delayed_work(system_freezable_wq, &s->orphan_work, 0);
+		return;
+	}
 	if (ret != -EAGAIN)
 		return;
 retry:
