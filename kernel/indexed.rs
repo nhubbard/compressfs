@@ -173,6 +173,7 @@ struct IndexedMount {
     current_gaps: Option<PagedGaps>,
     claim_cache: KVVec<PagedClaim>,
     spare_inodes: KVVec<MountedInode>,
+    spare_directory: (KVVec<Name>, KVVec<u8>),
     encoder: super::zstd::Encoder,
     encode_output: Option<Buffer>,
     write_scratch: Option<Buffer>,
@@ -1499,6 +1500,7 @@ fn load_namespace(
     claim_cache: Option<&mut KVVec<PagedClaim>>,
     delta: Option<&mut ClaimDelta>,
     spare_inodes: KVVec<MountedInode>,
+    spare_directory: (KVVec<Name>, KVVec<u8>),
     pages: &mut [extent_wire::Page],
 ) -> Result<(IndexedMount, PagedClaims)> {
     // SAFETY: The read-only policy is fixed when the module loads.
@@ -1508,6 +1510,7 @@ fn load_namespace(
     });
     let mut directory_reuses = 0;
     let mut claims = PagedClaims::default();
+    let (entries, names) = spare_directory;
     let mut mount = IndexedMount {
         verified: verify,
         checkpoint,
@@ -1517,11 +1520,11 @@ fn load_namespace(
         attribute_owners: KVVec::new(),
         inodes: KVVec::new(),
         inode_height: 0,
-        entries: KVVec::new(),
+        entries,
         directory_branches: core::array::from_fn(|_| KVVec::new()),
         inode_pages: KVVec::new(),
         directory_pages: KVVec::new(),
-        names: KVVec::new(),
+        names,
         space: PagedSpace::default(),
         totals: None,
         orphans: IndexedOrphans::default(),
@@ -1532,6 +1535,7 @@ fn load_namespace(
         current_gaps: None,
         claim_cache: KVVec::new(),
         spare_inodes: KVVec::new(),
+        spare_directory: Default::default(),
         encoder: super::zstd::Encoder::default(),
         encode_output: None,
         write_scratch: None,
@@ -1555,8 +1559,8 @@ fn load_namespace(
             mount.reuse_directory_links(previous)?;
         } else {
             if let Some(prior) = prior_namespace {
-                mount.entries = KVVec::with_capacity(prior.entries.len().saturating_add(1), GFP_KERNEL)?;
-                mount.names = KVVec::with_capacity(prior.names.len().saturating_add(directory_page::NAME_MAX), GFP_KERNEL)?;
+                mount.entries.reserve(prior.entries.len().saturating_add(1), GFP_KERNEL)?;
+                mount.names.reserve(prior.names.len().saturating_add(directory_page::NAME_MAX), GFP_KERNEL)?;
             }
             let mut reads = 0;
             let mut cached_row = 0;
@@ -1919,7 +1923,7 @@ fn load_mount_namespace(
     pages: &mut [extent_wire::Page],
 ) -> Result<(KBox<IndexedMount>, PagedClaims)> {
     let (mut mount, mut claims) =
-        load_namespace(sb, checkpoint, verify, writable, None, None, &[], true, None, None, KVVec::new(), pages)?;
+        load_namespace(sb, checkpoint, verify, writable, None, None, &[], true, None, None, KVVec::new(), Default::default(), pages)?;
     load_attribute_claims(sb, attribute_root, enforce_acl, &mut mount, &mut claims, pages)?;
     Ok((KBox::new(mount, GFP_KERNEL)?, claims))
 }
@@ -2676,6 +2680,11 @@ unsafe fn validate_indexed_update(
     }
     let mut claim_cache = core::mem::take(&mut mount.claim_cache);
     let spare_inodes = core::mem::take(&mut mount.spare_inodes);
+    let spare_directory = if next.directory_root == current.directory_root {
+        Default::default()
+    } else {
+        core::mem::take(&mut mount.spare_directory)
+    };
     let started = super::monotonic::now_ns();
     let checked = (|| -> Result<IndexedMount> {
         let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
@@ -2705,7 +2714,7 @@ unsafe fn validate_indexed_update(
         let (mut updated, mut claims) =
             load_namespace(
                 sb, next, true, true, verified_mount, prior_namespace,
-                tracked_edits, false, Some(&mut claim_cache), use_delta.then_some(&mut delta), spare_inodes, pages,
+                tracked_edits, false, Some(&mut claim_cache), use_delta.then_some(&mut delta), spare_inodes, spare_directory, pages,
             )?;
         if reuse_attributes {
             // Check the assumptions that make the existing owners and ACL
@@ -2774,6 +2783,19 @@ fn apply_indexed_update(mount: &mut IndexedMount, mut updated: IndexedMount) {
         updated.entries = core::mem::take(&mut mount.entries);
         updated.names = core::mem::take(&mut mount.names);
         core::mem::swap(&mut updated.directory_branches, &mut mount.directory_branches);
+        updated.spare_directory = core::mem::take(&mut mount.spare_directory);
+    } else {
+        // The preceding directory rows can become scratch only after commit.
+        const DIRECTORY_SPARE_MAX_BYTES: usize = 64 * 1024 * 1024;
+        let entries_bytes = mount.entries.capacity().saturating_mul(size_of::<Name>());
+        if entries_bytes.saturating_add(mount.names.capacity()) <= DIRECTORY_SPARE_MAX_BYTES {
+            mount.entries.truncate(0);
+            mount.names.truncate(0);
+            updated.spare_directory = (
+                core::mem::take(&mut mount.entries),
+                core::mem::take(&mut mount.names),
+            );
+        }
     }
     // The old table can be recycled only after durable publication. Cap
     // idle memory per mount and let an oversized table drop normally.
