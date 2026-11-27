@@ -240,6 +240,7 @@ struct IndexedMount {
     allocator: Option<(PagedClaims, PagedGaps)>,
     current_gaps: Option<PagedGaps>,
     claim_cache: KVVec<PagedClaim>,
+    namespace_scratch: KVVec<PagedClaim>,
     claim_segments: ClaimSegments,
     spare_inodes: SpareInodes,
     next_spare_matches: KVVec<core::ops::Range<usize>>,
@@ -2387,6 +2388,7 @@ fn load_namespace(
     allow_link_delta: bool,
     count_claims: bool,
     claim_cache: Option<&mut KVVec<PagedClaim>>,
+    namespace_scratch: KVVec<PagedClaim>,
     delta: Option<&mut ClaimDelta>,
     spare_inodes: SpareInodes,
     spare_directory: SpareDirectory,
@@ -2399,7 +2401,7 @@ fn load_namespace(
     });
     let mut directory_reuses = 0;
     let mut directory_runs = KVVec::<CarriedInodes>::new();
-    let mut claims = PagedClaims::default();
+    let mut claims = PagedClaims { sorted: namespace_scratch, ..PagedClaims::default() };
     let SpareDirectory { entries, names, mut matches } = spare_directory;
     // Keep the successor off the stack during recursive namespace walks.
     let mut mount = KBox::new(IndexedMount {
@@ -2426,6 +2428,7 @@ fn load_namespace(
         allocator: None,
         current_gaps: None,
         claim_cache: KVVec::new(),
+        namespace_scratch: KVVec::new(),
         claim_segments: ClaimSegments::default(),
         spare_inodes: SpareInodes::default(),
         next_spare_matches: KVVec::new(),
@@ -2950,6 +2953,11 @@ fn load_namespace(
         }
         let accounting_base = verified_mount.filter(|_| carry_payload && extent_edits.is_empty());
         verify_inode_accounting(mount, accounting_base, &carried_inodes)?;
+        const NAMESPACE_SCRATCH_MAX_BYTES: usize = 4 * 1024 * 1024;
+        if writable && namespace.capacity() <= NAMESPACE_SCRATCH_MAX_BYTES / size_of::<PagedClaim>() {
+            namespace.truncate(0);
+            mount.namespace_scratch = namespace;
+        }
         if !extent_edits.is_empty() {
             mount.next_spare_matches.truncate(0);
         }
@@ -2988,7 +2996,7 @@ fn load_mount_namespace(
     pages: &mut [extent_wire::Page],
 ) -> Result<(KBox<IndexedMount>, PagedClaims)> {
     let (mut mount, mut claims) =
-        load_namespace(sb, checkpoint, verify, writable, None, None, &[], false, true, None, None, SpareInodes::default(), Default::default(), pages)?;
+        load_namespace(sb, checkpoint, verify, writable, None, None, &[], false, true, None, KVVec::new(), None, SpareInodes::default(), Default::default(), pages)?;
     load_attribute_claims(sb, attribute_root, enforce_acl, &mut mount, &mut claims, pages)?;
     Ok((mount, claims))
 }
@@ -3822,6 +3830,7 @@ unsafe fn validate_indexed_update(
         return Err(euclean());
     }
     let mut claim_cache = core::mem::take(&mut mount.claim_cache);
+    let namespace_scratch = core::mem::take(&mut mount.namespace_scratch);
     let spare_inodes = core::mem::take(&mut mount.spare_inodes);
     let spare_directory = if next.directory_root == current.directory_root {
         Default::default()
@@ -3857,7 +3866,7 @@ unsafe fn validate_indexed_update(
         let (mut updated, mut claims) =
             load_namespace(
                 sb, next, true, true, verified_mount, prior_namespace,
-                tracked_edits, allow_link_delta, false, Some(&mut claim_cache), use_delta.then_some(&mut delta), spare_inodes, spare_directory, pages,
+                tracked_edits, allow_link_delta, false, Some(&mut claim_cache), namespace_scratch, use_delta.then_some(&mut delta), spare_inodes, spare_directory, pages,
             )?;
         if reuse_attributes {
             // Check the assumptions that make the existing owners and ACL
