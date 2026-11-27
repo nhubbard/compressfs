@@ -1543,6 +1543,16 @@ fn inode_leaf_range(mount: &IndexedMount, edited: usize) -> core::ops::Range<usi
     first..edited + count
 }
 
+fn local_inode_retirement(mount: &IndexedMount, index: usize) -> bool {
+    const MAX_SHIFTED_INODES: usize = 256;
+    let leaf = inode_leaf_range(mount, index);
+    let suffix = &mount.inodes[index + 1..];
+    // Keep the separator and tree shape. A shifted non-directory cannot
+    // be an ancestor referenced by another cached inode.
+    leaf.start < index && suffix.len() <= MAX_SHIFTED_INODES
+        && suffix.iter().all(|inode| !directory(inode.record))
+}
+
 fn verify_inode_leaf_edit(
     mount: &IndexedMount,
     edited: usize,
@@ -1645,8 +1655,8 @@ fn verify_indexed_write_inode(
                 }
             } else if kind == InodeDeltaKind::Retire {
                 let siblings = &mount.inodes[inode_leaf_range(mount, index)];
-                let (removed, remaining) = siblings.split_last().ok_or(euclean())?;
-                if removed.record != expected || leaf.records().len() != remaining.len()
+                let remaining = siblings.iter().filter(|inode| inode.record.number != expected.number);
+                if mount.inodes[index].record != expected || leaf.records().len() + 1 != siblings.len()
                     || leaf.records().zip(remaining).any(|(record, cached)| {
                         record != cached.record || leaf.fits_timestamps() != cached.fits_timestamps()
                     })
@@ -4038,8 +4048,9 @@ unsafe fn prepare_indexed_write_delta(
             && (expected != prior.record || prior.links != 0
                 || (edits.is_empty() && (prior.record.allocated != 0 || prior.payload_end != 0))
                 || edits.iter().any(|edit| edit.payload.is_some())
-                || verified.index + 1 != mount.inodes.len()
-                || mount.orphan_numbers.last() != Some(&expected.number)
+                || (!edits.is_empty() && verified.index + 1 != mount.inodes.len())
+                || !local_inode_retirement(mount, verified.index)
+                || mount.orphan_numbers.binary_search(&expected.number).is_err()
                 || mount.orphans.inodes == 0)
         {
             return Err(euclean());
@@ -4828,7 +4839,21 @@ unsafe extern "C" fn cfs_apply_update_indexed(
                     }
                     InodeDeltaKind::Append => {}
                     InodeDeltaKind::Retire => {
-                        mount.inodes.truncate(index);
+                        let last = mount.inodes.len() - 1;
+                        if index < last {
+                            mount.inodes.copy_within(index + 1.., index);
+                            mount.spare_inodes.matches.truncate(0);
+                            for level in &mut mount.inode_branches {
+                                let first = level.partition_point(|branch| branch.first_entry <= index);
+                                for branch in &mut level[first..] {
+                                    branch.first_entry -= 1;
+                                }
+                            }
+                        }
+                        mount.inodes.truncate(last);
+                        let orphan = mount.orphan_numbers.binary_search(&write.inode.record.number)
+                            .expect("verified orphan slot");
+                        mount.orphan_numbers.copy_within(orphan + 1.., orphan);
                         mount.orphan_numbers.truncate(mount.orphan_numbers.len() - 1);
                         mount.orphans.inodes -= 1;
                     }
@@ -6992,11 +7017,12 @@ unsafe extern "C" fn cfs_prepare_reap_indexed(
         let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
         let retired_attributes = attributes_after_retirement(sb, mount, number, scratch)?;
         let local_retire = orphan.fits_timestamps() && retired_attributes.is_none()
-            && index + 1 == mount.inodes.len() && inode_leaf_range(mount, index).len() > 1
-            && mount.totals.is_some()
+            && local_inode_retirement(mount, index) && mount.totals.is_some()
             // SAFETY: The policy is immutable for this mount.
             && unsafe { cfs_indexed_cache_namespace_leaves() };
-        if local_retire && orphan.payload_end != 0 && orphan.payload.raw + orphan.payload.zstd == 1 {
+        if local_retire && index + 1 == mount.inodes.len()
+            && orphan.payload_end != 0 && orphan.payload.raw + orphan.payload.zstd == 1
+        {
             let key = (number, ((orphan.payload_end - 1) / format::CHUNK as u64) as u32);
             // SAFETY: Both roots are pinned, and no directory or attribute edits are pending.
             let staged = unsafe {
