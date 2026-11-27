@@ -13,6 +13,7 @@ const CRC: usize = PAGE_SIZE - 4;
 pub const MAX_LINK_TARGET: usize = PAGE_SIZE - 1;
 
 pub const MAX_RECORDS: usize = (CRC - HEADER) / ROW;
+pub(crate) const MAX_LEGACY_RECORDS: usize = (CRC - HEADER) / LEGACY_ROW;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InodeRecord {
@@ -111,9 +112,9 @@ impl<'a> InodeLeaf<'a> {
         capacity: u64,
     ) -> Result<Self, InvalidInodePage> {
         let count = u32_at(page, 16) as usize;
-        let row_size = match &page[..8] {
-            bytes if bytes == LEGACY_MAGIC => LEGACY_ROW,
-            bytes if bytes == MAGIC => ROW,
+        let (row_size, max_records) = match &page[..8] {
+            bytes if bytes == LEGACY_MAGIC => (LEGACY_ROW, MAX_LEGACY_RECORDS),
+            bytes if bytes == MAGIC => (ROW, MAX_RECORDS),
             _ => return Err(InvalidInodePage),
         };
         if u64_at(page, 8) != address
@@ -124,7 +125,7 @@ impl<'a> InodeLeaf<'a> {
             || address
                 .checked_add(PAGE_SIZE as u64)
                 .is_none_or(|end| end > capacity)
-            || !(1..=(CRC - HEADER) / row_size).contains(&count)
+            || !(1..=max_records).contains(&count)
             || u32_at(page, CRC) != crc32(&page[..CRC])
         {
             return Err(InvalidInodePage);

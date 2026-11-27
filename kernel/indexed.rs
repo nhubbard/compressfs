@@ -1294,6 +1294,14 @@ struct InodeLayout {
     carried: KVVec<CarriedInodes>,
 }
 
+fn cached_inode_leaf_len(inodes: &[MountedInode]) -> usize {
+    // Both wire layouts cap the length of a verified leaf.
+    inodes.first().map_or(0, |first| {
+        inodes[..inodes.len().min(inode_page::MAX_LEGACY_RECORDS)]
+            .partition_point(|inode| inode.leaf == first.leaf)
+    })
+}
+
 fn cached_inode_leaf<'a>(
     inodes: &'a [MountedInode],
     address: u64,
@@ -1312,7 +1320,7 @@ fn cached_inode_leaf<'a>(
     {
         return None;
     }
-    let end = start + inodes[start..].partition_point(|inode| inode.leaf == address);
+    let end = start + cached_inode_leaf_len(&inodes[start..]);
     *cursor = end;
     Some(namespace_tree::CachedLeaf {
         first: Key { number: inodes[start].record.number, name: &[] },
@@ -4739,9 +4747,7 @@ fn pack_inodes(
     let mut prior = &mount.inodes[..];
     let mut remaining = inodes;
     while !remaining.is_empty() {
-        let old_count = prior.first().map_or(0, |first| {
-            prior.partition_point(|inode| inode.leaf == first.leaf)
-        });
+        let old_count = cached_inode_leaf_len(prior);
         let (old_leaf, later) = prior.split_at(old_count);
         prior = later;
         // Retain the successor's lower key so retiring an early inode does

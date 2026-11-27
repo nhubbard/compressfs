@@ -46,6 +46,8 @@ pub struct Child<'a> {
 pub struct Branch<'a> {
     pub level: u8,
     records: &'a [u8],
+    first: Key<'a>,
+    last: Key<'a>,
 }
 
 fn u64_at(row: &[u8], offset: usize) -> u64 {
@@ -110,6 +112,7 @@ impl<'a> Branch<'a> {
         }
         let records = &page[HEADER..CRC];
         let mut remaining = records;
+        let mut first = None;
         let mut previous = None;
         for _ in 0..count {
             let (child, next) =
@@ -119,6 +122,7 @@ impl<'a> Branch<'a> {
             {
                 return Err(Invalid("invalid namespace branch child"));
             }
+            first.get_or_insert(child.lower);
             previous = Some(child.lower);
             remaining = next;
         }
@@ -128,6 +132,8 @@ impl<'a> Branch<'a> {
         Ok(Self {
             level,
             records: &records[..records.len() - remaining.len()],
+            first: first.ok_or(Invalid("empty namespace branch"))?,
+            last: previous.ok_or(Invalid("empty namespace branch"))?,
         })
     }
 
@@ -202,12 +208,6 @@ struct Reference<'a> {
 }
 
 impl Reference<'_> {
-    fn validate<'a>(self, mut keys: impl Iterator<Item = Key<'a>>) -> Result<(), Invalid> {
-        let first = keys.next().ok_or(Invalid("empty namespace page"))?;
-        let last = keys.last().unwrap_or(first);
-        self.validate_bounds(first, last)
-    }
-
     fn validate_leaf<'a>(self, mut keys: impl DoubleEndedIterator<Item = Key<'a>>) -> Result<(), Invalid> {
         let first = keys.next().ok_or(Invalid("empty namespace page"))?;
         self.validate_bounds(first, keys.next_back().unwrap_or(first))
@@ -352,7 +352,7 @@ fn walk_selected<'cache, E: From<Invalid>>(
             if reference.level.is_some_and(|level| level != branch.level) {
                 return Err(Invalid("namespace branch level mismatch").into());
             }
-            reference.validate(branch.children().map(|child| child.lower))?;
+            reference.validate_bounds(branch.first, branch.last)?;
             visit(reference.address, branch.level, None)?;
             let mut children = branch.children().peekable();
             while let Some(child) = children.next() {
@@ -496,7 +496,7 @@ pub(crate) fn update_inode<E: From<Invalid>>(
             if reference.level.is_some_and(|level| level != branch.level) {
                 return Err(Invalid("inode branch level mismatch").into());
             }
-            reference.validate(branch.children().map(|child| child.lower))?;
+            reference.validate_bounds(branch.first, branch.last)?;
             let mut children = branch.children().enumerate().peekable();
             let mut selected = None;
             while children
@@ -538,7 +538,7 @@ pub(crate) fn update_inode<E: From<Invalid>>(
             let leaf =
                 InodeLeaf::decode(page, reference.address, geometry.start, geometry.capacity)
                     .map_err(|_| Invalid("invalid inode leaf"))?;
-            reference.validate(leaf.records().map(|inode| Key {
+            reference.validate_leaf(leaf.records().map(|inode| Key {
                 number: inode.number,
                 name: &[],
             }))?;
