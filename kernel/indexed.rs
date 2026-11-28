@@ -4245,7 +4245,7 @@ fn declared_extent_removal_invalid(
         return true;
     }
     if let Some(surviving_end) = surviving_end {
-        let last_mapping = edits.last().and_then(|edit| edit.replaced)
+        let last_mapping = edits.iter().rfind(|edit| edit.payload.is_none()).and_then(|edit| edit.replaced)
             .and_then(|claim| claim.as_payload());
         if surviving_end > u64::from(first) * chunk || surviving_end > expected.size
             || last_mapping.is_none_or(|(key, extent)| {
@@ -4258,11 +4258,22 @@ fn declared_extent_removal_invalid(
         return true;
     }
     let mut previous = None;
-    edits.iter().any(|edit| {
-        let Some((key, _)) = edit.replaced.and_then(|claim| claim.as_payload()) else { return true };
+    edits.iter().enumerate().any(|(index, edit)| {
+        let Some(old) = edit.replaced else { return true };
+        let Some((key, _)) = old.as_payload() else { return true };
+        if let Some(clipped) = edit.payload {
+            let Some((_, extent)) = clipped.as_payload() else { return true };
+            return !shrink || index + 1 != edits.len() || key.0 != expected.number
+                || key.1.checked_add(1) != Some(first)
+                || !clipped.same_allocation(&old)
+                || clipped.visible >= old.visible
+                || u64::from(key.1) * chunk + u64::from(extent.visible) != expected.size
+                || surviving_end != Some(expected.size)
+                || !edit.reservation.payload_range().is_empty();
+        }
         let out_of_order = previous.replace(key).is_some_and(|old| old >= key);
         out_of_order || key.0 != expected.number || !(first..=last).contains(&key.1)
-            || edit.payload.is_some() || !edit.reservation.payload_range().is_empty()
+            || !edit.reservation.payload_range().is_empty()
     })
 }
 
@@ -4427,7 +4438,7 @@ unsafe fn prepare_indexed_write_delta(
                 let (old_key, old) = replaced.as_payload().ok_or(euclean())?;
                 if old_key.0 != expected.number
                     || next_extent.is_some_and(|(key, extent)| {
-                        key != old_key || (!clipped && extent.visible < old.visible)
+                        key != old_key || (!clipped && !explicit_range && extent.visible < old.visible)
                     })
                     || (next_extent.is_none() && !clipped && !explicit_range)
                 {
@@ -5514,27 +5525,27 @@ unsafe fn stage_indexed_remove_extent_rows(
         InodeDeltaKind::RemoveRange { first, last, .. } => (first, last),
         _ => (0, u32::MAX),
     };
-    if matches!(kind, InodeDeltaKind::RemoveRange { shrink: true, .. })
+    let boundary = if matches!(kind, InodeDeltaKind::RemoveRange { shrink: true, .. })
         && !expected.size.is_multiple_of(format::CHUNK as u64)
     {
-        let prior = extent_wire::last_inode_extent_before(
+        extent_wire::last_inode_extent_before(
             current.extent_root, geometry, (expected.number, first_chunk), &mut pages[0], read,
-        )?;
-        if prior.is_some_and(|(key, extent)| {
+        )?.filter(|(key, extent)| {
             u64::from(key.1) * format::CHUNK as u64 + u64::from(extent.visible) > expected.size
-        }) {
-            // Removing complete mappings would leave live bytes past EOF.
-            // Let the general path clip that surviving boundary extent.
-            return Ok(None);
-        }
-    }
+        })
+    } else { None };
+    let removal_limit = if boundary.is_some() {
+        MAX_INDEXED_WRITE_BATCH_CHUNKS - 1
+    } else {
+        MAX_INDEXED_REMOVAL_CHUNKS
+    };
     let range = (expected.number, first_chunk)..=(expected.number, last_chunk);
     let empty = extent_wire::Reservation::metadata_only(core::iter::empty(), 0)
         .ok_or(euclean())?;
     let mut edits = KVVec::new();
     let mut removed = 0u64;
     let walked = extent_wire::walk_inode_range(current.extent_root, geometry, range.clone(), pages, read, |key, extent| {
-        if edits.len() == MAX_INDEXED_REMOVAL_CHUNKS {
+        if edits.len() == removal_limit {
             return Err(E2BIG);
         }
         let claim = PagedClaim::payload(key, extent);
@@ -5559,6 +5570,9 @@ unsafe fn stage_indexed_remove_extent_rows(
         expected.allocated = expected.allocated.checked_sub(removed).ok_or(euclean())?;
     } else if edits.len() != full_count || edits.is_empty() {
         return Err(euclean());
+    }
+    if boundary.is_some() && !indexed_extent_removal_headroom(mount, edits.len() + 1) {
+        return Ok(None);
     }
 
     let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
@@ -5611,11 +5625,39 @@ unsafe fn stage_indexed_remove_extent_rows(
             written[..written_count].iter().copied(), written_count,
         ).ok_or(euclean())?;
         consumed += count;
-        if consumed < edits.len() {
+        if consumed < edits.len() || boundary.is_some() {
             // The next lookup reads the private root. Reservations are
             // never reused by this transaction, even for superseded pages.
             unsafe { batch.flush_metadata(sb)? };
         }
+    }
+    let mut clipped = None;
+    if let Some((key, old)) = boundary {
+        let [page, sibling, ancestors @ ..] = pages else { return Err(euclean()) };
+        let path = extent_wire::update_path::<kernel::error::Error>(
+            extent_root, geometry, key, false, page, ancestors, read,
+        )?;
+        if path.old() != Some(old) {
+            return Err(euclean());
+        }
+        let extent = extent_wire::Extent { visible: (expected.size % format::CHUNK as u64) as u32, ..old };
+        let plan = extent_wire::Reservation::metadata_only(&mut free, path.required()).ok_or(ENOSPC)?;
+        let replacement = PagedClaim::payload(key, extent);
+        let mut edit = IndexedExtentEdit {
+            reservation: plan, obsolete: [0; extent_wire::MAX_LEVEL as usize + 1],
+            obsolete_count: 0, replaced: Some(PagedClaim::payload(key, old)), payload: Some(replacement),
+        };
+        extent_root = path.replace(
+            extent, extent_wire::EditGeneration::Clip, plan.metadata(), sibling, read,
+            // SAFETY: The transaction exclusively owns the metadata reservations.
+            |offset, page| unsafe { batch.queue_metadata(sb, offset, page) },
+            |offset| {
+                edit.obsolete[edit.obsolete_count] = offset;
+                edit.obsolete_count += 1;
+            },
+        )?;
+        edits.push(edit, GFP_KERNEL)?;
+        clipped = Some((key, extent));
     }
     let inode_root = if kind == InodeDeltaKind::Retire {
         stage_inode_paths(
@@ -5634,6 +5676,11 @@ unsafe fn stage_indexed_remove_extent_rows(
     };
     // SAFETY: The transaction owns all written pages until submission finishes.
     unsafe { batch.submit(sb)? };
+    if let Some((key, extent)) = clipped {
+        if extent_wire::lookup(extent_root, START, current.capacity, sequence, key, &mut pages[0], read)? != Some(extent) {
+            return Err(euclean());
+        }
+    }
     extent_wire::walk_inode_range(extent_root, successor, range, pages, read, |_, _| {
         Err::<(), _>(euclean())
     })?;
