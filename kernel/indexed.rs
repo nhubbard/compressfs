@@ -351,6 +351,7 @@ struct IndexedMount {
     encode_output: Option<Buffer>,
     write_scratch: Option<Buffer>,
     checkpoint_slot: Option<Buffer>,
+    attribute_staging: Option<Buffer>,
 }
 
 impl IndexedMount {
@@ -2808,6 +2809,7 @@ fn load_namespace(
         encode_output: None,
         write_scratch: None,
         checkpoint_slot: None,
+        attribute_staging: None,
     }, GFP_KERNEL)?;
     let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
     let read = |offset, page: &mut extent_wire::Page| {
@@ -3785,7 +3787,12 @@ unsafe extern "C" fn cfs_prepare_set_indexed_attrs(
             let mut batch = if full_validation {
                 IndexedWriteBatch::from_storage(IndexedBatchStorage::Borrowed(staging), None)?
             } else {
-                IndexedWriteBatch::new(usize::from(mount.inode_height), None)?
+                let bytes = usize::from(mount.inode_height) * PAGE;
+                let buffer = match mount.attribute_staging.take() {
+                    Some(buffer) if buffer.bytes().len() >= bytes => buffer,
+                    _ => Buffer::new(bytes)?,
+                };
+                IndexedWriteBatch::from_storage(IndexedBatchStorage::Owned(buffer), None)?
             };
             let mut free = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
             let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
@@ -3885,16 +3892,23 @@ unsafe extern "C" fn cfs_finish_staged_indexed_attrs(
     prepared: *mut *mut IndexedUpdate,
 ) -> i32 {
     // SAFETY: C transfers the unique staged allocation back even if I/O failed.
-    let staged = unsafe { KBox::from_raw(staged) };
-    if write_status != 0 {
-        return write_status;
-    }
+    let mut staged = unsafe { KBox::from_raw(staged) };
     // SAFETY: C reacquired the exclusive snapshot lock and still owns the checkpoint slot.
     let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
-    let result = mount.with_write_scratch(WALK_PAGES, |mount, scratch| {
-        // SAFETY: The completed writes and reserved blocks still belong to this transaction.
-        unsafe { prepare_indexed_attrs(sb, mount, &staged, validate_changed_path, scratch, prepared) }
-    });
+    let result = if write_status != 0 {
+        Err(kernel::error::Error::from_errno(write_status))
+    } else {
+        mount.with_write_scratch(WALK_PAGES, |mount, scratch| {
+            // SAFETY: The completed writes and reserved blocks still belong to this transaction.
+            unsafe { prepare_indexed_attrs(sb, mount, &staged, validate_changed_path, scratch, prepared) }
+        })
+    };
+    // The staged pages are no longer needed after validation or an I/O error.
+    // Each queued page is overwritten before the next submission.
+    let storage = core::mem::replace(&mut staged.batch.staged, IndexedBatchStorage::Borrowed(&mut []));
+    if let IndexedBatchStorage::Owned(buffer) = storage {
+        mount.attribute_staging = Some(buffer);
+    }
     result.map_or_else(|error| error.to_errno(), |()| 1)
 }
 
@@ -4438,6 +4452,7 @@ fn apply_indexed_update(mount: &mut IndexedMount, mut updated: KBox<IndexedMount
     updated.encoder = core::mem::take(&mut mount.encoder);
     updated.encode_output = mount.encode_output.take();
     updated.write_scratch = mount.write_scratch.take();
+    updated.attribute_staging = mount.attribute_staging.take();
     if updated.recompressible_offsets.is_none() {
         updated.recompressible_offsets = mount.recompressible_offsets.take();
     }
