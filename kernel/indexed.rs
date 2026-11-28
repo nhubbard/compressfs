@@ -7,6 +7,7 @@ use super::{
 use core::{ffi::c_void, mem::size_of, ptr, slice};
 use kernel::{
     alloc::{flags::{GFP_KERNEL, GFP_NOWAIT}, KBox, KVVec},
+    init::InPlaceInit,
     error::{
         code::{
             E2BIG, EEXIST, EFBIG, EINVAL, EIO, ENOENT, ENOSPC, ENXIO, EOVERFLOW, ERANGE, EROFS,
@@ -359,7 +360,7 @@ impl IndexedMount {
         self.checkpoint_slot.take().map_or_else(|| Buffer::new(PAGE), Ok)
     }
 
-    fn free_offsets(&self) -> Result<impl Iterator<Item = u64> + '_> {
+    fn free_offsets(&self) -> Result<impl Iterator<Item = u64> + Send + '_> {
         let (_, gaps) = self.allocator.as_ref().ok_or(EROFS)?;
         Ok(gaps.iter().cloned().flat_map(|range| range.step_by(PAGE)))
     }
@@ -7553,6 +7554,41 @@ impl IndexedMount {
     }
 }
 
+const NAMESPACE_STAGE_PAGES: usize = WALK_PAGES + INDEXED_METADATA_BATCH_PAGES;
+
+fn namespace_stage_pages() -> usize {
+    // SAFETY: The helper reads only the online CPU mask.
+    NAMESPACE_STAGE_PAGES * if unsafe { cfs_indexed_can_split_scan() } { 2 } else { 1 }
+}
+
+impl InodeScanDevice {
+    fn stage_namespace_path(
+        self,
+        root: u64,
+        geometry: extent_wire::Geometry,
+        updates: &[InodeRecord],
+        append: Option<InodeRecord>,
+        remove: Option<u64>,
+        scratch: &mut [extent_wire::Page],
+        reserve: impl FnMut() -> Result<u64>,
+    ) -> Result<u64> {
+        let (pages, staging) = scratch.split_at_mut(WALK_PAGES);
+        let mut batch = IndexedWriteBatch::from_storage(IndexedBatchStorage::Borrowed(staging), None)?;
+        let read = |offset, page: &mut extent_wire::Page| {
+            // SAFETY: The pinned transaction owns the scratch buffer.
+            kernel::error::to_result(unsafe { cfs_read_bytes(self.0, offset, page.as_mut_ptr(), PAGE) })
+        };
+        let put = |offset, page: &extent_wire::Page| {
+            // SAFETY: The shared allocator issues each reservation once.
+            unsafe { batch.queue_metadata(self.0, offset, page) }
+        };
+        let next = stage_inode_paths(root, geometry, updates, append, remove, pages, read, reserve, put)?;
+        // SAFETY: The worker and its reservations are pinned until this returns.
+        unsafe { batch.submit(self.0)? };
+        Ok(next)
+    }
+}
+
 // SAFETY: The caller pins sb and serializes the free-space reservations.
 // `free` must yield unique blocks outside both retained checkpoints and any
 // pages already staged by the transaction.
@@ -7563,22 +7599,57 @@ unsafe fn stage_namespace(
     edits: &[DirectoryEdit<'_>],
     attributes: Option<&[super::attribute_page::Attribute<'_>]>,
     scratch: &mut Buffer,
-    free: &mut impl Iterator<Item = u64>,
+    free: &mut (impl Iterator<Item = u64> + Send),
 ) -> Result<(u64, u64, Option<u64>, Option<DirectorySplit>)> {
-    let (pages, staging) = scratch.bytes_mut().as_chunks_mut::<PAGE>().0
+    let current = mount.checkpoint;
+    let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+    let pack_start = super::monotonic::now_ns();
+    let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
+    if let NamespaceInodes::Paths { updates, append, remove } = &inodes {
+        // SAFETY: This query reads only the online CPU mask.
+        if !edits.is_empty() && attributes.is_none() && unsafe { cfs_indexed_can_split_scan() }
+            && pages.len() >= 2 * NAMESPACE_STAGE_PAGES
+        {
+            let (inode, directory) = pages[..2 * NAMESPACE_STAGE_PAGES].split_at_mut(NAMESPACE_STAGE_PAGES);
+            let allocator = KBox::pin_init(kernel::new_mutex!(free), GFP_KERNEL)?;
+            let allocator = allocator.as_ref().get_ref();
+            let reserve = || allocator.lock().next().ok_or(ENOSPC);
+            let device = InodeScanDevice(sb);
+            let (inode_root, (directory_root, split)) = indexed_parallel(sb, false,
+                || device.stage_namespace_path(current.inode_root, geometry, updates, *append, *remove, inode, reserve),
+                || {
+                    let (pages, staging) = directory.split_at_mut(WALK_PAGES);
+                    let mut batch = IndexedWriteBatch::from_storage(IndexedBatchStorage::Borrowed(staging), None)?;
+                    let read = |offset, page: &mut extent_wire::Page| {
+                        // SAFETY: The mounted checkpoint pins the old namespace pages.
+                        kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
+                    };
+                    let put = |offset, page: &extent_wire::Page| {
+                        // SAFETY: The shared allocator issues each reservation once.
+                        unsafe { batch.queue_metadata(sb, offset, page) }
+                    };
+                    let mut split = None;
+                    let root = pack_directory(mount, geometry, edits, pages, read, reserve, put, &mut split)?;
+                    // SAFETY: The device and reserved pages stay pinned through submission.
+                    unsafe { batch.submit(sb)? };
+                    Ok((root, split))
+                })?;
+            // SAFETY: The device stays live until both jobs have joined.
+            unsafe { cfs_account_indexed_layout_phase(sb, pack_start, IndexedLayoutPhase::NamespacePack) };
+            return Ok((inode_root, directory_root, None, split));
+        }
+    }
+    let (pages, staging) = pages
         .split_at_mut_checked(WALK_PAGES).ok_or(euclean())?;
     let storage = IndexedBatchStorage::Borrowed(
         staging.get_mut(..INDEXED_METADATA_BATCH_PAGES).ok_or(euclean())?,
     );
     let mut batch = IndexedWriteBatch::from_storage(storage, None)?;
-    let current = mount.checkpoint;
-    let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
     let mut reserve = || free.next().ok_or(ENOSPC);
     let mut put = |offset, page: &extent_wire::Page| {
         // SAFETY: Every page is reserved outside the retained roots.
         unsafe { batch.queue_metadata(sb, offset, page) }
     };
-    let pack_start = super::monotonic::now_ns();
     let mut read = |offset, page: &mut extent_wire::Page| {
         // SAFETY: The mounted checkpoint pins the old namespace pages.
         kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
@@ -7695,7 +7766,7 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
 ) -> i32 {
     // SAFETY: The caller holds the exclusive snapshot lock and pins the mount.
     let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
-    let pages = (WALK_PAGES + INDEXED_METADATA_BATCH_PAGES)
+    let pages = namespace_stage_pages()
         .max(2 + usize::from(extent_wire::MAX_LEVEL));
     let result = mount.with_write_scratch(pages, |mount, scratch| -> Result {
         // SAFETY: C pins the VFS entry through the call.
@@ -8916,7 +8987,7 @@ unsafe extern "C" fn cfs_prepare_indexed_rename(
 ) -> i32 {
     // SAFETY: The caller holds the exclusive snapshot lock and pins the mount.
     let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
-    let pages = WALK_PAGES + INDEXED_METADATA_BATCH_PAGES;
+    let pages = namespace_stage_pages();
     let result = mount.with_write_scratch(pages, |mount, scratch| -> Result {
         // SAFETY: C pins both VFS entries through the call.
         let (source, target) = unsafe { (&*source, &*target) };
@@ -9047,7 +9118,7 @@ unsafe extern "C" fn cfs_prepare_indexed_remove(
 ) -> i32 {
     // SAFETY: The caller holds the exclusive snapshot lock and pins the mount.
     let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
-    let pages = WALK_PAGES + INDEXED_METADATA_BATCH_PAGES;
+    let pages = namespace_stage_pages();
     let result = mount.with_write_scratch(pages, |mount, scratch| -> Result {
         // SAFETY: C pins the VFS entry through the call.
         let entry = unsafe { &*entry };
