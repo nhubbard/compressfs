@@ -161,9 +161,62 @@ struct Name {
 
 const _: () = assert!(directory_page::MAX_RECORDS <= u8::MAX as usize);
 
+// Keep logical row positions independent of the buffers' front headroom.
+#[derive(Default)]
+struct DirectoryRows {
+    storage: KVVec<Name>,
+    first: usize,
+}
+
+impl core::ops::Deref for DirectoryRows {
+    type Target = [Name];
+    fn deref(&self) -> &[Name] {
+        &self.storage[self.first..]
+    }
+}
+
+impl core::ops::DerefMut for DirectoryRows {
+    fn deref_mut(&mut self) -> &mut [Name] {
+        &mut self.storage[self.first..]
+    }
+}
+
+impl DirectoryRows {
+    fn capacity(&self) -> usize { self.storage.capacity() - self.first }
+    fn reserve(&mut self, extra: usize, flags: kernel::alloc::Flags) -> Result {
+        Ok(self.storage.reserve(extra, flags)?)
+    }
+    fn truncate(&mut self, len: usize) {
+        if len == 0 { self.first = 0; }
+        self.storage.truncate(self.first + len);
+    }
+    fn resize(&mut self, len: usize, row: Name, flags: kernel::alloc::Flags) -> Result {
+        Ok(self.storage.resize(self.first + len, row, flags)?)
+    }
+    fn push(&mut self, row: Name, flags: kernel::alloc::Flags) -> Result {
+        Ok(self.storage.push(row, flags)?)
+    }
+    fn ensure_front(&mut self) -> Result {
+        if self.first == 0 {
+            let Some(&first) = self.storage.first() else { return Ok(()) };
+            let len = self.storage.len();
+            const HEADROOM: usize = 128;
+            self.storage.resize(len + HEADROOM, first, GFP_KERNEL)?;
+            self.storage.copy_within(..len, HEADROOM);
+            self.first = HEADROOM;
+        }
+        Ok(())
+    }
+    fn move_prefix(&mut self, count: usize, row_shift: isize) {
+        let next = self.first.wrapping_add_signed(-row_shift);
+        self.storage.copy_within(self.first..self.first + count, next);
+        self.first = next;
+    }
+}
+
 #[derive(Default)]
 struct SpareDirectory {
-    entries: KVVec<Name>,
+    entries: DirectoryRows,
     names: KVVec<u8>,
     matches: KVVec<CarriedInodes>,
 }
@@ -229,7 +282,7 @@ struct IndexedMount {
     inodes: KVVec<MountedInode>,
     inode_height: u8,
     inode_branches: InodeBranches,
-    entries: KVVec<Name>,
+    entries: DirectoryRows,
     directory_branches: NamespaceBranches,
     inode_pages: KVVec<PagedClaim>,
     directory_pages: KVVec<PagedClaim>,
@@ -580,7 +633,7 @@ impl IndexedMount {
             let extending = cursor.rows == self.entries.len();
             let slots = if extending {
                 self.entries.reserve(rows.len(), GFP_KERNEL)?;
-                &mut self.entries.spare_capacity_mut()[..rows.len()]
+                &mut self.entries.storage.spare_capacity_mut()[..rows.len()]
             } else {
                 let end = cursor.rows.checked_add(rows.len()).ok_or(EOVERFLOW)?;
                 if end > self.entries.len() {
@@ -616,7 +669,7 @@ impl IndexedMount {
             }
             if extending {
                 // SAFETY: Every slot in the reserved run has been initialized.
-                unsafe { self.entries.inc_len(rows.len()) };
+                unsafe { self.entries.storage.inc_len(rows.len()) };
             }
             cursor.rows += rows.len();
             return Ok(());
@@ -689,7 +742,7 @@ impl IndexedMount {
         for inode in &mut self.inodes {
             reset_inode_links(inode);
         }
-        for entry in &prior.entries {
+        for entry in prior.entries.iter() {
             let parent = self.inode_index_from_hint(entry.parent, entry.parent_slot)?;
             let target = self.inode_index_from_hint(entry.inode, entry.inode_slot)?;
             self.account_directory_link(parent, target)?;
@@ -2613,7 +2666,7 @@ fn load_namespace(
                 if bytes > DIRECTORY_SPARE_MAX_BYTES / 2 {
                     let entries_limit = DIRECTORY_SPARE_MAX_BYTES
                         .saturating_sub(names.max(mount.names.capacity())) / size_of::<Name>();
-                    reserve_large_directory(&mut mount.entries, entries, entries_limit)?;
+                    reserve_large_directory(&mut mount.entries.storage, entries + mount.entries.first, entries_limit + mount.entries.first)?;
                     let names_limit = DIRECTORY_SPARE_MAX_BYTES
                         .saturating_sub(mount.entries.capacity().saturating_mul(size_of::<Name>()));
                     reserve_large_directory(&mut mount.names, names, names_limit)?;
@@ -7456,6 +7509,7 @@ struct LocalNameEdit {
     created: Option<(MountedInode, usize)>,
     removed_directory_parent: Option<usize>,
     row_shift: isize,
+    move_prefix: bool,
 }
 
 impl LocalNameEdit {
@@ -7532,12 +7586,18 @@ impl LocalNameEdit {
         // Row and name storage can move independently. Only split large
         // suffixes so worker scheduling does not dominate nearby edits.
         // SAFETY: The capability query only reads the kernel CPU mask.
-        let parallel = row_shift != 0 && mount.entries.len().saturating_sub(old_end) >= 131_072
+        let parallel = !self.move_prefix && row_shift != 0 && mount.entries.len().saturating_sub(old_end) >= 131_072
             && unsafe { cfs_indexed_can_split_scan() };
+        let prefix_name_begin = mount.entries.first().map_or(0, |row| row.start);
         let entries = &mut mount.entries;
         let names = &mut mount.names;
         let mut move_rows = || {
-            if row_shift != 0 {
+            if self.move_prefix {
+                entries.move_prefix(range.start, row_shift);
+                for entry in &mut entries[..range.start] {
+                    entry.start = entry.start.wrapping_add_signed(-shift);
+                }
+            } else if row_shift != 0 {
                 let len = entries.len();
                 if row_shift > 0 {
                     entries.resize(len + 1, self.directory[0], GFP_KERNEL)
@@ -7587,6 +7647,14 @@ impl LocalNameEdit {
             Ok(())
         };
         let mut move_names = || {
+            if self.move_prefix {
+                let old_begin = prefix_name_begin;
+                let next_begin = old_begin.wrapping_add_signed(-shift);
+                names.copy_within(old_begin..self.name_start, next_begin);
+                let new_start = self.old_name_end - self.names.len();
+                names[new_start..self.old_name_end].copy_from_slice(&self.names);
+                return Ok(());
+            }
             if shift != 0 {
                 let old_len = names.len();
                 let new_len = old_len.wrapping_add_signed(shift);
@@ -7907,7 +7975,7 @@ unsafe fn prepare_local_name_edit(
     if mount.claim_segments.0.len() >= 128 || records.len() != 2 - usize::from(removal.is_some()) {
         return Ok(false);
     }
-    if change != LocalNameChange::Rename {
+    let move_prefix = if change != LocalNameChange::Rename {
         let [edit] = edits else { return Err(euclean()) };
         // Bound bytes moved while holding the checkpoint lock. Small
         // systems keep the short suffix limit and use the existing scan.
@@ -7922,8 +7990,34 @@ unsafe fn prepare_local_name_edit(
             Err(slot) if !edit.remove => slot,
             _ => return Err(euclean()),
         };
-        if mount.entries.len() - slot > max_shifted_names {
+        let suffix = mount.entries.len() - slot;
+        if suffix <= max_shifted_names {
+            false
+        } else if slot <= 4096 {
+            true
+        } else {
             return Ok(false);
+        }
+    } else {
+        false
+    };
+    if move_prefix {
+        // Headroom is optional. A failed resize can use the full walk.
+        if mount.entries.ensure_front().is_err() {
+            return Ok(false);
+        }
+        let beginning = mount.entries.first().ok_or(euclean())?.start;
+        if beginning < directory_page::NAME_MAX {
+            const HEADROOM: usize = 32 * 1024;
+            let end = mount.names.len();
+            if mount.names.resize(end.checked_add(HEADROOM).ok_or(EOVERFLOW)?, 0, GFP_KERNEL).is_err() {
+                return Ok(false);
+            }
+            mount.names.copy_within(beginning..end, beginning + HEADROOM);
+            for row in mount.entries.iter_mut() {
+                row.start += HEADROOM;
+            }
+            mount.spare_directory.matches.truncate(0);
         }
     }
     let link = if let LocalNameChange::Link(number) = change {
@@ -8047,6 +8141,7 @@ unsafe fn prepare_local_name_edit(
     } else {
         None
     };
+    let new_name_start = if move_prefix { old_name_end - new_name_len } else { name_start };
     let mut names = KVVec::with_capacity(new_name_len, GFP_KERNEL)?;
     let count = plan.rows.len();
     let mut directory = KVVec::with_capacity(count, GFP_KERNEL)?;
@@ -8059,7 +8154,7 @@ unsafe fn prepare_local_name_edit(
         };
         let inode_slot = u32::try_from(inode_slot).map_err(|_| euclean())?;
         directory.push(Name { leaf, parent: row.parent, inode: row.inode, parent_slot, inode_slot,
-            start: name_start + names.len(), len: row.name.len() as u8, leaf_remaining: (count - index) as u8 }, GFP_KERNEL)?;
+            start: new_name_start + names.len(), len: row.name.len() as u8, leaf_remaining: (count - index) as u8 }, GFP_KERNEL)?;
         names.extend_from_slice(row.name, GFP_KERNEL)?;
     }
     drop(plan);
@@ -8073,9 +8168,11 @@ unsafe fn prepare_local_name_edit(
         return Ok(false);
     };
     let patch = mount.claim_segments.stage(&claims.sorted, &delta)?;
-    mount.names.reserve(growth, GFP_KERNEL)?;
-    if row_shift > 0 {
-        mount.entries.reserve(1, GFP_KERNEL)?;
+    if !move_prefix {
+        mount.names.reserve(growth, GFP_KERNEL)?;
+        if row_shift > 0 {
+            mount.entries.reserve(1, GFP_KERNEL)?;
+        }
     }
     if link.as_ref().is_some_and(|link| link.remove && link.orphan.is_some()) {
         mount.orphan_numbers.reserve(1, GFP_KERNEL)?;
@@ -8095,7 +8192,7 @@ unsafe fn prepare_local_name_edit(
         current: mount.checkpoint, next, attribute_roots: mount.attribute_root.map(|root| (root, root)),
         changes: IndexedChanges::NameEdit(LocalNameEdit {
             inode_path, directory_path, inodes, directory, names, directory_slot: slot, name_start, old_name_end,
-            inode_pages, directory_pages, patch, space, gaps, current_gaps, link, created, removed_directory_parent, row_shift,
+            inode_pages, directory_pages, patch, space, gaps, current_gaps, link, created, removed_directory_parent, row_shift, move_prefix,
         }),
         slot: Buffer::new(PAGE)?, deferred_chunks: 0, deferred_bytes: 0,
     }, GFP_KERNEL)?;
