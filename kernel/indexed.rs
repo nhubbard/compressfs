@@ -1294,23 +1294,23 @@ struct ClaimDelta {
     retained_metadata_bytes: u64,
 }
 
-// Each segment covers 4 MiB of physical addresses. Verified allocations
-// occupy at least one page, bounding the work of rebuilding one segment.
-const CLAIM_SEGMENT_SHIFT: u32 = 22;
-
 struct ClaimSegment {
     number: u64,
     rows: KVVec<PagedClaim>,
 }
 
-#[derive(Default)]
-struct ClaimSegments(KVVec<ClaimSegment>);
+struct ClaimSegments(KVVec<ClaimSegment>, u32);
 
 impl ClaimSegments {
+    fn new(packed: bool) -> Self {
+        // Limit each segment to 1,024 minimum-sized allocations.
+        Self(KVVec::new(), if packed { 19 } else { 22 })
+    }
+
     fn runs<'a>(&'a self, mut base: &'a [PagedClaim], mut emit: impl FnMut(&'a [PagedClaim]) -> Result) -> Result {
         for segment in &self.0 {
-            let first = base.partition_point(|row| row.offset >> CLAIM_SEGMENT_SHIFT < segment.number);
-            let end = base.partition_point(|row| row.offset >> CLAIM_SEGMENT_SHIFT <= segment.number);
+            let first = base.partition_point(|row| row.offset >> self.1 < segment.number);
+            let end = base.partition_point(|row| row.offset >> self.1 <= segment.number);
             emit(&base[..first])?;
             emit(&segment.rows)?;
             base = &base[end..];
@@ -1331,8 +1331,8 @@ impl ClaimSegments {
         if let Ok(index) = self.0.binary_search_by_key(&number, |segment| segment.number) {
             return &self.0[index].rows;
         }
-        let start = base.partition_point(|claim| claim.offset >> CLAIM_SEGMENT_SHIFT < number);
-        let end = base.partition_point(|claim| claim.offset >> CLAIM_SEGMENT_SHIFT <= number);
+        let start = base.partition_point(|claim| claim.offset >> self.1 < number);
+        let end = base.partition_point(|claim| claim.offset >> self.1 <= number);
         &base[start..end]
     }
 
@@ -1340,16 +1340,16 @@ impl ClaimSegments {
         let rows = if self.0.is_empty() {
             base
         } else {
-            self.rows(base, offset >> CLAIM_SEGMENT_SHIFT)
+            self.rows(base, offset >> self.1)
         };
         rows.binary_search_by_key(&offset, |row| row.offset).ok().map(|i| &rows[i])
     }
 
     fn stage(&self, base: &[PagedClaim], delta: &ClaimDelta) -> Result<KVVec<ClaimSegment>> {
         let mut retired_segments = delta.retired.iter()
-            .map(|range| range.start >> CLAIM_SEGMENT_SHIFT).peekable();
+            .map(|range| range.start >> self.1).peekable();
         let mut added_segments = delta.added.iter()
-            .map(|claim| claim.offset >> CLAIM_SEGMENT_SHIFT).peekable();
+            .map(|claim| claim.offset >> self.1).peekable();
         let mut staged = KVVec::new();
         while let Some(number) = match (retired_segments.peek(), added_segments.peek()) {
             (Some(retired), Some(added)) if retired <= added => retired_segments.next(),
@@ -1359,11 +1359,11 @@ impl ClaimSegments {
             while retired_segments.next_if_eq(&number).is_some() {}
             while added_segments.next_if_eq(&number).is_some() {}
             let previous = self.rows(base, number);
-            let start = delta.added.partition_point(|row| row.offset >> CLAIM_SEGMENT_SHIFT < number);
-            let end = delta.added.partition_point(|row| row.offset >> CLAIM_SEGMENT_SHIFT <= number);
+            let start = delta.added.partition_point(|row| row.offset >> self.1 < number);
+            let end = delta.added.partition_point(|row| row.offset >> self.1 <= number);
             let added = &delta.added[start..end];
-            let retired = &delta.retired[delta.retired.partition_point(|range| range.start >> CLAIM_SEGMENT_SHIFT < number)..];
-            let shared = &delta.shared_offsets[delta.shared_offsets.partition_point(|offset| offset >> CLAIM_SEGMENT_SHIFT < number)..];
+            let retired = &delta.retired[delta.retired.partition_point(|range| range.start >> self.1 < number)..];
+            let shared = &delta.shared_offsets[delta.shared_offsets.partition_point(|offset| offset >> self.1 < number)..];
             let mut retired = retired.iter().map(|range| range.start).peekable();
             let mut shared = shared.iter().copied().peekable();
             let mut pending = added.iter().peekable();
@@ -1373,7 +1373,7 @@ impl ClaimSegments {
                 (Some(a), Some(b)) if a <= b => retired.next(),
                 (_, Some(_)) => shared.next(),
                 (_, None) => retired.next(),
-            }.filter(|offset| offset >> CLAIM_SEGMENT_SHIFT == number) {
+            }.filter(|offset| offset >> self.1 == number) {
                 let split = previous.partition_point(|row| row.offset < offset);
                 let (unchanged, tail) = previous.split_at(split);
                 emit_claim_run(unchanged, &mut pending, &mut |run| {
@@ -2910,7 +2910,7 @@ fn load_namespace(
         spare_gaps: Default::default(),
         claim_cache: KVVec::new(),
         namespace_scratch: KVVec::new(),
-        claim_segments: ClaimSegments::default(),
+        claim_segments: ClaimSegments::new(checkpoint.format == indexed_checkpoint::IndexedFormat::Packed),
         spare_inodes: SpareInodes::default(),
         next_spare_matches: KVVec::new(),
         spare_directory: Default::default(),
@@ -3371,7 +3371,7 @@ fn load_namespace(
                             unsafe { super::cfs_account_indexed_retained_merge(sb, retained_start, true) };
                             // The staged mount owns only the replacement
                             // segments until publication transfers the base.
-                            mount.claim_segments = ClaimSegments(segments);
+                            mount.claim_segments.0 = segments;
                             mount.space = space;
                             mount.current_gaps = Some(next_gaps);
                             mount.allocator = Some((PagedClaims::default(), gaps));
@@ -4662,7 +4662,7 @@ fn apply_indexed_update(mount: &mut IndexedMount, mut updated: KBox<IndexedMount
         let (next, _) = updated.allocator.as_mut().expect("staged indexed allocator");
         next.sorted = old.sorted;
         let patch = core::mem::take(&mut updated.claim_segments.0);
-        updated.claim_segments = core::mem::take(&mut mount.claim_segments);
+        updated.claim_segments.0 = core::mem::take(&mut mount.claim_segments.0);
         updated.claim_segments.publish(patch);
     } else if let Some((claims, _)) = mount.allocator.take() {
         recycle_claim_map(&mut updated.claim_cache, claims.sorted);
@@ -5052,7 +5052,12 @@ unsafe fn prepare_indexed_write_delta(
         let mut claim_patch = KVVec::new();
         let mut segmented = None;
         let mut gap_copy = None;
-        if current_claims.sorted.len() >= 16_384 && mount.claim_segments.0.len() < 128 {
+        let segment_threshold = if next.format == indexed_checkpoint::IndexedFormat::Packed {
+            4096
+        } else {
+            16_384
+        };
+        if current_claims.sorted.len() >= segment_threshold && mount.claim_segments.0.len() < 128 {
             if let Some(current_gaps) = &mount.current_gaps {
                 let started = super::monotonic::now_ns();
                 let mut delta = ClaimDelta::default();
