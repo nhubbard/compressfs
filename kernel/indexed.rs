@@ -154,6 +154,7 @@ struct Name {
     start: usize,
     parent_slot: u32,
     inode_slot: u32,
+    section: u32,
     len: u8,
     // Cached rows preserve their original leaf, even when rebased.
     leaf_remaining: u8,
@@ -249,6 +250,12 @@ fn shift_name_rows(sb: *mut c_void, rows: &mut [Name], direction: isize, shift: 
     }
 }
 
+struct DirectorySection {
+    first: usize,
+    rows: DirectoryRows,
+    names: KVVec<u8>,
+}
+
 #[derive(Default)]
 struct SpareDirectory {
     entries: DirectoryRows,
@@ -318,6 +325,8 @@ struct IndexedMount {
     inode_height: u8,
     inode_branches: InodeBranches,
     entries: DirectoryRows,
+    directory_sections: KVVec<DirectorySection>,
+    spare_directory_sections: KVVec<DirectorySection>,
     directory_branches: NamespaceBranches,
     inode_pages: KVVec<PagedClaim>,
     directory_pages: KVVec<PagedClaim>,
@@ -399,8 +408,105 @@ impl IndexedMount {
         Ok(self.inodes[self.inode_index(number)?].record)
     }
 
+    fn directory_names(&self, entry: &Name) -> &[u8] {
+        if self.directory_sections.is_empty() { &self.names }
+        else { &self.directory_sections[entry.section as usize].names }
+    }
+
     fn label(&self, entry: &Name) -> &[u8] {
-        &self.names[entry.start..entry.start + usize::from(entry.len)]
+        &self.directory_names(entry)[entry.start..entry.start + usize::from(entry.len)]
+    }
+
+    fn directory_name_bytes(&self) -> usize {
+        if self.directory_sections.is_empty() { self.names.len() }
+        else { self.directory_sections.iter().map(|section| section.names.len()).sum() }
+    }
+
+    fn directory_range(&self, range: core::ops::Range<usize>) -> impl Iterator<Item = &Name> {
+        range.map(|slot| self.directory_row(slot).expect("verified directory position"))
+    }
+
+    fn directory_rows(&self) -> impl Iterator<Item = &Name> {
+        self.entries.iter().chain(self.directory_sections.iter().flat_map(|section| section.rows.iter()))
+    }
+
+    fn directory_len(&self) -> usize {
+        self.directory_sections.last().map_or(self.entries.len(), |last| last.first + last.rows.len())
+    }
+
+    fn directory_section(&self, slot: usize) -> Option<usize> {
+        self.directory_sections.partition_point(|section| section.first <= slot).checked_sub(1)
+    }
+
+    fn directory_row(&self, slot: usize) -> Option<&Name> {
+        if let Some(section) = self.directory_section(slot) {
+            let section = &self.directory_sections[section];
+            return section.rows.get(slot - section.first);
+        }
+        self.entries.get(slot)
+    }
+
+    fn directory_leaf_rows(&self, slot: usize, count: usize) -> &[Name] {
+        if let Some(section) = self.directory_section(slot) {
+            let section = &self.directory_sections[section];
+            let slot = slot - section.first;
+            return &section.rows[slot..slot + count];
+        }
+        &self.entries[slot..slot + count]
+    }
+
+    fn directory_partition(&self, mut before: impl FnMut(&Name) -> bool) -> usize {
+        if self.directory_sections.is_empty() {
+            return self.entries.partition_point(before);
+        }
+        let after = self.directory_sections.partition_point(|section| {
+            before(section.rows.last().expect("nonempty directory section"))
+        });
+        self.directory_sections.get(after).map_or_else(|| self.directory_len(), |section| {
+            section.first + section.rows.partition_point(before)
+        })
+    }
+
+    fn segment_directory(&mut self) -> Result {
+        const SECTION_ROWS: usize = 4096;
+        if !self.directory_sections.is_empty() || self.entries.len() < 131_072 {
+            return Ok(());
+        }
+        let mut sections = KVVec::new();
+        let mut spares = core::mem::take(&mut self.spare_directory_sections).into_iter();
+        let mut first = 0;
+        while first < self.entries.len() {
+            let mut end = (first + SECTION_ROWS).min(self.entries.len());
+            if end < self.entries.len() && self.entries[end - 1].leaf == self.entries[end].leaf {
+                end += usize::from(self.entries[end].leaf_remaining);
+            }
+            let source = &self.entries[first..end];
+            let name_start = source[0].start;
+            let last = source.last().ok_or(euclean())?;
+            let name_end = last.start + usize::from(last.len);
+            let (mut rows, mut names) = spares.next().map_or_else(
+                || (DirectoryRows::default(), KVVec::new()),
+                |section| (section.rows, section.names),
+            );
+            rows.truncate(0);
+            names.truncate(0);
+            names.reserve(name_end - name_start + 4096, GFP_KERNEL)?;
+            names.extend_from_slice(&self.names[name_start..name_end], GFP_KERNEL)?;
+            rows.reserve(source.len() + 128, GFP_KERNEL)?;
+            rows.storage.extend_from_slice(source, GFP_KERNEL)?;
+            let section = u32::try_from(sections.len()).map_err(|_| EOVERFLOW)?;
+            for row in rows.iter_mut() {
+                row.start -= name_start;
+                row.section = section;
+            }
+            sections.push(DirectorySection { first, rows, names }, GFP_KERNEL)?;
+            first = end;
+        }
+        self.directory_sections = sections;
+        self.entries = DirectoryRows::default();
+        self.names = KVVec::new();
+        self.spare_directory.matches.truncate(0);
+        Ok(())
     }
 
     fn inode_index_from_hint(&self, number: u64, hint: u32) -> Result<usize> {
@@ -447,6 +553,7 @@ impl IndexedMount {
             parent_slot: parent, inode_slot: target,
             len: u8::try_from(entry.name.len()).map_err(|_| euclean())?,
             leaf_remaining,
+            section: 0,
         };
         if let Some(slot) = self.entries.get_mut(cursor.rows) {
             *slot = row;
@@ -516,12 +623,12 @@ impl IndexedMount {
         let mut new_directory = None;
         let mut removed_directory_parent = None;
         let end = CarriedInodes {
-            prior: prior.entries.len()..prior.entries.len(),
+            prior: prior.directory_len()..prior.directory_len(),
             start: self.entries.len(),
         };
         let (mut old_cursor, mut new_cursor) = (0, 0);
         for run in directory_runs.iter().chain(core::iter::once(&end)) {
-            let mut old = prior.entries[old_cursor..run.prior.start].iter().peekable();
+            let mut old = prior.directory_range(old_cursor..run.prior.start).peekable();
             let mut new = self.entries[new_cursor..run.start].iter().peekable();
             while old.peek().is_some() || new.peek().is_some() {
                 let order = match (old.peek(), new.peek()) {
@@ -668,7 +775,7 @@ impl IndexedMount {
     fn add_cached_entries(&mut self, sb: *mut c_void, prior: &Self, rows: &[Name], resolve: bool, cursor: &mut DirectoryCursor) -> Result {
         let (first, last) = (rows.first().ok_or(euclean())?, rows.last().ok_or(euclean())?);
         let end = last.start.checked_add(usize::from(last.len)).ok_or(euclean())?;
-        let bytes = prior.names.get(first.start..end).ok_or(euclean())?;
+        let bytes = prior.directory_names(first).get(first.start..end).ok_or(euclean())?;
         let base = cursor.bytes;
         self.write_directory_names(bytes, cursor)?;
         if !resolve {
@@ -695,7 +802,7 @@ impl IndexedMount {
             let shift = base.wrapping_sub(first.start);
             let fill = |slots: &mut [core::mem::MaybeUninit<Name>], rows: &[Name]| {
                 for (slot, row) in slots.iter_mut().zip(rows.iter().copied()) {
-                    slot.write(Name { start: row.start.wrapping_add(shift), ..row });
+                    slot.write(Name { start: row.start.wrapping_add(shift), section: 0, ..row });
                 }
                 Ok(())
             };
@@ -732,12 +839,29 @@ impl IndexedMount {
             self.account_directory_link(parent, target)?;
             self.entries.push(Name {
                 start: base + (row.start - first.start),
+                section: 0,
                 parent_slot: u32::try_from(parent).map_err(|_| euclean())?,
                 inode_slot: u32::try_from(target).map_err(|_| euclean())?,
                 ..*row
             }, GFP_KERNEL)?;
         }
         cursor.rows += rows.len();
+        Ok(())
+    }
+
+    fn add_cached_directory_range(
+        &mut self, sb: *mut c_void, prior: &Self, mut rows: core::ops::Range<usize>,
+        resolve: bool, cursor: &mut DirectoryCursor,
+    ) -> Result {
+        while !rows.is_empty() {
+            let end = prior.directory_section(rows.start).map_or(rows.end, |index| {
+                let section = &prior.directory_sections[index];
+                rows.end.min(section.first + section.rows.len())
+            });
+            let slice = prior.directory_leaf_rows(rows.start, end - rows.start);
+            self.add_cached_entries(sb, prior, slice, resolve, cursor)?;
+            rows.start = end;
+        }
         Ok(())
     }
 
@@ -749,6 +873,9 @@ impl IndexedMount {
         cursor: &mut DirectoryCursor,
         matches: &[CarriedInodes],
     ) -> Result {
+        if !prior.directory_sections.is_empty() {
+            return self.add_cached_directory_range(sb, prior, rows, false, cursor);
+        }
         let first = matches.partition_point(|run| run.start + run.prior.len() <= rows.start);
         for run in matches[first..].iter().take_while(|run| run.start < rows.end) {
             let start = rows.start.max(run.start);
@@ -784,7 +911,7 @@ impl IndexedMount {
         for inode in &mut self.inodes {
             reset_inode_links(inode);
         }
-        for entry in prior.entries.iter() {
+        for entry in prior.directory_rows() {
             let parent = self.inode_index_from_hint(entry.parent, entry.parent_slot)?;
             let target = self.inode_index_from_hint(entry.inode, entry.inode_slot)?;
             self.account_directory_link(parent, target)?;
@@ -1675,10 +1802,10 @@ fn local_inode_retirement(mount: &IndexedMount, index: usize) -> bool {
             }).is_some()
 }
 
-fn retirement_directory_rows(mount: &IndexedMount, number: u64) -> &[Name] {
-    let first = mount.entries.partition_point(|entry| entry.parent < number);
-    let count = mount.entries[first..].partition_point(|entry| entry.parent == number);
-    &mount.entries[first..first + count]
+fn retirement_directory_rows(mount: &IndexedMount, number: u64) -> impl ExactSizeIterator<Item = &Name> {
+    let first = mount.directory_partition(|entry| entry.parent < number);
+    let end = mount.directory_partition(|entry| entry.parent <= number);
+    (first..end).map(|slot| mount.directory_row(slot).expect("verified directory position"))
 }
 
 fn retirement_parent_fixups(
@@ -1994,20 +2121,21 @@ impl IndexedMount {
         cursor: &mut usize,
     ) -> Option<namespace_tree::CachedSubtree<'_>> {
         let key = |entry: &Name| Key { number: entry.parent, name: self.label(entry) };
-        let start = if self.entries.get(*cursor).is_some_and(|entry| {
+        let start = if self.directory_row(*cursor).is_some_and(|entry| {
             key(entry) == lower
         }) {
             *cursor
         } else {
             self.directory_slot(lower.number, lower.name).ok()?
         };
+        let first = self.directory_row(start)?;
         let end = if level == 0 {
-            if self.entries[start].leaf != address
-                || start.checked_sub(1).is_some_and(|index| self.entries[index].leaf == address)
+            if first.leaf != address
+                || start.checked_sub(1).is_some_and(|index| self.directory_row(index).is_some_and(|row| row.leaf == address))
             {
                 return None;
             }
-            start + directory_leaf_len(&self.entries[start..])
+            start + usize::from(first.leaf_remaining)
         } else {
             let branches = &self.directory_branches[usize::from(level - 1)];
             let index = branches.binary_search_by_key(&start, |branch| branch.first_entry).ok()?;
@@ -2016,12 +2144,12 @@ impl IndexedMount {
             }
             // The walk visits all branches at a given height in key order.
             // The next branch at the same height starts after this subtree.
-            branches.get(index + 1).map_or(self.entries.len(), |branch| branch.first_entry)
+            branches.get(index + 1).map_or(self.directory_len(), |branch| branch.first_entry)
         };
         *cursor = end;
         Some(namespace_tree::CachedSubtree {
-            first: key(&self.entries[start]),
-            last: key(&self.entries[end - 1]),
+            first: key(first),
+            last: key(self.directory_row(end - 1)?),
             rows: start..end,
         })
     }
@@ -2654,6 +2782,8 @@ fn load_namespace(
         inode_height: 0,
         inode_branches: KVVec::new(),
         entries,
+        directory_sections: KVVec::new(),
+        spare_directory_sections: KVVec::new(),
         directory_branches: core::array::from_fn(|_| KVVec::new()),
         inode_pages: KVVec::new(),
         directory_pages: KVVec::new(),
@@ -2718,8 +2848,8 @@ fn load_namespace(
                         }
                     }
                 }
-                let entries = prior.entries.len().saturating_add(1);
-                let names = prior.names.len().saturating_add(directory_page::NAME_MAX);
+                let entries = prior.directory_len().saturating_add(1);
+                let names = prior.directory_name_bytes().saturating_add(directory_page::NAME_MAX);
                 if mount.entries.capacity() < entries || mount.names.capacity() < names {
                     mount.entries.truncate(0);
                     mount.names.truncate(0);
@@ -2800,18 +2930,17 @@ fn load_namespace(
                                     directory_runs.push(CarriedInodes { prior: rows.clone(), start: successor_start }, GFP_KERNEL)?;
                                 }
                             }
-                            let entries = &prior.entries[rows.clone()];
-                            let mut remaining = entries;
-                            while let Some(first) = remaining.first() {
-                                let count = directory_leaf_len(remaining);
+                            let mut remaining = rows.start;
+                            while remaining < rows.end {
+                                let first = prior.directory_row(remaining).ok_or(euclean())?;
                                 if verify && level > 0 {
                                     claims.push(PagedClaim::metadata(first.leaf, Index::Directory as u32), GFP_KERNEL)?;
                                 }
                                 directory_reuses += 1;
-                                remaining = &remaining[count..];
+                                remaining += usize::from(first.leaf_remaining);
                             }
                             if resolve {
-                                mount.add_cached_entries(sb, prior, entries, true, &mut cursor)?;
+                                mount.add_cached_directory_range(sb, prior, rows, true, &mut cursor)?;
                             } else if let Some(run) = pending.as_mut().filter(|run| run.end == rows.start) {
                                 run.end = rows.end;
                             } else if let Some(run) = pending.replace(rows) {
@@ -3552,6 +3681,12 @@ unsafe extern "C" fn cfs_load_indexed(
                 }
             }
         }
+        // Build the mutable directory cache before the first checkpoint
+        // takes the writer slot. The verified flat cache can serve on failure.
+        // SAFETY: The namespace cache policy is immutable for this mount.
+        if writable && unsafe { cfs_indexed_cache_namespace_leaves() } {
+            let _ = mount.segment_directory();
+        }
         let free_blocks = mount.space.free_bytes / PAGE as u64;
         // SAFETY: The outputs are distinct writable slots owned by the mount caller.
         unsafe {
@@ -4245,9 +4380,21 @@ fn apply_indexed_update(mount: &mut IndexedMount, mut updated: KBox<IndexedMount
         // A staged update can validate an unchanged tree using borrowed
         // entries. Move their storage only after the checkpoint is durable.
         updated.entries = core::mem::take(&mut mount.entries);
+        updated.directory_sections = core::mem::take(&mut mount.directory_sections);
         updated.names = core::mem::take(&mut mount.names);
         core::mem::swap(&mut updated.directory_branches, &mut mount.directory_branches);
         updated.spare_directory = core::mem::take(&mut mount.spare_directory);
+        updated.spare_directory_sections = core::mem::take(&mut mount.spare_directory_sections);
+    } else if !mount.directory_sections.is_empty() {
+        // Only a durable replacement can recycle the preceding sections.
+        let bytes = mount.directory_sections.iter().fold(0usize, |bytes, section| {
+            bytes.saturating_add(section.rows.capacity().saturating_mul(size_of::<Name>()))
+                .saturating_add(section.names.capacity())
+        });
+        if bytes <= DIRECTORY_SPARE_MAX_BYTES {
+            updated.spare_directory_sections = core::mem::take(&mut mount.directory_sections);
+        }
+        updated.spare_directory.matches.truncate(0);
     } else {
         // The preceding directory rows can become scratch only after commit.
         let entries_bytes = mount.entries.capacity().saturating_mul(size_of::<Name>());
@@ -6677,10 +6824,6 @@ struct DirectoryEdit<'a> {
     remove: bool,
 }
 
-fn directory_leaf_len(entries: &[Name]) -> usize {
-    entries.first().map_or(0, |first| entries.len().min(usize::from(first.leaf_remaining)))
-}
-
 enum NamespaceInodes<'a> {
     All(&'a [InodeRecord]),
     Paths { updates: &'a [InodeRecord], append: Option<InodeRecord>, remove: Option<u64> },
@@ -6936,18 +7079,21 @@ fn plan_directory_leaf<'a>(
     let first = edits.first().ok_or(euclean())?.row;
     let previous = mount.directory_slot(first.parent, first.name)
         .unwrap_or_else(|slot| slot.saturating_sub(1));
-    let Some(entry) = mount.entries.get(previous) else { return Ok(None) };
+    let Some(entry) = mount.directory_row(previous) else { return Ok(None) };
+    let mut start = previous;
+    while start > 0 && mount.directory_row(start - 1).is_some_and(|row| row.leaf == entry.leaf) {
+        start -= 1;
+    }
+    let first_row = mount.directory_row(start).ok_or(euclean())?;
     let leaf = entry.leaf;
-    let before = mount.entries[..previous].iter().rev().take_while(|row| row.leaf == leaf).count();
-    let start = previous - before;
-    let key = mount.directory_record(&mount.entries[start]).key();
-    let end = start + directory_leaf_len(&mount.entries[start..]);
+    let key = mount.directory_record(first_row).key();
+    let end = start + usize::from(first_row.leaf_remaining);
     let last = edits.last().ok_or(euclean())?.row.key();
-    if mount.entries.get(end).is_some_and(|row| mount.directory_record(row).key() <= last) {
+    if mount.directory_row(end).is_some_and(|row| mount.directory_record(row).key() <= last) {
         return Ok(None);
     }
     let mut rows = KVVec::new();
-    merge_directory_rows(mount, &mount.entries[start..end], edits, &mut rows)?;
+    merge_directory_rows(mount, mount.directory_leaf_rows(start, end - start), edits, &mut rows)?;
     let Some(first) = rows.first() else { return Ok(None) };
     let split = if DirectoryLeaf::fit(&rows) == rows.len() {
         None
@@ -7200,15 +7346,15 @@ fn pack_directory(
         return Ok(root);
     }
     let page = &mut pages[0];
-    let mut prior = &mount.entries[..];
+    let mut prior = 0;
     let mut rows = KVVec::new();
-    while !prior.is_empty() || !edits.is_empty() {
-        let old_count = directory_leaf_len(prior);
-        let (old_leaf, later) = prior.split_at(old_count);
-        prior = later;
+    while prior < mount.directory_len() || !edits.is_empty() {
+        let old_count = mount.directory_row(prior).map_or(0, |row| usize::from(row.leaf_remaining));
+        let old_leaf = if old_count == 0 { &[] } else { mount.directory_leaf_rows(prior, old_count) };
+        prior += old_count;
         // Route edits to the old leaf's key range so unrelated leaves keep
         // their original addresses even when an edited leaf splits.
-        let end = later.first().map_or(edits.len(), |next| {
+        let end = mount.directory_row(prior).map_or(edits.len(), |next| {
             let upper = mount.directory_record(next).key();
             edits.partition_point(|edit| edit.row.key() < upper)
         });
@@ -7269,13 +7415,21 @@ fn pack_directory(
 
 impl IndexedMount {
     fn directory_slot(&self, parent: u64, name: &[u8]) -> core::result::Result<usize, usize> {
-        self.entries
-            .binary_search_by(|record| (record.parent, self.label(record)).cmp(&(parent, name)))
+        if self.directory_sections.is_empty() {
+            return self.entries.binary_search_by(|record| (record.parent, self.label(record)).cmp(&(parent, name)));
+        }
+        let key = (parent, name);
+        let slot = self.directory_partition(|row| (row.parent, self.label(row)) < key);
+        if self.directory_row(slot).is_some_and(|row| (row.parent, self.label(row)) == key) {
+            Ok(slot)
+        } else {
+            Err(slot)
+        }
     }
 
     fn has_directory_entries(&self, parent: u64) -> bool {
-        let slot = self.entries.partition_point(|row| row.parent < parent);
-        self.entries.get(slot).is_some_and(|row| row.parent == parent)
+        let slot = self.directory_partition(|row| row.parent < parent);
+        self.directory_row(slot).is_some_and(|row| row.parent == parent)
     }
 
     fn directory_branch(&self, level: u8, lower: Key<'_>) -> Option<u64> {
@@ -7695,6 +7849,7 @@ struct LocalNameEdit {
     directory: KVVec<Name>,
     names: KVVec<u8>,
     directory_slot: usize,
+    directory_section: Option<usize>,
     name_start: usize,
     old_name_end: usize,
     inode_pages: KVVec<PagedClaim>,
@@ -7779,38 +7934,43 @@ impl LocalNameEdit {
             }
         }
         let range = self.directory_slot..self.directory_slot + self.directory.len();
+        let (section_start, entries, names) = if let Some(index) = self.directory_section {
+            let section = &mut mount.directory_sections[index];
+            (section.first, &mut section.rows, &mut section.names)
+        } else {
+            (0, &mut mount.entries, &mut mount.names)
+        };
+        let local = range.start - section_start..range.end - section_start;
         let row_shift = self.row_shift;
-        let old_end = range.end.wrapping_add_signed(-row_shift);
+        let old_end = local.end.wrapping_add_signed(-row_shift);
         let new_name_end = self.name_start + self.names.len();
         let shift = new_name_end as isize - self.old_name_end as isize;
         // Row and name storage can move independently. Only split large
         // moves so worker scheduling does not dominate nearby edits.
-        let shifted_rows = if self.move_prefix { range.start } else { mount.entries.len() - old_end };
+        let shifted_rows = if self.move_prefix { local.start } else { entries.len() - old_end };
         // SAFETY: The capability query only reads the kernel CPU mask.
         let parallel = row_shift != 0 && shifted_rows >= 131_072 && unsafe { cfs_indexed_can_split_scan() };
-        let prefix_name_begin = mount.entries.first().map_or(0, |row| row.start);
-        let entries = &mut mount.entries;
-        let names = &mut mount.names;
+        let prefix_name_begin = entries.first().map_or(0, |row| row.start);
         let mut move_rows = || {
             if self.move_prefix {
-                entries.move_prefix(sb, range.start, -row_shift, -shift, parallel);
+                entries.move_prefix(sb, local.start, -row_shift, -shift, parallel);
             } else if row_shift != 0 {
                 let len = entries.len();
                 if row_shift > 0 {
                     entries.resize(len + 1, self.directory[0], GFP_KERNEL)
                         .expect("reserved directory row");
                 }
-                let rows = &mut entries[old_end.min(range.end)..];
+                let rows = &mut entries[old_end.min(local.end)..];
                 shift_name_rows(sb, rows, row_shift, shift, parallel);
                 if row_shift < 0 {
                     entries.truncate(len - 1);
                 }
             } else if shift != 0 {
-                for entry in &mut entries[range.end..] {
+                for entry in &mut entries[local.end..] {
                     entry.start = entry.start.wrapping_add_signed(shift);
                 }
             }
-            entries[range.clone()].copy_from_slice(&self.directory);
+            entries[local.clone()].copy_from_slice(&self.directory);
             Ok(())
         };
         let mut move_names = || {
@@ -7840,6 +8000,12 @@ impl LocalNameEdit {
         } else {
             move_rows().expect("infallible directory row shift");
             move_names().expect("infallible directory name shift");
+        }
+        let old_end = old_end + section_start;
+        if let Some(index) = self.directory_section {
+            for section in &mut mount.directory_sections[index + 1..] {
+                section.first = section.first.wrapping_add_signed(row_shift);
+            }
         }
         if row_shift != 0 {
             for level in &mut mount.directory_branches {
@@ -8163,6 +8329,8 @@ unsafe fn prepare_local_name_edit(
     scratch: &mut Buffer,
     prepared: *mut *mut IndexedUpdate,
 ) -> Result<bool> {
+    // The flat cache remains authoritative if building segments fails.
+    let _ = mount.segment_directory();
     let Some(free) = &mount.current_gaps else { return Ok(false) };
     if next.capacity != mount.checkpoint.capacity
         || (next.extent_root == mount.checkpoint.extent_root) != extent_edit.is_none()
@@ -8192,11 +8360,15 @@ unsafe fn prepare_local_name_edit(
             Err(slot) if !edit.remove => slot,
             _ => return Err(euclean()),
         };
-        let suffix = mount.entries.len() - slot;
-        if slot.min(suffix) > max_shifted_names {
-            return Ok(false);
+        let suffix = mount.directory_len() - slot;
+        if !mount.directory_sections.is_empty() {
+            false
+        } else {
+            if slot.min(suffix) > max_shifted_names {
+                return Ok(false);
+            }
+            slot < suffix
         }
-        slot < suffix
     } else {
         false
     };
@@ -8305,14 +8477,18 @@ unsafe fn prepare_local_name_edit(
         return Ok(false);
     }
     let slot = mount.directory_slot(plan.lower.number, plan.lower.name).map_err(|_| euclean())?;
-    let count = directory_leaf_len(&mount.entries[slot..]);
+    let count = usize::from(mount.directory_row(slot).ok_or(euclean())?.leaf_remaining);
+    let directory_section = mount.directory_section(slot);
+    if directory_section.is_some_and(|index| mount.directory_sections[index].rows.len() >= 8192) {
+        return Ok(false);
+    }
     let row_shift = match change {
         LocalNameChange::Create => 1,
         LocalNameChange::RemoveDirectory(_) => -1,
         _ => link.as_ref().map_or(0, |link| if link.remove { -1 } else { 1 }),
     };
     if count.checked_add_signed(row_shift) != Some(plan.rows.len()) { return Ok(false); }
-    let old_rows = &mount.entries[slot..slot + count];
+    let old_rows = mount.directory_leaf_rows(slot, count);
     let first = old_rows.first().ok_or(euclean())?;
     let last = old_rows.last().ok_or(euclean())?;
     let name_start = first.start;
@@ -8320,7 +8496,8 @@ unsafe fn prepare_local_name_edit(
     let old_name_len = old_name_end.checked_sub(name_start).ok_or(euclean())?;
     let new_name_len = plan.rows.iter().map(|row| row.name.len()).sum::<usize>();
     let growth = new_name_len.saturating_sub(old_name_len);
-    if old_name_end > mount.names.len() || mount.names.len().checked_add(growth).is_none_or(|len| len > isize::MAX as usize) {
+    let names_len = directory_section.map_or(mount.names.len(), |index| mount.directory_sections[index].names.len());
+    if old_name_end > names_len || names_len.checked_add(growth).is_none_or(|len| len > isize::MAX as usize) {
         return Err(euclean());
     }
 
@@ -8394,7 +8571,7 @@ unsafe fn prepare_local_name_edit(
             _ => (last_leaf, count),
         };
         directory.push(Name { leaf, parent: row.parent, inode: row.inode, parent_slot, inode_slot,
-            start: new_name_start + names.len(), len: row.name.len() as u8, leaf_remaining: (end - index) as u8 }, GFP_KERNEL)?;
+            section: directory_section.unwrap_or(0) as u32, start: new_name_start + names.len(), len: row.name.len() as u8, leaf_remaining: (end - index) as u8 }, GFP_KERNEL)?;
         names.extend_from_slice(row.name, GFP_KERNEL)?;
     }
     drop(plan);
@@ -8415,9 +8592,15 @@ unsafe fn prepare_local_name_edit(
     };
     let patch = mount.claim_segments.stage(&claims.sorted, &delta)?;
     if !move_prefix {
-        mount.names.reserve(growth, GFP_KERNEL)?;
+        let (entries, names) = if let Some(index) = directory_section {
+            let section = &mut mount.directory_sections[index];
+            (&mut section.rows, &mut section.names)
+        } else {
+            (&mut mount.entries, &mut mount.names)
+        };
+        names.reserve(growth, GFP_KERNEL)?;
         if row_shift > 0 {
-            mount.entries.reserve(1, GFP_KERNEL)?;
+            entries.reserve(1, GFP_KERNEL)?;
         }
     }
     if link.as_ref().is_some_and(|link| link.remove && link.orphan.is_some()) {
@@ -8437,7 +8620,7 @@ unsafe fn prepare_local_name_edit(
     let staged = KBox::new(IndexedUpdate {
         current: mount.checkpoint, next, attribute_roots: mount.attribute_root.map(|root| (root, root)),
         changes: IndexedChanges::NameEdit(LocalNameEdit {
-            inode_path, directory_path, inodes, directory, names, directory_slot: slot, name_start, old_name_end,
+            inode_path, directory_path, inodes, directory, names, directory_slot: slot, directory_section, name_start, old_name_end,
             inode_pages, directory_pages, patch, space, gaps, current_gaps, link, created, removed_directory_parent, row_shift, move_prefix, payload, totals,
         }),
         slot: mount.take_checkpoint_slot()?, deferred_chunks: 0, deferred_bytes: 0,
@@ -8479,9 +8662,9 @@ unsafe extern "C" fn cfs_prepare_indexed_rename(
         let source_slot = mount
             .directory_slot(old_parent, old_name)
             .map_err(|_| ENOENT)?;
-        let number = mount.entries[source_slot].inode;
+        let number = mount.directory_row(source_slot).ok_or(euclean())?.inode;
         let other = match (exchange, mount.directory_slot(new_parent, new_name)) {
-            (_, Ok(slot)) => Some(mount.entries[slot].inode),
+            (_, Ok(slot)) => Some(mount.directory_row(slot).ok_or(euclean())?.inode),
             (true, Err(_)) => return Err(ENOENT),
             (false, Err(_)) => None,
         };
@@ -8598,7 +8781,7 @@ unsafe extern "C" fn cfs_prepare_indexed_remove(
         // SAFETY: The dentry name remains live through the callback.
         let name = unsafe { slice::from_raw_parts(entry.name, entry.len) };
         let slot = mount.directory_slot(parent, name).map_err(|_| ENOENT)?;
-        let number = mount.entries[slot].inode;
+        let number = mount.directory_row(slot).ok_or(euclean())?.inode;
         let is_dir = directory(mount.inode(number)?);
         if is_dir && mount.has_directory_entries(number) {
             return Err(enotempty());
@@ -9295,20 +9478,14 @@ unsafe extern "C" fn cfs_indexed_entry(
         let (number, label) = if parent == 0 {
             (1, &[][..])
         } else {
-            let start = mount.entries.partition_point(|entry| entry.parent < parent);
-            let entries = &mount.entries[start..];
             let found = if name.is_null() {
-                // Ordinal lookup needs only the start of the parent range.
-                entries.get(selector).filter(|entry| entry.parent == parent)
+                let start = mount.directory_partition(|entry| entry.parent < parent);
+                start.checked_add(selector).and_then(|slot| mount.directory_row(slot))
+                    .filter(|entry| entry.parent == parent)
             } else {
-                let end = entries.partition_point(|entry| entry.parent == parent);
-                let entries = &entries[..end];
                 // SAFETY: The caller lends exactly selector bytes from a live qstr.
                 let name = unsafe { slice::from_raw_parts(name, selector) };
-                entries
-                    .binary_search_by(|entry| mount.label(entry).cmp(name))
-                    .ok()
-                    .map(|index| &entries[index])
+                mount.directory_slot(parent, name).ok().and_then(|slot| mount.directory_row(slot))
             };
             let Some(found) = found else {
                 return Ok(None);
