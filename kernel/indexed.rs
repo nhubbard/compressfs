@@ -4631,6 +4631,11 @@ struct IndexedAttributeEdits {
     space: PagedSpace,
 }
 
+struct RecompressCandidateUpdate {
+    offsets: KVVec<u64>,
+    replace: bool,
+}
+
 struct IndexedWriteEdits {
     parent_fixups: KVVec<(usize, core::num::NonZeroU32)>,
     claim_patch: KVVec<ClaimSegment>,
@@ -4639,7 +4644,7 @@ struct IndexedWriteEdits {
     metadata: IndexedAttributeEdits,
     totals: Option<(u64, u64)>,
     orphan_bytes: u64,
-    candidates: Option<KVVec<u64>>,
+    candidates: Option<RecompressCandidateUpdate>,
 }
 
 enum IndexedChanges {
@@ -4998,29 +5003,39 @@ unsafe fn prepare_indexed_write_delta(
 }
 
 fn update_write_recompress_candidates(
-    mount: &IndexedMount,
+    mount: &mut IndexedMount,
     edits: &[IndexedExtentEdit],
     linked: bool,
-) -> Result<Option<KVVec<u64>>> {
+) -> Result<Option<RecompressCandidateUpdate>> {
     // A one-block payload cannot save an allocation block by recompression.
     let candidate = |claim: PagedClaim| claim.allocated() > PAGE as u64;
-    if edits.iter().all(|edit| edit.payload.is_none_or(|claim| !candidate(claim)) && edit.replaced.is_none_or(|old| !candidate(old))) {
+    let added = || edits.iter().filter_map(|edit| edit.payload).filter(|&claim| linked && candidate(claim));
+    let replace = edits.iter().any(|edit| edit.replaced.is_some_and(candidate));
+    let additions = added().count();
+    if !replace && additions == 0 {
         return Ok(None);
     }
-    let prior = mount.recompressible_offsets.as_ref().ok_or(euclean())?;
-    let capacity = prior.len().checked_add(edits.len()).ok_or(EOVERFLOW)?;
+    let prior = mount.recompressible_offsets.as_mut().ok_or(euclean())?;
+    let capacity = if replace {
+        prior.len().checked_add(additions).ok_or(EOVERFLOW)?
+    } else {
+        // Reserve capacity on the verified list, without changing its
+        // contents until the new checkpoint is durable.
+        prior.reserve(additions, GFP_KERNEL)?;
+        additions
+    };
     let mut offsets = KVVec::with_capacity(capacity, GFP_KERNEL)?;
-    for &offset in prior {
-        if !edits.iter().any(|edit| edit.replaced.is_some_and(|old| old.offset == offset)) {
-            offsets.push(offset, GFP_KERNEL)?;
+    if replace {
+        for &offset in prior.iter() {
+            if !edits.iter().any(|edit| edit.replaced.is_some_and(|old| old.offset == offset)) {
+                offsets.push(offset, GFP_KERNEL)?;
+            }
         }
     }
-    if linked {
-        for claim in edits.iter().filter_map(|edit| edit.payload).filter(|&claim| candidate(claim)) {
-            offsets.push(claim.offset, GFP_KERNEL)?;
-        }
+    for claim in added() {
+        offsets.push(claim.offset, GFP_KERNEL)?;
     }
-    Ok(Some(offsets))
+    Ok(Some(RecompressCandidateUpdate { offsets, replace }))
 }
 
 fn install_inode_checkpoint(
@@ -5626,8 +5641,15 @@ unsafe extern "C" fn cfs_apply_update_indexed(
                 }
                 mount.totals = write.totals;
                 mount.orphans.allocated_bytes = write.orphan_bytes;
-                if write.candidates.is_some() {
-                    mount.recompressible_offsets = write.candidates;
+                if let Some(candidates) = write.candidates {
+                    if candidates.replace {
+                        mount.recompressible_offsets = Some(candidates.offsets);
+                    } else {
+                        let live = mount.recompressible_offsets.as_mut()
+                            .expect("verified recompression candidate list");
+                        live.extend_from_slice(&candidates.offsets, GFP_KERNEL)
+                            .expect("reserved recompression candidate slots");
+                    }
                 }
             }
             IndexedChanges::Reclaim { gaps, space } => {
