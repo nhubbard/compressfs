@@ -4066,7 +4066,7 @@ fn merge_retained_gaps(
     payload: extent_wire::PayloadTotals,
     capacity: u64,
 ) -> Result<Option<(PagedSpace, PagedGaps, Option<PagedGaps>)>> {
-    merge_retained_gaps_with_spare(predecessor, shared_allocation, delta, payload, capacity, Default::default())
+    merge_retained_gaps_with_spare(predecessor, shared_allocation, delta, payload, capacity, Default::default(), false)
 }
 
 fn merge_retained_gaps_with_spare(
@@ -4076,6 +4076,7 @@ fn merge_retained_gaps_with_spare(
     payload: extent_wire::PayloadTotals,
     capacity: u64,
     (mut retained, mut successor): (PagedGaps, PagedGaps),
+    defer_copy: bool,
 ) -> Result<Option<(PagedSpace, PagedGaps, Option<PagedGaps>)>> {
     let capacity_needed = predecessor.len().checked_add(delta.added.len()).ok_or(EOVERFLOW)?;
     if retained.capacity() < capacity_needed {
@@ -4149,9 +4150,33 @@ fn merge_retained_gaps_with_spare(
             successor = PagedGaps::with_capacity(capacity_needed, GFP_KERNEL)?;
         }
     }
+    if defer_copy {
+        // Validate every retired range before publishing. The worker only
+        // materializes the already-validated union in the reserved buffer.
+        let mut previous_end = 0;
+        for range in &delta.retired {
+            let at = retained.partition_point(|gap| gap.end <= range.start);
+            if range.start < previous_end || range.is_empty()
+                || retained.get(at).is_some_and(|gap| gap.start < range.end)
+            {
+                return Err(euclean());
+            }
+            previous_end = range.end;
+        }
+        return Ok(Some((space, retained, Some(successor))));
+    }
+    let cache = copy_successor_gaps(&retained, &delta.retired, successor)?;
+    Ok(Some((space, retained, cache)))
+}
+
+fn copy_successor_gaps(
+    retained: &[core::ops::Range<u64>],
+    retired: &[core::ops::Range<u64>],
+    mut successor: PagedGaps,
+) -> Result<Option<PagedGaps>> {
     // Only the first gap in each run can join a preceding retired range.
-    let mut gaps = &retained[..];
-    for range in &delta.retired {
+    let mut gaps = retained;
+    for range in retired {
         let count = gaps.partition_point(|gap| gap.start < range.start);
         let (untouched, remaining) = gaps.split_at(count);
         if let Some((first, rest)) = untouched.split_first() {
@@ -4166,8 +4191,7 @@ fn merge_retained_gaps_with_spare(
         successor.extend_from_slice(rest, GFP_KERNEL)?;
     }
     // The auxiliary map is optional for heavily fragmented volumes.
-    let cache = (successor.len() <= MAX_CACHED_RANGES).then_some(successor);
-    Ok(Some((space, retained, cache)))
+    Ok((successor.len() <= MAX_CACHED_RANGES).then_some(successor))
 }
 
 fn extend_free_gap(gaps: &mut PagedGaps, range: core::ops::Range<u64>) -> Result {
@@ -4687,6 +4711,7 @@ struct IndexedAttributeEdits {
 }
 
 struct IndexedWriteEdits {
+    gap_copy: Option<PagedGaps>,
     parent_fixups: KVVec<(usize, core::num::NonZeroU32)>,
     claim_patch: KVVec<ClaimSegment>,
     inode: MountedInode,
@@ -4962,19 +4987,25 @@ unsafe fn prepare_indexed_write_delta(
 
         let mut claim_patch = KVVec::new();
         let mut segmented = None;
+        let mut gap_copy = None;
         if current_claims.sorted.len() >= 16_384 && mount.claim_segments.0.len() < 128 {
             if let Some(current_gaps) = &mount.current_gaps {
                 let started = super::monotonic::now_ns();
                 let mut delta = ClaimDelta::default();
                 merge_verified_claims(edits, current_claims, removed, &[], added, Some(&mut delta),
                     Some(&mount.claim_segments), true, |_| Ok(()))?;
+                // SAFETY: This query only reads the online CPU mask.
+                let defer_copy = current_gaps.len() >= 1024 && unsafe { cfs_indexed_can_split_scan() };
                 let retained = merge_retained_gaps_with_spare(current_gaps, |claim| {
                     mount.claim_segments.lookup(&current_claims.sorted, claim.offset)
                         .is_some_and(|old| claim.same_allocation(old))
-                }, &delta, payload, next.capacity, core::mem::take(&mut mount.spare_gaps))?;
+                }, &delta, payload, next.capacity, core::mem::take(&mut mount.spare_gaps), defer_copy)?;
                 if let Some((space, gaps, Some(next_gaps))) = retained {
                     claim_patch = mount.claim_segments.stage(&current_claims.sorted, &delta)?;
                     mount.claim_segments.0.reserve(claim_patch.len(), GFP_KERNEL)?;
+                    if defer_copy {
+                        gap_copy = Some(delta.retired);
+                    }
                     segmented = Some((None, space, gaps, Some(next_gaps)));
                 }
                 // SAFETY: The checkpoint validation owns a live device.
@@ -5033,6 +5064,7 @@ unsafe fn prepare_indexed_write_delta(
         let mut inode_path = KVVec::new();
         inode_path.extend_from_slice(new_path, GFP_KERNEL)?;
         Ok(IndexedWriteEdits {
+            gap_copy,
             parent_fixups: if retire { retirement_parent_fixups(mount, verified.index)? } else { KVVec::new() },
             claim_patch,
             inode,
@@ -5807,10 +5839,33 @@ unsafe extern "C" fn cfs_publish_update_indexed(
 ) -> i32 {
     // SAFETY: C owns the detached job and has reserved the publication slot.
     let staged = unsafe { &mut *prepared };
+    let publish = || unsafe {
+        publish_indexed_checkpoint(
+            sb, staged.current, staged.next, staged.attribute_roots, &mut staged.slot, failure_stage,
+        )
+    };
+    // The current-root free map is an optional cache. Its absence selects
+    // full verification for the next edit without changing publication.
+    if let IndexedChanges::Write(write) = &mut staged.changes {
+        if let Some(retired) = write.gap_copy.take() {
+            let scratch = write.metadata.current_gaps.take().expect("reserved successor gap buffer");
+            let retained = &write.metadata.gaps;
+            let result = indexed_parallel(sb, false,
+                || Ok(copy_successor_gaps(retained, &retired, scratch).unwrap_or(None)),
+                publish,
+            );
+            return match result {
+                Ok((next, ())) => {
+                    write.metadata.current_gaps = next;
+                    0
+                }
+                Err(error) => error.to_errno(),
+            };
+        }
+    }
+    let mut publish = publish;
     // No reference to the live mount crosses the unlocked I/O phase.
-    unsafe { publish_indexed_checkpoint(
-        sb, staged.current, staged.next, staged.attribute_roots, &mut staged.slot, failure_stage,
-    ) }.map_or_else(|error| error.to_errno(), |()| 0)
+    publish().map_or_else(|error| error.to_errno(), |()| 0)
 }
 
 fn indexed_retire_hint(mount: &IndexedMount) -> u64 {
