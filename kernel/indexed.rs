@@ -6769,6 +6769,10 @@ fn attributes_after_retirement(
     let Some(root) = mount.attribute_root.filter(|&root| root != 0) else {
         return Ok(None);
     };
+    // The verified owner index is replaced together with the attribute root.
+    if mount.attribute_owners.binary_search_by_key(&inode, |owner| owner.inode).is_err() {
+        return Ok(None);
+    }
     let checkpoint = mount.checkpoint;
     let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
     let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
