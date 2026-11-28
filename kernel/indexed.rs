@@ -321,6 +321,8 @@ struct IndexedMount {
     directory_branches: NamespaceBranches,
     inode_pages: KVVec<PagedClaim>,
     directory_pages: KVVec<PagedClaim>,
+    spare_inode_pages: KVVec<PagedClaim>,
+    spare_directory_pages: KVVec<PagedClaim>,
     names: KVVec<u8>,
     space: PagedSpace,
     totals: Option<(u64, u64)>,
@@ -1731,10 +1733,28 @@ fn verify_inode_leaf_edit(
     Ok(())
 }
 
+fn reserve_namespace_pages(mut spare: KVVec<PagedClaim>, capacity: usize) -> Result<KVVec<PagedClaim>> {
+    if spare.capacity() < capacity {
+        return Ok(KVVec::with_capacity(capacity, GFP_KERNEL)?);
+    }
+    spare.truncate(0);
+    Ok(spare)
+}
+
+fn install_namespace_pages(live: &mut KVVec<PagedClaim>, spare: &mut KVVec<PagedClaim>, staged: KVVec<PagedClaim>) {
+    const SPARE_BYTES: usize = 4 * 1024 * 1024;
+    let mut old = core::mem::replace(live, staged);
+    if old.capacity() <= SPARE_BYTES / size_of::<PagedClaim>() && old.capacity() > spare.capacity() {
+        old.truncate(0);
+        *spare = old;
+    }
+}
+
 fn replace_inode_page_claims(
-    mount: &IndexedMount,
+    prior: &[PagedClaim],
     old: &[u64],
     new: &[u64],
+    spare: KVVec<PagedClaim>,
 ) -> Result<KVVec<PagedClaim>> {
     let mut removed_offsets = [0; WALK_PAGES];
     let mut added_offsets = [0; WALK_PAGES];
@@ -1746,10 +1766,10 @@ fn replace_inode_page_claims(
     added.sort_unstable();
     let mut removed = &removed[..];
     let mut added = &added[..];
-    let mut prior = &mount.inode_pages[..];
+    let mut prior = prior;
     let capacity = prior.len().checked_sub(removed.len()).ok_or(euclean())?
         .checked_add(added.len()).ok_or(EOVERFLOW)?;
-    let mut pages = KVVec::with_capacity(capacity, GFP_KERNEL)?;
+    let mut pages = reserve_namespace_pages(spare, capacity)?;
     while let Some(offset) = removed.first().into_iter().chain(added.first()).min().copied() {
         let split = prior.partition_point(|claim| claim.offset < offset);
         pages.extend_from_slice(&prior[..split], GFP_KERNEL)?;
@@ -2632,6 +2652,8 @@ fn load_namespace(
         directory_branches: core::array::from_fn(|_| KVVec::new()),
         inode_pages: KVVec::new(),
         directory_pages: KVVec::new(),
+        spare_inode_pages: KVVec::new(),
+        spare_directory_pages: KVVec::new(),
         names,
         space: PagedSpace::default(),
         totals: None,
@@ -3903,7 +3925,7 @@ fn validate_indexed_attr_path(
         .map_err(|_| euclean())?;
     verify_inode_leaf_edit(mount, edited, staged.expected, &new_leaf)?;
     verify_indexed_attr_readback(sb, staged, scratch)?;
-    Ok((replace_inode_page_claims(mount, old_path, new_path)?, new_path[0]))
+    Ok((replace_inode_page_claims(&mount.inode_pages, old_path, new_path, KVVec::new())?, new_path[0]))
 }
 
 fn verify_indexed_attr_readback(
@@ -4247,6 +4269,8 @@ fn apply_indexed_update(mount: &mut IndexedMount, mut updated: KBox<IndexedMount
             sequence: updated.checkpoint.sequence,
         };
     }
+    updated.spare_inode_pages = core::mem::take(&mut mount.spare_inode_pages);
+    updated.spare_directory_pages = core::mem::take(&mut mount.spare_directory_pages);
     updated.claim_cache = core::mem::take(&mut mount.claim_cache);
     if !updated.claim_segments.0.is_empty() {
         let (old, _) = mount.allocator.take().expect("verified indexed allocator");
@@ -4568,7 +4592,7 @@ unsafe fn prepare_indexed_write_delta(
         let old_path = &verified.replaced[..old_height];
         let new_height = verified.height - usize::from(verified.leaf == 0);
         let new_path = &verified.added[..new_height];
-        let inode_pages = replace_inode_page_claims(mount, old_path, new_path)?;
+        let inode_pages = replace_inode_page_claims(&mount.inode_pages, old_path, new_path, core::mem::take(&mut mount.spare_inode_pages))?;
         let mut removed = [PagedClaim::node(0); WALK_PAGES];
         let mut added = [PagedClaim::node(0); WALK_PAGES];
         for (claim, &offset) in removed.iter_mut().zip(old_path) {
@@ -4738,7 +4762,7 @@ fn install_inode_checkpoint(
 ) {
     let previous_sequence = mount.checkpoint.sequence;
     mount.checkpoint = next;
-    mount.inode_pages = attrs.inode_pages;
+    install_namespace_pages(&mut mount.inode_pages, &mut mount.spare_inode_pages, attrs.inode_pages);
     let dropped_leaf = attrs.new_leaf == 0 && !attrs.inode_path.is_empty();
     if attrs.inode_path.len() + usize::from(dropped_leaf) == usize::from(mount.inode_height) {
         if dropped_leaf {
@@ -7843,8 +7867,8 @@ impl LocalNameEdit {
             }
         }
         mount.spare_directory.matches.truncate(kept);
-        mount.inode_pages = self.inode_pages;
-        mount.directory_pages = self.directory_pages;
+        install_namespace_pages(&mut mount.inode_pages, &mut mount.spare_inode_pages, self.inode_pages);
+        install_namespace_pages(&mut mount.directory_pages, &mut mount.spare_directory_pages, self.directory_pages);
         mount.claim_segments.publish(self.patch);
         let (claims, gaps) = mount.allocator.as_mut().expect("verified namespace allocator");
         *gaps = self.gaps;
@@ -8074,6 +8098,7 @@ fn name_edit_page_claims(
     path: &[NamePathEdit],
     kind: Index,
     delta: &mut ClaimDelta,
+    spare: KVVec<PagedClaim>,
 ) -> Result<KVVec<PagedClaim>> {
     let mut removed = KVVec::new();
     let mut added = KVVec::new();
@@ -8093,7 +8118,7 @@ fn name_edit_page_claims(
     sort_paged_claims(&mut added);
     let capacity = prior.len().checked_sub(removed.len()).ok_or(euclean())?
         .checked_add(added.len()).ok_or(EOVERFLOW)?;
-    let mut kept = KVVec::with_capacity(capacity, GFP_KERNEL)?;
+    let mut kept = reserve_namespace_pages(spare, capacity)?;
     let mut other = prior;
     let mut remove = removed.iter().copied().peekable();
     let mut insert = added.iter().copied().peekable();
@@ -8372,8 +8397,8 @@ unsafe fn prepare_local_name_edit(
             Some(&mount.claim_segments), true, |_| Ok(()))?;
         payload.add(added_payload)?;
     }
-    let inode_pages = name_edit_page_claims(&mount.inode_pages, &inode_path, Index::Inode, &mut delta)?;
-    let directory_pages = name_edit_page_claims(&mount.directory_pages, &directory_path, Index::Directory, &mut delta)?;
+    let inode_pages = name_edit_page_claims(&mount.inode_pages, &inode_path, Index::Inode, &mut delta, core::mem::take(&mut mount.spare_inode_pages))?;
+    let directory_pages = name_edit_page_claims(&mount.directory_pages, &directory_path, Index::Directory, &mut delta, core::mem::take(&mut mount.spare_directory_pages))?;
     delta.retired.sort_unstable_by_key(|row| row.start);
     sort_paged_claims(&mut delta.added);
     let Some((space, gaps, current_gaps)) = merge_retained_gaps(free, |_| false, &delta, payload, next.capacity)? else {
@@ -9051,7 +9076,7 @@ unsafe fn stage_local_inode_metadata(
         return Ok(false);
     };
     let patch = mount.claim_segments.stage(&claims.sorted, &delta)?;
-    let inode_pages = replace_inode_page_claims(mount, &edit.replaced[..edit.height], &edit.added[..edit.height])?;
+    let inode_pages = replace_inode_page_claims(&mount.inode_pages, &edit.replaced[..edit.height], &edit.added[..edit.height], core::mem::take(&mut mount.spare_inode_pages))?;
     let mut inode_path = KVVec::new();
     inode_path.extend_from_slice(&edit.added[..edit.height], GFP_KERNEL)?;
     // Publication consumes these reserved descriptors without allocating.
