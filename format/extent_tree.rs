@@ -727,6 +727,8 @@ pub(crate) fn update_path<'a, E: From<Invalid> + From<ReplaceError>>(
         required: 1,
     };
     if root == 0 && insert {
+        // Batch callers may stage additional rows before replacing the target.
+        init_node(path.page, 0);
         return Ok(path);
     }
     if root == 0 {
@@ -862,7 +864,7 @@ impl UpdatePath<'_> {
         let Some(&(first, _)) = replacements.first() else {
             return Err(Invalid("empty extent replacement batch"));
         };
-        if self.root == 0 || self.target != first
+        if self.target != first
             || replacements.windows(2).any(|pair| pair[0].0 >= pair[1].0)
             || replacements.iter().any(|&(key, _)| {
                 key.0 != first.0 || self.leaf.upper.is_some_and(|upper| key >= upper)
@@ -1081,9 +1083,6 @@ impl UpdatePath<'_> {
             }
         }
         let addresses = &mut metadata[..required].iter().copied();
-        if root == 0 {
-            init_node(page, 0);
-        }
         let mut right = if old.is_some() {
             let start = HEADER + slot * LEAF_ROW;
             page[start..start + LEAF_ROW].copy_from_slice(&row);

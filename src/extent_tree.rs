@@ -892,6 +892,38 @@ mod tests {
     }
 
     #[test]
+    fn empty_tree_batch_keeps_staged_tail_in_first_leaf() {
+        use crate::extent_wire::{self, EditGeneration};
+
+        let geometry = Geometry::new(8192, 65536, 0).unwrap();
+        let mut scratch = [0xa5; PAGE_SIZE];
+        let mut sibling = [0; PAGE_SIZE];
+        let read = |_, _: &mut Page| -> io::Result<()> { panic!("empty tree read") };
+        let mut path = extent_wire::update_path::<io::Error>(
+            0, geometry, (1, 0), true, &mut scratch, &mut [], read,
+        ).unwrap();
+        assert_eq!(path.same_leaf_prefix(2), 2);
+        let first = Extent {
+            offset: 12288, generation: 1, stored: 1, logical: 1, visible: 1, codec: 0, crc: 42,
+        };
+        let second = Extent { offset: 16384, ..first };
+        path.stage_leaf_tail(&[((1, 0), first), ((1, 1), second)], &[8192], 1).unwrap();
+        let mut published = [0; PAGE_SIZE];
+        let root = path.replace::<io::Error>(
+            first, EditGeneration::Successor, &[8192], &mut sibling, read,
+            |_, page| { published = *page; Ok(()) },
+            |_| panic!("empty tree retirement"),
+        ).unwrap();
+        for (chunk, expected) in [(0, first), (1, second)] {
+            let found = extent_wire::lookup_with_geometry::<io::Error>(
+                root, Geometry { sequence: 1, ..geometry }, (1, chunk), &mut scratch,
+                |_, output| { *output = published; Ok(()) },
+            ).unwrap();
+            assert_eq!(found, Some(expected));
+        }
+    }
+
+    #[test]
     fn same_leaf_batch_replaces_and_inserts_with_one_path_copy() {
         use crate::extent_wire::{self, EditGeneration};
 
