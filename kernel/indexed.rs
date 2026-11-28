@@ -1563,7 +1563,7 @@ fn inode_leaf_range(mount: &IndexedMount, edited: usize) -> core::ops::Range<usi
 }
 
 fn local_inode_retirement(mount: &IndexedMount, index: usize) -> bool {
-    const MAX_SHIFTED_INODES: usize = 256;
+    const MAX_SHIFTED_INODES: usize = 1024;
     let leaf = inode_leaf_range(mount, index);
     let suffix = &mount.inodes[index + 1..];
     // Removing a singleton still needs another child to keep its parent.
