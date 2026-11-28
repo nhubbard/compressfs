@@ -1298,6 +1298,127 @@ pub(crate) fn pack_copy(
     rebuild_copy(file, capacity, output, true, recompress)
 }
 
+struct RecompressJob {
+    inode: InodeRecord,
+    chunk: u32,
+    extent: extent_tree::Extent,
+}
+
+type RecompressedPayload = (extent_tree::Extent, Vec<u8>, u64);
+type RecompressResult = io::Result<RecompressedPayload>;
+
+fn recompress_payloads(
+    file: &File,
+    selected: IndexedCheckpoint,
+    inodes: &mut BTreeMap<u64, InodeUsage>,
+    mut write: impl FnMut(extent_tree::Key, &mut InodeRecord, extent_tree::Extent, &[u8]) -> io::Result<()>,
+) -> io::Result<(u64, u64)> {
+    use std::{
+        collections::VecDeque,
+        sync::{mpsc, Mutex},
+        thread,
+    };
+
+    const WINDOW: usize = 32;
+    let workers = thread::available_parallelism().map_or(1, |count| count.get().min(WINDOW));
+    let stopped = || io::Error::other("packed recompression worker stopped");
+    let (send, receive) = mpsc::sync_channel::<(RecompressJob, mpsc::SyncSender<RecompressResult>)>(WINDOW);
+    let receive = Mutex::new(receive);
+    thread::scope(|scope| {
+        // Drop the sender inside the scope so workers can exit on any error.
+        let send = send;
+        for _ in 0..workers {
+            let receive = &receive;
+            thread::Builder::new().spawn_scoped(scope, move || {
+                let mut packed = vec![0; MAX_STORED];
+                let mut decoded = vec![0; CHUNK];
+                let mut target = [0; PAGE_SIZE];
+                let mut encoded = vec![0; MAX_STORED];
+                let mut decoder = crate::codec::Decoder::default();
+                let mut encoder = crate::codec::Encoder::default();
+                loop {
+                    let next = receive.lock().unwrap().recv();
+                    let Ok((RecompressJob { inode, chunk, mut extent }, result)) = next else {
+                        break;
+                    };
+                    let prepared = (|| {
+                        if inode.is_symlink() {
+                            let length = read_link_target(file, inode, chunk, extent, &mut target)?;
+                            return Ok((extent, target[..length].to_vec(), 0));
+                        }
+                        if u64::from(extent.stored) <= crate::extent_wire::PACKED_ALIGNMENT {
+                            verify_paged_payload(file, extent, &mut packed, &mut decoded, &mut decoder)?;
+                            return Ok((extent, packed[..extent.stored as usize].to_vec(), 0));
+                        }
+                        let bytes = read_checked_paged_payload(file, extent, &mut packed)?;
+                        let visible = extent.visible as usize;
+                        let input = if extent.compressed() {
+                            decoder.decode(bytes, &mut decoded[..extent.logical as usize])?;
+                            &decoded[..visible]
+                        } else {
+                            &bytes[..visible]
+                        };
+                        let length = encoder.encode_into(input, &mut encoded, 19)?;
+                        extent.codec |= crate::extent_wire::PACKED_CODEC;
+                        let mut candidate = extent_tree::Extent {
+                            codec: extent.codec | crate::disk_v2::ZSTD,
+                            logical: extent.visible,
+                            stored: length as u32,
+                            ..extent
+                        };
+                        if candidate.allocated() < extent.allocated() {
+                            let bytes = &encoded[..length];
+                            candidate.crc = crate::format::crc32(bytes);
+                            return Ok((candidate, bytes.to_vec(), extent.allocated() - candidate.allocated()));
+                        }
+                        Ok((extent, bytes.to_vec(), 0))
+                    })();
+                    if result.send(prepared).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        }
+
+        type Pending = (extent_tree::Key, mpsc::Receiver<RecompressResult>);
+        let mut pending = VecDeque::with_capacity(WINDOW);
+        let mut rewritten = 0;
+        let mut saved = 0;
+        let mut store = |(key, result): Pending,
+                         inodes: &mut BTreeMap<u64, InodeUsage>| -> io::Result<()> {
+            let (extent, bytes, savings) = result.recv().map_err(|_| stopped())??;
+            let inode = &mut inodes.get_mut(&key.0)
+                .ok_or_else(|| malformed("packed extent has no inode"))?.record;
+            write(key, inode, extent, &bytes)?;
+            rewritten += u64::from(savings != 0);
+            saved += savings;
+            Ok(())
+        };
+        extent_tree::walk_with_geometry(
+            selected.extent_root, selected.geometry()?,
+            |offset, page| file.read_exact_at(page, offset),
+            |key, extent| {
+                // Retire results in key order so offsets and the extent tree remain deterministic.
+                if pending.len() == WINDOW {
+                    store(pending.pop_front().unwrap(), inodes)?;
+                }
+                let inode = inodes.get(&key.0)
+                    .ok_or_else(|| malformed("packed extent has no inode"))?.record;
+                let (result, done) = mpsc::sync_channel(1);
+                send.send((RecompressJob { inode, chunk: key.1, extent }, result))
+                    .map_err(|_| stopped())?;
+                pending.push_back((key, done));
+                Ok(())
+            },
+        )?;
+        drop(send);
+        for result in pending {
+            store(result, inodes)?;
+        }
+        Ok((rewritten, saved))
+    })
+}
+
 fn rebuild_copy(
     file: &File, capacity: u64, output: &std::path::Path, pack: bool, recompress: bool,
 ) -> io::Result<()> {
@@ -1385,101 +1506,69 @@ fn rebuild_copy(
         destination.set_len(capacity)?;
         let mut offset = DATA_START;
         let mut records = Vec::new();
-        let mut packed = vec![0; MAX_STORED];
-        let mut decoded = vec![0; CHUNK];
-        let mut target = [0; PAGE_SIZE];
-        let mut decoder = crate::codec::Decoder::default();
-        let mut encoder = crate::codec::Encoder::default();
-        let mut encoded = if recompress { vec![0; MAX_STORED] } else { Vec::new() };
         let mut progress = pack.then(|| Progress::new(
             if recompress { "Packing and recompressing" } else { "Packing payloads" },
             payloads,
             "payloads",
         ));
-        extent_tree::walk_with_geometry(
-            selected.extent_root,
-            selected.geometry()?,
-            |offset, page| file.read_exact_at(page, offset),
-            |(number, chunk), extent| {
-                let inode = &mut inodes
-                    .get_mut(&number)
-                    .ok_or_else(|| malformed("salvage extent has no inode"))?
-                    .record;
-                let symlink = inode.is_symlink();
-                let try_recompress = recompress && !symlink
-                    && (extent.stored as u64).next_multiple_of(crate::extent_wire::PACKED_ALIGNMENT)
-                        > crate::extent_wire::PACKED_ALIGNMENT;
-                let bytes = if symlink {
-                    read_link_target(file, *inode, chunk, extent, &mut target)
-                        .map(|length| &target[..length])
-                } else if try_recompress {
-                    read_checked_paged_payload(file, extent, &mut packed).and_then(|bytes| {
-                        if extent.compressed() {
-                            decoder.decode(bytes, &mut decoded[..extent.logical as usize])?;
-                        }
-                        Ok(bytes)
-                    })
-                } else {
-                    verify_paged_payload(file, extent, &mut packed, &mut decoded, &mut decoder)
-                        .map(|()| &packed[..extent.stored as usize])
-                };
-                let bytes = match bytes {
-                    Ok(bytes) => bytes,
-                    Err(error) if !pack && recoverable(&error) => {
-                        damage.push((number, chunk, extent, symlink, error));
-                        return Ok(());
-                    }
-                    Err(error) => return Err(error),
-                };
-                let mut extent = extent_tree::Extent {
-                    offset,
-                    generation: 0,
-                    codec: extent.codec | if packed_output { crate::extent_wire::PACKED_CODEC } else { 0 },
-                    ..extent
-                };
-                let mut bytes = bytes;
-                if try_recompress {
-                    let visible = extent.visible as usize;
-                    let input = if extent.compressed() {
-                        &decoded[..visible]
+        let mut write = |key, inode: &mut InodeRecord, mut extent: extent_tree::Extent, bytes: &[u8]| {
+            extent.offset = offset;
+            extent.generation = 0;
+            if packed_output {
+                extent.codec |= crate::extent_wire::PACKED_CODEC;
+            }
+            let blocks = extent.allocated();
+            let end = offset
+                .checked_add(blocks)
+                .filter(|&end| end <= capacity)
+                .ok_or(io::ErrorKind::StorageFull)?;
+            destination.write_all_at(bytes, offset)?;
+            records.push(Ok((key, extent)));
+            inode.allocated = inode
+                .allocated
+                .checked_add(blocks)
+                .ok_or_else(|| malformed("salvage inode allocation count overflow"))?;
+            offset = end;
+            if let Some(progress) = &mut progress {
+                progress.advance(1);
+            }
+            Ok(())
+        };
+        if recompress {
+            (rewritten_extents, saved_bytes) = recompress_payloads(file, selected, &mut inodes, write)?;
+        } else {
+            let mut packed = vec![0; MAX_STORED];
+            let mut decoded = vec![0; CHUNK];
+            let mut target = [0; PAGE_SIZE];
+            let mut decoder = crate::codec::Decoder::default();
+            extent_tree::walk_with_geometry(
+                selected.extent_root,
+                selected.geometry()?,
+                |offset, page| file.read_exact_at(page, offset),
+                |(number, chunk), extent| {
+                    let inode = &mut inodes
+                        .get_mut(&number)
+                        .ok_or_else(|| malformed("salvage extent has no inode"))?
+                        .record;
+                    let symlink = inode.is_symlink();
+                    let bytes = if symlink {
+                        read_link_target(file, *inode, chunk, extent, &mut target)
+                            .map(|length| &target[..length])
                     } else {
-                        &bytes[..visible]
+                        verify_paged_payload(file, extent, &mut packed, &mut decoded, &mut decoder)
+                            .map(|()| &packed[..extent.stored as usize])
                     };
-                    let length = encoder.encode_into(input, &mut encoded, 19)?;
-                    let mut candidate = extent_tree::Extent {
-                        codec: extent.codec | crate::disk_v2::ZSTD,
-                        logical: extent.visible,
-                        stored: length as u32,
-                        ..extent
-                    };
-                    let old_bytes = extent.allocated();
-                    let new_bytes = candidate.allocated();
-                    if new_bytes < old_bytes {
-                        bytes = &encoded[..length];
-                        candidate.crc = crate::format::crc32(bytes);
-                        extent = candidate;
-                        rewritten_extents += 1;
-                        saved_bytes += old_bytes - new_bytes;
+                    match bytes {
+                        Ok(bytes) => write((number, chunk), inode, extent, bytes),
+                        Err(error) if !pack && recoverable(&error) => {
+                            damage.push((number, chunk, extent, symlink, error));
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
                     }
-                }
-                let blocks = extent.allocated();
-                let end = offset
-                    .checked_add(blocks)
-                    .filter(|&end| end <= capacity)
-                    .ok_or(io::ErrorKind::StorageFull)?;
-                destination.write_all_at(bytes, offset)?;
-                records.push(Ok(((number, chunk), extent)));
-                inode.allocated = inode
-                    .allocated
-                    .checked_add(blocks)
-                    .ok_or_else(|| malformed("salvage inode allocation count overflow"))?;
-                offset = end;
-                if let Some(progress) = &mut progress {
-                    progress.advance(1);
-                }
-                Ok(())
-            },
-        )?;
+                },
+            )?;
+        }
         if let Some(progress) = progress {
             progress.finish();
             migration_progress::stage("Writing and flushing packed metadata");

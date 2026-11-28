@@ -55,9 +55,11 @@ directly from a source directory, use `mkcompressfs --indexed format`
 with `--packed-format`.
 
 Add `--recompress` to `pack-copy` to run a synchronous Zstd level 19 pass
-on the latest checkpoint. The pass keeps a replacement frame only if it
-occupies fewer 512-byte sectors. It reports the savings beyond packing
-alone and publishes the new image after verification.
+on the latest checkpoint. It uses the available CPUs up to 32 workers,
+with at most 32 payloads in flight. The tool writes results directly to
+the staging image in extent order. It keeps a replacement frame only if
+it occupies fewer 512-byte sectors, reports the savings beyond packing
+alone, and publishes the new image after verification.
 
 To migrate an existing partition, unmount it and put the staging image on
 separate storage. This command holds the partition exclusively while it packs
