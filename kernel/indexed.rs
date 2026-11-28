@@ -1653,7 +1653,7 @@ fn sort_namespace_claims(claims: &mut [PagedClaim]) -> Result {
     Ok(())
 }
 
-fn sort_payload_claims(sb: *mut c_void, payload: &mut [PagedClaim]) -> Result {
+fn sort_payload_claims(sb: *mut c_void, payload: &mut [PagedClaim], packed_layout: bool) -> Result {
     const MIN_COMPACT_SORT_CLAIMS: usize = 4096;
     if payload.is_sorted_by_key(|claim| claim.offset) {
         return Ok(());
@@ -1664,13 +1664,14 @@ fn sort_payload_claims(sb: *mut c_void, payload: &mut [PagedClaim]) -> Result {
         sort_paged_claims(payload);
         return Ok(());
     }
-    // Verified offsets are page aligned. A packed record sorts by block
-    // number and then by source index. Larger values use full-width pairs.
+    // Preserve physical order for distinct payloads sharing a page.
+    // Larger addresses use full-width pairs.
+    let alignment = if packed_layout { extent_wire::PACKED_ALIGNMENT } else { PAGE as u64 };
     let packed = u32::try_from(payload.len() - 1).is_ok()
-        && payload.iter().all(|claim| u32::try_from(claim.offset / PAGE as u64).is_ok());
+        && payload.iter().all(|claim| u32::try_from(claim.offset / alignment).is_ok());
     let compact = if packed {
         sort_claim_order(payload, |offset, index| {
-            (offset / PAGE as u64) << 32 | index as u64
+            (offset / alignment) << 32 | index as u64
         }, |entry| *entry, |entry, index| {
             let source = *entry as u32 as usize;
             *entry = index as u64;
@@ -1726,8 +1727,9 @@ fn sort_indexed_claims(
     sb: *mut c_void,
     payload: &mut KVVec<PagedClaim>,
     metadata: &mut [PagedClaim],
+    packed_layout: bool,
 ) -> Result {
-    sort_payload_claims(sb, payload)?;
+    sort_payload_claims(sb, payload, packed_layout)?;
     sort_paged_claims(metadata);
     let Some(last_metadata) = metadata.last() else { return Ok(()) };
     if payload.last().is_none_or(|claim| claim.offset <= metadata[0].offset) {
@@ -3377,7 +3379,7 @@ fn load_namespace(
             account_claims(&payload, &mut claims.payload)?;
             namespace.extend_from_slice(&nodes, GFP_KERNEL)?;
             claims.sorted = payload;
-            sort_indexed_claims(sb, &mut claims.sorted, &mut namespace)?;
+            sort_indexed_claims(sb, &mut claims.sorted, &mut namespace, geometry.packed)?;
         } else {
             extent_wire::walk_items(checkpoint.extent_root, geometry, pages, read, |item| {
                 match item {
@@ -3393,7 +3395,7 @@ fn load_namespace(
                     }
                 }
             })?;
-            sort_indexed_claims(sb, &mut claims.sorted, &mut namespace)?;
+            sort_indexed_claims(sb, &mut claims.sorted, &mut namespace, geometry.packed)?;
         }
         // A namespace transaction with a verified predecessor checks every
         // overlap while merging both checkpoints to rebuild free ranges.
