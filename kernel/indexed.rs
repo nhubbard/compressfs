@@ -5164,6 +5164,83 @@ fn indexed_write_gaps<'a>(
     })
 }
 
+#[derive(Default)]
+struct IndexedEncodeWorkspace {
+    encoder: super::zstd::Encoder,
+    output: Option<Buffer>,
+}
+
+struct EncodedIndexedChunk {
+    payload: Option<Buffer>,
+    stored: usize,
+    crc: u32,
+}
+
+struct EncodedIndexedWrite {
+    start: usize,
+    chunks: KVVec<EncodedIndexedChunk>,
+}
+
+// The caller exclusively owns the workspace slot and pins the input and device.
+#[no_mangle]
+unsafe extern "C" fn cfs_encode_indexed_write(
+    sb: *mut c_void,
+    input: *const u8,
+    length: usize,
+    offset: u64,
+    workspace: *mut *mut IndexedEncodeWorkspace,
+) -> *mut EncodedIndexedWrite {
+    const CHUNK: usize = format::CHUNK;
+    let start = (CHUNK - (offset % CHUNK as u64) as usize) % CHUNK;
+    let count = length.saturating_sub(start) / CHUNK;
+    if count == 0 || count > MAX_INDEXED_WRITE_BATCH_CHUNKS {
+        return core::ptr::null_mut();
+    }
+    let encode = || -> Result<KBox<EncodedIndexedWrite>> {
+        // SAFETY: C exclusively lends the slot and the entire input.
+        let slot = unsafe { &mut *workspace };
+        if slot.is_null() {
+            *slot = KBox::into_raw(KBox::new(IndexedEncodeWorkspace::default(), GFP_KERNEL)?);
+        }
+        let workspace = unsafe { &mut **slot };
+        let bytes = unsafe { slice::from_raw_parts(input, length) };
+        let mut chunks = KVVec::with_capacity(count, GFP_KERNEL)?;
+        for data in bytes[start..].chunks_exact(CHUNK) {
+            // SAFETY: The mount is pinned and the slot lock protects both buffers.
+            let packed = unsafe {
+                encode_indexed_payload(sb, &mut workspace.encoder, &mut workspace.output, data)?
+            };
+            let chunk = if let Some((stored, blocks)) = packed {
+                let encoded = workspace.output.as_ref().ok_or(euclean())?;
+                let mut payload = Buffer::new(blocks as usize)?;
+                payload.bytes_mut().copy_from_slice(&encoded.bytes()[..blocks as usize]);
+                EncodedIndexedChunk { crc: super::kernel_crc32(&payload.bytes()[..stored]), payload: Some(payload), stored }
+            } else {
+                EncodedIndexedChunk { payload: None, stored: CHUNK, crc: super::kernel_crc32(data) }
+            };
+            chunks.push(chunk, GFP_KERNEL)?;
+        }
+        Ok(KBox::new(EncodedIndexedWrite { start, chunks }, GFP_KERNEL)?)
+    };
+    encode().map_or(core::ptr::null_mut(), KBox::into_raw)
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_drop_indexed_encode_workspace(workspace: *mut IndexedEncodeWorkspace) {
+    if !workspace.is_null() {
+        // SAFETY: Mount teardown transfers the sole workspace owner.
+        drop(unsafe { KBox::from_raw(workspace) });
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_drop_encoded_indexed_write(encoded: *mut EncodedIndexedWrite) {
+    if !encoded.is_null() {
+        // SAFETY: The write caller transfers the sole batch owner.
+        drop(unsafe { KBox::from_raw(encoded) });
+    }
+}
+
 struct StagedIndexedChunk {
     checkpoint: IndexedCheckpoint,
     edit: IndexedExtentEdit,
@@ -5187,6 +5264,7 @@ unsafe fn stage_indexed_chunk(
     previous: Option<&StagedIndexedChunk>,
     reservations: &[core::ops::Range<u64>],
     track_inode_pages: bool,
+    encoded: Option<&EncodedIndexedChunk>,
 ) -> Result<StagedIndexedChunk> {
     use super::{disk_v2, kernel_crc32};
     const CHUNK: usize = format::CHUNK;
@@ -5289,7 +5367,10 @@ unsafe fn stage_indexed_chunk(
         None
     };
     let defer = raw_plan.is_some();
-    let packed = if !defer && raw_bytes > PAGE as u64 {
+    let encoded = encoded.filter(|_| !defer);
+    let packed = if let Some(encoded) = encoded {
+        encoded.payload.as_ref().map(|payload| (encoded.stored, payload.bytes().len() as u64))
+    } else if !defer && raw_bytes > PAGE as u64 {
         // SAFETY: The transaction pins the device and owns the encoder workspace.
         unsafe { encode_indexed_payload(sb, &mut mount.encoder, &mut mount.encode_output, data)? }
     } else {
@@ -5308,7 +5389,8 @@ unsafe fn stage_indexed_chunk(
 
     let mut padded_raw;
     let (payload, stored, codec) = if let Some((stored, _)) = packed {
-        let buffer = mount.encode_output.as_ref().ok_or(euclean())?;
+        let buffer = encoded.and_then(|chunk| chunk.payload.as_ref())
+            .or(mount.encode_output.as_ref()).ok_or(euclean())?;
         (&buffer.bytes()[..blocks as usize], stored, disk_v2::ZSTD)
     } else if raw_bytes == visible as u64 {
         (data, visible, disk_v2::RAW)
@@ -5324,7 +5406,7 @@ unsafe fn stage_indexed_chunk(
         logical: visible as u32,
         visible: visible as u32,
         codec,
-        crc: kernel_crc32(&payload[..stored]),
+        crc: encoded.map_or_else(|| kernel_crc32(&payload[..stored]), |chunk| chunk.crc),
     };
     // SAFETY: The transaction keeps the superblock pinned for accounting.
     unsafe { super::cfs_account_indexed_prepare_payload(sb, payload_start) };
@@ -5414,6 +5496,7 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
     now_ns: i64,
     defer_raw: bool,
     validate_changed_path: bool,
+    encoded: *const EncodedIndexedWrite,
     logical: *mut u64,
     allocated: *mut u64,
     written: *mut usize,
@@ -5432,6 +5515,8 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
             slice::from_raw_parts(input, length),
         )
     };
+    // SAFETY: The caller pins the encoded batch alongside the matching input.
+    let encoded = unsafe { encoded.as_ref() };
     let result = mount.with_write_scratch(
         WALK_PAGES.max(2 + usize::from(extent_wire::MAX_LEVEL)),
         |mount, scratch| -> Result {
@@ -5450,13 +5535,18 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
                 let within_chunk = (next_offset % format::CHUNK as u64) as usize;
                 let size = (input.len() - accepted).min(format::CHUNK - within_chunk);
                 let more = accepted + size < input.len();
+                let prepared_chunk = encoded.filter(|_| within_chunk == 0 && size == format::CHUNK)
+                    .and_then(|batch| {
+                        let relative = accepted.checked_sub(batch.start)?;
+                        batch.chunks.get(relative / format::CHUNK)
+                    });
                 // SAFETY: The snapshot lock pins both published generations.
                 // Every allocation excludes the complete private prefix.
                 let next = unsafe {
                     stage_indexed_chunk(
                         mount, scratch, state, number, next_offset,
                         &input[accepted..accepted + size], now_ns, defer_raw,
-                        last.as_ref(), &reservations, more,
+                        last.as_ref(), &reservations, more, prepared_chunk,
                     )
                 };
                 let next = match next {

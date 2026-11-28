@@ -335,9 +335,18 @@ u64 cfs_find_paged_trim_range(const u8 *state, u64 start, u64 length, u64 minlen
 int cfs_overwrite_paged(struct cfs_read_state *read, u8 *state, u64 offset,
 			const u8 *input, size_t length, u64 raw_budget,
 			struct cfs_paged_space *verified_space, u32 *failure_stage);
+struct cfs_indexed_encode_workspace;
+struct cfs_encoded_indexed_write;
+struct cfs_encoded_indexed_write *cfs_encode_indexed_write(struct super_block *sb,
+		const u8 *input, size_t length, u64 offset,
+		struct cfs_indexed_encode_workspace **workspace);
+void cfs_drop_indexed_encode_workspace(struct cfs_indexed_encode_workspace *workspace);
+void cfs_drop_encoded_indexed_write(struct cfs_encoded_indexed_write *encoded);
+
 int cfs_prepare_write_indexed(struct cfs_read_state *read, u8 *state, u64 number,
 			      u64 offset, const u8 *input, size_t length, s64 now_ns, bool defer_raw,
-			      bool validate_changed_path, u64 *logical, u64 *allocated, size_t *written,
+			      bool validate_changed_path, const struct cfs_encoded_indexed_write *encoded,
+			      u64 *logical, u64 *allocated, size_t *written,
 			      struct cfs_indexed_update **prepared);
 int cfs_publish_update_indexed(struct super_block *sb, struct cfs_indexed_update *prepared,
 			      u32 *failure_stage);

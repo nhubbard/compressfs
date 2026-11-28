@@ -284,6 +284,13 @@ struct cfs_read_workspace {
 	struct cfs_read_state state;
 };
 
+#define CFS_INDEXED_ENCODE_WORKSPACES 4
+
+struct cfs_indexed_encode_slot {
+	struct mutex lock;
+	struct cfs_indexed_encode_workspace *workspace;
+};
+
 struct cfs_sb {
 	bool verify_allocations;
 	struct cfs_paged_space paged_space;
@@ -301,6 +308,7 @@ struct cfs_sb {
 	u64 space_stats_sequence;
 	bool space_stats_valid;
 	struct mutex checkpoint_admission;
+	struct cfs_indexed_encode_slot indexed_encode[CFS_INDEXED_ENCODE_WORKSPACES];
 	wait_queue_head_t checkpoint_wait;
 	bool private_checkpoint;
 	struct task_struct *indexed_prepare_task;
@@ -2594,6 +2602,7 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 	loff_t old_size = i_size_read(inode);
 	bool indexed = s->commit.version == CFS_INDEXED_VERSION;
 	bool mark_foreground = !indexed || !input;
+	struct cfs_encoded_indexed_write *encoded = NULL;
 	struct timespec64 now;
 	u64 logical, allocated;
 	size_t written = len;
@@ -2622,6 +2631,20 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 	if (ret)
 		goto unlock_mapping;
 	nofs = memalloc_nofs_save();
+	/*
+	 * Complete chunks are independent of the currently published roots.
+	 * Leave raw deferral decisions to the locked allocator.
+	 */
+	if (indexed && input && len >= s->info.chunk_size && !READ_ONCE(s->cold_seconds)) {
+		unsigned int index = task_pid_nr(current) % CFS_INDEXED_ENCODE_WORKSPACES;
+		struct cfs_indexed_encode_slot *slot = &s->indexed_encode[index];
+
+		if (mutex_trylock(&slot->lock)) {
+			encoded = cfs_encode_indexed_write(inode->i_sb, input, len, offset,
+							   &slot->workspace);
+			mutex_unlock(&slot->lock);
+		}
+	}
 	cfs_lock_checkpoint(s);
 	if (s->remounting_ro)
 		ret = -EROFS;
@@ -2637,7 +2660,8 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 			ret = cfs_measure_indexed_prepare(s,
 				cfs_prepare_write_indexed(&s->read, s->metadata, inode->i_ino, offset,
 						input, len, now_ns, s->cold_seconds != 0,
-					indexed_safety_level == 2, &logical, &allocated, &written, &prepared));
+					indexed_safety_level == 2, encoded, &logical, &allocated,
+					&written, &prepared));
 		} else {
 			logical = punch_end ? old_size : offset;
 			ret = cfs_measure_indexed_prepare(s,
@@ -2677,6 +2701,7 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 		inode->i_blocks = allocated == U64_MAX ? 0 : allocated / 512;
 	}
 	up_write(&s->snapshot_lock);
+	cfs_drop_encoded_indexed_write(encoded);
 	memalloc_nofs_restore(nofs);
 	/* The initial invalidation leaves anonymous MAP_PRIVATE copies alone. */
 	if (!ret && !input && !punch_end && offset < old_size)
@@ -4671,6 +4696,8 @@ int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	pr_debug("compressfs mount (%s): setting up read workspaces\n", sb->s_id);
 	init_rwsem(&s->snapshot_lock);
 	mutex_init(&s->checkpoint_admission);
+	for (unsigned int i = 0; i < ARRAY_SIZE(s->indexed_encode); i++)
+		mutex_init(&s->indexed_encode[i].lock);
 	init_waitqueue_head(&s->checkpoint_wait);
 	s->mounted_writable = !sb_rdonly(sb);
 	atomic_set(&s->foreground, 0);
@@ -4816,6 +4843,8 @@ void cfs_release_mount(struct cfs_sb *s)
 				cfs_free_read_state(&s->parallel_reads[i].state);
 			kfree(s->parallel_reads);
 		}
+		for (unsigned int i = 0; i < ARRAY_SIZE(s->indexed_encode); i++)
+			cfs_drop_indexed_encode_workspace(s->indexed_encode[i].workspace);
 		cfs_free_read_state(&s->read);
 		if (s->commit.version == CFS_PAGED_VERSION)
 			cfs_drop_paged(s->metadata);
