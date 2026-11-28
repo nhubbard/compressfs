@@ -5807,11 +5807,31 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
         let shrink_tail = local_resize && offset != 0 && offset < payload_end;
         let punch_tail = offset < payload_end && punch_end >= payload_end;
         let remove_tail = shrink_tail || punch_tail;
-        let interior_punch = offset < punch_end && punch_end < payload_end
-            && punch_end.is_multiple_of(chunk);
-        let aligned_punch = offset.is_multiple_of(chunk)
-            && (interior_punch || (punch_tail && offset != 0));
-        if local_edit && (shrink_tail || aligned_punch) {
+        let interior_punch = punch_end < payload_end
+            && offset.div_ceil(chunk) < punch_end / chunk;
+        let mut whole_punch = local_edit && (interior_punch || (punch_tail && offset != 0));
+        if whole_punch {
+            let page = &mut scratch.bytes_mut().as_chunks_mut::<PAGE>().0[0];
+            let lookup = |key, page: &mut extent_wire::Page| {
+                extent_wire::lookup(current.extent_root, START, current.capacity, current.sequence, key, page, |offset, page| {
+                    // SAFETY: The caller pins the device and lends one scratch page.
+                    kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
+                })
+            };
+            // A partial leading chunk is safe to retain only when all its
+            // visible data ends before the hole starts.
+            if !offset.is_multiple_of(chunk) {
+                let key = (number, u32::try_from(offset / chunk).map_err(|_| EFBIG)?);
+                whole_punch = lookup(key, page)?.is_none_or(|extent| u64::from(extent.visible) <= offset % chunk);
+            }
+            // A partial trailing chunk must have no mapped bytes in the
+            // hole. Tail punches already cover the last visible byte.
+            if whole_punch && interior_punch && !punch_end.is_multiple_of(chunk) {
+                let key = (number, u32::try_from(punch_end / chunk).map_err(|_| EFBIG)?);
+                whole_punch = lookup(key, page)?.is_none();
+            }
+        }
+        if local_edit && (shrink_tail || whole_punch) {
             let first = u32::try_from(offset.div_ceil(chunk)).map_err(|_| EFBIG)?;
             let last = if remove_tail {
                 u32::MAX
