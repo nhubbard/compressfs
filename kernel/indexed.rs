@@ -5851,12 +5851,12 @@ unsafe fn stage_packed_leaf_batch(
     // Leave room for an unaligned first sector in the native write window.
     const MAX_PAYLOAD: u64 = 63 * PAGE as u64;
     let current = mount.checkpoint;
-    let count = length / CHUNK;
+    let full_chunks = length / CHUNK;
     let Some(encoded) = encoded.filter(|batch| batch.start == 0 && batch.merged.is_none()
-        && batch.chunks.len() >= count)
+        && batch.chunks.len() >= full_chunks)
     else { return Ok(None) };
     if current.format != indexed_checkpoint::IndexedFormat::Packed || current.extent_root == 0
-        || count < 4 || !offset.is_multiple_of(CHUNK as u64)
+        || full_chunks < 4 || !offset.is_multiple_of(CHUNK as u64)
     {
         return Ok(None);
     }
@@ -5864,7 +5864,7 @@ unsafe fn stage_packed_leaf_batch(
     if !inode.fits_timestamps() || directory(inode.record) {
         return Ok(None);
     }
-    offset.checked_add(length as u64)
+    let request_end = offset.checked_add(length as u64)
         .filter(|&end| end <= super::disk_v2::MAX_SIZE).ok_or(EFBIG)?;
     let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
     let geometry = current.geometry()?;
@@ -5879,8 +5879,14 @@ unsafe fn stage_packed_leaf_batch(
     let mut path = extent_wire::update_path::<kernel::error::Error>(
         current.extent_root, geometry, first, true, page, ancestors, read,
     )?;
+    // A tail reaching EOF covers any existing bytes in its final chunk.
+    let eligible = if request_end >= inode.record.size {
+        length.div_ceil(CHUNK)
+    } else {
+        full_chunks
+    };
     let mut total_bytes = 0;
-    let count = encoded.chunks.iter().take(path.same_leaf_prefix(count)).take_while(|frame| {
+    let count = encoded.chunks.iter().take(path.same_leaf_prefix(eligible)).take_while(|frame| {
         let Some((_, bytes)) = frame.payload.as_ref() else { return false };
         if total_bytes + bytes > MAX_PAYLOAD {
             return false;
@@ -5891,7 +5897,7 @@ unsafe fn stage_packed_leaf_batch(
     if count < 4 {
         return Ok(None);
     }
-    let end = offset + (count * CHUNK) as u64;
+    let end = offset + (count * CHUNK).min(length) as u64;
     let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
     let Some(plan) = extent_wire::Reservation::plan_verified_packed(gaps, total_bytes, path.required())
     else { return Ok(None) };
@@ -5921,9 +5927,10 @@ unsafe fn stage_packed_leaf_batch(
         }
         allocated = allocated.checked_sub(old.map_or(0, |extent| extent.allocated()))
             .and_then(|allocated| allocated.checked_add(*bytes)).ok_or(euclean())?;
+        let visible = (length - index * CHUNK).min(CHUNK) as u32;
         let extent = extent_wire::Extent {
             offset: physical, generation: sequence, stored: frame.stored as u32,
-            logical: CHUNK as u32, visible: CHUNK as u32,
+            logical: visible, visible,
             codec: super::disk_v2::ZSTD | extent_wire::PACKED_CODEC, crc: frame.crc,
         };
         if extent.allocated() != *bytes {
@@ -6035,7 +6042,7 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
                 stage_packed_leaf_batch(mount, state.sb, scratch, number,
                     offset, input.len(), now_ns, encoded, &mut edits)?
             } {
-                accepted = edits.len() * format::CHUNK;
+                accepted = (edits.len() * format::CHUNK).min(input.len());
                 last = Some(chunk);
             }
             if accepted < input.len() {
