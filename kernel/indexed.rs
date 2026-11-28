@@ -3681,15 +3681,27 @@ fn validate_indexed_attr_path(
     let new_leaf = InodeLeaf::decode(&pages[0], new_path[0], START, staged.next.capacity)
         .map_err(|_| euclean())?;
     verify_inode_leaf_edit(mount, edited, staged.expected, &new_leaf)?;
+    verify_indexed_attr_readback(sb, staged, scratch)?;
+    Ok((replace_inode_page_claims(mount, old_path, new_path)?, new_path[0]))
+}
+
+fn verify_indexed_attr_readback(
+    sb: *mut c_void,
+    staged: &IndexedAttributeStage,
+    scratch: &mut Buffer,
+) -> Result {
+    let count = staged.batch.count;
+    let offsets = staged.batch.offsets.get(..count).ok_or(euclean())?;
+    let pages = staged.batch.staged.pages().get(..count).ok_or(euclean())?;
     let readback = scratch.bytes_mut().get_mut(..PAGE).ok_or(euclean())?;
-    for (&offset, page) in new_path.iter().zip(pages) {
+    for (&offset, page) in offsets.iter().zip(pages) {
         // SAFETY: The transaction pins the device and owns the readback buffer.
         kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, readback.as_mut_ptr(), PAGE) })?;
         if readback != page {
             return Err(euclean());
         }
     }
-    Ok((replace_inode_page_claims(mount, old_path, new_path)?, new_path[0]))
+    Ok(())
 }
 
 // SAFETY: The caller pins the device, serializes staging, and lends the output.
@@ -3701,6 +3713,20 @@ unsafe fn prepare_indexed_attrs(
     scratch: &mut Buffer,
     prepared: *mut *mut IndexedUpdate,
 ) -> Result {
+    if validate_changed_path && mount.current_gaps.is_some() && mount.claim_segments.0.len() < 128 {
+        let expected = staged.expected;
+        let prior = mount.inode(expected.number)?;
+        if expected == (InodeRecord {
+            atime_ns: expected.atime_ns, mtime_ns: expected.mtime_ns,
+            ctime_ns: expected.ctime_ns, ..prior
+        }) {
+            verify_indexed_attr_readback(sb, staged, scratch)?;
+            // SAFETY: The caller pins the device and owns the checkpoint slot.
+            if unsafe { stage_local_inode_metadata(sb, mount, staged.next, None, expected, scratch, prepared) }? {
+                return Ok(());
+            }
+        }
+    }
     mount.flatten_claim_segments(sb)?;
     let current = mount.checkpoint;
     let (next, expected) = (staged.next, staged.expected);
@@ -4112,9 +4138,9 @@ struct IndexedWriteEdits {
 enum IndexedChanges {
     Replace(KBox<IndexedMount>),
     Attributes(IndexedAttributeEdits),
-    AttributeTree {
+    LocalMetadata {
         metadata: IndexedAttributeEdits,
-        tree: VerifiedAttributeTree,
+        tree: Option<VerifiedAttributeTree>,
         patch: KVVec<ClaimSegment>,
     },
     Write(IndexedWriteEdits),
@@ -4947,10 +4973,10 @@ unsafe extern "C" fn cfs_apply_update_indexed(
         match changes {
             IndexedChanges::Replace(updated) => apply_indexed_update(mount, updated),
             IndexedChanges::Attributes(attrs) => install_inode_checkpoint(mount, next, attrs, None),
-            IndexedChanges::AttributeTree { metadata, tree, patch } => {
+            IndexedChanges::LocalMetadata { metadata, tree, patch } => {
                 mount.claim_segments.publish(patch);
                 install_inode_checkpoint(mount, next, metadata, None);
-                install_attribute_tree(mount, tree);
+                if let Some(tree) = tree { install_attribute_tree(mount, tree); }
             }
             IndexedChanges::Write(write) => {
                 mount.claim_segments.publish(write.claim_patch);
@@ -7437,18 +7463,18 @@ unsafe fn stage_attribute_edit(
     drop(offsets);
     let next = IndexedCheckpoint { sequence, inode_root, ..current };
     // SAFETY: C keeps the snapshot locked and the device pinned through validation.
-    if unsafe { stage_local_attribute_tree(sb, mount, next, root, updated, scratch, prepared) }? {
+    if unsafe { stage_local_inode_metadata(sb, mount, next, Some(root), updated, scratch, prepared) }? {
         return Ok(());
     }
     unsafe { prepare_indexed_root_update(sb, mount, next, Some(root), &[], false, scratch, prepared) }
 }
 
 // SAFETY: The caller owns the checkpoint slot, the snapshot lock, and the output.
-unsafe fn stage_local_attribute_tree(
+unsafe fn stage_local_inode_metadata(
     sb: *mut c_void,
     mount: &mut IndexedMount,
     next: IndexedCheckpoint,
-    root: u64,
+    root: Option<u64>,
     expected: InodeRecord,
     scratch: &mut Buffer,
     prepared: *mut *mut IndexedUpdate,
@@ -7458,20 +7484,28 @@ unsafe fn stage_local_attribute_tree(
     if !mount.inodes[index].fits_timestamps() || mount.claim_segments.0.len() >= 128 {
         return Ok(false);
     }
-    // Attribute edits can change permissions and ctime. The established
-    // inode-delta validator proves the rest of the inode tree is identical.
+    // Only the requested metadata fields may differ. The inode validator
+    // checks the changed leaf and proves that all sibling references match.
     let prior = mount.inodes[index].record;
-    if expected != (InodeRecord { mode: expected.mode, ctime_ns: expected.ctime_ns, ..prior })
-        || expected.mode & !0o777 != prior.mode & !0o777
-    {
+    let allowed = if root.is_some() {
+        InodeRecord { mode: (prior.mode & !0o777) | (expected.mode & 0o777),
+            ctime_ns: expected.ctime_ns, ..prior }
+    } else {
+        InodeRecord { atime_ns: expected.atime_ns, mtime_ns: expected.mtime_ns,
+            ctime_ns: expected.ctime_ns, ..prior }
+    };
+    if expected != allowed {
         return Ok(false);
     }
     let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
     let edit = verify_indexed_write_inode(sb, mount, next, expected, InodeDeltaKind::Update, pages)?;
-    let tree = verify_attribute_tree(sb, Some(root), mount.enforce_acl, next, |number| {
-        if number == expected.number { Ok(expected) } else { mount.inode(number) }
-    }, pages)?;
-    verify_retained_attribute_values(&tree.values, &mount.attribute_allocations)?;
+    let tree = root.map(|root| {
+        let tree = verify_attribute_tree(sb, Some(root), mount.enforce_acl, next, |number| {
+            if number == expected.number { Ok(expected) } else { mount.inode(number) }
+        }, pages)?;
+        verify_retained_attribute_values(&tree.values, &mount.attribute_allocations)?;
+        Ok::<_, kernel::error::Error>(tree)
+    }).transpose()?;
 
     let (claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
     let lookup = |offset| mount.claim_segments.lookup(&claims.sorted, offset);
@@ -7486,22 +7520,24 @@ unsafe fn stage_local_attribute_tree(
     for &address in &edit.added[..edit.height] {
         delta.added.push(PagedClaim::metadata(address, Index::Inode as u32), GFP_KERNEL)?;
     }
-    for claim in &mount.attribute_pages {
-        if lookup(claim.offset) != Some(claim) {
-            return Err(euclean());
-        }
-        if tree.pages.binary_search_by_key(&claim.offset, |row| row.offset).is_err() {
-            delta.retired.push(claim.offset..claim.end(), GFP_KERNEL)?;
-        }
-    }
-    for &claim in &tree.pages {
-        match lookup(claim.offset) {
-            Some(previous) if previous == &claim && claim.node_kind() == ATTRIBUTE_VALUE_CLAIM => {
-                // Shared external values were also matched by owner, length
-                // and checksum above. Their claims already exist in the map.
+    if let Some(tree) = &tree {
+        for claim in &mount.attribute_pages {
+            if lookup(claim.offset) != Some(claim) {
+                return Err(euclean());
             }
-            Some(_) => return Err(euclean()),
-            None => delta.added.push(claim, GFP_KERNEL)?,
+            if tree.pages.binary_search_by_key(&claim.offset, |row| row.offset).is_err() {
+                delta.retired.push(claim.offset..claim.end(), GFP_KERNEL)?;
+            }
+        }
+        for &claim in &tree.pages {
+            match lookup(claim.offset) {
+                Some(previous) if previous == &claim && claim.node_kind() == ATTRIBUTE_VALUE_CLAIM => {
+                    // Shared external values were also matched by owner, length
+                    // and checksum above. Their claims already exist in the map.
+                }
+                Some(_) => return Err(euclean()),
+                None => delta.added.push(claim, GFP_KERNEL)?,
+            }
         }
     }
     sort_paged_claims(&mut delta.added);
@@ -7521,8 +7557,8 @@ unsafe fn stage_local_attribute_tree(
     let staged = KBox::new(IndexedUpdate {
         current: mount.checkpoint,
         next,
-        attribute_roots: mount.attribute_root.map(|old| (old, root)),
-        changes: IndexedChanges::AttributeTree {
+        attribute_roots: mount.attribute_root.map(|old| (old, root.unwrap_or(old))),
+        changes: IndexedChanges::LocalMetadata {
             metadata: IndexedAttributeEdits {
                 inode_path, edited: edit.index, new_leaf: edit.leaf, expected,
                 inode_pages, claims: None, gaps, current_gaps, space,
