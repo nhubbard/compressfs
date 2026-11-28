@@ -4091,7 +4091,7 @@ fn merge_retained_gaps(
     payload: extent_wire::PayloadTotals,
     capacity: u64,
 ) -> Result<Option<(PagedSpace, PagedGaps, Option<PagedGaps>)>> {
-    merge_retained_gaps_with_spare(predecessor, shared_allocation, delta, payload, capacity, Default::default(), false)
+    merge_retained_gaps_with_spare(predecessor, shared_allocation, delta, payload, capacity, Default::default(), false, None)
 }
 
 fn merge_retained_gaps_with_spare(
@@ -4102,6 +4102,7 @@ fn merge_retained_gaps_with_spare(
     capacity: u64,
     (mut retained, mut successor): (PagedGaps, PagedGaps),
     defer_copy: bool,
+    predecessor_free: Option<u64>,
 ) -> Result<Option<(PagedSpace, PagedGaps, Option<PagedGaps>)>> {
     let capacity_needed = predecessor.len().checked_add(delta.added.len()).ok_or(EOVERFLOW)?;
     if retained.capacity() < capacity_needed {
@@ -4119,7 +4120,9 @@ fn merge_retained_gaps_with_spare(
     };
     let add_gap = |retained: &mut PagedGaps, space: &mut PagedSpace, gap: core::ops::Range<u64>| -> Result {
         if !gap.is_empty() {
-            space.add_gap(gap.end - gap.start);
+            if predecessor_free.is_none() {
+                space.add_gap(gap.end - gap.start);
+            }
             retained.push(gap, GFP_KERNEL)?;
         }
         Ok(())
@@ -4128,15 +4131,18 @@ fn merge_retained_gaps_with_spare(
         delta.shared_offsets.binary_search(&claim.offset).is_err()
     }).peekable();
     let mut previous_added_end = START;
+    let mut newly_allocated = 0;
     for claim in &delta.added {
         if claim.offset < previous_added_end || claim.end() > capacity {
             return Err(euclean());
         }
         previous_added_end = claim.end();
-        if delta.shared_offsets.binary_search(&claim.offset).is_ok()
-            && !shared_allocation(claim)
-        {
-            return Ok(None);
+        if delta.shared_offsets.binary_search(&claim.offset).is_ok() {
+            if !shared_allocation(claim) {
+                return Ok(None);
+            }
+        } else {
+            newly_allocated += claim.end() - claim.offset;
         }
     }
     // Untouched gaps are already validated and can be copied in runs.
@@ -4146,8 +4152,10 @@ fn merge_retained_gaps_with_spare(
             gaps.partition_point(|gap| gap.end <= claim.offset)
         });
         let (untouched, rest) = gaps.split_at(count);
-        for gap in untouched {
-            space.add_gap(gap.end - gap.start);
+        if predecessor_free.is_none() {
+            for gap in untouched {
+                space.add_gap(gap.end - gap.start);
+            }
         }
         retained.extend_from_slice(untouched, GFP_KERNEL)?;
         let Some((gap, remainder)) = rest.split_first() else { break };
@@ -4165,6 +4173,22 @@ fn merge_retained_gaps_with_spare(
     }
     if additions.next().is_some() {
         return Ok(None);
+    }
+
+    if let Some(predecessor_free) = predecessor_free {
+        // The validated additions are disjoint and each occupies a predecessor gap.
+        let free = predecessor_free.checked_sub(newly_allocated).ok_or(euclean())?;
+        let tail = retained.last().map_or(0, |gap| gap.end - gap.start);
+        if tail >= free.checked_sub(tail).ok_or(euclean())? {
+            // All other gaps together are no longer than the final range.
+            space.free_bytes = free;
+            space.free_ranges = retained.len() as u64;
+            space.largest_free_range = tail;
+        } else {
+            for gap in &retained {
+                space.add_gap(gap.end - gap.start);
+            }
+        }
     }
 
     let capacity_needed = retained.len().checked_add(delta.retired.len()).ok_or(EOVERFLOW)?;
@@ -5021,10 +5045,17 @@ unsafe fn prepare_indexed_write_delta(
                     Some(&mount.claim_segments), true, |_| Ok(()))?;
                 // SAFETY: This query only reads the online CPU mask.
                 let defer_copy = current_gaps.len() >= 1024 && unsafe { cfs_indexed_can_split_scan() };
+                let predecessor_free = if current_gaps.len() >= 1024 {
+                    let free = mount.space.free_bytes + mount.space.retained_payload_bytes + mount.space.retained_metadata_bytes;
+                    current_gaps.last().filter(|tail| tail.end - tail.start >= free.div_ceil(2))
+                        .map(|_| free)
+                } else {
+                    None
+                };
                 let retained = merge_retained_gaps_with_spare(current_gaps, |claim| {
                     mount.claim_segments.lookup(&current_claims.sorted, claim.offset)
                         .is_some_and(|old| claim.same_allocation(old))
-                }, &delta, payload, next.capacity, core::mem::take(&mut mount.spare_gaps), defer_copy)?;
+                }, &delta, payload, next.capacity, core::mem::take(&mut mount.spare_gaps), defer_copy, predecessor_free)?;
                 if let Some((space, gaps, Some(next_gaps))) = retained {
                     claim_patch = mount.claim_segments.stage(&current_claims.sorted, &delta)?;
                     mount.claim_segments.0.reserve(claim_patch.len(), GFP_KERNEL)?;
