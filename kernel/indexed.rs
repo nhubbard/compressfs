@@ -5844,17 +5844,18 @@ unsafe fn stage_packed_leaf_batch(
     offset: u64,
     input: &[u8],
     now_ns: i64,
-    encoded: Option<&EncodedIndexedWrite>,
+    encoded: Option<&[EncodedIndexedChunk]>,
+    previous: Option<&StagedIndexedChunk>,
+    reservations: &[core::ops::Range<u64>],
     edits: &mut KVVec<IndexedExtentEdit>,
 ) -> Result<Option<StagedIndexedChunk>> {
     const CHUNK: usize = format::CHUNK;
     const MAX_COPIED_PAYLOAD: u64 = 63 * PAGE as u64;
     const MAX_BORROWED_PAYLOAD: u64 = 8 * CHUNK as u64;
-    let current = mount.checkpoint;
+    let current = previous.map_or(mount.checkpoint, |prefix| prefix.checkpoint);
     let length = input.len();
     let full_chunks = length / CHUNK;
-    let Some(encoded) = encoded.filter(|batch| batch.start == 0 && batch.merged.is_none()
-        && batch.chunks.len() >= full_chunks.max(2))
+    let Some(encoded) = encoded.filter(|frames| frames.len() >= full_chunks.max(2))
     else { return Ok(None) };
     if current.format != indexed_checkpoint::IndexedFormat::Packed || current.extent_root == 0
         || length <= CHUNK || !offset.is_multiple_of(CHUNK as u64)
@@ -5867,7 +5868,13 @@ unsafe fn stage_packed_leaf_batch(
     }
     let request_end = offset.checked_add(length as u64)
         .filter(|&end| end <= super::disk_v2::MAX_SIZE).ok_or(EFBIG)?;
-    let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
+    let (sequence, generation) = if previous.is_some() {
+        (current.sequence, extent_wire::EditGeneration::Staged)
+    } else {
+        (current.sequence.checked_add(1).ok_or(ENOSPC)?, extent_wire::EditGeneration::Successor)
+    };
+    let old_size = previous.map_or(inode.record.size, |prefix| prefix.size);
+    let old_allocated = previous.map_or(inode.record.allocated, |prefix| prefix.allocated);
     let geometry = current.geometry()?;
     let first = (number, (offset / CHUNK as u64) as u32);
     let read = |at, page: &mut extent_wire::Page| {
@@ -5881,7 +5888,7 @@ unsafe fn stage_packed_leaf_batch(
         current.extent_root, geometry, first, true, page, ancestors, read,
     )?;
     // A tail reaching EOF covers any existing bytes in its final chunk.
-    let eligible = if request_end >= inode.record.size {
+    let eligible = if request_end >= old_size {
         length.div_ceil(CHUNK)
     } else {
         full_chunks
@@ -5894,7 +5901,7 @@ unsafe fn stage_packed_leaf_batch(
     };
     let mut total_bytes = 0;
     let mut direct = true;
-    let count = encoded.chunks.iter().take(path.same_leaf_prefix(eligible)).take_while(|frame| {
+    let count = encoded.iter().take(path.same_leaf_prefix(eligible)).take_while(|frame| {
         let bytes = allocated_bytes(frame);
         let can_borrow = direct && frame.payload.is_none() && frame.stored as u64 == bytes;
         let limit = if can_borrow { MAX_BORROWED_PAYLOAD } else { MAX_COPIED_PAYLOAD };
@@ -5905,15 +5912,24 @@ unsafe fn stage_packed_leaf_batch(
         total_bytes += bytes;
         true
     }).count();
-    if count < 2 {
+    // The continuation completes the request. A shorter run would need
+    // tracking for several new extent reservations before another edit.
+    if count < 2 || (previous.is_some() && count < length.div_ceil(CHUNK)) {
         return Ok(None);
     }
     let end = offset + (count * CHUNK).min(length) as u64;
     let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
-    let Some(plan) = extent_wire::Reservation::plan_verified_packed(gaps, total_bytes, path.required())
-    else { return Ok(None) };
+    let plan = if reservations.is_empty() {
+        extent_wire::Reservation::plan_verified_packed(gaps, total_bytes, path.required())
+    } else {
+        let free = || indexed_write_gaps(gaps, reservations);
+        free().find(|gap| gap.end - gap.start >= total_bytes).and_then(|gap| {
+            extent_wire::Reservation::plan_packed_at(free(), gap.start..gap.start + total_bytes, path.required())
+        })
+    };
+    let Some(plan) = plan else { return Ok(None) };
     let payload_range = plan.payload_range();
-    let mut free = gaps.iter().cloned().flat_map(extent_wire::page_offsets)
+    let mut free = indexed_write_gaps(gaps, reservations).flat_map(extent_wire::page_offsets)
         .filter(|&address| {
             !plan.metadata().contains(&address)
                 && (address + PAGE as u64 <= payload_range.start || address >= payload_range.end)
@@ -5926,13 +5942,13 @@ unsafe fn stage_packed_leaf_batch(
     let mut replacements = KVVec::with_capacity(count, GFP_KERNEL)?;
     let mut pending = KVVec::with_capacity(count, GFP_KERNEL)?;
     let mut physical = payload_range.start;
-    let mut allocated = inode.record.allocated;
-    for (index, frame) in encoded.chunks[..count].iter().enumerate() {
+    let mut allocated = old_allocated;
+    for (index, frame) in encoded[..count].iter().enumerate() {
         let key = (number, first.1.checked_add(index as u32).ok_or(EFBIG)?);
         let bytes = allocated_bytes(frame);
         let old = path.inode_rows().find_map(|(at, old)| (at == key).then_some(old));
         if old.is_some_and(|extent| {
-            u64::from(key.1) * CHUNK as u64 + u64::from(extent.visible) > inode.record.size
+            u64::from(key.1) * CHUNK as u64 + u64::from(extent.visible) > old_size
         }) {
             return Err(euclean());
         }
@@ -5965,7 +5981,7 @@ unsafe fn stage_packed_leaf_batch(
         }, GFP_KERNEL)?;
         physical += bytes;
     }
-    if path.stage_leaf_tail(&replacements, plan.metadata()).is_err() {
+    if path.stage_leaf_tail(&replacements, plan.metadata(), sequence).is_err() {
         return Ok(None);
     }
     let prefix = (count * CHUNK).min(length);
@@ -5975,7 +5991,7 @@ unsafe fn stage_packed_leaf_batch(
     } else {
         combined = Buffer::new(total_bytes as usize)?;
         let mut at = 0;
-        for (index, frame) in encoded.chunks[..count].iter().enumerate() {
+        for (index, frame) in encoded[..count].iter().enumerate() {
             let bytes = allocated_bytes(frame) as usize;
             let source = if let Some((buffer, _)) = &frame.payload {
                 &buffer.bytes()[..bytes]
@@ -5995,26 +6011,29 @@ unsafe fn stage_packed_leaf_batch(
     )?;
     let head = &mut pending[0];
     let extent_root = path.replace(
-        replacements[0].1, extent_wire::EditGeneration::Successor, plan.metadata(),
+        replacements[0].1, generation, plan.metadata(),
         sibling, read, |at, page| batch.push(at, page),
         |at| {
             head.obsolete[head.obsolete_count] = at;
             head.obsolete_count += 1;
         },
     )?;
-    let size = inode.record.size.max(end);
+    let size = old_size.max(end);
     let mut inode_pages = inode_reservations.iter().map(|range| range.start);
-    let inode_root = edit_inode_tree(
-        mount, geometry, number, true,
-        |record| {
-            record.size = size;
-            record.allocated = allocated;
-            record.mtime_ns = now_ns;
-            record.ctime_ns = now_ns;
-        },
-        pages, read, || inode_pages.next().ok_or(ENOSPC),
-        |at, page| batch.push(at, page),
-    )?;
+    let reserve = || inode_pages.next().ok_or(ENOSPC);
+    let update = |record: &mut InodeRecord| {
+        record.size = size;
+        record.allocated = allocated;
+        record.mtime_ns = now_ns;
+        record.ctime_ns = now_ns;
+    };
+    let put = |at, page: &extent_wire::Page| batch.push(at, page);
+    let inode_root = if previous.is_some() {
+        namespace_tree::update_inode(current.inode_root, geometry, number, update, pages, read, reserve, put)?
+            .ok_or(ENXIO)?
+    } else {
+        edit_inode_tree(mount, geometry, number, true, update, pages, read, reserve, put)?
+    };
     // SAFETY: All submitted ranges are reserved outside both retained roots.
     unsafe { batch.submit(sb)? };
     edits.extend_from_slice(&pending, GFP_KERNEL)?;
@@ -6067,10 +6086,15 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
             )?;
             let mut deferred_bytes = 0;
             let mut deferred_chunks = 0;
+            let batch_frames = encoded.filter(|batch| batch.start == 0 && batch.merged.is_none())
+                .map(|batch| &batch.chunks[..]);
+            // Mixed frames are more likely to stop at the copied-payload limit.
+            let continue_batch = batch_frames
+                .is_some_and(|frames| frames.iter().any(|frame| frame.payload.is_some()));
             // SAFETY: The checkpoint lock pins the free map and input.
             if let Some(chunk) = unsafe {
                 stage_packed_leaf_batch(mount, state.sb, scratch, number,
-                    offset, input, now_ns, encoded, &mut edits)?
+                    offset, input, now_ns, batch_frames, None, &[], &mut edits)?
             } {
                 accepted = (edits.len() * format::CHUNK).min(input.len());
                 last = Some(chunk);
@@ -6095,6 +6119,24 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
                 while accepted < input.len() {
                     let next_offset = offset + accepted as u64;
                     let within_chunk = (next_offset % format::CHUNK as u64) as usize;
+                    if let Some(previous) = last.as_ref().filter(|_| continue_batch && within_chunk == 0) {
+                        let frames = batch_frames.and_then(|frames| frames.get(accepted / format::CHUNK..));
+                        if frames.is_some() && input.len() - accepted > format::CHUNK {
+                            // SAFETY: The snapshot and current private reservations remain pinned.
+                            match unsafe { stage_packed_leaf_batch(mount, state.sb, scratch, number,
+                                next_offset, &input[accepted..], now_ns, frames, Some(previous),
+                                &reservations, &mut edits) }
+                            {
+                                Ok(Some(next)) => {
+                                    accepted = input.len();
+                                    last = Some(next);
+                                    break;
+                                }
+                                Ok(None) => {}
+                                Err(_) => break,
+                            }
+                        }
+                    }
                     let size = (input.len() - accepted).min(format::CHUNK - within_chunk);
                     let more = accepted + size < input.len();
                     let prepared_chunk = encoded.filter(|batch| within_chunk == 0 || batch.merged.is_some())

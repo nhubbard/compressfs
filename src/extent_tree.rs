@@ -919,10 +919,10 @@ mod tests {
         let first = replacement(40960);
         let second = replacement(45056);
         let third = replacement(49152);
-        assert!(path.stage_leaf_tail(&[((1, 0), first), ((1, 4), second)], &metadata).is_err());
-        assert!(path.stage_leaf_tail(&[((1, 0), first), ((1, 1), first)], &metadata).is_err());
-        assert!(path.stage_leaf_tail(&[((1, 0), first), ((1, 1), replacement(24576))], &metadata).is_err());
-        path.stage_leaf_tail(&[((1, 0), first), ((1, 1), second), ((1, 2), third)], &metadata).unwrap();
+        assert!(path.stage_leaf_tail(&[((1, 0), first), ((1, 4), second)], &metadata, 1).is_err());
+        assert!(path.stage_leaf_tail(&[((1, 0), first), ((1, 1), first)], &metadata, 1).is_err());
+        assert!(path.stage_leaf_tail(&[((1, 0), first), ((1, 1), replacement(24576))], &metadata, 1).is_err());
+        path.stage_leaf_tail(&[((1, 0), first), ((1, 1), second), ((1, 2), third)], &metadata, 1).unwrap();
         let mut new = BTreeMap::new();
         let mut retired = Vec::new();
         let root = path.replace::<io::Error>(

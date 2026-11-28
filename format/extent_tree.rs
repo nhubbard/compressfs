@@ -851,11 +851,13 @@ impl UpdatePath<'_> {
     ///
     /// The caller reserves every payload against retained allocations and then
     /// calls `replace` for the first row. A split uses the ordinary path.
+    /// A path already staged for the next checkpoint uses its current sequence.
     #[allow(dead_code, reason = "used by the indexed kernel writer")]
     pub(crate) fn stage_leaf_tail(
         &mut self,
         replacements: &[(Key, Extent)],
         metadata: &[u64],
+        sequence: u64,
     ) -> Result<(), Invalid> {
         let Some(&(first, _)) = replacements.first() else {
             return Err(Invalid("empty extent replacement batch"));
@@ -868,8 +870,9 @@ impl UpdatePath<'_> {
         {
             return Err(Invalid("extent batch crosses a leaf boundary"));
         }
-        let sequence = self.geometry.sequence.checked_add(1)
-            .ok_or(Invalid("extent checkpoint sequence exhausted"))?;
+        if sequence != self.geometry.sequence && self.geometry.sequence.checked_add(1) != Some(sequence) {
+            return Err(Invalid("invalid extent batch generation"));
+        }
         let geometry = Geometry { sequence, ..self.geometry };
         if metadata.iter().any(|&at| !geometry.contains_page(at)) {
             return Err(Invalid("invalid batch metadata reservation"));
