@@ -1617,6 +1617,7 @@ fn replace_inode_page_claims(
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum InodeDeltaKind {
     Update,
+    PunchAll,
     Append,
     Retire,
 }
@@ -4218,8 +4219,15 @@ unsafe fn prepare_indexed_write_delta(
             return Err(euclean());
         }
         let size = if retire { 0 } else { expected.size };
-        let clipped = size < prior.payload_end;
-        if clipped && size == 0 && edits.len() > 1 {
+        let punch_all = kind == InodeDeltaKind::PunchAll;
+        if punch_all && (expected.size != prior.record.size || expected.allocated != 0
+            || prior.payload_end == 0 || edits.is_empty())
+        {
+            return Err(euclean());
+        }
+        let payload_limit = if punch_all { 0 } else { size };
+        let clipped = payload_limit < prior.payload_end;
+        if clipped && (punch_all || size == 0 && edits.len() > 1) {
             if edits.len() as u64 != prior.payload.raw + prior.payload.zstd {
                 return Err(euclean());
             }
@@ -4991,7 +4999,7 @@ unsafe extern "C" fn cfs_apply_update_indexed(
                 let index = write.metadata.edited;
                 install_inode_checkpoint(mount, next, write.metadata, (write.kind == InodeDeltaKind::Append).then_some(write.inode));
                 match write.kind {
-                    InodeDeltaKind::Update => {
+                    InodeDeltaKind::Update | InodeDeltaKind::PunchAll => {
                         mount.inodes[index].payload = write.inode.payload;
                         mount.inodes[index].payload_end = write.inode.payload_end;
                     }
@@ -5473,11 +5481,11 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
             return Err(EINVAL);
         }
         let chunk = format::CHUNK as u64;
-        let local_resize = punch_end == 0
-            && !inode.is_symlink() && entry.fits_timestamps()
+        let local_edit = !inode.is_symlink() && entry.fits_timestamps()
             && mount.totals.is_some() && mount.recompressible_offsets.is_some()
             // SAFETY: The policy is immutable for this mount.
             && unsafe { cfs_indexed_cache_namespace_leaves() };
+        let local_resize = punch_end == 0 && local_edit;
         let last_chunk = payload_end.saturating_sub(1) / chunk;
         let remove_last = edit_extents && offset <= last_chunk * chunk
             && entry.payload.raw + entry.payload.zstd == 1;
@@ -5503,6 +5511,22 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
             let expected = InodeRecord { size: 0, allocated: 0, mtime_ns: now_ns, ctime_ns: now_ns, ..inode };
             // SAFETY: The device and mount are pinned under the snapshot lock.
             if let Some(staged) = unsafe { stage_indexed_zero_extent_leaf(sb, mount, expected, mappings as usize, InodeDeltaKind::Update, scratch)? } {
+                // SAFETY: C lends distinct outputs and takes ownership of the staged update.
+                unsafe {
+                    prepared.write(KBox::into_raw(staged));
+                    allocated.write(0);
+                }
+                return Ok(());
+            }
+        }
+        if local_edit && punch_end != 0 && offset == 0 && punch_end >= payload_end
+            && (1..=MAX_INDEXED_WRITE_BATCH_CHUNKS as u64).contains(&mappings)
+        {
+            // Every mapping is covered, but KEEP_SIZE preserves the
+            // logical size. The staged extent walk proves none remain.
+            let expected = InodeRecord { allocated: 0, mtime_ns: now_ns, ctime_ns: now_ns, ..inode };
+            // SAFETY: The device and mount are pinned under the snapshot lock.
+            if let Some(staged) = unsafe { stage_indexed_zero_extent_leaf(sb, mount, expected, mappings as usize, InodeDeltaKind::PunchAll, scratch)? } {
                 // SAFETY: C lends distinct outputs and takes ownership of the staged update.
                 unsafe {
                     prepared.write(KBox::into_raw(staged));
