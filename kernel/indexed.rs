@@ -1357,12 +1357,35 @@ impl ClaimSegments {
             let start = delta.added.partition_point(|row| row.offset >> CLAIM_SEGMENT_SHIFT < number);
             let end = delta.added.partition_point(|row| row.offset >> CLAIM_SEGMENT_SHIFT <= number);
             let added = &delta.added[start..end];
-            let old = previous.iter().filter(|row| {
-                delta.retired.binary_search_by_key(&row.offset, |range| range.start).is_err()
-                    && delta.shared_offsets.binary_search(&row.offset).is_err()
-            });
+            let retired = &delta.retired[delta.retired.partition_point(|range| range.start >> CLAIM_SEGMENT_SHIFT < number)..];
+            let shared = &delta.shared_offsets[delta.shared_offsets.partition_point(|offset| offset >> CLAIM_SEGMENT_SHIFT < number)..];
+            let mut retired = retired.iter().map(|range| range.start).peekable();
+            let mut shared = shared.iter().copied().peekable();
+            let mut pending = added.iter().peekable();
             let mut rows = KVVec::with_capacity(previous.len() + added.len(), GFP_KERNEL)?;
-            for row in merge_indexed_claims(old, added.iter()) {
+            let mut previous = previous;
+            while let Some(offset) = match (retired.peek(), shared.peek()) {
+                (Some(a), Some(b)) if a <= b => retired.next(),
+                (_, Some(_)) => shared.next(),
+                (_, None) => retired.next(),
+            }.filter(|offset| offset >> CLAIM_SEGMENT_SHIFT == number) {
+                let split = previous.partition_point(|row| row.offset < offset);
+                let (unchanged, tail) = previous.split_at(split);
+                emit_claim_run(unchanged, &mut pending, &mut |run| {
+                    rows.extend_from_slice(run, GFP_KERNEL)?;
+                    Ok(())
+                })?;
+                let (removed, rest) = tail.split_first().ok_or(euclean())?;
+                if removed.offset != offset {
+                    return Err(euclean());
+                }
+                previous = rest;
+            }
+            emit_claim_run(previous, &mut pending, &mut |run| {
+                rows.extend_from_slice(run, GFP_KERNEL)?;
+                Ok(())
+            })?;
+            for row in pending {
                 rows.push(*row, GFP_KERNEL)?;
             }
             staged.push(ClaimSegment { number, rows }, GFP_KERNEL)?;
