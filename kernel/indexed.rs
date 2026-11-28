@@ -6934,19 +6934,19 @@ fn plan_directory_leaf<'a>(
     Ok(Some(DirectoryLeafPlan { address: leaf, lower, new_lower, split, rows }))
 }
 
-/// Add a sibling under an existing parent with room for another key.
-/// The preflight is read-only so a full parent can use the general packer.
-fn stage_directory_leaf_split(
+/// Stage a leaf split and, if needed, split its parent at the new key.
+fn stage_directory_leaf_split<'a>(
     address: u64,
     geometry: extent_wire::Geometry,
-    plan: &DirectoryLeafPlan<'_>,
+    plan: &DirectoryLeafPlan<'a>,
     split: usize,
     stage: bool,
     pages: &mut [extent_wire::Page],
     read: &mut impl FnMut(u64, &mut extent_wire::Page) -> Result,
     reserve: &mut impl FnMut() -> Result<u64>,
     put: &mut impl FnMut(u64, &extent_wire::Page) -> Result,
-) -> Result<Option<u64>> {
+    parent_split: &mut bool,
+) -> Result<Option<(u64, Option<Child<'a>>)>> {
     if address == plan.address {
         return Ok(None);
     }
@@ -6954,51 +6954,83 @@ fn stage_directory_leaf_split(
     read(address, page)?;
     let branch = Branch::decode(page, Index::Directory, geometry, address)?;
     let child = branch.directory_child_slot(plan.lower).ok_or(euclean())?;
-    if branch.level > 1 {
-        let Some(replacement) = stage_directory_leaf_split(child.address, geometry, plan, split,
-            stage, rest, read, reserve, put)?
+    let right = plan.rows[split];
+    let lower = Key { number: right.parent, name: right.name };
+    let sibling = if branch.level > 1 {
+        let Some((replacement, sibling)) = stage_directory_leaf_split(child.address, geometry, plan, split,
+            stage, rest, read, reserve, put, parent_split)?
         else {
             return Ok(None);
         };
-        if !stage {
-            return Ok(Some(address));
+        if let Some(sibling) = sibling {
+            Some((replacement, sibling))
+        } else {
+            if !stage {
+                return Ok(Some((address, None)));
+            }
+            let next = reserve()?;
+            namespace_tree::retarget_directory_children(page, geometry, address, next, &[(child, replacement, None)])?;
+            put(next, page)?;
+            return Ok(Some((next, None)));
         }
-        let next = reserve()?;
-        namespace_tree::retarget_directory_children(page, geometry, address, next, &[(child, replacement, None)])?;
-        put(next, page)?;
-        return Ok(Some(next));
-    }
-    if child.address != plan.address {
-        return Err(euclean());
-    }
-    let right = plan.rows[split];
-    let lower = Key { number: right.parent, name: right.name };
+    } else {
+        if child.address != plan.address {
+            return Err(euclean());
+        }
+        None
+    };
     let child_count = branch.children().count();
     let mut children = KVVec::with_capacity(child_count + 1, GFP_KERNEL)?;
-    for entry in branch.children() {
-        children.push(entry, GFP_KERNEL)?;
-        if entry.address == plan.address {
-            children.push(Child { lower, address: plan.address }, GFP_KERNEL)?;
+    let mut inserted = None;
+    for mut entry in branch.children() {
+        if entry.address == child.address {
+            let (replacement, extra) = sibling.unwrap_or((entry.address, Child { lower, address: entry.address }));
+            inserted = Some(children.len());
+            entry.address = replacement;
+            children.push(entry, GFP_KERNEL)?;
+            children.push(extra, GFP_KERNEL)?;
+        } else {
+            children.push(entry, GFP_KERNEL)?;
         }
     }
-    if children.len() != child_count + 1 || Branch::fit(&children) != children.len() {
-        return Ok(None);
-    }
+    let slot = inserted.ok_or(euclean())?;
+    let split_at = if Branch::fit(&children) == children.len() {
+        children.len()
+    } else {
+        let boundary = slot + 1;
+        if branch.level != 1 || Branch::fit(&children[..boundary]) != boundary
+            || Branch::fit(&children[boundary..]) != children.len() - boundary
+        {
+            return Ok(None);
+        }
+        *parent_split = true;
+        boundary
+    };
     if !stage {
-        return Ok(Some(address));
+        let extra = (split_at < children.len()).then_some(Child { lower, address });
+        return Ok(Some((address, extra)));
     }
-    let leaf = rest.first_mut().ok_or(euclean())?;
-    let slot = children.iter().position(|entry| entry.address == plan.address).ok_or(euclean())?;
-    for (index, rows) in [&plan.rows[..split], &plan.rows[split..]].into_iter().enumerate() {
-        let next = reserve()?;
-        DirectoryLeaf::encode(leaf, next, START, geometry.capacity, rows).map_err(|_| EINVAL)?;
-        put(next, leaf)?;
-        children[slot + index].address = next;
+    let scratch = rest.first_mut().ok_or(euclean())?;
+    if branch.level == 1 {
+        for (index, rows) in [&plan.rows[..split], &plan.rows[split..]].into_iter().enumerate() {
+            let next = reserve()?;
+            DirectoryLeaf::encode(scratch, next, START, geometry.capacity, rows).map_err(|_| EINVAL)?;
+            put(next, scratch)?;
+            children[slot + index].address = next;
+        }
     }
     let next = reserve()?;
-    Branch::encode(leaf, Index::Directory, geometry, next, branch.level, &children)?;
-    put(next, leaf)?;
-    Ok(Some(next))
+    Branch::encode(scratch, Index::Directory, geometry, next, branch.level, &children[..split_at])?;
+    put(next, scratch)?;
+    let extra = if split_at < children.len() {
+        let address = reserve()?;
+        Branch::encode(scratch, Index::Directory, geometry, address, branch.level, &children[split_at..])?;
+        put(address, scratch)?;
+        Some(Child { lower, address })
+    } else {
+        None
+    };
+    Ok(Some((next, extra)))
 }
 
 /// Stage the union of affected paths, reading and copying each ancestor once.
@@ -7088,12 +7120,20 @@ fn stage_directory_paths(
     };
     if let Some(plan) = plan_directory_leaf(mount, edits)? {
         if let Some(split) = plan.split {
-            if stage_directory_leaf_split(root, geometry, &plan, split, false, pages, &mut read, &mut reserve, &mut put)?.is_none() {
+            let mut parent_split = false;
+            let preflight = stage_directory_leaf_split(root, geometry, &plan, split, false, pages,
+                &mut read, &mut reserve, &mut put, &mut parent_split)?;
+            if !matches!(preflight, Some((_, None))) {
                 return Ok(None);
             }
-            let next = stage_directory_leaf_split(root, geometry, &plan, split, true, pages, &mut read, &mut reserve, &mut put)?
-                .ok_or(euclean())?;
-            *split_staged = true;
+            let (next, None) = stage_directory_leaf_split(root, geometry, &plan, split, true, pages,
+                &mut read, &mut reserve, &mut put, &mut parent_split)?.ok_or(euclean())?
+            else {
+                return Err(euclean());
+            };
+            // A changed branch layout needs full validation. Future leaf
+            // splits under either new parent can use the local verifier.
+            *split_staged = !parent_split;
             return Ok(Some(next));
         }
         return stage_plans(&[plan]);
