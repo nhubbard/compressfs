@@ -347,7 +347,7 @@ struct cfs_indexed_write_merge *cfs_read_indexed_write_merge(struct cfs_read_sta
 		const u8 *metadata, u64 number, u64 offset, const u8 *input, size_t length);
 struct cfs_encoded_indexed_write *cfs_encode_indexed_write(struct super_block *sb,
 		const u8 *input, size_t length, u64 offset, bool sparse_chunk, bool packed,
-		struct cfs_indexed_write_merge *merge,
+		bool prepare_tail, struct cfs_indexed_write_merge *merge,
 		struct cfs_indexed_encode_workspace **workspace);
 void cfs_drop_indexed_encode_workspace(struct cfs_indexed_encode_workspace *workspace);
 void cfs_drop_encoded_indexed_write(struct cfs_encoded_indexed_write *encoded);

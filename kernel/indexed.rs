@@ -5441,6 +5441,7 @@ unsafe extern "C" fn cfs_encode_indexed_write(
     offset: u64,
     sparse_chunk: bool,
     packed_layout: bool,
+    prepare_tail: bool,
     merge: *mut IndexedWriteMerge,
     workspace: *mut *mut IndexedEncodeWorkspace,
 ) -> *mut EncodedIndexedWrite {
@@ -5465,6 +5466,9 @@ unsafe extern "C" fn cfs_encode_indexed_write(
     let start = if merged.is_some() { 0 } else { (CHUNK - within) % CHUNK };
     let count = if merged.is_some() || (sparse_chunk && start == 0 && (alignment as usize + 1..CHUNK).contains(&length)) {
         1
+    } else if prepare_tail {
+        // The staged extent decides whether an existing tail needs a merge.
+        length.saturating_sub(start).div_ceil(CHUNK)
     } else {
         length.saturating_sub(start) / CHUNK
     };
@@ -5849,7 +5853,7 @@ unsafe fn stage_packed_leaf_batch(
     let current = mount.checkpoint;
     let count = length / CHUNK;
     let Some(encoded) = encoded.filter(|batch| batch.start == 0 && batch.merged.is_none()
-        && batch.chunks.len() == count)
+        && batch.chunks.len() >= count)
     else { return Ok(None) };
     if current.format != indexed_checkpoint::IndexedFormat::Packed || current.extent_root == 0
         || count < 4 || !offset.is_multiple_of(CHUNK as u64)

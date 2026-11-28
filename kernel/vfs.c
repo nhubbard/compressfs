@@ -2803,8 +2803,10 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 		if (!partial_chunk || merge) {
 			struct cfs_indexed_encode_slot *slot = cfs_lock_indexed_encoder(s);
 
+			bool prepare_tail = s->indexed_packed && offset + len >= old_size;
+
 			encoded = cfs_encode_indexed_write(inode->i_sb, input, len, offset, sparse_chunk,
-							   s->indexed_packed,
+							   s->indexed_packed, prepare_tail,
 							   merge, &slot->workspace);
 			mutex_unlock(&slot->lock);
 		}
