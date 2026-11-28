@@ -6869,6 +6869,37 @@ fn stage_inode_paths(
             if level.is_some_and(|level| level != height) {
                 return Err(euclean());
             }
+            // Replacing existing records under one child preserves all
+            // separators. Keep the other branch rows in their wire format.
+            if let (None, None, Some(first), Some(last)) =
+                (append, remove, updates.first(), updates.last())
+            {
+                let (lower, child) = branch.inode_child_slot(first.number).ok_or(euclean())?;
+                if first.number == last.number
+                    || branch.inode_child_slot(last.number)
+                        .is_some_and(|(last_lower, _)| last_lower == lower)
+                {
+                    let first = branch.children().next().ok_or(euclean())?.lower.number;
+                    let edited = descend(
+                        child.address, Some(height - 1), updates, None, None,
+                        geometry, rest, read, reserve, put,
+                    )?;
+                    let left = edited.left.ok_or(euclean())?;
+                    if edited.first != lower || left.lower.number != lower || edited.right.is_some() {
+                        return Err(euclean());
+                    }
+                    let replacement = reserve()?;
+                    namespace_tree::retarget_namespace_children(
+                        page, geometry, address, replacement, &[(child, left.address, None)],
+                    )?;
+                    put(replacement, page)?;
+                    let lower = Key { number: first, name: &[] };
+                    return Ok(NodeEdit {
+                        first, level: height,
+                        left: Some(Child { lower, address: replacement }), right: None,
+                    });
+                }
+            }
             let mut children = KVVec::new();
             let mut old = branch.children().peekable();
             let first = old.peek().ok_or(euclean())?.lower.number;
@@ -7154,7 +7185,7 @@ fn stage_directory_leaf_split<'a>(
                 return Ok(Some((address, None)));
             }
             let next = reserve()?;
-            namespace_tree::retarget_directory_children(page, geometry, address, next, &[(child, replacement, None)])?;
+            namespace_tree::retarget_namespace_children(page, geometry, address, next, &[(child, replacement, None)])?;
             put(next, page)?;
             return Ok(Some((next, None)));
         }
@@ -7286,7 +7317,7 @@ fn stage_directory_paths(
             return Ok(namespace_tree::directory_children_fit(edits).then_some((address, lower)));
         }
         let next = reserve()?;
-        namespace_tree::retarget_directory_children(page, geometry, address, next, edits)?;
+        namespace_tree::retarget_namespace_children(page, geometry, address, next, edits)?;
         put(next, page)?;
         Ok(Some((next, lower)))
     }

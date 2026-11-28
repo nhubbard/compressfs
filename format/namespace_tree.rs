@@ -208,9 +208,9 @@ impl<'a> Branch<'a> {
     }
 }
 
-/// A child reference located in an already decoded directory branch.
+/// A child reference located in an already decoded namespace branch.
 #[derive(Clone, Copy)]
-pub(crate) struct DirectoryChildSlot {
+pub(crate) struct BranchChildSlot {
     pub address: u64,
     #[allow(dead_code, reason = "used by the indexed kernel writer")]
     pub first: bool,
@@ -221,11 +221,28 @@ pub(crate) struct DirectoryChildSlot {
 
 #[allow(dead_code, reason = "used by the indexed kernel writer")]
 impl Branch<'_> {
-    pub(crate) fn directory_child_slot(&self, key: Key<'_>) -> Option<DirectoryChildSlot> {
+    // Inode branch keys have no name bytes, so their rows are fixed width.
+    pub(crate) fn inode_child_slot(&self, number: u64) -> Option<(u64, BranchChildSlot)> {
+        let (rows, remainder) = self.records.as_chunks::<PREFIX>();
+        if !remainder.is_empty() {
+            return None;
+        }
+        let index = rows.partition_point(|row| u64_at(row, 0) <= number).checked_sub(1)?;
+        let row = &rows[index];
+        Some((u64_at(row, 0), BranchChildSlot {
+            address: u64_at(row, 8),
+            first: index == 0,
+            offset: HEADER + index * PREFIX,
+            name_len: 0,
+            records_end: HEADER + self.records.len(),
+        }))
+    }
+
+    pub(crate) fn directory_child_slot(&self, key: Key<'_>) -> Option<BranchChildSlot> {
         let mut offset = HEADER;
         let mut slot = None;
         for child in self.children().take_while(|child| child.lower <= key) {
-            slot = Some(DirectoryChildSlot {
+            slot = Some(BranchChildSlot {
                 address: child.address, first: offset == HEADER, offset,
                 name_len: child.lower.name.len(),
                 records_end: HEADER + self.records.len(),
@@ -238,7 +255,7 @@ impl Branch<'_> {
 
 /// Check worst-case branch growth before any replacement pages are reserved.
 #[allow(dead_code, reason = "used by the indexed kernel writer")]
-pub(crate) fn directory_children_fit(edits: &[(DirectoryChildSlot, u64, Option<Key<'_>>)]) -> bool {
+pub(crate) fn directory_children_fit(edits: &[(BranchChildSlot, u64, Option<Key<'_>>)]) -> bool {
     let Some((first, _, _)) = edits.first() else { return false };
     let growth: usize = edits.iter().map(|(slot, _, lower)| {
         lower.map_or(0, |key| key.name.len().saturating_sub(slot.name_len))
@@ -246,23 +263,23 @@ pub(crate) fn directory_children_fit(edits: &[(DirectoryChildSlot, u64, Option<K
     first.records_end + growth <= CRC
 }
 
-/// Replace child pointers in a directory branch already checked by the caller.
+/// Replace child pointers in a namespace branch already checked by the caller.
 #[allow(dead_code, reason = "used by the indexed kernel writer")]
-pub(crate) fn retarget_directory_children(
+pub(crate) fn retarget_namespace_children(
     page: &mut Page,
     geometry: Geometry,
     old_address: u64,
     new_address: u64,
-    edits: &[(DirectoryChildSlot, u64, Option<Key<'_>>)],
+    edits: &[(BranchChildSlot, u64, Option<Key<'_>>)],
 ) -> Result<(), Invalid> {
     if u64_at(page, 8) != old_address || !geometry.contains_page(new_address)
         || new_address == old_address || !(1..=2).contains(&edits.len())
     {
-        return Err(Invalid("invalid directory path reservation"));
+        return Err(Invalid("invalid namespace path reservation"));
     }
     if let [left, right] = edits {
         if left.0.offset >= right.0.offset {
-            return Err(Invalid("unordered directory child edits"));
+            return Err(Invalid("unordered namespace child edits"));
         }
     }
     if !directory_children_fit(edits) {
@@ -273,10 +290,10 @@ pub(crate) fn retarget_directory_children(
     let mut records_end = edits[0].0.records_end;
     for &(slot, new_child, lower) in edits.iter().rev() {
         if !geometry.contains_page(new_child) || new_address == new_child {
-            return Err(Invalid("invalid directory child reservation"));
+            return Err(Invalid("invalid namespace child reservation"));
         }
         if u64_at(page, slot.offset + 8) != slot.address {
-            return Err(Invalid("directory path child changed"));
+            return Err(Invalid("namespace path child changed"));
         }
         if let Some(lower) = lower {
             let length = lower.name.len();
@@ -701,6 +718,30 @@ mod tests {
     use crate::directory_page::DirectoryRecord;
 
     #[test]
+    fn retargeting_an_inode_child_preserves_its_separator_and_siblings() {
+        let start = 8192;
+        let address = |block| start + block * PAGE_SIZE as u64;
+        let geometry = Geometry::new(start, address(6), 0).unwrap();
+        let mut children = [10, 20, 40].map(|number| Child {
+            lower: Key { number, name: &[] },
+            address: address(number / 20),
+        });
+        let mut page = [0; PAGE_SIZE];
+        Branch::encode(&mut page, Index::Inode, geometry, address(3), 1, &children).unwrap();
+        let branch = Branch::decode(&page, Index::Inode, geometry, address(3)).unwrap();
+        assert!(branch.inode_child_slot(9).is_none());
+        assert_eq!(branch.inode_child_slot(10).unwrap().0, 10);
+        assert_eq!(branch.inode_child_slot(40).unwrap().0, 40);
+        let (number, slot) = branch.inode_child_slot(39).unwrap();
+        assert_eq!(number, 20);
+        retarget_namespace_children(&mut page, geometry, address(3), address(4),
+            &[(slot, address(5), None)]).unwrap();
+        children[1].address = address(5);
+        let branch = Branch::decode(&page, Index::Inode, geometry, address(4)).unwrap();
+        assert!(branch.children().eq(children));
+    }
+
+    #[test]
     fn growing_a_directory_separator_preserves_following_children_and_checks_space() {
         let start = 8192;
         let root = start + 256 * PAGE_SIZE as u64;
@@ -719,7 +760,7 @@ mod tests {
         let replacement = start + 255 * PAGE_SIZE as u64;
         assert!(!directory_children_fit(&[(first, replacement, Some(grown))]));
         let full = page;
-        assert!(retarget_directory_children(&mut page, geometry, root, successor,
+        assert!(retarget_namespace_children(&mut page, geometry, root, successor,
             &[(first, replacement, Some(grown))]).is_err());
         assert_eq!(page, full);
 
@@ -729,7 +770,7 @@ mod tests {
         let first = branch.directory_child_slot(children[0].lower).unwrap();
         let last = branch.directory_child_slot(children[2].lower).unwrap();
         let last_address = replacement - PAGE_SIZE as u64;
-        retarget_directory_children(&mut page, geometry, root, successor,
+        retarget_namespace_children(&mut page, geometry, root, successor,
             &[(first, replacement, Some(grown)), (last, last_address, None)]).unwrap();
         children[0] = Child { lower: grown, address: replacement };
         children[2].address = last_address;
