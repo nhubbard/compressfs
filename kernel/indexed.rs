@@ -198,6 +198,7 @@ struct IndexedReport {
 
 // Keep in sync with CFS_INDEXED_WRITE_BATCH_MAX.
 const MAX_INDEXED_WRITE_BATCH_CHUNKS: usize = 64;
+const MAX_INDEXED_REMOVAL_CHUNKS: usize = 512;
 
 const DIRECTORY_SPARE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
@@ -1205,7 +1206,10 @@ fn merge_verified_claims(
     };
     const ADDED: usize = extent_wire::MAX_UPDATE_PAGES + 1;
     const REMOVED: usize = extent_wire::MAX_LEVEL as usize + 2;
-    if edits.len() > MAX_INDEXED_WRITE_BATCH_CHUNKS {
+    if edits.len() > MAX_INDEXED_REMOVAL_CHUNKS
+        || (edits.len() > MAX_INDEXED_WRITE_BATCH_CHUNKS
+            && edits.iter().any(|edit| edit.payload.is_some()))
+    {
         return Err(euclean());
     }
     let mut single_added = [PagedClaim::node(0); ADDED];
@@ -1215,8 +1219,14 @@ fn merge_verified_claims(
     let (added, removed) = if edits.len() <= 1 {
         (&mut single_added[..], &mut single_removed[..])
     } else {
-        batch_added.resize(edits.len() * ADDED, PagedClaim::node(0), GFP_KERNEL)?;
-        batch_removed.resize(edits.len() * REMOVED, 0, GFP_KERNEL)?;
+        let max_added = edits.iter().map(|edit| {
+            edit.reservation.metadata().len() + usize::from(edit.payload.is_some())
+        }).sum();
+        let max_removed = edits.iter().map(|edit| {
+            edit.obsolete_count + usize::from(edit.replaced.is_some())
+        }).sum();
+        batch_added.resize(max_added, PagedClaim::node(0), GFP_KERNEL)?;
+        batch_removed.resize(max_removed, 0, GFP_KERNEL)?;
         (&mut batch_added[..], &mut batch_removed[..])
     };
     let (mut added_count, mut removed_count) = (0, 0);
@@ -5416,7 +5426,7 @@ unsafe fn stage_indexed_remove_extent_rows(
     let mut edits = KVVec::new();
     let mut removed = 0u64;
     let walked = extent_wire::walk_inode_range(current.extent_root, geometry, range.clone(), pages, read, |key, extent| {
-        if edits.len() == MAX_INDEXED_WRITE_BATCH_CHUNKS {
+        if edits.len() == MAX_INDEXED_REMOVAL_CHUNKS {
             return Err(E2BIG);
         }
         let claim = PagedClaim::payload(key, extent);
@@ -5611,7 +5621,7 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
             return Ok(());
         }
         let mappings = entry.payload.raw + entry.payload.zstd;
-        if local_resize && offset == 0 && (2..=MAX_INDEXED_WRITE_BATCH_CHUNKS as u64).contains(&mappings) {
+        if local_resize && offset == 0 && (2..=MAX_INDEXED_REMOVAL_CHUNKS as u64).contains(&mappings) {
             let expected = InodeRecord { size: 0, allocated: 0, mtime_ns: now_ns, ctime_ns: now_ns, ..inode };
             // SAFETY: The device and mount are pinned under the snapshot lock.
             if let Some((staged, _)) = unsafe { stage_indexed_remove_extent_rows(sb, mount, expected, mappings as usize, InodeDeltaKind::Update, scratch)? } {
@@ -5624,7 +5634,7 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
             }
         }
         if local_edit && punch_end != 0 && offset == 0 && punch_end >= payload_end
-            && (1..=MAX_INDEXED_WRITE_BATCH_CHUNKS as u64).contains(&mappings)
+            && (1..=MAX_INDEXED_REMOVAL_CHUNKS as u64).contains(&mappings)
         {
             // Every mapping is covered, but KEEP_SIZE preserves the
             // logical size. The staged extent walk proves none remain.
