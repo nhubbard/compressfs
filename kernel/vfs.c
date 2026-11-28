@@ -2595,6 +2595,23 @@ static int cfs_publish_indexed_update(struct cfs_sb *s, struct cfs_indexed_updat
 	return ret;
 }
 
+static struct cfs_indexed_encode_slot *cfs_lock_indexed_encoder(struct cfs_sb *s)
+{
+	unsigned int first = task_pid_nr(current) % ARRAY_SIZE(s->indexed_encode);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(s->indexed_encode); i++) {
+		struct cfs_indexed_encode_slot *slot =
+			&s->indexed_encode[(first + i) % ARRAY_SIZE(s->indexed_encode)];
+
+		if (mutex_trylock(&slot->lock))
+			return slot;
+	}
+
+	/* Encoder owners release their slots before entering checkpoint admission. */
+	mutex_lock(&s->indexed_encode[first].lock);
+	return &s->indexed_encode[first];
+}
+
 /* The caller holds i_rwsem exclusively. Paged writes publish synchronously. */
 static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input, size_t len, u64 punch_end)
 {
@@ -2635,15 +2652,13 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 	 * Complete chunks are independent of the currently published roots.
 	 * Leave raw deferral decisions to the locked allocator.
 	 */
-	if (indexed && input && len >= s->info.chunk_size && !READ_ONCE(s->cold_seconds)) {
-		unsigned int index = task_pid_nr(current) % CFS_INDEXED_ENCODE_WORKSPACES;
-		struct cfs_indexed_encode_slot *slot = &s->indexed_encode[index];
+	if (indexed && input && !READ_ONCE(s->cold_seconds) &&
+	    len >= s->info.chunk_size + (round_up(offset, s->info.chunk_size) - offset)) {
+		struct cfs_indexed_encode_slot *slot = cfs_lock_indexed_encoder(s);
 
-		if (mutex_trylock(&slot->lock)) {
-			encoded = cfs_encode_indexed_write(inode->i_sb, input, len, offset,
-							   &slot->workspace);
-			mutex_unlock(&slot->lock);
-		}
+		encoded = cfs_encode_indexed_write(inode->i_sb, input, len, offset,
+						   &slot->workspace);
+		mutex_unlock(&slot->lock);
 	}
 	cfs_lock_checkpoint(s);
 	if (s->remounting_ro)
