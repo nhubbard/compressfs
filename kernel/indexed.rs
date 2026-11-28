@@ -1483,6 +1483,8 @@ fn merge_verified_claims(
         (&mut batch_added[..], &mut batch_removed[..])
     };
     let (mut added_count, mut removed_count) = (0, 0);
+    // Keep the live prefixes ordered by disk offset so a later edit can
+    // find and cancel a private claim without rescanning earlier edits.
     for edit in edits {
         let obsolete = edit.obsolete[..edit.obsolete_count]
             .iter()
@@ -1492,18 +1494,20 @@ fn merge_verified_claims(
         for expected in obsolete {
             // A later edit can obsolete a node emitted by an earlier draft.
             // Match its complete claim before cancelling the private allocation.
-            if let Some(index) = added[..added_count].iter().position(|claim| claim.offset == expected.offset) {
+            if let Ok(index) = added[..added_count].binary_search_by_key(&expected.offset, |claim| claim.offset) {
                 if added[index] != expected {
                     return Err(euclean());
                 }
+                added.copy_within(index + 1..added_count, index);
                 added_count -= 1;
-                added[index] = added[added_count];
             } else {
-                if lookup(expected.offset) != Some(&expected)
-                    || removed[..removed_count].contains(&expected.offset) {
+                if lookup(expected.offset) != Some(&expected) {
                     return Err(euclean());
                 }
-                removed[removed_count] = expected.offset;
+                let index = removed[..removed_count].binary_search(&expected.offset)
+                    .err().ok_or(euclean())?;
+                removed.copy_within(index..removed_count, index + 1);
+                removed[index] = expected.offset;
                 removed_count += 1;
             }
         }
@@ -1511,17 +1515,15 @@ fn merge_verified_claims(
             .map(PagedClaim::node)
             .chain(edit.payload);
         for claim in emitted {
-            if added[..added_count].iter().any(|prior| prior.offset == claim.offset) {
-                return Err(euclean());
-            }
-            added[added_count] = claim;
+            let index = added[..added_count].binary_search_by_key(&claim.offset, |prior| prior.offset)
+                .err().ok_or(euclean())?;
+            added.copy_within(index..added_count, index + 1);
+            added[index] = claim;
             added_count += 1;
         }
     }
     let added = &mut added[..added_count];
     let removed = &mut removed[..removed_count];
-    sort_paged_claims(added);
-    removed.sort_unstable();
     let old_namespace = merge_indexed_claims(previous_inode_pages.iter(), previous_directory_pages.iter());
     let mut new_namespace = namespace.iter().peekable();
     let mut new_pages = KVVec::new();
