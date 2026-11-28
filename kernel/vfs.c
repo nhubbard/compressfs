@@ -1856,13 +1856,15 @@ static void cfs_fill_folio(struct cfs_sb *s, struct folio *folio, const u8 *data
 		atomic64_inc(&s->metrics[CFS_LARGE_READ_FOLIOS]);
 }
 
-static struct cfs_read_workspace *cfs_lock_read_span(struct cfs_sb *s, unsigned int slot)
+static struct cfs_read_workspace *cfs_lock_read_span(struct cfs_sb *s, unsigned int slot, bool readahead)
 {
 	struct cfs_read_workspace *preferred = &s->parallel_reads[slot];
 	u64 start;
 
 	if (mutex_trylock(&preferred->lock))
 		return preferred;
+	if (readahead && !s->indexed_packed)
+		return NULL;
 
 	/* Keep the normal hash placement for cache locality. Only look for
 	 * an alternate workspace when the preferred one is busy, and avoid
@@ -1881,6 +1883,9 @@ static struct cfs_read_workspace *cfs_lock_read_span(struct cfs_sb *s, unsigned 
 		atomic64_inc(&s->metrics[CFS_READ_WORKSPACE_FALLBACKS]);
 		return workspace;
 	}
+
+	if (readahead)
+		return NULL;
 
 	start = ktime_get_ns();
 	mutex_lock(&preferred->lock);
@@ -1936,15 +1941,12 @@ static struct cfs_read_workspace *cfs_begin_read(struct cfs_sb *s, struct inode 
 	/* Fold higher bits into the index so regular strides spread across slots. */
 	u64 key = inode->i_ino + (chunk ^ (chunk >> ilog2(s->read_workspaces)));
 	unsigned int slot = key & (s->read_workspaces - 1);
-	struct cfs_read_workspace *workspace = &s->parallel_reads[slot];
+	struct cfs_read_workspace *workspace;
 	int ret;
 
-	if (readahead) {
-		if (!mutex_trylock(&workspace->lock))
-			return NULL;
-	} else {
-		workspace = cfs_lock_read_span(s, slot);
-	}
+	workspace = cfs_lock_read_span(s, slot, readahead);
+	if (!workspace)
+		return NULL;
 
 	/* Scratch allocation and reclaim need no on-disk snapshot. */
 	ret = cfs_prepare_read_workspace(s, workspace);
