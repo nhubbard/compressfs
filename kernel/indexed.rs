@@ -8134,7 +8134,8 @@ impl LocalNameEdit {
                 let leaf = leaves.binary_search_by_key(&edit.slot, |entry| entry.first_entry)
                     .expect("verified rename inode leaf");
                 if edit.after == 0 {
-                    leaves.truncate(leaf);
+                    leaves.copy_within(leaf + 1.., leaf);
+                    leaves.truncate(leaves.len() - 1);
                     continue;
                 }
                 leaves[leaf].address = edit.after;
@@ -8404,20 +8405,21 @@ fn verify_name_edit_path(
         while let Some(child) = old_children.next() {
             if let NameEditTree::Inode(view, _, Some(number)) = tree {
                 if old.level == 1 && child.lower.number == number {
-                    let last = view.inodes.len().checked_sub(1).ok_or_else(euclean)?;
-                    let leaves = &view.branches[0];
-                    if old_children.peek().is_some() || child.lower == first
-                        || inode_leaf_range_in(view.inodes, last).len() != 1
-                        || view.inodes[last].record.number != number
-                        || view.inodes[last].leaf() != child.address
-                        || !leaves.last().is_some_and(|leaf| leaf.address == child.address && leaf.first_entry == last)
-                    {
-                        return Err(euclean());
+                    let index = inode_index_in(view.inodes, number)?;
+                    if inode_leaf_range_in(view.inodes, index).len() == 1 {
+                        let leaves = &view.branches[0];
+                        let slot = leaves.binary_search_by_key(&index, |leaf| leaf.first_entry)
+                            .map_err(|_| euclean())?;
+                        if child.lower == first || view.inodes[index].leaf() != child.address
+                            || leaves[slot].address != child.address
+                        {
+                            return Err(euclean());
+                        }
+                        changes.push(NamePathEdit {
+                            before: child.address, after: 0, level: 0, slot: index, rows: 1,
+                        }, GFP_KERNEL)?;
+                        continue;
                     }
-                    changes.push(NamePathEdit {
-                        before: child.address, after: 0, level: 0, slot: last, rows: 1,
-                    }, GFP_KERNEL)?;
-                    continue;
                 }
             }
             let replacement = new_children.next().ok_or(euclean())?;
@@ -8440,6 +8442,11 @@ fn verify_name_edit_path(
             let expected_lower = match nested {
                 Some(NameEditTree::Directory(_, plan, _)) if child.lower == plan.lower => {
                     plan.new_lower.unwrap_or(child.lower)
+                }
+                Some(NameEditTree::Inode(view, _, Some(number))) if child.lower.number == number => {
+                    let slot = inode_index_in(view.inodes, number)?;
+                    let next = view.inodes.get(slot + 1).ok_or(euclean())?;
+                    Key { number: next.record.number, name: &[] }
                 }
                 _ => child.lower,
             };
@@ -8517,8 +8524,9 @@ fn verify_name_edit_path(
     let (slot, rows) = match tree {
         NameEditTree::Inode(view, wanted, removal) => {
             let leaf = InodeLeaf::decode(new_page, after, START, geometry.capacity).map_err(|_| euclean())?;
-            let slot = inode_index_in(view.inodes, leaf.records().next().ok_or(euclean())?.number)?;
-            let span = inode_leaf_range_in(view.inodes, slot);
+            let first = leaf.records().next().ok_or(euclean())?.number;
+            let span = inode_leaf_range_in(view.inodes, inode_index_in(view.inodes, first)?);
+            let slot = span.start;
             let leaves = &view.branches[0];
             let cached = leaves.binary_search_by_key(&slot, |entry| entry.first_entry)
                 .map_err(|_| euclean())?;
@@ -9243,12 +9251,7 @@ unsafe extern "C" fn cfs_prepare_indexed_remove(
             Some(LocalNameChange::Link(number))
         } else {
             let index = mount.inode_index(number)?;
-            let leaf = inode_leaf_range(mount, index);
-            // A surviving leaf with the same first inode needs no separator
-            // changes. A singleton tail uses the existing child removal path.
-            ((index > leaf.start || index + 1 == mount.inodes.len())
-                && local_inode_retirement(mount, index))
-                .then_some(LocalNameChange::RemoveDirectory(number))
+            local_inode_retirement(mount, index).then_some(LocalNameChange::RemoveDirectory(number))
         };
         let edits = &[DirectoryEdit {
             row: DirectoryRecord { parent, name, inode: number },
