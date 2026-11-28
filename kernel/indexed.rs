@@ -393,16 +393,7 @@ impl IndexedMount {
     }
 
     fn inode_index(&self, number: u64) -> Result<usize> {
-        // Fresh imports assign inode numbers consecutively. Confirm the
-        // direct slot against the actual key so holes retain ordered lookup.
-        if let Some(index) = number.checked_sub(1).and_then(|key| usize::try_from(key).ok()) {
-            if self.inodes.get(index).is_some_and(|inode| inode.record.number == number) {
-                return Ok(index);
-            }
-        }
-        self.inodes
-            .binary_search_by_key(&number, |inode| inode.record.number)
-            .map_err(|_| euclean())
+        inode_index_in(&self.inodes, number)
     }
 
     fn inode(&self, number: u64) -> Result<InodeRecord> {
@@ -1777,12 +1768,29 @@ struct VerifiedInodeEdit {
     height: usize,
 }
 
-fn inode_leaf_range(mount: &IndexedMount, edited: usize) -> core::ops::Range<usize> {
-    let leaf = mount.inodes[edited].leaf();
-    let first = edited - mount.inodes[..edited].iter().rev()
+fn inode_index_in(inodes: &[MountedInode], number: u64) -> Result<usize> {
+    // Fresh imports assign inode numbers consecutively. Confirm the
+    // direct slot against the actual key so holes retain ordered lookup.
+    if let Some(index) = number.checked_sub(1).and_then(|key| usize::try_from(key).ok()) {
+        if inodes.get(index).is_some_and(|inode| inode.record.number == number) {
+            return Ok(index);
+        }
+    }
+    inodes
+        .binary_search_by_key(&number, |inode| inode.record.number)
+        .map_err(|_| euclean())
+}
+
+fn inode_leaf_range_in(inodes: &[MountedInode], edited: usize) -> core::ops::Range<usize> {
+    let leaf = inodes[edited].leaf();
+    let first = edited - inodes[..edited].iter().rev()
         .take_while(|inode| inode.leaf() == leaf).count();
-    let count = mount.inodes[edited..].iter().take_while(|inode| inode.leaf() == leaf).count();
+    let count = inodes[edited..].iter().take_while(|inode| inode.leaf() == leaf).count();
     first..edited + count
+}
+
+fn inode_leaf_range(mount: &IndexedMount, edited: usize) -> core::ops::Range<usize> {
+    inode_leaf_range_in(&mount.inodes, edited)
 }
 
 fn local_inode_retirement(mount: &IndexedMount, index: usize) -> bool {
@@ -2191,8 +2199,8 @@ type InodeCache<'a> = (&'a [MountedInode], &'a InodeBranches);
 
 struct InodeScanDevice(*mut c_void);
 
-// SAFETY: The scoped worker shares only the pinned superblock for buffered
-// reads and atomic accounting. It never borrows the live namespace state.
+// SAFETY: The scoped worker shares the pinned superblock for buffered reads
+// and atomic accounting. Its other inputs are Send-checked by indexed_parallel.
 unsafe impl Send for InodeScanDevice {}
 
 impl InodeScanDevice {
@@ -8146,14 +8154,20 @@ impl LocalNameEdit {
 }
 
 #[derive(Clone, Copy)]
+struct InodeNameEditView<'a> {
+    inodes: &'a [MountedInode],
+    branches: &'a InodeBranches,
+    next_inode: u64,
+}
+
+#[derive(Clone, Copy)]
 enum NameEditTree<'a> {
-    Inode(&'a [InodeRecord], Option<u64>),
-    Directory(&'a DirectoryLeafPlan<'a>, bool),
+    Inode(InodeNameEditView<'a>, &'a [InodeRecord], Option<u64>),
+    Directory(&'a IndexedMount, &'a DirectoryLeafPlan<'a>, bool),
 }
 
 fn verify_name_edit_path(
     sb: *mut c_void,
-    mount: &IndexedMount,
     geometry: extent_wire::Geometry,
     roots: (u64, u64),
     tree: NameEditTree<'_>,
@@ -8182,8 +8196,8 @@ fn verify_name_edit_path(
         }
         let first = old.children().next().ok_or(euclean())?.lower;
         let (branches, first_slot) = match tree {
-            NameEditTree::Inode(..) => (&mount.inode_branches[usize::from(old.level)], mount.inode_index(first.number)?),
-            NameEditTree::Directory(..) => (&mount.directory_branches[usize::from(old.level - 1)],
+            NameEditTree::Inode(view, ..) => (&view.branches[usize::from(old.level)], inode_index_in(view.inodes, first.number)?),
+            NameEditTree::Directory(mount, ..) => (&mount.directory_branches[usize::from(old.level - 1)],
                 mount.directory_slot(first.number, first.name).map_err(|_| euclean())?),
         };
         let slot = branches.binary_search_by_key(&first_slot, |branch| branch.first_entry).map_err(|_| euclean())?;
@@ -8192,7 +8206,7 @@ fn verify_name_edit_path(
         }
         changes.push(NamePathEdit { before, after, level: old.level, slot, rows: 0 }, GFP_KERNEL)?;
         let (sibling_branch, rest) = if let Some(sibling) = sibling {
-            let NameEditTree::Directory(plan, true) = tree else { return Err(euclean()) };
+            let NameEditTree::Directory(mount, plan, true) = tree else { return Err(euclean()) };
             if old.level != 1 || sibling.address == before || sibling.address == after {
                 return Err(euclean());
             }
@@ -8216,26 +8230,28 @@ fn verify_name_edit_path(
         };
         let mut old_children = old.children().peekable();
         let mut new_children = new.children().chain(sibling_branch.iter().flat_map(Branch::children));
-        let mut pending = match tree { NameEditTree::Inode(inodes, _) => inodes, _ => &[] };
+        let mut pending = match tree { NameEditTree::Inode(_, inodes, _) => inodes, _ => &[] };
         let mut appended = None;
-        if old.level == 1 && pending.last().is_some_and(|inode| inode.number == mount.checkpoint.next_inode) {
-            let last = mount.inodes.len().checked_sub(1).ok_or_else(euclean)?;
-            if inode_leaf_range(mount, last).len() >= inode_page::MAX_RECORDS {
-                let (record, existing) = pending.split_last().ok_or_else(euclean)?;
-                appended = Some(*record);
-                pending = existing;
+        if let NameEditTree::Inode(view, ..) = tree {
+            if old.level == 1 && pending.last().is_some_and(|inode| inode.number == view.next_inode) {
+                let last = view.inodes.len().checked_sub(1).ok_or_else(euclean)?;
+                if inode_leaf_range_in(view.inodes, last).len() >= inode_page::MAX_RECORDS {
+                    let (record, existing) = pending.split_last().ok_or_else(euclean)?;
+                    appended = Some((*record, view.inodes.len()));
+                    pending = existing;
+                }
             }
         }
         let mut verified_dir = false;
         while let Some(child) = old_children.next() {
-            if let NameEditTree::Inode(_, Some(number)) = tree {
+            if let NameEditTree::Inode(view, _, Some(number)) = tree {
                 if old.level == 1 && child.lower.number == number {
-                    let last = mount.inodes.len().checked_sub(1).ok_or_else(euclean)?;
-                    let leaves = &mount.inode_branches[0];
+                    let last = view.inodes.len().checked_sub(1).ok_or_else(euclean)?;
+                    let leaves = &view.branches[0];
                     if old_children.peek().is_some() || child.lower == first
-                        || inode_leaf_range(mount, last).len() != 1
-                        || mount.inodes[last].record.number != number
-                        || mount.inodes[last].leaf() != child.address
+                        || inode_leaf_range_in(view.inodes, last).len() != 1
+                        || view.inodes[last].record.number != number
+                        || view.inodes[last].leaf() != child.address
                         || !leaves.last().is_some_and(|leaf| leaf.address == child.address && leaf.first_entry == last)
                     {
                         return Err(euclean());
@@ -8249,22 +8265,22 @@ fn verify_name_edit_path(
             let replacement = new_children.next().ok_or(euclean())?;
             let upper = old_children.peek().map(|next| next.lower);
             let nested = match tree {
-                NameEditTree::Inode(_, removal) => {
+                NameEditTree::Inode(view, _, removal) => {
                     let removal = removal.filter(|&number| child.lower.number <= number
                         && upper.is_none_or(|upper| number < upper.number));
                     let count = upper.map_or(pending.len(), |upper| pending.partition_point(|row| row.number < upper.number));
                     let (wanted, remaining) = pending.split_at(count);
                     pending = remaining;
-                    (!wanted.is_empty() || removal.is_some()).then_some(NameEditTree::Inode(wanted, removal))
+                    (!wanted.is_empty() || removal.is_some()).then_some(NameEditTree::Inode(view, wanted, removal))
                 }
-                NameEditTree::Directory(plan, parent_split) if child.lower <= plan.lower && upper.is_none_or(|upper| plan.lower < upper) => {
+                NameEditTree::Directory(mount, plan, parent_split) if child.lower <= plan.lower && upper.is_none_or(|upper| plan.lower < upper) => {
                     verified_dir = true;
-                    Some(NameEditTree::Directory(plan, parent_split))
+                    Some(NameEditTree::Directory(mount, plan, parent_split))
                 }
                 NameEditTree::Directory(..) => None,
             };
             let expected_lower = match nested {
-                Some(NameEditTree::Directory(plan, _)) if child.lower == plan.lower => {
+                Some(NameEditTree::Directory(_, plan, _)) if child.lower == plan.lower => {
                     plan.new_lower.unwrap_or(child.lower)
                 }
                 _ => child.lower,
@@ -8273,7 +8289,7 @@ fn verify_name_edit_path(
                 return Err(euclean());
             }
             if let Some(nested) = nested {
-                let sibling = if let NameEditTree::Directory(plan, true) = nested {
+                let sibling = if let NameEditTree::Directory(_, plan, true) = nested {
                     if old.level == 2 {
                         let split = plan.split.ok_or(euclean())?;
                         let extra = new_children.next().ok_or(euclean())?;
@@ -8289,8 +8305,8 @@ fn verify_name_edit_path(
                 } else {
                     None
                 };
-                verify_name_edit_path(sb, mount, geometry, (child.address, replacement.address), nested, sibling, rest, changes)?;
-                if let NameEditTree::Directory(plan, _) = nested {
+                verify_name_edit_path(sb, geometry, (child.address, replacement.address), nested, sibling, rest, changes)?;
+                if let NameEditTree::Directory(_, plan, _) = nested {
                     if let Some(split) = plan.split.filter(|_| old.level == 1) {
                         let extra = new_children.next().ok_or(euclean())?;
                         let right = &plan.rows[split..];
@@ -8315,7 +8331,7 @@ fn verify_name_edit_path(
                 return Err(euclean());
             }
         }
-        if let Some(record) = appended {
+        if let Some((record, slot)) = appended {
             let child = new_children.next().ok_or_else(euclean)?;
             if child.lower.number != record.number {
                 return Err(euclean());
@@ -8328,7 +8344,7 @@ fn verify_name_edit_path(
                 return Err(euclean());
             }
             changes.push(NamePathEdit {
-                before: 0, after: child.address, level: 0, slot: mount.inodes.len(), rows: 0,
+                before: 0, after: child.address, level: 0, slot, rows: 0,
             }, GFP_KERNEL)?;
         }
         if new_children.next().is_some() || !pending.is_empty() || (index == Index::Directory && !verified_dir) {
@@ -8341,25 +8357,25 @@ fn verify_name_edit_path(
         return Err(euclean());
     }
     let (slot, rows) = match tree {
-        NameEditTree::Inode(wanted, removal) => {
+        NameEditTree::Inode(view, wanted, removal) => {
             let leaf = InodeLeaf::decode(new_page, after, START, geometry.capacity).map_err(|_| euclean())?;
-            let slot = mount.inode_index(leaf.records().next().ok_or(euclean())?.number)?;
-            let span = inode_leaf_range(mount, slot);
-            let leaves = &mount.inode_branches[0];
+            let slot = inode_index_in(view.inodes, leaf.records().next().ok_or(euclean())?.number)?;
+            let span = inode_leaf_range_in(view.inodes, slot);
+            let leaves = &view.branches[0];
             let cached = leaves.binary_search_by_key(&slot, |entry| entry.first_entry)
                 .map_err(|_| euclean())?;
             if leaves[cached].address != before {
                 return Err(euclean());
             }
-            let append = wanted.last().filter(|row| row.number == mount.checkpoint.next_inode);
+            let append = wanted.last().filter(|row| row.number == view.next_inode);
             let mut records = leaf.records();
-            if span.start != slot || mount.inodes[slot].leaf() != before
+            if span.start != slot || view.inodes[slot].leaf() != before
                 || records.len() + usize::from(removal.is_some()) != span.len() + usize::from(append.is_some())
             {
                 return Err(euclean());
             }
             let wanted = if let Some(append) = append {
-                if span.end != mount.inodes.len() || records.next_back().as_ref() != Some(append)
+                if span.end != view.inodes.len() || records.next_back().as_ref() != Some(append)
                     || !leaf.fits_timestamps()
                 {
                     return Err(euclean());
@@ -8369,12 +8385,12 @@ fn verify_name_edit_path(
                 wanted
             };
             let mut wanted = wanted.iter().peekable();
-            if removal.is_some_and(|number| span.end != mount.inodes.len()
-                || mount.inodes[span.end - 1].record.number != number)
+            if removal.is_some_and(|number| span.end != view.inodes.len()
+                || view.inodes[span.end - 1].record.number != number)
             {
                 return Err(euclean());
             }
-            let existing = &mount.inodes[span.start..span.end - usize::from(removal.is_some())];
+            let existing = &view.inodes[span.start..span.end - usize::from(removal.is_some())];
             for (record, cached) in records.zip(existing) {
                 let expected = wanted.next_if(|row| row.number == cached.record.number).copied().unwrap_or(cached.record);
                 if record != expected || leaf.fits_timestamps() != cached.fits_timestamps() {
@@ -8384,7 +8400,7 @@ fn verify_name_edit_path(
             if wanted.next().is_some() { return Err(euclean()); }
             (slot, span.len())
         }
-        NameEditTree::Directory(plan, _) => {
+        NameEditTree::Directory(_, plan, _) => {
             let leaf = DirectoryLeaf::decode(new_page, after, START, geometry.capacity).map_err(|_| euclean())?;
             let slot = plan.first_slot;
             let rows = &plan.rows[..plan.split.unwrap_or(plan.rows.len())];
@@ -8398,6 +8414,22 @@ fn verify_name_edit_path(
     };
     changes.push(NamePathEdit { before, after, level: 0, slot, rows }, GFP_KERNEL)?;
     Ok(())
+}
+
+impl InodeScanDevice {
+    fn verify_name_edit(
+        self,
+        geometry: extent_wire::Geometry,
+        roots: (u64, u64),
+        view: InodeNameEditView<'_>,
+        records: &[InodeRecord],
+        removal: Option<u64>,
+        pages: &mut [extent_wire::Page],
+        changes: &mut KVVec<NamePathEdit>,
+    ) -> Result {
+        verify_name_edit_path(self.0, geometry, roots,
+            NameEditTree::Inode(view, records, removal), None, pages, changes)
+    }
 }
 
 struct NamespaceClaimEdit {
@@ -8689,8 +8721,33 @@ unsafe fn prepare_local_name_edit(
     let geometry = extent_wire::Geometry::new(START, next.capacity, next.sequence)?;
     let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
     let (mut inode_path, mut directory_path) = (KVVec::new(), KVVec::new());
-    verify_name_edit_path(sb, mount, geometry, (mount.checkpoint.inode_root, next.inode_root), NameEditTree::Inode(records, removal), None, pages, &mut inode_path)?;
-    verify_name_edit_path(sb, mount, geometry, (mount.checkpoint.directory_root, next.directory_root), NameEditTree::Directory(&plan, split_staged == Some(DirectorySplit::Parent)), None, pages, &mut directory_path)?;
+    let view = InodeNameEditView {
+        inodes: &mount.inodes,
+        branches: &mount.inode_branches,
+        next_inode: mount.checkpoint.next_inode,
+    };
+    let inode_roots = (mount.checkpoint.inode_root, next.inode_root);
+    let directory_roots = (mount.checkpoint.directory_root, next.directory_root);
+    let split_parent = split_staged == Some(DirectorySplit::Parent);
+    let size = 2 * inode_height;
+    // The jobs borrow separate scratch pages and only read verified cache data.
+    // SAFETY: The policy query reads the online CPU mask.
+    if size + 2 * directory_height + usize::from(split_parent) <= pages.len()
+        && unsafe { cfs_indexed_can_split_scan() }
+    {
+        let (inode_pages, directory_pages) = pages.split_at_mut(size);
+        let device = InodeScanDevice(sb);
+        indexed_parallel(sb, false,
+            || device.verify_name_edit(geometry, inode_roots, view, records, removal, inode_pages, &mut inode_path),
+            || verify_name_edit_path(sb, geometry, directory_roots,
+                NameEditTree::Directory(mount, &plan, split_parent), None, directory_pages, &mut directory_path),
+        )?;
+    } else {
+        verify_name_edit_path(sb, geometry, inode_roots,
+            NameEditTree::Inode(view, records, removal), None, pages, &mut inode_path)?;
+        verify_name_edit_path(sb, geometry, directory_roots,
+            NameEditTree::Directory(mount, &plan, split_parent), None, pages, &mut directory_path)?;
+    }
     let last_leaf = directory_path.last().ok_or(euclean())?.after;
     let first_leaf = if plan.split.is_some() {
         directory_path.get(directory_path.len() - 2).ok_or(euclean())?.after
