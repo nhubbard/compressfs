@@ -4917,7 +4917,7 @@ unsafe fn prepare_indexed_write_delta(
 
         let mut claim_patch = KVVec::new();
         let mut segmented = None;
-        if current_claims.sorted.len() >= 131_072 && mount.claim_segments.0.len() < 128 {
+        if current_claims.sorted.len() >= 16_384 && mount.claim_segments.0.len() < 128 {
             if let Some(current_gaps) = &mount.current_gaps {
                 let started = super::monotonic::now_ns();
                 let mut delta = ClaimDelta::default();
