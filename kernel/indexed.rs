@@ -1650,6 +1650,7 @@ fn replace_inode_page_claims(
 enum InodeDeltaKind {
     Update,
     PunchAll,
+    PunchLast { start: u64, end: u64 },
     RemoveRange { first: u32, last: u32, surviving_end: Option<u64>, shrink: bool },
     Append,
     Retire,
@@ -4360,7 +4361,18 @@ unsafe fn prepare_indexed_write_delta(
                 inode.payload_end = end;
             }
         }
-        let payload_limit = if punch_all { 0 } else { size };
+        let payload_limit = match kind {
+            InodeDeltaKind::PunchAll => 0,
+            InodeDeltaKind::PunchLast { start, end } => {
+                if expected.size != prior.record.size || start >= prior.payload_end
+                    || end < prior.payload_end || !edits.iter().all(|edit| edit.payload.is_some())
+                {
+                    return Err(euclean());
+                }
+                start
+            }
+            _ => size,
+        };
         let explicit_range = matches!(kind, InodeDeltaKind::RemoveRange { .. });
         let clipped = !explicit_range && payload_limit < prior.payload_end;
         if clipped && (punch_all || size == 0 && edits.len() > 1) {
@@ -4399,11 +4411,11 @@ unsafe fn prepare_indexed_write_delta(
             if let Some(claim) = edit.payload {
                 let (_, extent) = claim.as_payload().ok_or(euclean())?;
                 if !claim.same_allocation(&old)
-                    || base + u64::from(extent.visible) != expected.size
+                    || base + u64::from(extent.visible) != payload_limit
                 {
                     return Err(euclean());
                 }
-                inode.payload_end = expected.size;
+                inode.payload_end = payload_limit;
             } else {
                 if size > base || prior.payload.raw + prior.payload.zstd != 1 {
                     return Err(euclean());
@@ -5164,7 +5176,7 @@ unsafe extern "C" fn cfs_apply_update_indexed(
                 let index = write.metadata.edited;
                 install_inode_checkpoint(mount, next, write.metadata, (write.kind == InodeDeltaKind::Append).then_some(write.inode));
                 match write.kind {
-                    InodeDeltaKind::Update | InodeDeltaKind::PunchAll | InodeDeltaKind::RemoveRange { .. } => {
+                    InodeDeltaKind::Update | InodeDeltaKind::PunchAll | InodeDeltaKind::PunchLast { .. } | InodeDeltaKind::RemoveRange { .. } => {
                         mount.inodes[index].payload = write.inode.payload;
                         mount.inodes[index].payload_end = write.inode.payload_end;
                     }
@@ -5425,7 +5437,11 @@ unsafe fn stage_indexed_last_extent(
     let current = mount.checkpoint;
     let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
     let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
-    let visible = (expected.size % format::CHUNK as u64) as u32;
+    let cutoff = match kind {
+        InodeDeltaKind::PunchLast { start, .. } => start,
+        _ => expected.size,
+    };
+    let visible = (cutoff % format::CHUNK as u64) as u32;
     let read = |offset, page: &mut extent_wire::Page| {
         // SAFETY: The caller pins the device and lends exclusive page storage.
         kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
@@ -5759,6 +5775,19 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
         let remove_last = edit_extents && offset <= last_chunk * chunk
             && entry.payload.raw + entry.payload.zstd == 1;
         let clip_last = edit_extents && offset % chunk != 0 && offset / chunk == last_chunk;
+        if local_edit && clip_last && punch_end >= payload_end {
+            let expected = InodeRecord { mtime_ns: now_ns, ctime_ns: now_ns, ..inode };
+            let kind = InodeDeltaKind::PunchLast { start: offset, end: punch_end };
+            let key = (number, last_chunk as u32);
+            // SAFETY: The device and both checkpoint roots are pinned.
+            let staged = unsafe { stage_indexed_last_extent(sb, mount, expected, key, false, kind, scratch)? };
+            // SAFETY: C lends distinct outputs and takes ownership of the staged update.
+            unsafe {
+                prepared.write(KBox::into_raw(staged));
+                allocated.write(expected.allocated);
+            }
+            return Ok(());
+        }
         if local_resize && (remove_last || clip_last) {
             let expected = InodeRecord {
                 size: offset,
