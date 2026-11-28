@@ -3850,9 +3850,9 @@ unsafe fn validate_indexed_update(
             && (next.extent_root == current.extent_root || !extent_edits.is_empty());
         let full_attribute_walk = !reuse_attributes && (mount.attribute_root.is_some_and(|root| root != 0)
             || attribute_root.is_some_and(|root| root != 0));
-        let verified_mount = (!full_attribute_walk
-            && next.capacity == current.capacity
-            && (next.extent_root == current.extent_root || !extent_edits.is_empty()))
+        let extent_root_unchanged = next.extent_root == current.extent_root;
+        let verified_mount = (next.capacity == current.capacity
+            && (extent_root_unchanged || (!full_attribute_walk && !extent_edits.is_empty())))
             .then_some(&*mount);
         // Namespace pages can remain immutable even when the extent or
         // attribute changes force a fresh allocation census.
@@ -3861,7 +3861,8 @@ unsafe fn validate_indexed_update(
         // Reused attribute claims are copied with their predecessor. A full
         // attribute or extent census must use the general overlap check.
         let mut delta = ClaimDelta::default();
-        let use_delta = verified_mount.is_some() && unsafe { cfs_indexed_cache_namespace_leaves() };
+        let use_delta = !full_attribute_walk && verified_mount.is_some()
+            && unsafe { cfs_indexed_cache_namespace_leaves() };
         let tracked_edits = if full_attribute_walk { &[] } else { extent_edits };
         let (mut updated, mut claims) =
             load_namespace(
@@ -3875,6 +3876,22 @@ unsafe fn validate_indexed_update(
             updated.attribute_root = attribute_root;
             updated.enforce_acl = mount.enforce_acl;
         } else {
+            if verified_mount.is_some() && mount.attribute_root.is_some_and(|root| root != 0) {
+                // The namespace merge carried the verified predecessor claims.
+                // Remove only its attribute allocations before checking the new tree.
+                let mut kept = 0;
+                for index in 0..claims.sorted.len() {
+                    let claim = claims.sorted[index];
+                    let kind = claim.node_kind();
+                    if kind != Index::Attribute as u32 && kind != ATTRIBUTE_VALUE_CLAIM {
+                        if kept != index {
+                            claims.sorted[kept] = claim;
+                        }
+                        kept += 1;
+                    }
+                }
+                claims.sorted.truncate(kept);
+            }
             load_attribute_claims(sb, attribute_root, mount.enforce_acl, &mut updated, &mut claims, pages)?;
             verify_retained_attribute_values(&updated.attribute_allocations, &mount.attribute_allocations)?;
         }
