@@ -530,7 +530,7 @@ pub(super) fn read_paged_payload_with_decoder(
 ) -> io::Result<()> {
     let frame = read_checked_paged_payload(file, extent, packed)?;
     let data = &mut output[..extent.logical as usize];
-    if extent.codec == crate::disk_v2::ZSTD {
+    if extent.compressed() {
         decoder.decode(frame, data)
     } else {
         data.copy_from_slice(frame);
@@ -557,7 +557,7 @@ pub(super) fn verify_paged_payload_bytes(
     decoder: &mut codec::Decoder,
 ) -> io::Result<()> {
     check_paged_payload_crc(extent, frame)?;
-    if extent.codec == crate::disk_v2::ZSTD {
+    if extent.compressed() {
         decoder.verify(frame, &mut scratch[..extent.logical as usize])?;
     }
     Ok(())

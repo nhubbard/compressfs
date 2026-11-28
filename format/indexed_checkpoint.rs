@@ -12,6 +12,7 @@ use crate::{
 pub enum IndexedFormat {
     Classic,
     Extended,
+    Packed,
 }
 
 impl IndexedFormat {
@@ -19,6 +20,7 @@ impl IndexedFormat {
         match header.get(..8)? {
             b"CFSPG002" => Some(Self::Classic),
             b"CFSPG003" => Some(Self::Extended),
+            b"CFSPG004" => Some(Self::Packed),
             _ => None,
         }
     }
@@ -27,6 +29,7 @@ impl IndexedFormat {
         match self {
             Self::Classic => b"CFSPG002",
             Self::Extended => b"CFSPG003",
+            Self::Packed => b"CFSPG004",
         }
     }
 }
@@ -67,7 +70,7 @@ impl AttributeCheckpoint {
     fn validate(self) -> Result<(), InvalidIndexedCheckpoint> {
         let geometry = Geometry::new(DATA_START, self.base.capacity, self.base.sequence)
             .map_err(|_| InvalidIndexedCheckpoint::Invalid)?;
-        if self.base.format != IndexedFormat::Extended
+        if self.base.format == IndexedFormat::Classic
             || (self.root != 0
                 && (!geometry.contains_page(self.root)
                     || [
@@ -143,6 +146,13 @@ fn checksum_valid(page: &[u8; PAGE_SIZE]) -> bool {
 }
 
 impl IndexedCheckpoint {
+    pub(crate) fn geometry(self) -> Result<Geometry, crate::extent_wire::Invalid> {
+        Ok(Geometry {
+            packed: self.format == IndexedFormat::Packed,
+            ..Geometry::new(DATA_START, self.capacity, self.sequence)?
+        })
+    }
+
     pub fn slot_offset(&self) -> u64 {
         (self.sequence % 2) * PAGE_SIZE as u64
     }
@@ -217,7 +227,9 @@ impl IndexedCheckpoint {
         if !checksum_valid(page) {
             return Err(InvalidIndexedCheckpoint::Invalid);
         }
-        if page[FIELDS_END..CRC].iter().any(|&byte| byte != 0) {
+        if IndexedFormat::from_header(page) == Some(IndexedFormat::Packed)
+            || page[FIELDS_END..CRC].iter().any(|&byte| byte != 0)
+        {
             return Err(InvalidIndexedCheckpoint::UnsupportedFields);
         }
         Self::decode_base(page, offset, device_capacity)

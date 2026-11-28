@@ -39,7 +39,7 @@ impl InodeRecord {
 
     pub fn symlink_extent_valid(self, chunk: u32, extent: crate::extent_wire::Extent) -> bool {
         chunk == 0
-            && extent.codec == crate::disk_v2::RAW
+            && !extent.compressed()
             && u64::from(extent.stored) == self.size
             && u64::from(extent.logical) == self.size
             && u64::from(extent.visible) == self.size
@@ -48,7 +48,7 @@ impl InodeRecord {
     fn valid(self) -> bool {
         if self.number == 0
             || self.size > crate::disk_v2::MAX_SIZE
-            || !self.allocated.is_multiple_of(PAGE_SIZE as u64)
+            || !self.allocated.is_multiple_of(crate::extent_wire::PACKED_ALIGNMENT)
             || self.uid == u32::MAX
             || self.gid == u32::MAX
             || self.mode & 0o4000 != 0
@@ -62,7 +62,8 @@ impl InodeRecord {
                 self.number != 1
                     && self.mode == 0o120777
                     && (1..=MAX_LINK_TARGET as u64).contains(&self.size)
-                    && self.allocated == PAGE_SIZE as u64
+                    && (self.allocated == PAGE_SIZE as u64
+                        || self.allocated == self.size.next_multiple_of(crate::extent_wire::PACKED_ALIGNMENT))
             }
             _ => false,
         }

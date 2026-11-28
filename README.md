@@ -35,6 +35,24 @@ target/release/fsck-compressfs -n build/example.cfs
 make test
 ```
 
+### Pack an indexed volume for read-only use
+
+The packed indexed format places file payloads on 512-byte boundaries
+while keeping metadata pages at 4 KiB. To pack the latest checkpoint of
+an unmounted, healthy indexed volume into a new sparse image:
+
+```sh
+target/release/mkcompressfs --indexed pack-copy SOURCE packed.cfs
+target/release/fsck-compressfs -n packed.cfs
+```
+
+The copy keeps existing compression frames and preserves file metadata,
+hard links, symlinks, and extended attributes. Both new checkpoints
+reference the copied snapshot. The packed image requires a module that
+supports the packed format and mounts read-only. To create one directly
+from a source directory, use `mkcompressfs --indexed format` with
+`--packed-format`.
+
 ## Build the kernel module
 
 Use a prepared, Rust-enabled Linux kernel build tree and its matching

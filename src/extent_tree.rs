@@ -63,12 +63,21 @@ pub fn walk(
     capacity: u64,
     sequence: u64,
     read: impl FnMut(u64, &mut Page) -> io::Result<()>,
+    visit: impl FnMut(Key, Extent) -> io::Result<()>,
+) -> io::Result<()> {
+    walk_with_geometry(root, Geometry::new(start, capacity, sequence)?, read, visit)
+}
+
+pub(crate) fn walk_with_geometry(
+    root: u64,
+    geometry: Geometry,
+    read: impl FnMut(u64, &mut Page) -> io::Result<()>,
     mut visit: impl FnMut(Key, Extent) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut nodes = BTreeSet::new();
     walk_items(
         root,
-        Geometry::new(start, capacity, sequence)?,
+        geometry,
         read,
         |item| match item {
             Item::Node(offset) if !nodes.insert(offset) => {
@@ -134,6 +143,7 @@ pub fn verify_allocations(
         &[(root, sequence, capacity)],
         start,
         false,
+        false,
         read,
         |_, _, _| Ok(()),
         |_| Ok(()),
@@ -156,6 +166,7 @@ pub fn verify_retained_allocations(
     verify_root_allocations(
         &[(older.0, older.1, capacity), (newer.0, newer.1, capacity)],
         start,
+        false,
         false,
         read,
         |_, _, _| Ok(()),
@@ -297,7 +308,8 @@ impl AllocationUsage {
             .map(|(&offset, allocation)| (offset, allocation.end))
             .chain(core::iter::once((capacity, capacity)))
             .scan(start, |cursor, (offset, end)| {
-                let gap = *cursor..offset;
+                let gap = cursor.next_multiple_of(PAGE_SIZE as u64)
+                    ..(offset / PAGE_SIZE as u64 * PAGE_SIZE as u64);
                 *cursor = end;
                 Some(gap)
             })
@@ -377,6 +389,7 @@ fn payload_error(error: io::Error, sequence: u64, (inode, chunk): Key, offset: u
 pub(crate) fn verify_root_allocations(
     roots: &[(u64, u64, u64)],
     start: u64,
+    packed: bool,
     contextualize_reads: bool,
     mut read: impl FnMut(u64, &mut Page) -> io::Result<()>,
     mut verify_record: impl FnMut(usize, Key, Extent) -> io::Result<()>,
@@ -387,7 +400,7 @@ pub(crate) fn verify_root_allocations(
     for (root_index, &(root, sequence, capacity)) in roots.iter().enumerate() {
         walk_items(
             root,
-            Geometry::new(start, capacity, sequence)?,
+            Geometry { packed, ..Geometry::new(start, capacity, sequence)? },
             |offset, page| {
                 read(offset, page).map_err(|error| {
                     if contextualize_reads && error.raw_os_error() == Some(libc::EIO) {
@@ -416,7 +429,7 @@ pub(crate) fn verify_root_allocations(
                             .add(crate::extent_wire::PayloadTotals::from_extent(extent))?;
                         (
                             extent.offset,
-                            u64::from(extent.stored).next_multiple_of(PAGE_SIZE as u64),
+                            extent.allocated(),
                             Some((
                                 key,
                                 Extent {
@@ -559,9 +572,20 @@ pub fn build(
     capacity: u64,
     sequence: u64,
     records: impl IntoIterator<Item = io::Result<(Key, Extent)>>,
+    write: impl FnMut(u64, &Page) -> io::Result<()>,
+) -> io::Result<u64> {
+    build_with_geometry(metadata_start, metadata_end,
+        Geometry::new(data_start, capacity, sequence)?, records, write)
+}
+
+pub(crate) fn build_with_geometry(
+    metadata_start: u64,
+    metadata_end: u64,
+    geometry: Geometry,
+    records: impl IntoIterator<Item = io::Result<(Key, Extent)>>,
     mut write: impl FnMut(u64, &Page) -> io::Result<()>,
 ) -> io::Result<u64> {
-    let geometry = Geometry::new(data_start, capacity, sequence)?;
+    let capacity = geometry.capacity;
     if metadata_end < metadata_start
         || metadata_end > capacity
         || !geometry.contains_page(metadata_start)
@@ -603,8 +627,8 @@ pub fn build(
             previous = Some(key);
             first.get_or_insert(key);
             put_extent(row, key, value);
-            extent(row, data_start, capacity, sequence)?;
-            let end = value.offset + u64::from(value.stored).next_multiple_of(PAGE_SIZE as u64);
+            extent(row, geometry)?;
+            let end = value.offset + value.allocated();
             if value.offset < metadata_end && metadata_start < end {
                 return Err(invalid("payload overlaps extent node reservation"));
             }
@@ -1524,6 +1548,7 @@ mod tests {
             &[(4096, 7, 24576)],
             4096,
             false,
+            false,
             |_, dest| {
                 *dest = root;
                 Ok(())
@@ -1545,6 +1570,7 @@ mod tests {
         let error = verify_root_allocations(
             &[(4096, 7, 16384)],
             4096,
+            false,
             true,
             |_, dest| {
                 *dest = root;
@@ -1569,6 +1595,7 @@ mod tests {
         let usage = verify_root_allocations(
             &[(4096, 7, 24576), (8192, 8, 24576)],
             4096,
+            false,
             false,
             |offset, dest| {
                 *dest = match offset {

@@ -1033,7 +1033,7 @@ unsafe extern "C" fn cfs_seek_indexed(
             }
         }
         let checkpoint = mount.checkpoint;
-        let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
+        let geometry = checkpoint.geometry()?;
         // SAFETY: The live file pins sb and the immutable checkpoint.
         unsafe {
             super::seek_extent_tree(
@@ -1129,7 +1129,7 @@ unsafe extern "C" fn cfs_fiemap_tree(
                 return Ok(0);
             }
             let checkpoint = mount.checkpoint;
-            let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
+            let geometry = checkpoint.geometry()?;
             (checkpoint.extent_root, geometry, number, inode.record.size,
              mount.verified.then_some(inode.payload_end))
         } else {
@@ -1187,7 +1187,7 @@ unsafe extern "C" fn cfs_fiemap_tree(
                         logical,
                         physical: extent.offset,
                         length,
-                        encoded: extent.codec == super::disk_v2::ZSTD,
+                        encoded: extent.compressed() || extent.alignment() < PAGE as u64,
                         last: mapped_end == Some(logical + length),
                         delalloc: false,
                     };
@@ -2234,7 +2234,9 @@ impl IndexedMount {
 
 fn mounted_inode(checkpoint: IndexedCheckpoint, record: InodeRecord, leaf: u64, fits_timestamps: bool) -> Result<MountedInode> {
     if !leaf.is_multiple_of(PAGE as u64)
-        || (record.is_symlink() && checkpoint.format != indexed_checkpoint::IndexedFormat::Extended)
+        || (checkpoint.format != indexed_checkpoint::IndexedFormat::Packed
+            && !record.allocated.is_multiple_of(PAGE as u64))
+        || (record.is_symlink() && checkpoint.format == indexed_checkpoint::IndexedFormat::Classic)
         || record.number >= checkpoint.next_inode
         || usize::try_from(record.number).is_err()
     {
@@ -2532,7 +2534,7 @@ fn scan_inode_layout(
     spare: SpareInodes,
     pages: &mut [extent_wire::Page],
 ) -> Result<InodeLayout> {
-    let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
+    let geometry = checkpoint.geometry()?;
     let SpareInodes { mut rows, mut matches, sequence } = spare;
     // An intervening in-place publication may have changed the live rows.
     if sequence.checked_add(1) != Some(checkpoint.sequence)
@@ -2886,7 +2888,7 @@ fn load_namespace(
         checkpoint_slot: None,
         attribute_staging: None,
     }, GFP_KERNEL)?;
-    let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
+    let geometry = checkpoint.geometry()?;
     let read = |offset, page: &mut extent_wire::Page| {
         // SAFETY: The block device and exclusive scratch remain live through I/O.
         kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
@@ -3255,7 +3257,7 @@ fn load_namespace(
             if count_claims && mount.inodes.iter().fold(0u64, |bytes, inode| {
                 bytes.saturating_add(inode.record.allocated)
             }) >= COUNT_THRESHOLD {
-                let limit = (checkpoint.capacity - START) / PAGE as u64;
+                let limit = (checkpoint.capacity - START) / if geometry.packed { extent_wire::PACKED_ALIGNMENT } else { PAGE as u64 };
                 let count = extent_wire::count_claims(
                     checkpoint.extent_root, geometry, pages, read, namespace.len(), limit,
                 )?;
@@ -3507,7 +3509,7 @@ fn verify_attribute_tree(
     let mut values = KVVec::new();
     let mut owners = KVVec::<AttributeOwner>::new();
     if let Some(attribute_root) = attribute_root.filter(|&root| root != 0) {
-        let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
+        let geometry = checkpoint.geometry()?;
         let mut scratch = Buffer::new(64 * 1024)?;
         let mut verified_pages = 0;
         let result = attribute_page::verify_tree(
@@ -3648,6 +3650,9 @@ unsafe extern "C" fn cfs_load_indexed(
             }
             selected => selected.map_err(|error| if read_error { EIO } else { error })?,
         };
+        if writable && retained.current.format == indexed_checkpoint::IndexedFormat::Packed {
+            return Err(eopnotsupp());
+        }
         // Attribute ownership must be verified before exposing xattrs or ACLs,
         // including on a plain read-only mount.
         let verify = verify || current_attributes.is_some();
@@ -6816,7 +6821,7 @@ fn attributes_after_retirement(
         return Ok(None);
     }
     let checkpoint = mount.checkpoint;
-    let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
+    let geometry = checkpoint.geometry()?;
     let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
     let mut rows = AttributeRows::default();
     let mut removed = false;
@@ -10202,7 +10207,7 @@ unsafe extern "C" fn cfs_indexed_xattr(
             return if requested.is_some() { Err(enodata()) } else { Ok(0) };
         }
         let checkpoint = mount.checkpoint;
-        let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
+        let geometry = checkpoint.geometry()?;
         let mut scratch = Buffer::new(PAGE * WALK_PAGES)?;
         let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
         let read = |at, bytes: &mut [u8]| {
@@ -10421,7 +10426,7 @@ pub(super) unsafe fn prefetch_pair(
         return None;
     }
     let checkpoint = mount.checkpoint;
-    let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence).ok()?;
+    let geometry = checkpoint.geometry().ok()?;
     // SAFETY: The metadata pins the extent root and device during this lookup.
     unsafe {
         super::prefetch_tree_pair(
@@ -10457,8 +10462,8 @@ pub(super) unsafe fn read_span(
         None => {
             // SAFETY: The stored workspace covers at least a complete metadata page.
             let page = unsafe { &mut *state.stored.cast::<extent_wire::Page>() };
-            extent_wire::lookup(
-                checkpoint.extent_root, START, checkpoint.capacity, checkpoint.sequence, key,
+            extent_wire::lookup_with_geometry(
+                checkpoint.extent_root, checkpoint.geometry()?, key,
                 page, |at, page| {
                     // SAFETY: The mount and writable page stay live through the read.
                     kernel::error::to_result(unsafe {

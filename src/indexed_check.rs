@@ -108,8 +108,13 @@ fn namespace(
             let leaf = InodeLeaf::decode(page, address, DATA_START, checkpoint.capacity)
                 .map_err(|_| malformed("invalid inode index leaf"))?;
             for record in leaf.records() {
+                if checkpoint.format != IndexedFormat::Packed
+                    && !record.allocated.is_multiple_of(PAGE_SIZE as u64)
+                {
+                    return Err(malformed("invalid indexed inode allocation alignment"));
+                }
                 if record.is_symlink()
-                    && checkpoint.format != crate::indexed_checkpoint::IndexedFormat::Extended
+                    && checkpoint.format == crate::indexed_checkpoint::IndexedFormat::Classic
                 {
                     return Err(malformed("symbolic link requires extended indexed format"));
                 }
@@ -377,6 +382,7 @@ fn verify_layout_with_attributes(
     let mut usage = extent_tree::verify_root_allocations(
         &roots,
         DATA_START,
+        retained.current.format == IndexedFormat::Packed,
         true,
         read,
         |index, (number, chunk), extent| {
@@ -396,7 +402,7 @@ fn verify_layout_with_attributes(
                     read_link_target(file, inode.record, chunk, extent, &mut [0; PAGE_SIZE])?;
                 }
             }
-            let allocated = u64::from(extent.stored).next_multiple_of(PAGE_SIZE as u64);
+            let allocated = extent.allocated();
             if index == current_index && inode.record.links != 0 && allocated > PAGE_SIZE as u64 {
                 recompress_candidates += 1;
             }
@@ -1257,21 +1263,54 @@ fn salvage_attribute_tree(
 /// Recover readable payloads from the newest structurally readable generation.
 /// Damaged regular-file extents become holes. Bad link targets lose all names.
 pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> io::Result<u8> {
-    let (selected, attributes) = match select_readable_layout(file, capacity, false, FileSelection::None) {
-        Err(error) if unsupported_fields(&error) => {
-            let pair = load_attributes(file, capacity, false)?;
-            let (retained, _, _) = select_attribute_layout(file, pair, FileSelection::None, false)?;
-            let selected = if retained.current == pair.0.base {
-                pair.0
-            } else {
-                pair.1.filter(|slot| slot.base == retained.current)
-                    .ok_or_else(|| malformed("missing selected attribute checkpoint"))?
-            };
-            (selected.base, Some(selected))
+    rebuild_copy(file, capacity, output, false)?;
+    Ok(1)
+}
+
+pub(crate) fn pack_copy(file: &File, capacity: u64, output: &std::path::Path) -> io::Result<()> {
+    rebuild_copy(file, capacity, output, true)
+}
+
+fn rebuild_copy(file: &File, capacity: u64, output: &std::path::Path, pack: bool) -> io::Result<()> {
+    let (selected, attributes) = if pack {
+        let require_healthy = || crate::invalid("packing requires a healthy indexed checkpoint set");
+        match load(file, capacity) {
+            Err(error) if unsupported_fields(&error) => {
+                let (current, previous, degraded) = load_attributes(file, capacity, true)?;
+                if degraded {
+                    return Err(require_healthy());
+                }
+                verify_attribute_allocations(file, current, previous)?;
+                (current.base, Some(current))
+            }
+            result => {
+                let retained = result?;
+                if retained.degraded {
+                    return Err(require_healthy());
+                }
+                verify_layout(file, &retained)?;
+                (retained.current, None)
+            }
         }
-        result => (result?.0.current, None),
+    } else {
+        match select_readable_layout(file, capacity, false, FileSelection::None) {
+            Err(error) if unsupported_fields(&error) => {
+                let pair = load_attributes(file, capacity, false)?;
+                let (retained, _, _) = select_attribute_layout(file, pair, FileSelection::None, false)?;
+                let selected = if retained.current == pair.0.base {
+                    pair.0
+                } else {
+                    pair.1.filter(|slot| slot.base == retained.current)
+                        .ok_or_else(|| malformed("missing selected attribute checkpoint"))?
+                };
+                (selected.base, Some(selected))
+            }
+            result => (result?.0.current, None),
+        }
     };
     let capacity = selected.capacity;
+    let output_format = if pack { IndexedFormat::Packed } else { selected.format };
+    let packed_output = output_format == IndexedFormat::Packed;
     let mut metadata = BTreeMap::new();
     let mut inodes = namespace(file, selected, &mut metadata)?;
     for inode in inodes.values_mut() {
@@ -1316,11 +1355,9 @@ pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> i
         let mut decoded = vec![0; CHUNK];
         let mut target = [0; PAGE_SIZE];
         let mut decoder = crate::codec::Decoder::default();
-        extent_tree::walk(
+        extent_tree::walk_with_geometry(
             selected.extent_root,
-            DATA_START,
-            capacity,
-            selected.sequence,
+            selected.geometry()?,
             |offset, page| file.read_exact_at(page, offset),
             |(number, chunk), extent| {
                 let inode = &mut inodes
@@ -1337,26 +1374,25 @@ pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> i
                 };
                 let bytes = match bytes {
                     Ok(bytes) => bytes,
-                    Err(error) if recoverable(&error) => {
+                    Err(error) if !pack && recoverable(&error) => {
                         damage.push((number, chunk, extent, symlink, error));
                         return Ok(());
                     }
                     Err(error) => return Err(error),
                 };
-                let blocks = crate::disk_v2::blocks(u64::from(extent.stored));
+                let extent = extent_tree::Extent {
+                    offset,
+                    generation: 0,
+                    codec: extent.codec | if packed_output { crate::extent_wire::PACKED_CODEC } else { 0 },
+                    ..extent
+                };
+                let blocks = extent.allocated();
                 let end = offset
                     .checked_add(blocks)
                     .filter(|&end| end <= capacity)
                     .ok_or(io::ErrorKind::StorageFull)?;
                 destination.write_all_at(bytes, offset)?;
-                records.push(Ok((
-                    (number, chunk),
-                    extent_tree::Extent {
-                        offset,
-                        generation: 0,
-                        ..extent
-                    },
-                )));
+                records.push(Ok(((number, chunk), extent)));
                 inode.allocated = inode
                     .allocated
                     .checked_add(blocks)
@@ -1365,7 +1401,7 @@ pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> i
                 Ok(())
             },
         )?;
-        if damage.is_empty() && attributes.is_none() {
+        if !pack && damage.is_empty() && attributes.is_none() {
             return Err(crate::invalid("no damaged indexed payloads to salvage"));
         }
         for (number, _, _, symlink, _) in &damage {
@@ -1379,16 +1415,15 @@ pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> i
             .checked_mul(PAGE_SIZE as u64)
             .ok_or(io::ErrorKind::StorageFull)?;
         let namespace_limit = capacity.checked_sub(namespace_bytes).ok_or(io::ErrorKind::StorageFull)?;
+        offset = offset.next_multiple_of(PAGE_SIZE as u64);
         let extent_end = offset
             .checked_add(extent_tree::pages_for_records(records.len() as u64) * PAGE_SIZE as u64)
             .filter(|&end| end <= namespace_limit)
             .ok_or(io::ErrorKind::StorageFull)?;
-        let extent_root = extent_tree::build(
+        let extent_root = extent_tree::build_with_geometry(
             offset,
             extent_end,
-            DATA_START,
-            capacity,
-            0,
+            Geometry { packed: packed_output, ..Geometry::new(DATA_START, capacity, 0)? },
             records,
             |offset, page| destination.write_all_at(page, offset),
         )?;
@@ -1408,6 +1443,7 @@ pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> i
             inode_root,
             directory_root,
             extent_root,
+            format: output_format,
             ..selected
         };
         let current = IndexedCheckpoint {
@@ -1418,7 +1454,11 @@ pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> i
             salvage_attribute_tree(file, destination, checkpoint, &inodes, &metadata_offset,
                 &mut omitted_attributes)
         }).transpose()?;
-        if damage.is_empty() && omitted_attributes == 0 {
+        if pack && omitted_attributes != 0 {
+            return Err(malformed("packing encountered damaged attributes"));
+        }
+        let attribute_root = if packed_output { Some(attribute_root.unwrap_or(0)) } else { attribute_root };
+        if !pack && damage.is_empty() && omitted_attributes == 0 {
             return Err(crate::invalid("no damaged indexed payloads to salvage"));
         }
         if let Some(root) = attribute_root {
@@ -1457,6 +1497,10 @@ pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> i
         verify(destination, &published)?;
         Ok(())
     })?;
+    if pack {
+        println!("Published a verified packed copy of indexed sequence {}", selected.sequence);
+        return Ok(());
+    }
     for (number, chunk, extent, symlink, error) in &damage {
         if *symlink {
             eprintln!(
@@ -1478,7 +1522,7 @@ pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> i
         "Published an indexed salvage copy with {} damaged extent(s) omitted",
         damage.len()
     );
-    Ok(1)
+    Ok(())
 }
 
 #[cfg(test)]

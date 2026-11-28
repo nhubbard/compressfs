@@ -10,7 +10,7 @@ use crate::{
     inode_page::{InodeLeaf, InodeRecord, MAX_LINK_TARGET, MAX_RECORDS},
     invalid,
     namespace_tree::{self, Branch, Child, Index, Key, MAX_LEVEL},
-    paged_image::{encode_payload, mapped_chunks},
+    paged_image::{encode_payload_aligned, mapped_chunks},
     paged_wire::{publish_slot, PublishFailure, DATA_START},
     publish,
     range_output::{parse_options, read_range, RangeOutput},
@@ -31,7 +31,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format|--attribute-format]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format|--attribute-format]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed verify-checkpoint SOURCE [--previous]\n       mkcompressfs --indexed inspect-file SOURCE INODE [--previous]\n       mkcompressfs --indexed convert-copy SOURCE OUTPUT [--attribute-format]\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE] [--previous]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous] [--output FILE]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed readlink SOURCE INODE [--previous]\n       mkcompressfs --indexed stat SOURCE INODE [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed chown SOURCE INODE UID GID\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format|--attribute-format|--packed-format]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format|--attribute-format]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed verify-checkpoint SOURCE [--previous]\n       mkcompressfs --indexed inspect-file SOURCE INODE [--previous]\n       mkcompressfs --indexed convert-copy SOURCE OUTPUT [--attribute-format]\n       mkcompressfs --indexed pack-copy SOURCE OUTPUT\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE] [--previous]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous] [--output FILE]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed readlink SOURCE INODE [--previous]\n       mkcompressfs --indexed stat SOURCE INODE [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed chown SOURCE INODE UID GID\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
 
 struct Input {
     inode: InodeRecord,
@@ -715,6 +715,9 @@ fn edit_attributes(
     let (current, attribute_checkpoint, usage) = match indexed_check::load(&file, capacity) {
         Err(error) if indexed_check::unsupported_fields(&error) => {
             let (current, previous, degraded) = indexed_check::load_attributes(&file, capacity, true)?;
+            if current.base.format == IndexedFormat::Packed {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "packed payload editing is unsupported"));
+            }
             if degraded {
                 return Err(repair());
             }
@@ -822,12 +825,11 @@ fn read_link(source: &Path, number: u64, previous: bool) -> io::Result<()> {
     if !inode.is_symlink() {
         return Err(invalid("indexed inode is not a symbolic link"));
     }
-    let extent = extent_tree::lookup(
+    let extent = crate::extent_wire::lookup_with_geometry(
         checkpoint.extent_root,
-        DATA_START,
-        checkpoint.capacity,
-        checkpoint.sequence,
+        checkpoint.geometry()?,
         (number, 0),
+        &mut [0; PAGE_SIZE],
         |offset, page| file.read_exact_at(page, offset),
     )?
     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing symbolic link extent"))?;
@@ -843,12 +845,11 @@ fn read_chunk(source: &Path, inode: u64, chunk: u32, previous: bool) -> io::Resu
     let mut packed = vec![0; MAX_STORED];
     let mut decoder = crate::codec::Decoder::default();
     let mut read = |checkpoint: IndexedCheckpoint| {
-        let extent = extent_tree::lookup(
+        let extent = crate::extent_wire::lookup_with_geometry(
             checkpoint.extent_root,
-            DATA_START,
-            checkpoint.capacity,
-            checkpoint.sequence,
+            checkpoint.geometry()?,
             (inode, chunk),
+            &mut [0; PAGE_SIZE],
             |offset, page| file.read_exact_at(page, offset),
         )?
         .ok_or_else(|| io::Error::new(
@@ -882,7 +883,7 @@ fn read_chunk(source: &Path, inode: u64, chunk: u32, previous: bool) -> io::Resu
 fn find_inode(file: &File, checkpoint: IndexedCheckpoint, inode: u64) -> io::Result<InodeRecord> {
     // The callers have verified the checkpoint layout. Follow the keyed path
     // instead of re-reading unrelated leaves after that verification.
-    let geometry = Geometry::new(DATA_START, checkpoint.capacity, checkpoint.sequence)?;
+    let geometry = checkpoint.geometry()?;
     let missing = || io::Error::new(io::ErrorKind::NotFound, "indexed inode not found");
     let mut address = checkpoint.inode_root;
     let mut level = None;
@@ -970,7 +971,7 @@ fn list(source: &Path, parent: u64, previous: bool) -> io::Result<()> {
     let mut output = io::stdout().lock();
     namespace_tree::walk_directory(
         checkpoint.directory_root,
-        Geometry::new(DATA_START, checkpoint.capacity, checkpoint.sequence)?,
+        checkpoint.geometry()?,
         parent,
         &mut vec![[0; PAGE_SIZE]; usize::from(MAX_LEVEL) + 1],
         |at, page| file.read_exact_at(page, at),
@@ -1009,7 +1010,7 @@ fn read_file(
     if record.mode & 0o170000 != 0o100000 {
         return Err(io::ErrorKind::IsADirectory.into());
     }
-    let geometry = crate::extent_wire::Geometry::new(DATA_START, checkpoint.capacity, checkpoint.sequence)?;
+    let geometry = checkpoint.geometry()?;
     read_range(&file, checkpoint.extent_root, geometry, inode, record.size,
         offset..offset.saturating_add(length), output)
 }
@@ -1025,6 +1026,9 @@ fn recompress(source: &Path, number: u64, chunk: u32, level: i32) -> io::Result<
         Err(error) if indexed_check::unsupported_fields(&error) => {
             let (current, previous, degraded) =
                 indexed_check::load_attributes(&file, capacity, true)?;
+            if current.base.format == IndexedFormat::Packed {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "packed payload editing is unsupported"));
+            }
             if degraded {
                 return Err(repair());
             }
@@ -1229,6 +1233,7 @@ fn write_inspection(
     } else {
         let uuid: String = current.uuid.iter().map(|byte| format!("{byte:02x}")).collect();
         let format = match (current.format, attribute_capable) {
+            (IndexedFormat::Packed, _) => "packed",
             (_, true) => "attributes",
             (IndexedFormat::Classic, false) => "classic",
             (IndexedFormat::Extended, false) => "extended",
@@ -1284,6 +1289,12 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     if args.as_slice() == ["--help"] {
         println!("{USAGE}");
         return Ok(());
+    }
+    if let [command, source, output] = args.as_slice() {
+        if command == "pack-copy" {
+            let (file, capacity) = crate::check::open_source(Path::new(source), false)?;
+            return indexed_check::pack_copy(&file, capacity, Path::new(output));
+        }
     }
     if let [command, target, options @ ..] = args.as_slice() {
         if command == "verify-checkpoint" {
@@ -1440,6 +1451,10 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             Some("--extended-format") if disk_format == IndexedFormat::Classic => {
                 disk_format = IndexedFormat::Extended
             }
+            Some("--packed-format") if disk_format == IndexedFormat::Classic => {
+                disk_format = IndexedFormat::Packed;
+                attributes = true;
+            }
             Some("--attribute-format") if disk_format == IndexedFormat::Classic => {
                 disk_format = IndexedFormat::Extended;
                 attributes = true;
@@ -1471,7 +1486,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
                 format(image, capacity, id, source, preserve_mtime, disk_format, attributes)
             })
         }
-        Some("format-device") if capacity_or_force == "--force" => {
+        Some("format-device") if capacity_or_force == "--force" && disk_format != IndexedFormat::Packed => {
             let (device, capacity) = open_empty_format_device(target)?;
             format(&device, capacity, id, source, preserve_mtime, disk_format, attributes)
         }
@@ -1567,7 +1582,7 @@ fn format(
 ) -> io::Result<()> {
     let mut tree = SourceTree {
         preserve_mtime,
-        allow_symlinks: disk_format == IndexedFormat::Extended,
+        allow_symlinks: disk_format != IndexedFormat::Classic,
         import_attributes: attributes,
         ..SourceTree::default()
     };
@@ -1599,9 +1614,11 @@ fn write_image(
     }).collect();
     entries.sort_unstable_by(|a, b| (a.parent, a.name).cmp(&(b.parent, b.name)));
     let namespace_pages = namespace_pages(tree.inputs.len(), &entries)?;
-    // Every mapped chunk uses at least one block, even after compression.
+    let packed_layout = disk_format == IndexedFormat::Packed;
+    let alignment = if packed_layout { crate::extent_wire::PACKED_ALIGNMENT } else { PAGE_SIZE as u64 };
+    let minimum_payload_pages = chunk_count.div_ceil(PAGE_SIZE as u64 / alignment);
     let minimum_pages = extent_pages
-        .checked_add(chunk_count)
+        .checked_add(minimum_payload_pages)
         .and_then(|count| count.checked_add(namespace_pages))
         .ok_or(io::ErrorKind::StorageFull)?;
     if minimum_pages > capacity.saturating_sub(DATA_START) / PAGE_SIZE as u64 {
@@ -1649,11 +1666,11 @@ fn write_image(
                             .as_ref()
                             .unwrap()
                             .read_exact_at(&mut raw[..logical], base)?;
-                        encode_payload(encoder, &raw[..logical], packed)?
+                        encode_payload_aligned(encoder, &raw[..logical], packed, alignment)?
                     };
                     let start = offset.get();
                     let end = start
-                        .checked_add(crate::disk_v2::blocks(bytes.len() as u64))
+                        .checked_add((bytes.len() as u64).next_multiple_of(alignment))
                         .filter(|&end| end <= payload_limit)
                         .ok_or(io::ErrorKind::StorageFull)?;
                     image.write_all_at(bytes, start)?;
@@ -1667,24 +1684,26 @@ fn write_image(
                             stored: bytes.len() as u32,
                             logical: logical as u32,
                             visible: logical as u32,
-                            codec,
+                            codec: codec | if packed_layout { crate::extent_wire::PACKED_CODEC } else { 0 },
                             crc: crc32(bytes),
                         },
                     ))
                 }))
             })
             .flatten();
-        checkpoint.extent_root = extent_tree::build(
+        checkpoint.extent_root = extent_tree::build_with_geometry(
             DATA_START,
             metadata_end,
-            DATA_START,
-            capacity,
-            0,
+            crate::extent_wire::Geometry {
+                packed: packed_layout,
+                ..crate::extent_wire::Geometry::new(DATA_START, capacity, 0)?
+            },
             records,
             |address, page| image.write_all_at(page, address),
         )?;
     }
     let inodes: Vec<_> = tree.inputs.iter().map(|input| input.inode).collect();
+    offset.set(offset.get().next_multiple_of(PAGE_SIZE as u64));
     let namespace_start = offset.get();
     (checkpoint.inode_root, checkpoint.directory_root) =
         write_namespace(image, &inodes, &entries, &offset, capacity, &mut page)?;
@@ -1745,6 +1764,53 @@ fn write_image(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pack_copy_shares_a_block_and_rejects_corrupt_payloads() {
+        let scratch = crate::tests::Scratch::new();
+        let source = scratch.0.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("a"), b"first").unwrap();
+        fs::write(source.join("b"), b"second").unwrap();
+        std::os::unix::fs::symlink("a", source.join("link")).unwrap();
+        let image = scratch.0.join("source.cfs");
+        let packed = scratch.0.join("packed.cfs");
+        let capacity = 32 * PAGE_SIZE as u64;
+        let open = |path: &Path| File::options().read(true).write(true).open(path).unwrap();
+        let input = File::options().read(true).write(true).create_new(true)
+            .open(&image).unwrap();
+        input.set_len(capacity).unwrap();
+        format(&input, capacity, [1; 16], &source, false, IndexedFormat::Extended, true).unwrap();
+        indexed_check::pack_copy(&input, capacity, &packed).unwrap();
+
+        let output = open(&packed);
+        let (current, previous, _) = indexed_check::load_attributes(&output, capacity, true).unwrap();
+        let (_, usage) = indexed_check::verify_attributes(&output, current, previous).unwrap();
+        assert_eq!(current.base.format, IndexedFormat::Packed);
+        assert_eq!(usage.payload_bytes, 3 * crate::extent_wire::PACKED_ALIGNMENT);
+        let extents = |file: &File, checkpoint: IndexedCheckpoint| {
+            let mut extents = Vec::new();
+            extent_tree::walk_with_geometry(
+                checkpoint.extent_root, checkpoint.geometry().unwrap(),
+                |offset, page| file.read_exact_at(page, offset),
+                |_, extent| { extents.push(extent); Ok(()) },
+            ).unwrap();
+            extents
+        };
+        let packed_extents = extents(&output, current.base);
+        assert!(packed_extents.windows(2).all(|pair| {
+            pair[0].offset / PAGE_SIZE as u64 == pair[1].offset / PAGE_SIZE as u64
+                && pair[0].offset + pair[0].allocated() == pair[1].offset
+        }));
+        output.write_all_at(b"X", packed_extents[1].offset).unwrap();
+        assert!(indexed_check::verify_attributes(&output, current, previous).is_err());
+
+        let (current, _, _) = indexed_check::load_attributes(&input, capacity, true).unwrap();
+        input.write_all_at(b"X", extents(&input, current.base)[1].offset).unwrap();
+        let rejected = scratch.0.join("rejected.cfs");
+        assert!(indexed_check::pack_copy(&input, capacity, &rejected).is_err());
+        assert!(!rejected.exists());
+    }
 
     #[test]
     fn attribute_formatter_imports_binary_values_once_per_inode() {

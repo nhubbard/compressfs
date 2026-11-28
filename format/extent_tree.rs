@@ -27,6 +27,23 @@ pub struct Extent {
     pub crc: u32,
 }
 
+pub(crate) const PACKED_ALIGNMENT: u64 = 512;
+pub(crate) const PACKED_CODEC: u32 = 2;
+
+impl Extent {
+    pub(crate) fn alignment(self) -> u64 {
+        if self.codec & PACKED_CODEC != 0 { PACKED_ALIGNMENT } else { PAGE_SIZE as u64 }
+    }
+
+    pub(crate) fn allocated(self) -> u64 {
+        u64::from(self.stored).next_multiple_of(self.alignment())
+    }
+
+    pub(crate) fn compressed(self) -> bool {
+        self.codec & 1 != 0
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PayloadTotals {
@@ -40,11 +57,11 @@ pub(crate) struct PayloadTotals {
 impl PayloadTotals {
     pub(crate) fn from_extent(extent: Extent) -> Self {
         Self {
-            allocated: u64::from(extent.stored).next_multiple_of(PAGE_SIZE as u64),
+            allocated: extent.allocated(),
             mapped: u64::from(extent.visible),
             stored: u64::from(extent.stored),
-            raw: u64::from(extent.codec == 0),
-            zstd: u64::from(extent.codec == 1),
+            raw: u64::from(!extent.compressed()),
+            zstd: u64::from(extent.compressed()),
         }
     }
 
@@ -120,18 +137,18 @@ fn decode_extent(row: &[u8]) -> Extent {
 
 pub(crate) fn extent(
     row: &[u8],
-    start: u64,
-    capacity: u64,
-    sequence: u64,
+    geometry: Geometry,
 ) -> Result<Extent, Invalid> {
     let value = decode_extent(row);
-    let length = u64::from(value.stored).next_multiple_of(PAGE_SIZE as u64);
     if value.visible == 0
         || value.visible > value.logical
         || value.logical > CHUNK as u32
-        || value.generation > sequence
-        || !valid_offset(value.offset, length, start, capacity)
-        || match value.codec {
+        || value.generation > geometry.sequence
+        || value.offset < geometry.start
+        || !value.offset.is_multiple_of(value.alignment())
+        || value.offset.checked_add(value.allocated()).is_none_or(|end| end > geometry.capacity)
+        || (!geometry.packed && value.codec & PACKED_CODEC != 0)
+        || match value.codec & !PACKED_CODEC {
             0 => value.stored != value.logical,
             1 => !(1..=MAX_STORED as u32).contains(&value.stored),
             _ => true,
@@ -155,6 +172,7 @@ pub(crate) struct Geometry {
     pub(crate) start: u64,
     pub(crate) capacity: u64,
     pub(crate) sequence: u64,
+    pub(crate) packed: bool,
 }
 
 impl Geometry {
@@ -166,6 +184,7 @@ impl Geometry {
             start,
             capacity,
             sequence,
+            packed: false,
         })
     }
 
@@ -237,7 +256,7 @@ impl<'a> Node<'a> {
             }
             previous = Some(current);
             if level == 0 {
-                extent(row, geometry.start, geometry.capacity, geometry.sequence)?;
+                extent(row, geometry)?;
             } else if row[12..16] != [0; 4] || !geometry.contains_page(u64_at(row, 16)) {
                 return Err(Invalid("invalid extent child pointer"));
             }
@@ -288,11 +307,21 @@ pub(crate) fn lookup<E: From<Invalid>>(
     sequence: u64,
     target: Key,
     page: &mut Page,
+    read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+) -> Result<Option<Extent>, E> {
+    lookup_with_geometry(root, Geometry::new(start, capacity, sequence)?, target, page, read)
+}
+
+pub(crate) fn lookup_with_geometry<E: From<Invalid>>(
+    root: u64,
+    geometry: Geometry,
+    target: Key,
+    page: &mut Page,
     mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
 ) -> Result<Option<Extent>, E> {
     with_leaf(
         NodeRef { offset: root, ..NodeRef::default() },
-        Geometry::new(start, capacity, sequence)?,
+        geometry,
         target,
         None,
         page,
@@ -906,7 +935,7 @@ impl UpdatePath<'_> {
         }
         let mut row = [0; LEAF_ROW];
         put_extent(&mut row, target, replacement);
-        extent(&row, geometry.start, geometry.capacity, sequence)?;
+        extent(&row, Geometry { sequence, ..geometry })?;
         let payload_end =
             replacement.offset + u64::from(replacement.stored).next_multiple_of(PAGE_SIZE as u64);
         for (index, &address) in metadata.iter().enumerate() {

@@ -694,13 +694,22 @@ pub(super) fn encode_payload<'a>(
     raw: &'a [u8],
     packed: &'a mut [u8],
 ) -> io::Result<(&'a [u8], u32)> {
-    use crate::disk_v2::{blocks, RAW, ZSTD};
+    encode_payload_aligned(encoder, raw, packed, PAGE_SIZE as u64)
+}
+
+pub(super) fn encode_payload_aligned<'a>(
+    encoder: &mut codec::Encoder,
+    raw: &'a [u8],
+    packed: &'a mut [u8],
+    alignment: u64,
+) -> io::Result<(&'a [u8], u32)> {
+    use crate::disk_v2::{RAW, ZSTD};
     // The raw payload already occupies the minimum allocation.
-    if raw.len() <= PAGE_SIZE {
+    if raw.len() as u64 <= alignment {
         return Ok((raw, RAW));
     }
     let stored = encoder.encode_into(raw, packed, LEVEL)?;
-    if blocks(stored as u64) < blocks(raw.len() as u64) {
+    if (stored as u64).next_multiple_of(alignment) < (raw.len() as u64).next_multiple_of(alignment) {
         Ok((&packed[..stored], ZSTD))
     } else {
         Ok((raw, RAW))

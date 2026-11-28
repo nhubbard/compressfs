@@ -165,6 +165,7 @@ impl CheckpointSet {
                 &[root(previous), current],
                 DATA_START,
                 false,
+                false,
                 read,
                 validate_inode,
                 verify_payload,
@@ -173,6 +174,7 @@ impl CheckpointSet {
             extent_tree::verify_root_allocations(
                 &[current],
                 DATA_START,
+                false,
                 false,
                 read,
                 validate_inode,

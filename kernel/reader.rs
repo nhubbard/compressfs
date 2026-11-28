@@ -728,7 +728,10 @@ impl PagedClaim {
     }
 
     fn allocated(&self) -> u64 {
-        disk_v2::blocks(u64::from(self.stored)).max(extent_wire::PAGE_SIZE as u64)
+        self.as_payload().map_or_else(
+            || disk_v2::blocks(u64::from(self.stored)).max(extent_wire::PAGE_SIZE as u64),
+            |(_, extent)| extent.allocated(),
+        )
     }
 
     fn end(&self) -> u64 {
@@ -977,18 +980,21 @@ fn merge_paged_claims_with_retained(
         if claim.offset < cursor {
             return Err(euclean());
         }
-        if cursor < claim.offset {
-            range(cursor..claim.offset, false)?;
-            space.add_gap(claim.offset - cursor);
+        let start = cursor.next_multiple_of(extent_wire::PAGE_SIZE as u64);
+        let end = claim.offset / extent_wire::PAGE_SIZE as u64 * extent_wire::PAGE_SIZE as u64;
+        if start < end {
+            range(start..end, false)?;
+            space.add_gap(end - start);
         }
         if retained {
             range(claim.offset..claim.end(), true)?;
         }
         cursor = claim.end();
     }
-    if cursor < capacity {
-        range(cursor..capacity, false)?;
-        space.add_gap(capacity - cursor);
+    let start = cursor.next_multiple_of(extent_wire::PAGE_SIZE as u64);
+    if start < capacity {
+        range(start..capacity, false)?;
+        space.add_gap(capacity - start);
     }
     Ok(space)
 }
@@ -1576,7 +1582,7 @@ unsafe extern "C" fn cfs_load_paged(
                 let mut allocated = 0;
                 for row in root.rows() {
                     let extent = extent_wire::extent(
-                        row, paged_wire::DATA_START, checkpoint.capacity, checkpoint.sequence,
+                        row, geometry,
                     )?;
                     checkpoint.validate_extent(extent_wire::key(row), extent)?;
                     allocated += u64::from(extent.stored)
@@ -1893,7 +1899,7 @@ unsafe fn prefetch_tree_pair(
         return None;
     }
     if next_offset + u64::from(second.visible) > size
-        || first.offset + disk_v2::blocks(u64::from(first.stored)) != second.offset
+        || first.offset + first.allocated() != second.offset
     {
         return None;
     }
@@ -2063,7 +2069,7 @@ unsafe fn fill_paged_chunk(state: &mut ReadState, extent: extent_wire::Extent) -
     // SAFETY: The validated extent fits the exclusive read workspace.
     unsafe { fill_chunk(state, ChunkRead {
         id: extent.generation, offset: extent.offset, stored: extent.stored as usize,
-        logical: extent.logical as usize, crc: extent.crc, raw: extent.codec == disk_v2::RAW,
+        logical: extent.logical as usize, crc: extent.crc, raw: !extent.compressed(),
     }) }
 }
 
