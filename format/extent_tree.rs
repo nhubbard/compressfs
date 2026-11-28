@@ -1225,6 +1225,27 @@ impl Reservation {
         None
     }
 
+    /// Plan against an already verified, ordered map with no private reservations.
+    pub(crate) fn plan_verified_packed(
+        gaps: &[core::ops::Range<u64>],
+        payload_bytes: u64,
+        count: usize,
+    ) -> Option<Self> {
+        if payload_bytes == 0 || !payload_bytes.is_multiple_of(PACKED_ALIGNMENT) {
+            return None;
+        }
+        let index = gaps.iter().position(|gap| gap.end - gap.start >= payload_bytes)?;
+        let payload = gaps[index].start;
+        let offsets = gaps.iter().enumerate().flat_map(|(at, gap)| {
+            let start = if at == index { payload + payload_bytes } else { gap.start };
+            page_offsets(start..gap.end)
+        });
+        let mut plan = Self::metadata_only(offsets, count)?;
+        plan.payload = payload;
+        plan.payload_bytes = payload_bytes;
+        Some(plan)
+    }
+
     pub(crate) fn metadata_only(
         offsets: impl IntoIterator<Item = u64>,
         count: usize,

@@ -5624,7 +5624,11 @@ unsafe fn stage_indexed_chunk(
     let plan_payload = |bytes| {
         let count = path.required();
         if geometry.packed {
-            return extent_wire::Reservation::plan_packed(free_gaps(), bytes, count);
+            return if bytes > PAGE as u64 && reservations.is_empty() && gaps.len() >= 128 {
+                extent_wire::Reservation::plan_verified_packed(gaps, bytes, count)
+            } else {
+                extent_wire::Reservation::plan_packed(free_gaps(), bytes, count)
+            };
         }
         // A fragmented volume often has enough small holes for metadata
         // and a contiguous tail for payload. Try those known free ranges

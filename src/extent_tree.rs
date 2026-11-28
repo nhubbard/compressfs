@@ -862,6 +862,21 @@ mod tests {
     }
 
     #[test]
+    fn verified_packed_reservations_match_first_fit() {
+        use crate::extent_wire::Reservation;
+
+        let gaps = [8704..16384, 20480..20992, 25088..49152];
+        let describe = |plan: Reservation| (plan.payload_range(), plan.metadata().to_vec());
+        for bytes in [512, 4096, 7680, 8192, 24576] {
+            for count in 1..=5 {
+                let checked = Reservation::plan_packed(gaps.iter().cloned(), bytes, count);
+                let verified = Reservation::plan_verified_packed(&gaps, bytes, count);
+                assert_eq!(verified.map(describe), checked.map(describe));
+            }
+        }
+    }
+
+    #[test]
     fn reservation_rejects_invalid_gaps_before_assigning_blocks() {
         use core::ops::Range;
 
