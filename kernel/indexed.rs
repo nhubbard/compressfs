@@ -6651,6 +6651,12 @@ fn pack_branches(
 struct AttributeRows {
     rows: KVVec<(u64, core::ops::Range<usize>, StoredAttributeValue)>,
     bytes: KVVec<u8>,
+    leaves: Option<KVVec<AttributeLeafRun>>,
+}
+
+struct AttributeLeafRun {
+    address: Option<u64>,
+    count: usize,
 }
 
 enum StoredAttributeValue {
@@ -6694,8 +6700,16 @@ impl AttributeRows {
             |address, page| {
                 if let Some(page) = page {
                     let leaf = AttributeLeaf::decode(page, address, geometry).ok_or(euclean())?;
+                    let start = self.rows.len();
                     for entry in leaf.records().filter(|&entry| keep(entry)) {
                         self.push(entry)?;
+                    }
+                    let count = self.rows.len() - start;
+                    if let Some(leaves) = &mut self.leaves {
+                        leaves.push(AttributeLeafRun {
+                            address: (count == leaf.records().len()).then_some(address),
+                            count,
+                        }, GFP_KERNEL)?;
                     }
                 }
                 Ok(())
@@ -6789,7 +6803,19 @@ fn attributes_after_retirement(
 /// Build a replacement attribute tree using only transaction reservations.
 fn pack_attributes(
     geometry: extent_wire::Geometry,
-    mut records: &[super::attribute_page::Attribute<'_>],
+    records: &[super::attribute_page::Attribute<'_>],
+    page: &mut extent_wire::Page,
+    reserve: impl FnMut() -> Result<u64>,
+    put: impl FnMut(u64, &extent_wire::Page) -> Result,
+) -> Result<u64> {
+    pack_attribute_runs(geometry, records, &[], None, page, reserve, put)
+}
+
+fn pack_attribute_runs<'a>(
+    geometry: extent_wire::Geometry,
+    mut records: &[super::attribute_page::Attribute<'a>],
+    prior_leaves: &[AttributeLeafRun],
+    insertion: Option<usize>,
     page: &mut extent_wire::Page,
     mut reserve: impl FnMut() -> Result<u64>,
     mut put: impl FnMut(u64, &extent_wire::Page) -> Result,
@@ -6800,36 +6826,46 @@ fn pack_attributes(
         return Err(euclean());
     }
     let mut children = KVVec::new();
-    while !records.is_empty() {
-        let count = AttributeLeaf::fit(records);
-        if count == 0 {
-            return Err(euclean());
-        }
-        let (group, rest) = records.split_at(count);
-        let address = reserve()?;
-        AttributeLeaf::encode(page, address, geometry, group).ok_or(euclean())?;
-        put(address, page)?;
-        children.push(
-            Child {
-                lower: Key {
-                    number: group[0].inode,
-                    name: group[0].name,
-                },
+    let mut write = |mut group: &[super::attribute_page::Attribute<'a>], mut reuse: Option<u64>| -> Result {
+        while !group.is_empty() {
+            let (address, count) = if let Some(address) = reuse.take() {
+                (address, group.len())
+            } else {
+                let count = AttributeLeaf::fit(group);
+                if count == 0 {
+                    return Err(euclean());
+                }
+                let address = reserve()?;
+                AttributeLeaf::encode(page, address, geometry, &group[..count]).ok_or(euclean())?;
+                put(address, page)?;
+                (address, count)
+            };
+            children.push(Child {
+                lower: Key { number: group[0].inode, name: group[0].name },
                 address,
-            },
-            GFP_KERNEL,
-        )?;
+            }, GFP_KERNEL)?;
+            group = &group[count..];
+        }
+        Ok(())
+    };
+    let mut start = 0;
+    for (index, leaf) in prior_leaves.iter().enumerate() {
+        let end = start + leaf.count;
+        let inserted = insertion.is_some_and(|slot| {
+            start <= slot && (slot < end || (slot == end && index + 1 == prior_leaves.len()))
+        });
+        let count = leaf.count + usize::from(inserted);
+        let (group, rest) = records.split_at_checked(count).ok_or(euclean())?;
+        write(group, if inserted { None } else { leaf.address })?;
         records = rest;
+        start = end;
     }
-    pack_branches(
-        children,
-        Index::Attribute,
-        geometry,
-        page,
-        |_, _, _| Ok(None),
-        &mut reserve,
-        &mut put,
-    )
+    if prior_leaves.is_empty() {
+        write(records, None)?;
+    } else if !records.is_empty() {
+        return Err(euclean());
+    }
+    pack_branches(children, Index::Attribute, geometry, page, |_, _, _| Ok(None), &mut reserve, &mut put)
 }
 
 fn pack_inodes(
@@ -9820,7 +9856,7 @@ unsafe fn stage_attribute_edit(
     let (pages, staging) = scratch.bytes_mut().as_chunks_mut::<PAGE>().0.split_at_mut(WALK_PAGES);
     let storage = IndexedBatchStorage::Borrowed(&mut staging[..INDEXED_METADATA_BATCH_PAGES]);
     let mut batch = IndexedWriteBatch::from_storage(storage, None)?;
-    let mut rows = AttributeRows::default();
+    let mut rows = AttributeRows { leaves: Some(KVVec::new()), ..Default::default() };
     let mut found = false;
     rows.load(sb, root, geometry, pages, |entry| {
         let matches = entry.key() == (inode, edit.name);
@@ -9839,13 +9875,16 @@ unsafe fn stage_attribute_edit(
         stage_attribute_values(sb, mount, inode, edit.value.map(|value| (edit.name, value)), &mut rows)?
     };
     let mut records = rows.records()?;
-    if edit.value.is_some() {
+    let insertion = if edit.value.is_some() {
         // The tree walk preserves key order. Only the replacement was appended.
         let last = records.len() - 1;
         let key = records[last].key();
         let slot = records[..last].partition_point(|record| record.key() < key);
         records[slot..].rotate_right(1);
-    }
+        Some(slot)
+    } else {
+        None
+    };
     let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
     let mut offsets = indexed_write_gaps(gaps, &external).flat_map(|range| range.step_by(PAGE));
     let mut reserve = || offsets.next().ok_or(ENOSPC);
@@ -9853,8 +9892,9 @@ unsafe fn stage_attribute_edit(
         // SAFETY: The device is pinned and the allocator returned a private block.
         unsafe { batch.queue_metadata(sb, offset, page) }
     };
-    let root = pack_attributes(
-        geometry, &records, pages.first_mut().ok_or(euclean())?, &mut reserve, &mut put,
+    let root = pack_attribute_runs(
+        geometry, &records, rows.leaves.as_deref().ok_or(euclean())?, insertion,
+        pages.first_mut().ok_or(euclean())?, &mut reserve, &mut put,
     )?;
     let inode_root = edit_inode_tree(
         mount, geometry, inode, true, |record| *record = updated, pages,
@@ -9945,9 +9985,10 @@ unsafe fn stage_local_inode_metadata(
         }
         for &claim in &tree.pages {
             match lookup(claim.offset) {
-                Some(previous) if previous == &claim && claim.node_kind() == ATTRIBUTE_VALUE_CLAIM => {
-                    // Shared external values were also matched by owner, length
-                    // and checksum above. Their claims already exist in the map.
+                Some(previous) if previous == &claim && mount.attribute_pages
+                    .binary_search_by_key(&claim.offset, |row| row.offset).is_ok() => {
+                    // The staged tree was read back in full. Shared external
+                    // values were also matched by owner, length and checksum.
                 }
                 Some(_) => return Err(euclean()),
                 None => delta.added.push(claim, GFP_KERNEL)?,
