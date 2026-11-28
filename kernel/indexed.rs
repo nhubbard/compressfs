@@ -5534,7 +5534,9 @@ unsafe fn stage_indexed_chunk(
         kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
     };
     let key = (number, (offset / CHUNK as u64) as u32);
-    let [page, sibling, ancestors @ ..] = scratch.bytes_mut().as_chunks_mut::<PAGE>().0 else {
+    let (pages, staging) = scratch.bytes_mut().as_chunks_mut::<PAGE>().0
+        .split_at_mut(INDEXED_WRITE_WALK_PAGES);
+    let [page, sibling, ancestors @ ..] = pages else {
         return Err(euclean());
     };
     let path = extent_wire::update_path::<kernel::error::Error>(
@@ -5681,6 +5683,7 @@ unsafe fn stage_indexed_chunk(
             extent,
             payload,
             if fits_timestamps { inode_pages as usize } else { 0 },
+            Some(staging),
         )?
     };
     let plan = &edit.reservation;
@@ -5704,7 +5707,6 @@ unsafe fn stage_indexed_chunk(
         inode.mtime_ns = now_ns;
         inode.ctime_ns = now_ns;
     };
-    let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
     let put = |offset, page: &extent_wire::Page| {
         if fits_timestamps {
             batch.push(offset, page)
@@ -5772,7 +5774,7 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
     // SAFETY: The caller pins the encoded batch alongside the matching input.
     let encoded = unsafe { encoded.as_ref() };
     let result = mount.with_write_scratch(
-        WALK_PAGES.max(2 + usize::from(extent_wire::MAX_LEVEL)),
+        INDEXED_WRITE_WALK_PAGES + INDEXED_BATCH_PAGES,
         |mount, scratch| -> Result {
             let current = mount.checkpoint;
             let mut accepted = 0;
@@ -6060,6 +6062,11 @@ unsafe fn encode_indexed_payload(
     Ok(Some((stored, blocks)))
 }
 
+const INDEXED_WRITE_WALK_PAGES: usize = if WALK_PAGES > 2 + extent_wire::MAX_LEVEL as usize {
+    WALK_PAGES
+} else {
+    2 + extent_wire::MAX_LEVEL as usize
+};
 const INDEXED_METADATA_BATCH_PAGES: usize = 8;
 const INDEXED_BATCH_PAGES: usize =
     extent_wire::MAX_UPDATE_PAGES + namespace_tree::MAX_LEVEL as usize + 1;
@@ -6180,6 +6187,7 @@ unsafe fn stage_indexed_extent<'a>(
     mut extent: extent_wire::Extent,
     payload: &'a [u8],
     inode_pages: usize,
+    staging: Option<&'a mut [extent_wire::Page]>,
 ) -> Result<(u64, IndexedExtentEdit, IndexedWriteBatch<'a>)> {
     let range = plan.payload_range();
     let reserved = range.end - range.start;
@@ -6187,7 +6195,14 @@ unsafe fn stage_indexed_extent<'a>(
         return Err(euclean());
     }
     extent.offset = range.start;
-    let mut batch = IndexedWriteBatch::new(plan.metadata().len() + inode_pages, Some((range.start, payload)))?;
+    let pages = plan.metadata().len() + inode_pages;
+    let payload = Some((range.start, payload));
+    let mut batch = match staging {
+        Some(staging) => IndexedWriteBatch::from_storage(
+            IndexedBatchStorage::Borrowed(staging.get_mut(..pages).ok_or(euclean())?), payload,
+        )?,
+        None => IndexedWriteBatch::new(pages, payload)?,
+    };
     let old = path.old();
     let key = path.target();
     let mut obsolete = [0; extent_wire::MAX_LEVEL as usize + 1];
@@ -8296,7 +8311,7 @@ unsafe fn stage_indexed_symlink(
     // SAFETY: The device and reservations remain pinned under the checkpoint lock.
     let (root, edit, batch) = unsafe {
         stage_indexed_extent(sb, plan, path, extent_wire::EditGeneration::Successor,
-            sibling, extent, payload.bytes(), 0)?
+            sibling, extent, payload.bytes(), 0, None)?
     };
     // SAFETY: The aligned payload and staged metadata are reserved through completion.
     unsafe { batch.submit(sb)? };
@@ -11175,7 +11190,7 @@ unsafe extern "C" fn cfs_recompress_prepare_indexed(
             stage_indexed_extent(
                 sb, plan, path, extent_wire::EditGeneration::Successor,
                 sibling, replacement, payload,
-                usize::from(mount.inode_height),
+                usize::from(mount.inode_height), None,
             )?
         };
         let plan = &edit.reservation;
