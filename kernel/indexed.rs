@@ -7464,13 +7464,17 @@ impl LocalNameEdit {
         for edit in &self.inode_path {
             if edit.level == 0 {
                 let range = edit.slot..edit.slot + edit.rows;
+                mount.spare_inodes.invalidate(range.clone());
                 // Cached subtree walks use the leaf index to collect
                 // claims even when they never read the individual leaves.
                 let leaves = &mut mount.inode_branches[0];
                 let leaf = leaves.binary_search_by_key(&edit.slot, |entry| entry.first_entry)
                     .expect("verified rename inode leaf");
+                if edit.after == 0 {
+                    leaves.truncate(leaf);
+                    continue;
+                }
                 leaves[leaf].address = edit.after;
-                mount.spare_inodes.invalidate(range.clone());
                 for inode in &mut mount.inodes[range] {
                     inode.set_leaf(edit.after);
                 }
@@ -7650,6 +7654,24 @@ fn verify_name_edit_path(
         let mut pending = match tree { NameEditTree::Inode(inodes, _) => inodes, _ => &[] };
         let mut verified_dir = false;
         while let Some(child) = old_children.next() {
+            if let NameEditTree::Inode(_, Some(number)) = tree {
+                if old.level == 1 && child.lower.number == number {
+                    let last = mount.inodes.len().checked_sub(1).ok_or_else(euclean)?;
+                    let leaves = &mount.inode_branches[0];
+                    if old_children.peek().is_some() || child.lower == first
+                        || inode_leaf_range(mount, last).len() != 1
+                        || mount.inodes[last].record.number != number
+                        || mount.inodes[last].leaf() != child.address
+                        || !leaves.last().is_some_and(|leaf| leaf.address == child.address && leaf.first_entry == last)
+                    {
+                        return Err(euclean());
+                    }
+                    changes.push(NamePathEdit {
+                        before: child.address, after: 0, level: 0, slot: last, rows: 1,
+                    }, GFP_KERNEL)?;
+                    continue;
+                }
+            }
             let replacement = new_children.next().ok_or(euclean())?;
             if child.lower != replacement.lower {
                 return Err(euclean());
@@ -7751,9 +7773,11 @@ fn name_edit_page_claims(
     let mut added = KVVec::new();
     for edit in path {
         removed.push(edit.before, GFP_KERNEL)?;
-        let claim = PagedClaim::metadata(edit.after, kind as u32);
-        added.push(claim, GFP_KERNEL)?;
-        delta.added.push(claim, GFP_KERNEL)?;
+        if edit.after != 0 {
+            let claim = PagedClaim::metadata(edit.after, kind as u32);
+            added.push(claim, GFP_KERNEL)?;
+            delta.added.push(claim, GFP_KERNEL)?;
+        }
         delta.retired.push(edit.before..edit.before + PAGE as u64, GFP_KERNEL)?;
         delta.retained_metadata_bytes += PAGE as u64;
     }
@@ -8170,7 +8194,7 @@ unsafe extern "C" fn cfs_prepare_indexed_remove(
         } else {
             mount.inodes.len().checked_sub(1).and_then(|last| {
                 (mount.inodes[last].record.number == number
-                    && inode_leaf_range(mount, last).len() > 1)
+                    && local_inode_retirement(mount, last))
                     .then_some(LocalNameChange::RemoveDirectory(number))
             })
         };
