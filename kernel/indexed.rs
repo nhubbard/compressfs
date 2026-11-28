@@ -5212,7 +5212,7 @@ unsafe extern "C" fn cfs_apply_update_indexed(
         let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
         match changes {
             IndexedChanges::Replace(updated) => apply_indexed_update(mount, updated),
-            IndexedChanges::NameEdit(rename) => rename.apply(mount, next),
+            IndexedChanges::NameEdit(rename) => rename.apply(sb, mount, next),
             IndexedChanges::Attributes(attrs) => install_inode_checkpoint(mount, next, attrs, None),
             IndexedChanges::LocalMetadata { metadata, tree, patch } => {
                 mount.claim_segments.publish(patch);
@@ -7459,7 +7459,7 @@ struct LocalNameEdit {
 }
 
 impl LocalNameEdit {
-    fn apply(self, mount: &mut IndexedMount, next: IndexedCheckpoint) {
+    fn apply(self, sb: *mut c_void, mount: &mut IndexedMount, next: IndexedCheckpoint) {
         mount.spare_inodes.advance(mount.checkpoint.sequence, next.sequence, 0..0);
         for edit in &self.inode_path {
             if edit.level == 0 {
@@ -7529,26 +7529,84 @@ impl LocalNameEdit {
         let old_end = range.end.wrapping_add_signed(-row_shift);
         let new_name_end = self.name_start + self.names.len();
         let shift = new_name_end as isize - self.old_name_end as isize;
+        // Row and name storage can move independently. Only split large
+        // suffixes so worker scheduling does not dominate nearby edits.
+        // SAFETY: The capability query only reads the kernel CPU mask.
+        let parallel = row_shift != 0 && mount.entries.len().saturating_sub(old_end) >= 131_072
+            && unsafe { cfs_indexed_can_split_scan() };
+        let entries = &mut mount.entries;
+        let names = &mut mount.names;
+        let mut move_rows = || {
+            if row_shift != 0 {
+                let len = entries.len();
+                if row_shift > 0 {
+                    entries.resize(len + 1, self.directory[0], GFP_KERNEL)
+                        .expect("reserved directory row");
+                }
+                let rows = &mut entries[old_end.min(range.end)..];
+                let rebase = |mut row: Name| {
+                    row.start = row.start.wrapping_add_signed(shift);
+                    row
+                };
+                let move_rows = |rows: &mut [Name]| {
+                    if row_shift < 0 {
+                        for slot in 1..rows.len() {
+                            rows[slot - 1] = rebase(rows[slot]);
+                        }
+                    } else {
+                        for slot in (1..rows.len()).rev() {
+                            rows[slot] = rebase(rows[slot - 1]);
+                        }
+                    }
+                    Ok(())
+                };
+                // Only one record crosses the split. Save it before either
+                // worker can move the overlapping range on its side.
+                if parallel {
+                    let (left, right) = rows.split_at_mut(rows.len() / 2);
+                    let boundary = rebase(if row_shift < 0 { right[0] } else { left[left.len() - 1] });
+                    indexed_parallel(sb, false, || move_rows(left), || move_rows(right))
+                        .expect("infallible directory row shift");
+                    if row_shift < 0 {
+                        left[left.len() - 1] = boundary;
+                    } else {
+                        right[0] = boundary;
+                    }
+                } else {
+                    move_rows(rows).expect("infallible directory row shift");
+                }
+                if row_shift < 0 {
+                    entries.truncate(len - 1);
+                }
+            } else if shift != 0 {
+                for entry in &mut entries[range.end..] {
+                    entry.start = entry.start.wrapping_add_signed(shift);
+                }
+            }
+            entries[range.clone()].copy_from_slice(&self.directory);
+            Ok(())
+        };
+        let mut move_names = || {
+            if shift != 0 {
+                let old_len = names.len();
+                let new_len = old_len.wrapping_add_signed(shift);
+                if shift > 0 {
+                    names.resize(new_len, 0, GFP_KERNEL).expect("reserved rename name bytes");
+                }
+                names.copy_within(self.old_name_end..old_len, new_name_end);
+                names.truncate(new_len);
+            }
+            names[self.name_start..new_name_end].copy_from_slice(&self.names);
+            Ok(())
+        };
+        if parallel && shift != 0 {
+            indexed_parallel(sb, false, move_names, move_rows)
+                .expect("infallible directory cache shift");
+        } else {
+            move_rows().expect("infallible directory row shift");
+            move_names().expect("infallible directory name shift");
+        }
         if row_shift != 0 {
-            let len = mount.entries.len();
-            if row_shift > 0 {
-                mount.entries.resize(len + 1, self.directory[0], GFP_KERNEL)
-                    .expect("reserved directory row");
-            }
-            if row_shift < 0 {
-                for slot in old_end..len {
-                    let mut row = mount.entries[slot];
-                    row.start = row.start.wrapping_add_signed(shift);
-                    mount.entries[slot - 1] = row;
-                }
-                mount.entries.truncate(len - 1);
-            } else {
-                for slot in (old_end..len).rev() {
-                    let mut row = mount.entries[slot];
-                    row.start = row.start.wrapping_add_signed(shift);
-                    mount.entries[slot + 1] = row;
-                }
-            }
             for level in &mut mount.directory_branches {
                 let start = level.partition_point(|branch| branch.first_entry <= range.start);
                 for branch in &mut level[start..] {
@@ -7556,22 +7614,6 @@ impl LocalNameEdit {
                 }
             }
         }
-        mount.entries[range.clone()].copy_from_slice(&self.directory);
-        if shift != 0 {
-            let old_len = mount.names.len();
-            let new_len = old_len.wrapping_add_signed(shift);
-            if shift > 0 {
-                mount.names.resize(new_len, 0, GFP_KERNEL).expect("reserved rename name bytes");
-            }
-            mount.names.copy_within(self.old_name_end..old_len, new_name_end);
-            mount.names.truncate(new_len);
-            if row_shift == 0 {
-                for entry in &mut mount.entries[range.end..] {
-                    entry.start = entry.start.wrapping_add_signed(shift);
-                }
-            }
-        }
-        mount.names[self.name_start..new_name_end].copy_from_slice(&self.names);
         // Keep verified row matches. Reuse separately checks each run's
         // byte offset, so a shifted name span cannot reuse stale rows.
         let mut kept = 0;
@@ -7867,13 +7909,20 @@ unsafe fn prepare_local_name_edit(
     }
     if change != LocalNameChange::Rename {
         let [edit] = edits else { return Err(euclean()) };
-        const MAX_SHIFTED_NAMES: usize = 4096;
+        // Bound bytes moved while holding the checkpoint lock. Small
+        // systems keep the short suffix limit and use the existing scan.
+        // SAFETY: The capability query only reads the kernel CPU mask.
+        let max_shifted_names = if unsafe { cfs_indexed_can_split_scan() } {
+            524_288
+        } else {
+            4096
+        };
         let slot = match mount.directory_slot(edit.row.parent, edit.row.name) {
             Ok(slot) if edit.remove => slot,
             Err(slot) if !edit.remove => slot,
             _ => return Err(euclean()),
         };
-        if mount.entries.len() - slot > MAX_SHIFTED_NAMES {
+        if mount.entries.len() - slot > max_shifted_names {
             return Ok(false);
         }
     }
