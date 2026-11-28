@@ -7445,7 +7445,7 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
         // excludes the target and extent pages staged above.
         let attribute_records = (!inherited_acls.is_null()).then(|| attribute_rows.records()).transpose()?;
         let local_link = link && matches!(&inodes, NamespaceInodes::Paths { .. });
-        let local_create = !link && !symlink && name.is_some()
+        let local_create = !link && name.is_some()
             && matches!(&inodes, NamespaceInodes::Paths { .. })
             && mount.inodes.len().checked_sub(1).is_some_and(|last| {
                 local_inode_append(mount, last)
@@ -7492,7 +7492,7 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
                 (&rows[..], LocalNameChange::Link(number))
             };
             // SAFETY: The snapshot lock pins the mounted trees and staged paths.
-            if unsafe { prepare_local_name_edit(sb, mount, next, records, edits, change, scratch, prepared) }? {
+            if unsafe { prepare_local_name_edit(sb, mount, next, records, edits, change, extent_edit.as_ref(), scratch, prepared) }? {
                 return Ok(());
             }
         }
@@ -7545,6 +7545,8 @@ struct LocalNameEdit {
     removed_directory_parent: Option<usize>,
     row_shift: isize,
     move_prefix: bool,
+    payload: extent_wire::PayloadTotals,
+    totals: Option<(u64, u64)>,
 }
 
 impl LocalNameEdit {
@@ -7714,7 +7716,10 @@ impl LocalNameEdit {
         mount.inode_pages = self.inode_pages;
         mount.directory_pages = self.directory_pages;
         mount.claim_segments.publish(self.patch);
-        mount.allocator.as_mut().expect("verified rename allocator").1 = self.gaps;
+        let (claims, gaps) = mount.allocator.as_mut().expect("verified namespace allocator");
+        *gaps = self.gaps;
+        claims.payload = self.payload;
+        mount.totals = self.totals;
         mount.current_gaps = self.current_gaps;
         mount.space = self.space;
         mount.roots = 2;
@@ -7966,10 +7971,17 @@ unsafe fn prepare_local_name_edit(
     records: &[InodeRecord],
     edits: &[DirectoryEdit<'_>],
     change: LocalNameChange,
+    extent_edit: Option<&IndexedExtentEdit>,
     scratch: &mut Buffer,
     prepared: *mut *mut IndexedUpdate,
 ) -> Result<bool> {
     let Some(free) = &mount.current_gaps else { return Ok(false) };
+    if next.capacity != mount.checkpoint.capacity
+        || (next.extent_root == mount.checkpoint.extent_root) != extent_edit.is_none()
+        || (extent_edit.is_some() && change != LocalNameChange::Create)
+    {
+        return Err(euclean());
+    }
     let removal = match change {
         LocalNameChange::RemoveDirectory(number) => Some(number),
         _ => None,
@@ -8058,7 +8070,9 @@ unsafe fn prepare_local_name_edit(
         let dir = directory(*inode);
         if edit.remove || edit.row.inode != inode.number || edit.row.parent != parent.number
             || inode.number != mount.checkpoint.next_inode || inode.number.checked_add(1) != Some(next.next_inode)
-            || inode.size != 0 || inode.allocated != 0 || inode.links != if dir { 2 } else { 1 }
+            || inode.is_symlink() != extent_edit.is_some()
+            || (extent_edit.is_none() && (inode.size != 0 || inode.allocated != 0))
+            || inode.links != if dir { 2 } else { 1 }
             || !directory(prior.record) || !prior.rooted()
             || prior.links.checked_add(u32::from(dir)) != Some(parent.links)
         {
@@ -8126,12 +8140,40 @@ unsafe fn prepare_local_name_edit(
     verify_name_edit_path(sb, mount, geometry, (mount.checkpoint.inode_root, next.inode_root), NameEditTree::Inode(records, removal), pages, &mut inode_path)?;
     verify_name_edit_path(sb, mount, geometry, (mount.checkpoint.directory_root, next.directory_root), NameEditTree::Directory(&plan), pages, &mut directory_path)?;
     let leaf = directory_path.last().ok_or(euclean())?.after;
+    let mut added_payload = extent_wire::PayloadTotals::default();
+    let mut totals = mount.totals;
     let created = if let Some((record, parent)) = creation {
         let last = mount.inodes.len() - 1;
         let leaf = inode_path.iter().rev().find(|edit| edit.level == 0 && edit.slot + edit.rows == last + 1)
             .ok_or(euclean())?.after;
         let mut inode = mounted_inode(next, record, leaf, true)?;
         inode.links = record.links;
+        if let Some(edit) = extent_edit {
+            // A symlink is a single raw target block in a new inode.
+            let (key, extent) = edit.payload.and_then(|claim| claim.as_payload()).ok_or(euclean())?;
+            if edit.replaced.is_some() || key != (record.number, 0)
+                || edit.reservation.payload_range() != (extent.offset..extent.offset + PAGE as u64)
+                || extent.generation != next.sequence
+            {
+                return Err(euclean());
+            }
+            let read = |offset, page: &mut extent_wire::Page| {
+                // SAFETY: The verified predecessor and staged blocks stay pinned.
+                kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
+            };
+            if extent_wire::lookup(next.extent_root, START, next.capacity, next.sequence, key, &mut pages[0], read)?
+                != Some(extent)
+            {
+                return Err(euclean());
+            }
+            added_payload = inode.account_extent(key, extent)?;
+            if added_payload.allocated != record.allocated {
+                return Err(euclean());
+            }
+            totals = totals.and_then(|(size, allocated)| {
+                size.checked_add(record.size).zip(allocated.checked_add(record.allocated))
+            });
+        }
         if directory(record) {
             inode.parent = Some(MountedInode::encode_parent(parent)?);
             inode.set_rooted(true);
@@ -8157,13 +8199,19 @@ unsafe fn prepare_local_name_edit(
         names.extend_from_slice(row.name, GFP_KERNEL)?;
     }
     drop(plan);
+    let (claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
     let mut delta = ClaimDelta::default();
+    let mut payload = claims.payload;
+    if let Some(edit) = extent_edit {
+        merge_verified_claims(core::slice::from_ref(edit), claims, &[], &[], &[], Some(&mut delta),
+            Some(&mount.claim_segments), true, |_| Ok(()))?;
+        payload.add(added_payload)?;
+    }
     let inode_pages = name_edit_page_claims(&mount.inode_pages, &inode_path, Index::Inode, &mut delta)?;
     let directory_pages = name_edit_page_claims(&mount.directory_pages, &directory_path, Index::Directory, &mut delta)?;
     delta.retired.sort_unstable_by_key(|row| row.start);
     sort_paged_claims(&mut delta.added);
-    let (claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
-    let Some((space, gaps, current_gaps)) = merge_retained_gaps(free, |_| false, &delta, claims.payload, next.capacity)? else {
+    let Some((space, gaps, current_gaps)) = merge_retained_gaps(free, |_| false, &delta, payload, next.capacity)? else {
         return Ok(false);
     };
     let patch = mount.claim_segments.stage(&claims.sorted, &delta)?;
@@ -8191,7 +8239,7 @@ unsafe fn prepare_local_name_edit(
         current: mount.checkpoint, next, attribute_roots: mount.attribute_root.map(|root| (root, root)),
         changes: IndexedChanges::NameEdit(LocalNameEdit {
             inode_path, directory_path, inodes, directory, names, directory_slot: slot, name_start, old_name_end,
-            inode_pages, directory_pages, patch, space, gaps, current_gaps, link, created, removed_directory_parent, row_shift, move_prefix,
+            inode_pages, directory_pages, patch, space, gaps, current_gaps, link, created, removed_directory_parent, row_shift, move_prefix, payload, totals,
         }),
         slot: Buffer::new(PAGE)?, deferred_chunks: 0, deferred_bytes: 0,
     }, GFP_KERNEL)?;
@@ -8324,7 +8372,7 @@ unsafe extern "C" fn cfs_prepare_indexed_rename(
         // SAFETY: C pins the device, serializes staging, and lends the output.
         if !exchange && other.is_none() && !source_is_dir && old_parent == new_parent
             && unsafe { cfs_indexed_cache_namespace_leaves() }
-            && unsafe { prepare_local_name_edit(sb, mount, next, &rows, edits, LocalNameChange::Rename, scratch, prepared) }?
+            && unsafe { prepare_local_name_edit(sb, mount, next, &rows, edits, LocalNameChange::Rename, None, scratch, prepared) }?
         {
             return Ok(());
         }
@@ -8418,7 +8466,7 @@ unsafe extern "C" fn cfs_prepare_indexed_remove(
         {
             if let Some(change) = local_change {
                 // SAFETY: The snapshot lock pins the mounted trees and staged paths.
-                if unsafe { prepare_local_name_edit(sb, mount, next, &rows, edits, change, scratch, prepared) }? {
+                if unsafe { prepare_local_name_edit(sb, mount, next, &rows, edits, change, None, scratch, prepared) }? {
                     return Ok(());
                 }
             }
