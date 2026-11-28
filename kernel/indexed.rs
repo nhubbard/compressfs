@@ -8113,6 +8113,12 @@ struct DirectoryCacheEdit {
     move_prefix: bool,
 }
 
+struct MovedDirectory {
+    inode: usize,
+    old_parent: usize,
+    new_parent: core::num::NonZeroU32,
+}
+
 struct LocalNameEdit {
     inode_path: KVVec<NamePathEdit>,
     directory_path: KVVec<NamePathEdit>,
@@ -8127,6 +8133,7 @@ struct LocalNameEdit {
     link: Option<NameLinkChange>,
     created: Option<(MountedInode, usize)>,
     removed_directory: Option<RemovedDirectory>,
+    moved_directory: Option<MovedDirectory>,
     payload: extent_wire::PayloadTotals,
     totals: Option<(u64, u64)>,
 }
@@ -8321,6 +8328,12 @@ impl LocalNameEdit {
         if let Some((inode, parent)) = self.created {
             mount.inodes[parent].links = mount.inodes[parent].record.links;
             mount.inodes.push(inode, GFP_KERNEL).expect("reserved local create inode");
+        }
+        if let Some(moved) = self.moved_directory {
+            let new_parent = (moved.new_parent.get() - 1) as usize;
+            mount.inodes[moved.old_parent].links = mount.inodes[moved.old_parent].record.links;
+            mount.inodes[new_parent].links = mount.inodes[new_parent].record.links;
+            mount.inodes[moved.inode].parent = Some(moved.new_parent);
         }
         if let Some(removed) = self.removed_directory {
             mount.inodes[removed.parent].links = mount.inodes[removed.parent].record.links;
@@ -8880,6 +8893,50 @@ fn prepare_directory_cache_edit(
     }))
 }
 
+fn verify_moved_directory(
+    mount: &IndexedMount,
+    edits: &[DirectoryEdit<'_>],
+    records: &[InodeRecord],
+) -> Result<Option<MovedDirectory>> {
+    let [left, right] = edits else { return Err(euclean()) };
+    let (source, target) = if left.remove { (left, right) } else { (right, left) };
+    if !source.remove || target.remove || source.row.inode != target.row.inode {
+        return Err(euclean());
+    }
+    let index = mount.inode_index(source.row.inode)?;
+    let inode = &mount.inodes[index];
+    if !directory(inode.record) || source.row.parent == target.row.parent {
+        return Ok(None);
+    }
+    let old_parent = mount.inode_index(source.row.parent)?;
+    let new_parent = mount.inode_index(target.row.parent)?;
+    let old = &mount.inodes[old_parent];
+    let new = &mount.inodes[new_parent];
+    let links = |number| records.iter().find(|row| row.number == number).map(|row| row.links);
+    if inode.parent_slot() != Some(old_parent) || !inode.rooted()
+        || !directory(old.record) || !old.rooted() || !directory(new.record) || !new.rooted()
+        || old.links.checked_sub(1) != links(old.record.number)
+        || new.links.checked_add(1) != links(new.record.number)
+        || links(inode.record.number) != Some(inode.links)
+    {
+        return Err(euclean());
+    }
+    let mut ancestor = new_parent;
+    for _ in 0..mount.inodes.len() {
+        if ancestor == index {
+            return Err(EINVAL);
+        }
+        let row = mount.inodes.get(ancestor).ok_or(euclean())?;
+        if row.record.number == 1 {
+            return Ok(Some(MovedDirectory {
+                inode: index, old_parent, new_parent: MountedInode::encode_parent(new_parent)?,
+            }));
+        }
+        ancestor = row.parent_slot().ok_or(euclean())?;
+    }
+    Err(euclean())
+}
+
 // SAFETY: The caller pins the device and owns the exclusive checkpoint slot.
 #[inline(never)]
 unsafe fn prepare_local_name_edit(
@@ -9030,6 +9087,11 @@ unsafe fn prepare_local_name_edit(
             inode: index, parent: parent_slot,
             parent_fixups: retirement_parent_fixups(mount, index)?,
         })
+    } else {
+        None
+    };
+    let moved_directory = if moved_between_parents {
+        verify_moved_directory(mount, edits, records)?
     } else {
         None
     };
@@ -9213,7 +9275,7 @@ unsafe fn prepare_local_name_edit(
         current: mount.checkpoint, next, attribute_roots: mount.attribute_root.map(|root| (root, root)),
         changes: IndexedChanges::NameEdit(LocalNameEdit {
             inode_path, directory_path, inodes, directory,
-            inode_pages, directory_pages, patch, space, gaps, current_gaps, link, created, removed_directory, payload, totals,
+            inode_pages, directory_pages, patch, space, gaps, current_gaps, link, created, removed_directory, moved_directory, payload, totals,
         }),
         slot: mount.take_checkpoint_slot()?, deferred_chunks: 0, deferred_bytes: 0,
     }, GFP_KERNEL)?;
@@ -9344,7 +9406,7 @@ unsafe extern "C" fn cfs_prepare_indexed_rename(
             ..current
         };
         // SAFETY: C pins the device, serializes staging, and lends the output.
-        if !exchange && other.is_none() && !source_is_dir
+        if !exchange && other.is_none()
             && unsafe { cfs_indexed_cache_namespace_leaves() }
             && unsafe { prepare_local_name_edit(sb, mount, next, &rows, edits, LocalNameChange::Rename, None, split_staged, scratch, prepared, None) }?
         {
