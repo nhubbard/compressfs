@@ -5020,10 +5020,15 @@ unsafe extern "C" fn cfs_publish_update_indexed(
 
 fn indexed_retire_hint(mount: &IndexedMount) -> u64 {
     let [.., previous, tail] = &mount.inodes[..] else { return 0 };
-    if tail.links != 0 || tail.payload_end == 0 || tail.payload.raw + tail.payload.zstd != 1
+    let mappings = tail.payload.raw + tail.payload.zstd;
+    if tail.links != 0 || tail.payload_end == 0
+        || !(1..=MAX_INDEXED_REMOVAL_CHUNKS as u64).contains(&mappings)
         || !tail.fits_timestamps() || previous.leaf() != tail.leaf() || mount.totals.is_none()
         || mount.attribute_owners.binary_search_by_key(&tail.record.number, |owner| owner.inode).is_ok()
     {
+        return 0;
+    }
+    if mappings > 1 && !indexed_extent_removal_headroom(mount, mappings as usize) {
         return 0;
     }
     // SAFETY: The module's validation policy is immutable.
@@ -5396,6 +5401,12 @@ unsafe fn stage_indexed_last_extent(
     unsafe { stage_indexed_inode_delta(sb, mount, next, expected, core::slice::from_ref(&edit), kind, scratch) }
 }
 
+fn indexed_extent_removal_headroom(mount: &IndexedMount, mappings: usize) -> bool {
+    let max_pages = mappings * (usize::from(extent_wire::MAX_LEVEL) + 1)
+        + usize::from(mount.inode_height);
+    mount.space.free_bytes / PAGE as u64 >= max_pages as u64
+}
+
 /// Stage a bounded removal across consecutive extent leaves.
 ///
 /// SAFETY: The caller pins the device and serializes allocation and publication.
@@ -5493,9 +5504,7 @@ unsafe fn stage_indexed_remove_extent_rows(
         if consumed == 0 && count < edits.len() {
             // Leave low-space cases to the general edit, which may
             // reserve fewer pages by rewriting shared ancestors once.
-            let max_pages = edits.len() * (usize::from(extent_wire::MAX_LEVEL) + 1)
-                + usize::from(mount.inode_height);
-            if mount.space.free_bytes / (PAGE as u64) < max_pages as u64 {
+            if !indexed_extent_removal_headroom(mount, edits.len()) {
                 return Ok(None);
             }
         }
