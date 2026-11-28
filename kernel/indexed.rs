@@ -1566,13 +1566,13 @@ fn local_inode_retirement(mount: &IndexedMount, index: usize) -> bool {
     const MAX_SHIFTED_INODES: usize = 256;
     let leaf = inode_leaf_range(mount, index);
     let suffix = &mount.inodes[index + 1..];
-    // Preserve the surviving separators. A singleton leaf can disappear
-    // when its parent has an earlier child that keeps the parent's key.
-    let drop_leaf = leaf.len() == 1 && mount.inode_branches.get(1).is_some_and(|branches| {
+    // The leaf separator can change when an earlier child keeps the
+    // parent's own separator unchanged.
+    let stable_parent = mount.inode_branches.get(1).is_some_and(|branches| {
         let slot = branches.partition_point(|branch| branch.first_entry <= index);
         slot.checked_sub(1).is_some_and(|slot| branches[slot].first_entry < index)
     });
-    (leaf.start < index || drop_leaf) && suffix.len() <= MAX_SHIFTED_INODES
+    (leaf.start < index || stable_parent) && suffix.len() <= MAX_SHIFTED_INODES
         && suffix.iter().all(|inode| !directory(inode.record))
 }
 
@@ -1679,7 +1679,10 @@ fn verify_indexed_write_inode(
     let height = usize::from(mount.inode_height);
     let add_leaf = kind == InodeDeltaKind::Append
         && inode_leaf_range(mount, index).len() >= inode_page::MAX_RECORDS;
-    let drop_leaf = kind == InodeDeltaKind::Retire && inode_leaf_range(mount, index).len() == 1;
+    let retired_leaf = (kind == InodeDeltaKind::Retire).then(|| inode_leaf_range(mount, index));
+    let drop_leaf = retired_leaf.as_ref().is_some_and(|leaf| leaf.len() == 1);
+    let rekey_leaf = retired_leaf.filter(|leaf| leaf.start == index && leaf.len() > 1)
+        .map(|_| mount.inodes[index + 1].record.number);
     if height == 0 || height > WALK_PAGES {
         return Err(euclean());
     }
@@ -1752,7 +1755,17 @@ fn verify_indexed_write_inode(
                 continue;
             }
             if prior.lower == selected.lower {
-                if candidate.lower != prior.lower {
+                let lower = if let Some(number) = rekey_leaf.filter(|_| level == 1) {
+                    if selected.lower.number != expected.number
+                        || old_branch.children().next().is_none_or(|child| child == selected)
+                    {
+                        return Err(euclean());
+                    }
+                    Key { number, name: &[] }
+                } else {
+                    prior.lower
+                };
+                if candidate.lower != lower {
                     return Err(euclean());
                 }
                 (old, new) = (prior.address, candidate.address);
