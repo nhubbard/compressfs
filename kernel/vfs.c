@@ -1792,6 +1792,14 @@ static void cfs_end_read(struct cfs_sb *s, struct cfs_read_workspace *workspace)
 	mutex_unlock(&workspace->lock);
 }
 
+/* The overwrite has copied the old frame into an exclusive workspace. */
+void cfs_unlock_indexed_merge_snapshot(struct super_block *sb)
+{
+	struct cfs_sb *s = sb->s_fs_info;
+
+	up_read(&s->snapshot_lock);
+}
+
 static int cfs_prepare_read_workspace(struct cfs_sb *s, struct cfs_read_workspace *workspace)
 {
 	unsigned int nofs;
@@ -2676,7 +2684,7 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 			if (!IS_ERR(workspace)) {
 				merge = cfs_read_indexed_write_merge(&workspace->state, s->metadata,
 							     inode->i_ino, offset, input, len);
-				cfs_end_read(s, workspace);
+				mutex_unlock(&workspace->lock);
 			}
 		}
 		if (!partial_chunk || merge) {

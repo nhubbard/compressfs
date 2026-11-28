@@ -5183,22 +5183,24 @@ struct IndexedWriteMerge {
     data: Buffer,
 }
 
-// C owns the read workspace and pins the published snapshot until we return.
+// C lends the read workspace and transfers its snapshot read lock.
 #[no_mangle]
 unsafe extern "C" fn cfs_read_indexed_write_merge(
     state: *mut ReadState, metadata: *const u8, number: u64, offset: u64,
     input: *const u8, length: usize,
 ) -> *mut IndexedWriteMerge {
-    let read = || -> Result<KBox<IndexedWriteMerge>> {
-        // SAFETY: The snapshot and workspace are pinned by the caller.
-        let (state, mount, input) = unsafe {
-            (&mut *state, &*metadata.cast::<IndexedMount>(), slice::from_raw_parts(input, length))
-        };
-        let chunk = offset / format::CHUNK as u64;
-        let within = (offset % format::CHUNK as u64) as usize;
+    unsafe extern "C" {
+        fn cfs_unlock_indexed_merge_snapshot(sb: *mut c_void);
+    }
+    // SAFETY: C exclusively lends the live workspace and input for this call.
+    let state = unsafe { &mut *state };
+    let input = unsafe { slice::from_raw_parts(input, length) };
+    let chunk = offset / format::CHUNK as u64;
+    let within = (offset % format::CHUNK as u64) as usize;
+    let mut read = || -> Result<_> {
         let end = within.checked_add(length).filter(|&end| end <= format::CHUNK).ok_or(EINVAL)?;
-        let checkpoint = mount.checkpoint;
-        // SAFETY: The workspace can hold a complete page.
+        // SAFETY: This closure runs while the committed snapshot is pinned.
+        let checkpoint = unsafe { &*metadata.cast::<IndexedMount>() }.checkpoint;
         let page = unsafe { &mut *state.stored.cast::<extent_wire::Page>() };
         let old = extent_wire::lookup_with_geometry(
             checkpoint.extent_root, checkpoint.geometry()?, (number, chunk as u32),
@@ -5207,18 +5209,35 @@ unsafe extern "C" fn cfs_read_indexed_write_merge(
             }),
         )?;
         let old_visible = old.map_or(0, |extent| extent.visible as usize);
-        let visible = old_visible.max(end);
-        let mut data = Buffer::new(visible)?;
-        if let Some(extent) = old.filter(|_| within != 0 || length < old_visible) {
-            // SAFETY: The extent has been validated and the workspace is exclusive.
-            unsafe { fill_paged_chunk(state, extent)? };
+        let needed = old.filter(|_| within != 0 || length < old_visible);
+        let pending = if let Some(extent) = needed {
+            let chunk = super::ChunkRead::from(extent);
+            // SAFETY: The extent is verified and remains pinned for this read.
+            unsafe { super::load_chunk(state, &chunk)? }.then_some(chunk)
+        } else {
+            None
+        };
+        Ok((old, old_visible, end, needed.is_some(), pending))
+    };
+    let loaded = read();
+    // SAFETY: C transferred one shared snapshot lock. No metadata borrows
+    // survive the read closure. The loaded bytes belong to the workspace.
+    unsafe { cfs_unlock_indexed_merge_snapshot(state.sb) };
+    let merge = || -> Result<KBox<IndexedWriteMerge>> {
+        let (old, old_visible, end, copy_old, pending) = loaded?;
+        if let Some(chunk) = pending {
+            // SAFETY: The frame was read above into the same exclusive workspace.
+            unsafe { super::decode_loaded_chunk(state, &chunk)? };
+        }
+        let mut data = Buffer::new(old_visible.max(end))?;
+        if copy_old {
             let decoded = unsafe { slice::from_raw_parts(state.decoded, old_visible) };
             data.bytes_mut()[..old_visible].copy_from_slice(decoded);
         }
         data.bytes_mut()[within..end].copy_from_slice(input);
         Ok(KBox::new(IndexedWriteMerge { old, data }, GFP_KERNEL)?)
     };
-    read().map_or(core::ptr::null_mut(), KBox::into_raw)
+    merge().map_or(core::ptr::null_mut(), KBox::into_raw)
 }
 
 struct EncodedIndexedWrite {

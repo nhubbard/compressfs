@@ -2067,10 +2067,7 @@ unsafe fn paged_read_span(
 // SAFETY: The caller exclusively owns the workspace and the extent is validated.
 unsafe fn fill_paged_chunk(state: &mut ReadState, extent: extent_wire::Extent) -> Result {
     // SAFETY: The validated extent fits the exclusive read workspace.
-    unsafe { fill_chunk(state, ChunkRead {
-        id: extent.generation, offset: extent.offset, stored: extent.stored as usize,
-        logical: extent.logical as usize, crc: extent.crc, raw: !extent.compressed(),
-    }) }
+    unsafe { fill_chunk(state, extent.into()) }
 }
 
 struct ChunkRead {
@@ -2082,15 +2079,32 @@ struct ChunkRead {
     raw: bool,
 }
 
+impl From<extent_wire::Extent> for ChunkRead {
+    fn from(extent: extent_wire::Extent) -> Self {
+        Self {
+            id: extent.generation, offset: extent.offset, stored: extent.stored as usize,
+            logical: extent.logical as usize, crc: extent.crc, raw: !extent.compressed(),
+        }
+    }
+}
+
 // SAFETY: The state must own live disjoint scratch allocations. The extent
 // must have been validated to fit them and a raw extent has equal lengths.
 unsafe fn fill_chunk(state: &mut ReadState, ext: ChunkRead) -> Result {
+    if unsafe { load_chunk(state, &ext)? } {
+        unsafe { decode_loaded_chunk(state, &ext)? };
+    }
+    Ok(())
+}
+
+// SAFETY: The caller pins the extent and exclusively owns sufficiently large scratch.
+unsafe fn load_chunk(state: &mut ReadState, ext: &ChunkRead) -> Result<bool> {
     // An allocation keeps its bytes until replaced. Reusing its offset gets a new ID.
     let hit = state.cached_offset == ext.offset && state.cached_id == ext.id;
     // SAFETY: The mount and its atomic counters are live.
     unsafe { cfs_account_chunk_cache(state.sb, hit) };
     if hit {
-        return Ok(());
+        return Ok(false);
     }
     // Offset zero is outside every payload range, including generation zero.
     state.cached_offset = 0;
@@ -2101,6 +2115,12 @@ unsafe fn fill_chunk(state: &mut ReadState, ext: ChunkRead) -> Result {
     kernel::error::to_result(unsafe {
         cfs_read_bytes(state.sb, ext.offset, target, ext.stored)
     })?;
+    Ok(true)
+}
+
+// SAFETY: load_chunk initialized this exact frame in the exclusive workspace.
+unsafe fn decode_loaded_chunk(state: &mut ReadState, ext: &ChunkRead) -> Result {
+    let target = if ext.raw { state.decoded } else { state.stored };
     // SAFETY: A successful block read initialized exactly ext.stored bytes.
     let stored = unsafe { slice::from_raw_parts(target, ext.stored) };
     let start = monotonic::now_ns();

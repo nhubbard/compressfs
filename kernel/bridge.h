@@ -339,6 +339,7 @@ int cfs_overwrite_paged(struct cfs_read_state *read, u8 *state, u64 offset,
 struct cfs_indexed_encode_workspace;
 struct cfs_encoded_indexed_write;
 struct cfs_indexed_write_merge;
+void cfs_unlock_indexed_merge_snapshot(struct super_block *sb);
 struct cfs_indexed_write_merge *cfs_read_indexed_write_merge(struct cfs_read_state *state,
 		const u8 *metadata, u64 number, u64 offset, const u8 *input, size_t length);
 struct cfs_encoded_indexed_write *cfs_encode_indexed_write(struct super_block *sb,
