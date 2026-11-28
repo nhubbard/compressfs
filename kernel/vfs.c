@@ -309,6 +309,7 @@ struct cfs_sb {
 	bool space_stats_valid;
 	struct mutex checkpoint_admission;
 	struct cfs_indexed_encode_slot indexed_encode[CFS_INDEXED_ENCODE_WORKSPACES];
+	u64 indexed_largest_free_range;
 	wait_queue_head_t checkpoint_wait;
 	bool private_checkpoint;
 	struct task_struct *indexed_prepare_task;
@@ -2578,7 +2579,7 @@ static void cfs_paged_commit_result(struct inode *inode, int ret, u32 failure_st
 static int cfs_publish_indexed_update(struct cfs_sb *s, struct cfs_indexed_update *prepared,
 				      u32 *failure_stage)
 {
-	u64 retire_hint;
+	u64 retire_hint, largest_free_range;
 	int ret;
 
 	/* Readers can keep using the old roots during slot publication. */
@@ -2587,9 +2588,11 @@ static int cfs_publish_indexed_update(struct cfs_sb *s, struct cfs_indexed_updat
 	ret = cfs_publish_update_indexed(s->read.sb, prepared, failure_stage);
 	down_write(&s->snapshot_lock);
 	cfs_apply_update_indexed(s->read.sb, s->metadata, prepared, &s->info.free_blocks,
-				 &retire_hint, !ret);
-	if (!ret)
+				 &retire_hint, &largest_free_range, !ret);
+	if (!ret) {
 		WRITE_ONCE(s->indexed_retire_hint, retire_hint);
+		WRITE_ONCE(s->indexed_largest_free_range, largest_free_range);
+	}
 	WRITE_ONCE(s->private_checkpoint, false);
 	cfs_checkpoint_slot_released(s);
 	return ret;
@@ -2655,7 +2658,8 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 	 */
 	if (indexed && input &&
 	    (!READ_ONCE(s->cold_seconds) ||
-	     READ_ONCE(s->info.free_blocks) <= 2 * (s->info.chunk_size / CFS_BLOCK) + 1) &&
+	     READ_ONCE(s->info.free_blocks) <= 2 * (s->info.chunk_size / CFS_BLOCK) + 1 ||
+	     READ_ONCE(s->indexed_largest_free_range) < s->info.chunk_size) &&
 	    len >= s->info.chunk_size + (round_up(offset, s->info.chunk_size) - offset)) {
 		struct cfs_indexed_encode_slot *slot = cfs_lock_indexed_encoder(s);
 
@@ -4671,7 +4675,8 @@ int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 					       IS_ENABLED(CONFIG_FS_POSIX_ACL),
 					       indexed_write_batch_chunks, &s->metadata, &s->length,
 					       &s->info, s->commit.uuid, &s->commit.sequence,
-					       &s->commit.degraded, &s->indexed_fallback_error);
+					       &s->commit.degraded, &s->indexed_fallback_error,
+					       &s->indexed_largest_free_range);
 			pr_debug("compressfs mount (%s): indexed load returned %d\n", sb->s_id, ret);
 			if (!ret) {
 				s->commit.version = CFS_INDEXED_VERSION;

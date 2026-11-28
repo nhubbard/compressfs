@@ -3610,6 +3610,7 @@ unsafe extern "C" fn cfs_load_indexed(
     sequence: *mut u64,
     degraded: *mut bool,
     fallback_error: *mut i32,
+    largest_free_range: *mut u64,
 ) -> i32 {
     let result = (|| -> Result {
         let chunks = write_batch_chunks as usize;
@@ -3788,6 +3789,7 @@ unsafe extern "C" fn cfs_load_indexed(
                 write_batch: chunks * format::CHUNK,
                 name_max: directory_page::NAME_MAX,
             });
+            largest_free_range.write(mount.space.largest_free_range);
             metadata.write(KBox::into_raw(mount).cast());
             length.write(size_of::<IndexedMount>());
             uuid.write(checkpoint.uuid);
@@ -5678,6 +5680,7 @@ unsafe extern "C" fn cfs_apply_update_indexed(
     prepared: *mut IndexedUpdate,
     free_blocks: *mut u64,
     retire_hint: *mut u64,
+    largest_free_range: *mut u64,
     published: bool,
 ) {
     // SAFETY: C transfers its owned job back exactly once.
@@ -5737,6 +5740,7 @@ unsafe extern "C" fn cfs_apply_update_indexed(
         // SAFETY: C lends an exclusive result and keeps the device live.
         unsafe {
             retire_hint.write(indexed_retire_hint(mount));
+            largest_free_range.write(mount.space.largest_free_range);
             free_blocks.write(mount.space.free_bytes / PAGE as u64);
             if deferred_bytes != 0 {
                 super::cfs_account_indexed_raw_deferral(sb, deferred_chunks, deferred_bytes);

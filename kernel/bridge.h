@@ -52,7 +52,8 @@ struct cfs_mount_info {
 
 int cfs_load_indexed(struct super_block *sb, u64 capacity, bool writable, bool verify, bool enforce_acl,
 		     unsigned int write_batch_chunks, u8 **metadata, size_t *length, struct cfs_mount_info *info,
-		     u8 *uuid, u64 *sequence, bool *degraded, int *fallback_error);
+		     u8 *uuid, u64 *sequence, bool *degraded, int *fallback_error,
+		     u64 *largest_free_range);
 void cfs_drop_indexed(u8 *metadata);
 int cfs_indexed_entry(const u8 *metadata, u64 parent, size_t selector,
 		      const u8 *name, struct cfs_entry *out);
@@ -351,7 +352,7 @@ int cfs_prepare_write_indexed(struct cfs_read_state *read, u8 *state, u64 number
 int cfs_publish_update_indexed(struct super_block *sb, struct cfs_indexed_update *prepared,
 			      u32 *failure_stage);
 void cfs_apply_update_indexed(struct super_block *sb, u8 *state, struct cfs_indexed_update *prepared,
-			     u64 *free_blocks, u64 *retire_hint, bool published);
+			     u64 *free_blocks, u64 *retire_hint, u64 *largest_free_range, bool published);
 int cfs_prepare_resize_indexed(struct cfs_read_state *read, u8 *state, u64 number,
 			       u64 offset, u64 punch_end, s64 now_ns, u64 *allocated,
 			       struct cfs_indexed_update **prepared);
