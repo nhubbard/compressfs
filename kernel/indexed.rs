@@ -5457,6 +5457,22 @@ unsafe fn stage_indexed_chunk(
     let raw_bytes = disk_v2::blocks(visible as u64);
     let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
     let free_gaps = || indexed_write_gaps(gaps, reservations);
+    let plan_payload = |bytes| {
+        let count = path.required();
+        // A fragmented volume often has enough small holes for metadata
+        // and a contiguous tail for payload. Try those known free ranges
+        // before walking every gap. Private prefix reservations still
+        // require the complete filtered iterator.
+        if reservations.is_empty() && gaps.len() >= 1024 {
+            if let Some(tail) = gaps.last().filter(|gap| gap.end - gap.start >= bytes) {
+                let candidates = gaps.iter().take(count).chain(core::iter::once(tail)).cloned();
+                if let Some(plan) = extent_wire::Reservation::plan(candidates, bytes, count) {
+                    return Some(plan);
+                }
+            }
+        }
+        extent_wire::Reservation::plan(free_gaps(), bytes, count)
+    };
     let raw_blocks = raw_bytes / PAGE as u64;
     let reserve_blocks = (CHUNK / PAGE + 1) as u64;
     let required_blocks = raw_blocks + metadata_pages + reserve_blocks;
@@ -5466,7 +5482,7 @@ unsafe fn stage_indexed_chunk(
         && required_blocks <= free_blocks
         && mount.space.largest_free_range >= raw_bytes;
     let raw_plan = if allow_raw {
-        extent_wire::Reservation::plan(free_gaps(), raw_bytes, path.required())
+        plan_payload(raw_bytes)
     } else {
         None
     };
@@ -5492,7 +5508,7 @@ unsafe fn stage_indexed_chunk(
     }
 
     let plan = raw_plan
-        .or_else(|| extent_wire::Reservation::plan(free_gaps(), blocks, path.required()))
+        .or_else(|| plan_payload(blocks))
         .ok_or(ENOSPC)?;
 
     let mut padded_raw;
