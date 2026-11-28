@@ -2105,6 +2105,7 @@ enum IndexedLayoutPhase {
 
 unsafe extern "C" {
     fn cfs_account_indexed_layout_phase(sb: *mut c_void, start: u64, phase: IndexedLayoutPhase);
+    fn cfs_account_indexed_namespace_pack(sb: *mut c_void, elapsed: u64);
 }
 
 // SAFETY: The caller pins sb throughout the measured operation.
@@ -7561,6 +7562,11 @@ fn namespace_stage_pages() -> usize {
     NAMESPACE_STAGE_PAGES * if unsafe { cfs_indexed_can_split_scan() } { 2 } else { 1 }
 }
 
+struct NamespacePathReadback {
+    inode: Result<KVVec<NamePathEdit>>,
+    directory: Result<KVVec<NamePathEdit>>,
+}
+
 impl InodeScanDevice {
     fn stage_namespace_path(
         self,
@@ -7571,7 +7577,8 @@ impl InodeScanDevice {
         remove: Option<u64>,
         scratch: &mut [extent_wire::Page],
         reserve: impl FnMut() -> Result<u64>,
-    ) -> Result<u64> {
+        verify: Option<(extent_wire::Geometry, InodeNameEditView<'_>, &[InodeRecord])>,
+    ) -> Result<(u64, u64, Option<Result<KVVec<NamePathEdit>>>)> {
         let (pages, staging) = scratch.split_at_mut(WALK_PAGES);
         let mut batch = IndexedWriteBatch::from_storage(IndexedBatchStorage::Borrowed(staging), None)?;
         let read = |offset, page: &mut extent_wire::Page| {
@@ -7585,7 +7592,15 @@ impl InodeScanDevice {
         let next = stage_inode_paths(root, geometry, updates, append, remove, pages, read, reserve, put)?;
         // SAFETY: The worker and its reservations are pinned until this returns.
         unsafe { batch.submit(self.0)? };
-        Ok(next)
+        drop(batch);
+        let staged = super::monotonic::now_ns();
+        let readback = verify.map(|(geometry, view, records)| {
+            let mut edits = KVVec::new();
+            verify_name_edit_path(self.0, geometry, (root, next),
+                NameEditTree::Inode(view, records, None), None, scratch, &mut edits)?;
+            Ok(edits)
+        });
+        Ok((next, staged, readback))
     }
 }
 
@@ -7600,6 +7615,7 @@ unsafe fn stage_namespace(
     attributes: Option<&[super::attribute_page::Attribute<'_>]>,
     scratch: &mut Buffer,
     free: &mut (impl Iterator<Item = u64> + Send),
+    readback: Option<(&[InodeRecord], &mut Option<NamespacePathReadback>)>,
 ) -> Result<(u64, u64, Option<u64>, Option<DirectorySplit>)> {
     let current = mount.checkpoint;
     let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
@@ -7615,8 +7631,19 @@ unsafe fn stage_namespace(
             let allocator = allocator.as_ref().get_ref();
             let reserve = || allocator.lock().next().ok_or(ENOSPC);
             let device = InodeScanDevice(sb);
-            let (inode_root, (directory_root, split)) = indexed_parallel(sb, false,
-                || device.stage_namespace_path(current.inode_root, geometry, updates, *append, *remove, inode, reserve),
+            let verify = readback.as_ref().map(|(records, _)| -> Result<_> {
+                let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
+                let geometry = extent_wire::Geometry::new(START, current.capacity, sequence)?;
+                let view = InodeNameEditView {
+                    inodes: &mount.inodes,
+                    branches: &mount.inode_branches,
+                    next_inode: current.next_inode,
+                };
+                Ok((geometry, view, *records))
+            }).transpose()?;
+            let ((inode_root, inode_staged, inode_readback), (directory_root, split, directory_staged, directory_readback)) =
+                indexed_parallel(sb, false,
+                || device.stage_namespace_path(current.inode_root, geometry, updates, *append, *remove, inode, reserve, verify),
                 || {
                     let (pages, staging) = directory.split_at_mut(WALK_PAGES);
                     let mut batch = IndexedWriteBatch::from_storage(IndexedBatchStorage::Borrowed(staging), None)?;
@@ -7632,10 +7659,30 @@ unsafe fn stage_namespace(
                     let root = pack_directory(mount, geometry, edits, pages, read, reserve, put, &mut split)?;
                     // SAFETY: The device and reserved pages stay pinned through submission.
                     unsafe { batch.submit(sb)? };
-                    Ok((root, split))
+                    drop(batch);
+                    let staged = super::monotonic::now_ns();
+                    let readback = verify.map(|(geometry, _, _)| -> Result<Option<KVVec<NamePathEdit>>> {
+                        let Some(plan) = plan_directory_leaf(mount, edits)? else { return Ok(None) };
+                        if plan.split.is_some() != split.is_some()
+                            || plan.new_lower.is_some_and(|key| key.name.len() > plan.lower.name.len())
+                        {
+                            return Ok(None);
+                        }
+                        let mut changes = KVVec::new();
+                        verify_name_edit_path(sb, geometry, (current.directory_root, root),
+                            NameEditTree::Directory(mount, &plan, split == Some(DirectorySplit::Parent)),
+                            None, directory, &mut changes)?;
+                        Ok(Some(changes))
+                    }).and_then(Result::transpose);
+                    Ok((root, split, staged, readback))
                 })?;
+            if let (Some((_, output)), Some(inode), Some(directory)) =
+                (readback, inode_readback, directory_readback)
+            {
+                *output = Some(NamespacePathReadback { inode, directory });
+            }
             // SAFETY: The device stays live until both jobs have joined.
-            unsafe { cfs_account_indexed_layout_phase(sb, pack_start, IndexedLayoutPhase::NamespacePack) };
+            unsafe { cfs_account_indexed_namespace_pack(sb, inode_staged.max(directory_staged) - pack_start) };
             return Ok((inode_root, directory_root, None, split));
         }
     }
@@ -7943,10 +7990,29 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
             && mount.inodes.len().checked_sub(1).is_some_and(|last| {
                 local_inode_append(mount, last)
             });
+        let created_records = [parent_record, new_inode];
+        let (local_records, change) = if local_create {
+            (&created_records[..], LocalNameChange::Create)
+        } else {
+            let updates = match &inodes {
+                NamespaceInodes::Paths { updates, .. } => *updates,
+                NamespaceInodes::All(_) => &[],
+            };
+            (updates, LocalNameChange::Link(number))
+        };
+        // SAFETY: The cache policy is fixed while the mount is live.
+        let local_name = (local_link || local_create) && unsafe { cfs_indexed_cache_namespace_leaves() };
+        let mut paths = None;
+        let directory_height = mount.directory_branches.iter()
+            .rposition(|level| !level.is_empty()).map_or(1, |level| level + 2);
+        let early = local_name && mount.current_gaps.is_some() && mount.claim_segments.0.len() < 128
+            && !mount.directory_sections.is_empty()
+            && 2 * usize::from(mount.inode_height) <= NAMESPACE_STAGE_PAGES
+            && 2 * directory_height + 1 <= NAMESPACE_STAGE_PAGES;
         // SAFETY: The device remains pinned as the edit moves to namespace packing.
         unsafe { cfs_account_indexed_layout_phase(sb, edit_start, IndexedLayoutPhase::NamespaceEdit) };
         let (inode_root, directory_root, staged_attributes, split_staged) = unsafe {
-            stage_namespace(sb, mount, inodes, edits, attribute_records.as_deref(), scratch, &mut free)?
+            stage_namespace(sb, mount, inodes, edits, attribute_records.as_deref(), scratch, &mut free, early.then_some((local_records, &mut paths)))?
         };
         let attribute_root = staged_attributes.or(attribute_root);
         drop(free);
@@ -7974,18 +8040,9 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
             unsafe { prepared.write(KBox::into_raw(staged)) };
             return Ok(());
         }
-        if (local_link || local_create) && attribute_root == mount.attribute_root
-            // SAFETY: The policy is immutable for this mount.
-            && unsafe { cfs_indexed_cache_namespace_leaves() }
-        {
-            let created_records = [parent_record, new_inode];
-            let (records, change) = if local_create {
-                (&created_records[..], LocalNameChange::Create)
-            } else {
-                (&rows[..], LocalNameChange::Link(number))
-            };
+        if local_name && attribute_root == mount.attribute_root {
             // SAFETY: The snapshot lock pins the mounted trees and staged paths.
-            if unsafe { prepare_local_name_edit(sb, mount, next, records, edits, change, extent_edit.as_ref(), split_staged, scratch, prepared) }? {
+            if unsafe { prepare_local_name_edit(sb, mount, next, local_records, edits, change, extent_edit.as_ref(), split_staged, scratch, prepared, paths) }? {
                 return Ok(());
             }
         }
@@ -8629,6 +8686,7 @@ unsafe fn prepare_local_name_edit(
     split_staged: Option<DirectorySplit>,
     scratch: &mut Buffer,
     prepared: *mut *mut IndexedUpdate,
+    readback: Option<NamespacePathReadback>,
 ) -> Result<bool> {
     // The flat cache remains authoritative if building segments fails.
     let _ = mount.segment_directory();
@@ -8805,34 +8863,39 @@ unsafe fn prepare_local_name_edit(
 
     let geometry = extent_wire::Geometry::new(START, next.capacity, next.sequence)?;
     let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
-    let (mut inode_path, mut directory_path) = (KVVec::new(), KVVec::new());
-    let view = InodeNameEditView {
-        inodes: &mount.inodes,
-        branches: &mount.inode_branches,
-        next_inode: mount.checkpoint.next_inode,
-    };
-    let inode_roots = (mount.checkpoint.inode_root, next.inode_root);
-    let directory_roots = (mount.checkpoint.directory_root, next.directory_root);
-    let split_parent = split_staged == Some(DirectorySplit::Parent);
-    let size = 2 * inode_height;
-    // The jobs borrow separate scratch pages and only read verified cache data.
-    // SAFETY: The policy query reads the online CPU mask.
-    if size + 2 * directory_height + usize::from(split_parent) <= pages.len()
-        && unsafe { cfs_indexed_can_split_scan() }
-    {
-        let (inode_pages, directory_pages) = pages.split_at_mut(size);
-        let device = InodeScanDevice(sb);
-        indexed_parallel(sb, false,
-            || device.verify_name_edit(geometry, inode_roots, view, records, removal, inode_pages, &mut inode_path),
-            || verify_name_edit_path(sb, geometry, directory_roots,
-                NameEditTree::Directory(mount, &plan, split_parent), None, directory_pages, &mut directory_path),
-        )?;
+    let (inode_path, directory_path) = if let Some(paths) = readback {
+        (paths.inode?, paths.directory?)
     } else {
-        verify_name_edit_path(sb, geometry, inode_roots,
-            NameEditTree::Inode(view, records, removal), None, pages, &mut inode_path)?;
-        verify_name_edit_path(sb, geometry, directory_roots,
-            NameEditTree::Directory(mount, &plan, split_parent), None, pages, &mut directory_path)?;
-    }
+        let (mut inode_path, mut directory_path) = (KVVec::new(), KVVec::new());
+        let view = InodeNameEditView {
+            inodes: &mount.inodes,
+            branches: &mount.inode_branches,
+            next_inode: mount.checkpoint.next_inode,
+        };
+        let inode_roots = (mount.checkpoint.inode_root, next.inode_root);
+        let directory_roots = (mount.checkpoint.directory_root, next.directory_root);
+        let split_parent = split_staged == Some(DirectorySplit::Parent);
+        let size = 2 * inode_height;
+        // The jobs borrow separate scratch pages and only read verified cache data.
+        // SAFETY: The policy query reads the online CPU mask.
+        if size + 2 * directory_height + usize::from(split_parent) <= pages.len()
+            && unsafe { cfs_indexed_can_split_scan() }
+        {
+            let (inode_pages, directory_pages) = pages.split_at_mut(size);
+            let device = InodeScanDevice(sb);
+            indexed_parallel(sb, false,
+                || device.verify_name_edit(geometry, inode_roots, view, records, removal, inode_pages, &mut inode_path),
+                || verify_name_edit_path(sb, geometry, directory_roots,
+                    NameEditTree::Directory(mount, &plan, split_parent), None, directory_pages, &mut directory_path),
+            )?;
+        } else {
+            verify_name_edit_path(sb, geometry, inode_roots,
+                NameEditTree::Inode(view, records, removal), None, pages, &mut inode_path)?;
+            verify_name_edit_path(sb, geometry, directory_roots,
+                NameEditTree::Directory(mount, &plan, split_parent), None, pages, &mut directory_path)?;
+        }
+        (inode_path, directory_path)
+    };
     let last_leaf = directory_path.last().ok_or(euclean())?.after;
     let first_leaf = if plan.split.is_some() {
         directory_path.get(directory_path.len() - 2).ok_or(euclean())?.after
@@ -9085,7 +9148,7 @@ unsafe extern "C" fn cfs_prepare_indexed_rename(
         // SAFETY: The device remains pinned as the edit moves to namespace packing.
         unsafe { cfs_account_indexed_layout_phase(sb, edit_start, IndexedLayoutPhase::NamespaceEdit) };
         let (inode_root, directory_root, staged_attributes, split_staged) = unsafe {
-            stage_namespace(sb, mount, inodes, edits, attribute_records.as_deref(), scratch, &mut free)?
+            stage_namespace(sb, mount, inodes, edits, attribute_records.as_deref(), scratch, &mut free, None)?
         };
         let attribute_root = staged_attributes.or(mount.attribute_root);
         drop(free);
@@ -9098,7 +9161,7 @@ unsafe extern "C" fn cfs_prepare_indexed_rename(
         // SAFETY: C pins the device, serializes staging, and lends the output.
         if !exchange && other.is_none() && !source_is_dir && old_parent == new_parent
             && unsafe { cfs_indexed_cache_namespace_leaves() }
-            && unsafe { prepare_local_name_edit(sb, mount, next, &rows, edits, LocalNameChange::Rename, None, split_staged, scratch, prepared) }?
+            && unsafe { prepare_local_name_edit(sb, mount, next, &rows, edits, LocalNameChange::Rename, None, split_staged, scratch, prepared, None) }?
         {
             return Ok(());
         }
@@ -9176,7 +9239,7 @@ unsafe extern "C" fn cfs_prepare_indexed_remove(
         // SAFETY: The device remains pinned as the edit moves to namespace packing.
         unsafe { cfs_account_indexed_layout_phase(sb, edit_start, IndexedLayoutPhase::NamespaceEdit) };
         let (inode_root, directory_root, staged_attributes, split_staged) = unsafe {
-            stage_namespace(sb, mount, inodes, edits, attribute_records.as_deref(), scratch, &mut free)?
+            stage_namespace(sb, mount, inodes, edits, attribute_records.as_deref(), scratch, &mut free, None)?
         };
         let attribute_root = staged_attributes.or(mount.attribute_root);
         drop(free);
@@ -9192,7 +9255,7 @@ unsafe extern "C" fn cfs_prepare_indexed_remove(
         {
             if let Some(change) = local_change {
                 // SAFETY: The snapshot lock pins the mounted trees and staged paths.
-                if unsafe { prepare_local_name_edit(sb, mount, next, &rows, edits, change, None, split_staged, scratch, prepared) }? {
+                if unsafe { prepare_local_name_edit(sb, mount, next, &rows, edits, change, None, split_staged, scratch, prepared, None) }? {
                     return Ok(());
                 }
             }

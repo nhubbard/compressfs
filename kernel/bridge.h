@@ -248,6 +248,7 @@ enum cfs_indexed_layout_phase {
 	CFS_LAYOUT_NAMESPACE_EDIT,
 };
 void cfs_account_indexed_layout_phase(struct super_block *sb, u64 start, u32 phase);
+void cfs_account_indexed_namespace_pack(struct super_block *sb, u64 elapsed);
 void cfs_account_indexed_prepare_payload(struct super_block *sb, u64 start);
 void cfs_account_indexed_checkpoint(struct super_block *sb, u64 start, bool validation);
 bool cfs_indexed_cache_namespace_leaves(void);

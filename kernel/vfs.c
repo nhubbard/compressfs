@@ -1110,6 +1110,14 @@ void cfs_account_indexed_layout_phase(struct super_block *sb, u64 start, u32 pha
 		atomic64_add(ktime_get_ns() - start, &s->metrics[metrics[phase]]);
 }
 
+void cfs_account_indexed_namespace_pack(struct super_block *sb, u64 elapsed)
+{
+	struct cfs_sb *s = sb->s_fs_info;
+
+	if (cfs_measuring_indexed_prepare(s))
+		atomic64_add(elapsed, &s->metrics[CFS_INDEXED_PREPARE_NAMESPACE_PACK_NS]);
+}
+
 void cfs_account_indexed_retained_merge(struct super_block *sb, u64 start, bool used_delta)
 {
 	struct cfs_sb *s = sb->s_fs_info;
