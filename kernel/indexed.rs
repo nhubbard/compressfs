@@ -6986,6 +6986,12 @@ impl LocalRename {
         for edit in &self.inode_path {
             if edit.level == 0 {
                 let range = edit.slot..edit.slot + edit.rows;
+                // Cached subtree walks use the leaf index to collect
+                // claims even when they never read the individual leaves.
+                let leaves = &mut mount.inode_branches[0];
+                let leaf = leaves.binary_search_by_key(&edit.slot, |entry| entry.first_entry)
+                    .expect("verified rename inode leaf");
+                leaves[leaf].address = edit.after;
                 mount.spare_inodes.invalidate(range.clone());
                 for inode in &mut mount.inodes[range] {
                     inode.set_leaf(edit.after);
@@ -7139,6 +7145,12 @@ fn verify_rename_path(
             let leaf = InodeLeaf::decode(new_page, after, START, geometry.capacity).map_err(|_| euclean())?;
             let slot = mount.inode_index(leaf.records().next().ok_or(euclean())?.number)?;
             let span = inode_leaf_range(mount, slot);
+            let leaves = &mount.inode_branches[0];
+            let cached = leaves.binary_search_by_key(&slot, |entry| entry.first_entry)
+                .map_err(|_| euclean())?;
+            if leaves[cached].address != before {
+                return Err(euclean());
+            }
             if span.start != slot || mount.inodes[slot].leaf() != before || leaf.records().len() != span.len() {
                 return Err(euclean());
             }
@@ -7225,6 +7237,7 @@ unsafe fn prepare_local_rename(
     let inode_height = usize::from(mount.inode_height);
     let directory_height = mount.directory_branches.iter().rposition(|level| !level.is_empty()).map_or(1, |level| level + 2);
     if 2 * inode_height.max(directory_height) > scratch.bytes_mut().len() / PAGE
+        || mount.inode_branches.first().is_none_or(|leaves| leaves.is_empty())
         || (inode_height > 1 && mount.inode_branches.get(inode_height - 1).is_none_or(|level| level.is_empty()))
     {
         return Ok(false);
