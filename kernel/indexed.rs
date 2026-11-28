@@ -4210,7 +4210,7 @@ unsafe fn prepare_indexed_attrs(
         attribute_roots: mount.attribute_root.map(|root| (root, root)),
         changes: IndexedChanges::Attributes(IndexedAttributeEdits {
             inode_path: KVVec::new(),
-            edited, new_leaf, appended_leaf: false, expected, inode_pages, claims: Some(claims), gaps, current_gaps, space,
+            edited, new_leaf, appended_leaf: false, expected, inode_pages: InodePageClaims::Full(inode_pages), claims: Some(claims), gaps, current_gaps, space,
         }),
         slot: Buffer::new(PAGE)?,
         deferred_chunks: 0,
@@ -4504,13 +4504,18 @@ struct IndexedUpdate {
     deferred_bytes: usize,
 }
 
+enum InodePageClaims {
+    Full(KVVec<PagedClaim>),
+    Patch(NamespaceClaimEdit),
+}
+
 struct IndexedAttributeEdits {
     inode_path: KVVec<u64>,
     edited: usize,
     new_leaf: u64,
     appended_leaf: bool,
     expected: InodeRecord,
-    inode_pages: KVVec<PagedClaim>,
+    inode_pages: InodePageClaims,
     claims: Option<PagedClaims>,
     gaps: PagedGaps,
     current_gaps: Option<PagedGaps>,
@@ -4745,7 +4750,6 @@ unsafe fn prepare_indexed_write_delta(
         let old_path = &verified.replaced[..old_height];
         let new_height = verified.height - usize::from(verified.leaf == 0);
         let new_path = &verified.added[..new_height];
-        let inode_pages = replace_inode_page_claims(&mount.inode_pages, old_path, new_path, core::mem::take(&mut mount.spare_inode_pages))?;
         let mut removed = [PagedClaim::node(0); WALK_PAGES];
         let mut added = [PagedClaim::node(0); WALK_PAGES];
         for (claim, &offset) in removed.iter_mut().zip(old_path) {
@@ -4758,6 +4762,9 @@ unsafe fn prepare_indexed_write_delta(
         let added = &mut added[..new_height];
         sort_paged_claims(removed);
         sort_paged_claims(added);
+        let inode_pages = NamespaceClaimEdit::prepare(
+            &mut mount.inode_pages, removed.iter().copied(), added.iter().copied(),
+        )?;
 
         let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
         let mut payload = current_claims.payload;
@@ -4869,7 +4876,7 @@ unsafe fn prepare_indexed_write_delta(
             metadata: IndexedAttributeEdits {
                 inode_path,
                 edited: verified.index, new_leaf: verified.leaf, appended_leaf,
-                expected, inode_pages, claims, gaps, current_gaps, space,
+                expected, inode_pages: InodePageClaims::Patch(inode_pages), claims, gaps, current_gaps, space,
             },
             totals,
             orphan_bytes,
@@ -4915,7 +4922,12 @@ fn install_inode_checkpoint(
 ) {
     let previous_sequence = mount.checkpoint.sequence;
     mount.checkpoint = next;
-    install_namespace_pages(&mut mount.inode_pages, &mut mount.spare_inode_pages, attrs.inode_pages);
+    match attrs.inode_pages {
+        InodePageClaims::Full(pages) => {
+            install_namespace_pages(&mut mount.inode_pages, &mut mount.spare_inode_pages, pages);
+        }
+        InodePageClaims::Patch(patch) => patch.apply(&mut mount.inode_pages),
+    }
     let dropped_leaf = attrs.new_leaf == 0 && !attrs.inode_path.is_empty();
     if attrs.inode_path.len() + usize::from(dropped_leaf) == usize::from(mount.inode_height) {
         if dropped_leaf {
@@ -8359,6 +8371,44 @@ struct NamespaceClaimEdit {
 }
 
 impl NamespaceClaimEdit {
+    fn prepare(
+        prior: &mut KVVec<PagedClaim>,
+        removed: impl Iterator<Item = PagedClaim>,
+        added: impl ExactSizeIterator<Item = PagedClaim>,
+    ) -> Result<Self> {
+        let mut slots = KVVec::new();
+        for claim in removed {
+            let slot = prior.binary_search_by_key(&claim.offset, |row| row.offset)
+                .map_err(|_| euclean())?;
+            if prior[slot] != claim {
+                return Err(euclean());
+            }
+            slots.push(slot, GFP_KERNEL)?;
+        }
+        slots.sort_unstable();
+        if slots.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(euclean());
+        }
+        let mut inserted = KVVec::with_capacity(added.len(), GFP_KERNEL)?;
+        for claim in added {
+            let slot = prior.partition_point(|old| old.offset < claim.offset);
+            let retired = slots.partition_point(|&old| old < slot);
+            if prior.get(slot).is_some_and(|old| old.offset == claim.offset)
+                && slots.get(retired) != Some(&slot)
+            {
+                return Err(euclean());
+            }
+            inserted.push((slot - retired, claim), GFP_KERNEL)?;
+        }
+        inserted.sort_unstable_by_key(|(_, claim)| claim.offset);
+        if inserted.windows(2).any(|pair| pair[0].1.offset == pair[1].1.offset) {
+            return Err(euclean());
+        }
+        prior.reserve(inserted.len().saturating_sub(slots.len()), GFP_KERNEL)?;
+        Ok(Self { removed: slots, inserted })
+    }
+
+
     fn apply(self, live: &mut KVVec<PagedClaim>) {
         // The predecessor stays intact until checkpoint publication.
         if !self.removed.is_empty() {
@@ -8400,12 +8450,7 @@ fn name_edit_page_claims(
     for edit in path {
         if edit.before != 0 {
             let claim = PagedClaim::metadata(edit.before, kind as u32);
-            let slot = prior.binary_search_by_key(&edit.before, |claim| claim.offset)
-                .map_err(|_| euclean())?;
-            if prior[slot] != claim {
-                return Err(euclean());
-            }
-            removed.push(slot, GFP_KERNEL)?;
+            removed.push(claim, GFP_KERNEL)?;
             delta.retired.push(edit.before..edit.before + PAGE as u64, GFP_KERNEL)?;
             delta.retained_metadata_bytes += PAGE as u64;
         }
@@ -8415,26 +8460,7 @@ fn name_edit_page_claims(
             delta.added.push(claim, GFP_KERNEL)?;
         }
     }
-    removed.sort_unstable();
-    sort_paged_claims(&mut added);
-    if removed.windows(2).any(|slots| slots[0] == slots[1])
-        || added.windows(2).any(|claims| claims[0].offset == claims[1].offset)
-    {
-        return Err(euclean());
-    }
-    let mut inserted = KVVec::with_capacity(added.len(), GFP_KERNEL)?;
-    for claim in added {
-        let slot = prior.partition_point(|old| old.offset < claim.offset);
-        let retired = removed.partition_point(|&old| old < slot);
-        if prior.get(slot).is_some_and(|old| old.offset == claim.offset)
-            && removed.get(retired) != Some(&slot)
-        {
-            return Err(euclean());
-        }
-        inserted.push((slot - retired, claim), GFP_KERNEL)?;
-    }
-    prior.reserve(inserted.len().saturating_sub(removed.len()), GFP_KERNEL)?;
-    Ok(NamespaceClaimEdit { removed, inserted })
+    NamespaceClaimEdit::prepare(prior, removed.iter().copied(), added.iter().copied())
 }
 
 // SAFETY: The caller pins the device and owns the exclusive checkpoint slot.
@@ -9394,7 +9420,12 @@ unsafe fn stage_local_inode_metadata(
         return Ok(false);
     };
     let patch = mount.claim_segments.stage(&claims.sorted, &delta)?;
-    let inode_pages = replace_inode_page_claims(&mount.inode_pages, &edit.replaced[..edit.height], &edit.added[..edit.height], core::mem::take(&mut mount.spare_inode_pages))?;
+    let claim = |&offset| PagedClaim::metadata(offset, Index::Inode as u32);
+    let inode_pages = NamespaceClaimEdit::prepare(
+        &mut mount.inode_pages,
+        edit.replaced[..edit.height].iter().map(claim),
+        edit.added[..edit.height].iter().map(claim),
+    )?;
     let mut inode_path = KVVec::new();
     inode_path.extend_from_slice(&edit.added[..edit.height], GFP_KERNEL)?;
     // Publication consumes these reserved descriptors without allocating.
@@ -9406,7 +9437,7 @@ unsafe fn stage_local_inode_metadata(
         changes: IndexedChanges::LocalMetadata {
             metadata: IndexedAttributeEdits {
                 inode_path, edited: edit.index, new_leaf: edit.leaf, appended_leaf: false, expected,
-                inode_pages, claims: None, gaps, current_gaps, space,
+                inode_pages: InodePageClaims::Patch(inode_pages), claims: None, gaps, current_gaps, space,
             },
             tree,
             patch,
