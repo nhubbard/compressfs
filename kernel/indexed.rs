@@ -5857,7 +5857,7 @@ unsafe fn stage_packed_leaf_batch(
         && batch.chunks.len() >= full_chunks)
     else { return Ok(None) };
     if current.format != indexed_checkpoint::IndexedFormat::Packed || current.extent_root == 0
-        || full_chunks < 4 || !offset.is_multiple_of(CHUNK as u64)
+        || full_chunks < 2 || !offset.is_multiple_of(CHUNK as u64)
     {
         return Ok(None);
     }
@@ -5901,7 +5901,7 @@ unsafe fn stage_packed_leaf_batch(
         total_bytes += bytes;
         true
     }).count();
-    if count < 4 {
+    if count < 2 {
         return Ok(None);
     }
     let end = offset + (count * CHUNK).min(length) as u64;
