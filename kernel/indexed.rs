@@ -6769,14 +6769,12 @@ unsafe fn stage_indexed_remove_extent_rows(
     let range = (expected.number, first_chunk)..=(expected.number, last_chunk);
     let empty = extent_wire::Reservation::metadata_only(core::iter::empty(), 0)
         .ok_or(euclean())?;
-    let mut edits = KVVec::new();
-    let mut removed = 0u64;
-    let walked = extent_wire::walk_inode_range(current.extent_root, geometry, range.clone(), pages, read, |key, extent| {
+    let record = |edits: &mut KVVec<IndexedExtentEdit>, removed: &mut u64, key, extent| -> Result {
         if edits.len() == removal_limit {
             return Err(E2BIG);
         }
         let claim = PagedClaim::payload(key, extent);
-        removed = removed.checked_add(claim.allocated()).ok_or(euclean())?;
+        *removed = removed.checked_add(claim.allocated()).ok_or(euclean())?;
         edits.push(IndexedExtentEdit {
             reservation: empty,
             obsolete: [0; extent_wire::MAX_LEVEL as usize + 1],
@@ -6785,30 +6783,76 @@ unsafe fn stage_indexed_remove_extent_rows(
             payload: None,
         }, GFP_KERNEL)?;
         Ok(())
-    });
-    if walked == Err(E2BIG) && matches!(kind, InodeDeltaKind::RemoveRange { .. }) {
-        return Ok(None);
-    }
-    walked?;
-    if let InodeDeltaKind::RemoveRange { .. } = kind {
-        if edits.is_empty() {
-            return Ok(None);
-        }
-        expected.allocated = expected.allocated.checked_sub(removed).ok_or(euclean())?;
-    } else if edits.len() != full_count || edits.is_empty() {
-        return Err(euclean());
-    }
-    if boundary.is_some() && !indexed_extent_removal_headroom(mount, edits.len() + 1) {
-        return Ok(None);
-    }
-
+    };
     let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
     let mut free = gaps.iter().cloned().flat_map(extent_wire::page_offsets);
     let storage = IndexedBatchStorage::Borrowed(&mut staging[..INDEXED_METADATA_BATCH_PAGES]);
     let mut batch = IndexedWriteBatch::from_storage(storage, None)?;
     let successor = IndexedCheckpoint { sequence, ..current }.geometry()?;
     let mut extent_root = current.extent_root;
+    let mut remove_leaf = |path: extent_wire::UpdatePath<'_>, count, edit: &mut IndexedExtentEdit, batch: &mut IndexedWriteBatch<'_>| -> Result<u64> {
+        let mut written = [0; extent_wire::MAX_UPDATE_PAGES];
+        let mut written_count = 0;
+        let root = path.remove_rows(count, read, |page| {
+            let offset = free.next().ok_or(ENOSPC)?;
+            // SAFETY: The locked allocator owns this page.
+            extent_wire::write_relocated_page(page, offset, &mut |offset, page| unsafe {
+                batch.queue_metadata(sb, offset, page)
+            })?;
+            written[written_count] = offset;
+            written_count += 1;
+            Ok::<_, kernel::error::Error>(offset)
+        }, |offset| {
+            edit.obsolete[edit.obsolete_count] = offset;
+            edit.obsolete_count += 1;
+        })?;
+        edit.reservation = extent_wire::Reservation::metadata_only(
+            written[..written_count].iter().copied(), written_count,
+        ).ok_or(euclean())?;
+        Ok(root)
+    };
+    let mut edits = KVVec::new();
+    let mut removed = 0u64;
     let mut consumed = 0;
+    // A verified inode's full mapping count can prove that a single leaf
+    // contains the entire removal. Keep the path from that first lookup.
+    if !matches!(kind, InodeDeltaKind::RemoveRange { .. }) && full_count > 0
+        && full_count <= PAGE / extent_wire::LEAF_ROW
+    {
+        let [page, ancestors @ ..] = pages else { return Err(euclean()) };
+        if let Ok(path) = extent_wire::update_path::<kernel::error::Error>(
+            current.extent_root, geometry, (expected.number, 0), true, page, ancestors, read,
+        ) {
+            if path.inode_rows().count() == full_count {
+                edits.reserve(full_count, GFP_KERNEL)?;
+                for (key, extent) in path.inode_rows() {
+                    record(&mut edits, &mut removed, key, extent)?;
+                }
+                extent_root = remove_leaf(path, full_count, &mut edits[0], &mut batch)?;
+                consumed = full_count;
+            }
+        }
+    }
+    if consumed == 0 {
+        let walked = extent_wire::walk_inode_range(current.extent_root, geometry, range.clone(), pages, read,
+            |key, extent| record(&mut edits, &mut removed, key, extent));
+        if walked == Err(E2BIG) && matches!(kind, InodeDeltaKind::RemoveRange { .. }) {
+            return Ok(None);
+        }
+        walked?;
+        if let InodeDeltaKind::RemoveRange { .. } = kind {
+            if edits.is_empty() {
+                return Ok(None);
+            }
+            expected.allocated = expected.allocated.checked_sub(removed).ok_or(euclean())?;
+        } else if edits.len() != full_count || edits.is_empty() {
+            return Err(euclean());
+        }
+        if boundary.is_some() && !indexed_extent_removal_headroom(mount, edits.len() + 1) {
+            return Ok(None);
+        }
+    }
+
     while consumed < edits.len() {
         let (key, _) = edits[consumed].replaced.and_then(|claim| claim.as_payload()).ok_or(euclean())?;
         let [page, ancestors @ ..] = pages else { return Err(euclean()) };
@@ -6832,25 +6876,7 @@ unsafe fn stage_indexed_remove_extent_rows(
                 return Ok(None);
             }
         }
-        let edit = &mut edits[consumed];
-        let mut written = [0; extent_wire::MAX_UPDATE_PAGES];
-        let mut written_count = 0;
-        extent_root = path.remove_rows(count, read, |page| {
-            let offset = free.next().ok_or(ENOSPC)?;
-            // SAFETY: The locked allocator owns this page.
-            extent_wire::write_relocated_page(page, offset, &mut |offset, page| unsafe {
-                batch.queue_metadata(sb, offset, page)
-            })?;
-            written[written_count] = offset;
-            written_count += 1;
-            Ok::<_, kernel::error::Error>(offset)
-        }, |offset| {
-            edit.obsolete[edit.obsolete_count] = offset;
-            edit.obsolete_count += 1;
-        })?;
-        edit.reservation = extent_wire::Reservation::metadata_only(
-            written[..written_count].iter().copied(), written_count,
-        ).ok_or(euclean())?;
+        extent_root = remove_leaf(path, count, &mut edits[consumed], &mut batch)?;
         consumed += count;
         if consumed < edits.len() || boundary.is_some() {
             // The next lookup reads the private root. Reservations are
