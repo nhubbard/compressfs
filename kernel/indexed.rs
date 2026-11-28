@@ -1908,6 +1908,11 @@ impl SpareInodes {
             self.matches.truncate(0);
             return;
         }
+        self.invalidate(changed);
+        self.sequence = next;
+    }
+
+    fn invalidate(&mut self, changed: core::ops::Range<usize>) {
         if !changed.is_empty() {
             let mut count = 0;
             for index in 0..self.matches.len() {
@@ -1930,7 +1935,6 @@ impl SpareInodes {
             }
             self.matches.truncate(count);
         }
-        self.sequence = next;
     }
 }
 
@@ -4146,6 +4150,7 @@ enum IndexedChanges {
         patch: KVVec<ClaimSegment>,
     },
     Write(IndexedWriteEdits),
+    Rename(LocalRename),
     Reclaim { gaps: PagedGaps, space: PagedSpace },
 }
 
@@ -4974,6 +4979,7 @@ unsafe extern "C" fn cfs_apply_update_indexed(
         let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
         match changes {
             IndexedChanges::Replace(updated) => apply_indexed_update(mount, updated),
+            IndexedChanges::Rename(rename) => rename.apply(mount, next),
             IndexedChanges::Attributes(attrs) => install_inode_checkpoint(mount, next, attrs, None),
             IndexedChanges::LocalMetadata { metadata, tree, patch } => {
                 mount.claim_segments.publish(patch);
@@ -6949,6 +6955,319 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
     result.map_or_else(|error| error.to_errno(), |()| 0)
 }
 
+struct RenamePathEdit {
+    before: u64,
+    after: u64,
+    level: u8,
+    slot: usize,
+    rows: usize,
+}
+
+struct LocalRename {
+    inode_path: KVVec<RenamePathEdit>,
+    directory_path: KVVec<RenamePathEdit>,
+    inodes: KVVec<InodeRecord>,
+    directory: KVVec<Name>,
+    names: KVVec<u8>,
+    directory_slot: usize,
+    name_start: usize,
+    inode_pages: KVVec<PagedClaim>,
+    directory_pages: KVVec<PagedClaim>,
+    patch: KVVec<ClaimSegment>,
+    space: PagedSpace,
+    gaps: PagedGaps,
+    current_gaps: Option<PagedGaps>,
+}
+
+impl LocalRename {
+    fn apply(self, mount: &mut IndexedMount, next: IndexedCheckpoint) {
+        mount.spare_inodes.advance(mount.checkpoint.sequence, next.sequence, 0..0);
+        for edit in &self.inode_path {
+            if edit.level == 0 {
+                let range = edit.slot..edit.slot + edit.rows;
+                mount.spare_inodes.invalidate(range.clone());
+                for inode in &mut mount.inodes[range] {
+                    inode.set_leaf(edit.after);
+                }
+            } else {
+                mount.inode_branches[usize::from(edit.level)][edit.slot].address = edit.after;
+            }
+        }
+        for record in &self.inodes {
+            let slot = mount.inode_index(record.number).expect("verified rename inode");
+            mount.inodes[slot].record = *record;
+        }
+        for edit in &self.directory_path {
+            if edit.level > 0 {
+                mount.directory_branches[usize::from(edit.level - 1)][edit.slot].address = edit.after;
+            }
+        }
+        let range = self.directory_slot..self.directory_slot + self.directory.len();
+        mount.entries[range.clone()].copy_from_slice(&self.directory);
+        mount.names[self.name_start..self.name_start + self.names.len()].copy_from_slice(&self.names);
+        // Row and byte offsets outside the edited leaf are unchanged.
+        let mut kept = 0;
+        for index in 0..mount.spare_directory.matches.len() {
+            let run = &mount.spare_directory.matches[index];
+            let mut start = run.start;
+            let end = start + run.prior.len();
+            let mut prior = run.prior.clone();
+            if start < range.end && range.start < end {
+                let left = range.start.saturating_sub(start);
+                let right = end.saturating_sub(range.end);
+                if left >= right {
+                    prior.end = prior.start + left;
+                } else {
+                    start = end - right;
+                    prior.start = prior.end - right;
+                }
+            }
+            if !prior.is_empty() {
+                mount.spare_directory.matches[kept] = CarriedInodes { start, prior };
+                kept += 1;
+            }
+        }
+        mount.spare_directory.matches.truncate(kept);
+        mount.inode_pages = self.inode_pages;
+        mount.directory_pages = self.directory_pages;
+        mount.claim_segments.publish(self.patch);
+        mount.allocator.as_mut().expect("verified rename allocator").1 = self.gaps;
+        mount.current_gaps = self.current_gaps;
+        mount.space = self.space;
+        mount.roots = 2;
+        mount.checkpoint = next;
+    }
+}
+
+enum RenameTree<'a> {
+    Inode(&'a [InodeRecord]),
+    Directory(&'a DirectoryLeafPlan<'a>),
+}
+
+fn verify_rename_path(
+    sb: *mut c_void,
+    mount: &IndexedMount,
+    geometry: extent_wire::Geometry,
+    roots: (u64, u64),
+    tree: RenameTree<'_>,
+    pages: &mut [extent_wire::Page],
+    changes: &mut KVVec<RenamePathEdit>,
+) -> Result {
+    let (before, after) = roots;
+    let [old_page, new_page, rest @ ..] = pages else { return Err(euclean()) };
+    if before == after || !geometry.contains_page(before) || !geometry.contains_page(after) {
+        return Err(euclean());
+    }
+    for (address, page) in [(before, &mut *old_page), (after, &mut *new_page)] {
+        // SAFETY: C pins the device and the verifier owns this read buffer.
+        kernel::error::to_result(unsafe { cfs_read_bytes(sb, address, page.as_mut_ptr(), PAGE) })?;
+    }
+    let index = match tree {
+        RenameTree::Inode(_) => Index::Inode,
+        RenameTree::Directory(_) => Index::Directory,
+    };
+    if namespace_tree::is_branch(old_page) {
+        let old = Branch::decode(old_page, index, geometry, before)?;
+        let new = Branch::decode(new_page, index, geometry, after)?;
+        if old.level != new.level {
+            return Err(euclean());
+        }
+        let first = old.children().next().ok_or(euclean())?.lower;
+        let (branches, first_slot) = match tree {
+            RenameTree::Inode(_) => (&mount.inode_branches[usize::from(old.level)], mount.inode_index(first.number)?),
+            RenameTree::Directory(_) => (&mount.directory_branches[usize::from(old.level - 1)],
+                mount.directory_slot(first.number, first.name).map_err(|_| euclean())?),
+        };
+        let slot = branches.binary_search_by_key(&first_slot, |branch| branch.first_entry).map_err(|_| euclean())?;
+        if branches[slot].address != before {
+            return Err(euclean());
+        }
+        changes.push(RenamePathEdit { before, after, level: old.level, slot, rows: 0 }, GFP_KERNEL)?;
+        let mut old_children = old.children().peekable();
+        let mut new_children = new.children();
+        let mut pending = match tree { RenameTree::Inode(inodes) => inodes, _ => &[] };
+        let mut verified_dir = false;
+        while let Some(child) = old_children.next() {
+            let replacement = new_children.next().ok_or(euclean())?;
+            if child.lower != replacement.lower {
+                return Err(euclean());
+            }
+            let upper = old_children.peek().map(|next| next.lower);
+            let nested = match tree {
+                RenameTree::Inode(_) => {
+                    let count = upper.map_or(pending.len(), |upper| pending.partition_point(|row| row.number < upper.number));
+                    let (wanted, remaining) = pending.split_at(count);
+                    pending = remaining;
+                    (!wanted.is_empty()).then_some(RenameTree::Inode(wanted))
+                }
+                RenameTree::Directory(plan) if child.lower <= plan.lower && upper.is_none_or(|upper| plan.lower < upper) => {
+                    verified_dir = true;
+                    Some(RenameTree::Directory(plan))
+                }
+                RenameTree::Directory(_) => None,
+            };
+            if let Some(nested) = nested {
+                verify_rename_path(sb, mount, geometry, (child.address, replacement.address), nested, rest, changes)?;
+            } else if child.address != replacement.address {
+                return Err(euclean());
+            }
+        }
+        if new_children.next().is_some() || !pending.is_empty() || (index == Index::Directory && !verified_dir) {
+            return Err(euclean());
+        }
+        return Ok(());
+    }
+
+    let (slot, rows) = match tree {
+        RenameTree::Inode(wanted) => {
+            let leaf = InodeLeaf::decode(new_page, after, START, geometry.capacity).map_err(|_| euclean())?;
+            let slot = mount.inode_index(leaf.records().next().ok_or(euclean())?.number)?;
+            let span = inode_leaf_range(mount, slot);
+            if span.start != slot || mount.inodes[slot].leaf() != before || leaf.records().len() != span.len() {
+                return Err(euclean());
+            }
+            let mut wanted = wanted.iter().peekable();
+            for (record, cached) in leaf.records().zip(&mount.inodes[span.clone()]) {
+                let expected = wanted.next_if(|row| row.number == cached.record.number).copied().unwrap_or(cached.record);
+                if record != expected || leaf.fits_timestamps() != cached.fits_timestamps() {
+                    return Err(euclean());
+                }
+            }
+            if wanted.next().is_some() { return Err(euclean()); }
+            (slot, span.len())
+        }
+        RenameTree::Directory(plan) => {
+            let leaf = DirectoryLeaf::decode(new_page, after, START, geometry.capacity).map_err(|_| euclean())?;
+            let slot = mount.directory_slot(plan.lower.number, plan.lower.name).map_err(|_| euclean())?;
+            if before != plan.address || leaf.records().len() != plan.rows.len()
+                || leaf.records().zip(&plan.rows).any(|(row, expected)| row.key() != expected.key() || row.inode != expected.inode)
+            {
+                return Err(euclean());
+            }
+            (slot, plan.rows.len())
+        }
+    };
+    changes.push(RenamePathEdit { before, after, level: 0, slot, rows }, GFP_KERNEL)?;
+    Ok(())
+}
+
+fn rename_page_claims(
+    prior: &[PagedClaim],
+    path: &[RenamePathEdit],
+    kind: Index,
+    delta: &mut ClaimDelta,
+) -> Result<KVVec<PagedClaim>> {
+    let mut removed = KVVec::new();
+    let mut added = KVVec::new();
+    for edit in path {
+        removed.push(edit.before, GFP_KERNEL)?;
+        let claim = PagedClaim::metadata(edit.after, kind as u32);
+        added.push(claim, GFP_KERNEL)?;
+        delta.added.push(claim, GFP_KERNEL)?;
+        delta.retired.push(edit.before..edit.before + PAGE as u64, GFP_KERNEL)?;
+        delta.retained_metadata_bytes += PAGE as u64;
+    }
+    removed.sort_unstable();
+    sort_paged_claims(&mut added);
+    let mut kept = KVVec::with_capacity(prior.len(), GFP_KERNEL)?;
+    let mut other = prior;
+    let mut remove = removed.iter().copied().peekable();
+    let mut insert = added.iter().copied().peekable();
+    while let Some(offset) = remove.peek().copied().into_iter().chain(insert.peek().map(|claim| claim.offset)).min() {
+        let split = other.partition_point(|claim| claim.offset < offset);
+        kept.extend_from_slice(&other[..split], GFP_KERNEL)?;
+        other = &other[split..];
+        if remove.next_if_eq(&offset).is_some() {
+            if other.first() != Some(&PagedClaim::metadata(offset, kind as u32)) {
+                return Err(euclean());
+            }
+            other = &other[1..];
+        }
+        if let Some(claim) = insert.next_if(|claim| claim.offset == offset) {
+            kept.push(claim, GFP_KERNEL)?;
+        }
+    }
+    kept.extend_from_slice(other, GFP_KERNEL)?;
+    Ok(kept)
+}
+
+// SAFETY: The caller pins the device and owns the exclusive checkpoint slot.
+#[inline(never)]
+unsafe fn prepare_local_rename(
+    sb: *mut c_void,
+    mount: &mut IndexedMount,
+    next: IndexedCheckpoint,
+    records: &[InodeRecord],
+    edits: &[DirectoryEdit<'_>],
+    scratch: &mut Buffer,
+    prepared: *mut *mut IndexedUpdate,
+) -> Result<bool> {
+    let Some(free) = &mount.current_gaps else { return Ok(false) };
+    if mount.claim_segments.0.len() >= 128 || records.len() != 2 {
+        return Ok(false);
+    }
+    let inode_height = usize::from(mount.inode_height);
+    let directory_height = mount.directory_branches.iter().rposition(|level| !level.is_empty()).map_or(1, |level| level + 2);
+    if 2 * inode_height.max(directory_height) > scratch.bytes_mut().len() / PAGE
+        || (inode_height > 1 && mount.inode_branches.get(inode_height - 1).is_none_or(|level| level.is_empty()))
+    {
+        return Ok(false);
+    }
+    let Some(plan) = plan_directory_leaf(mount, edits)? else { return Ok(false) };
+    if plan.new_lower.is_some() { return Ok(false); }
+    // The fast path installs the new leaf into the same slots and name span.
+    let slot = mount.directory_slot(plan.lower.number, plan.lower.name).map_err(|_| euclean())?;
+    let count = directory_leaf_len(&mount.entries[slot..]);
+    if count != plan.rows.len() { return Ok(false); }
+    let old_rows = &mount.entries[slot..slot + count];
+    let first = old_rows.first().ok_or(euclean())?;
+    let last = old_rows.last().ok_or(euclean())?;
+    let name_start = first.start;
+    let name_len = last.start + usize::from(last.len) - name_start;
+    if plan.rows.iter().map(|row| row.name.len()).sum::<usize>() != name_len { return Ok(false); }
+
+    let geometry = extent_wire::Geometry::new(START, next.capacity, next.sequence)?;
+    let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
+    let (mut inode_path, mut directory_path) = (KVVec::new(), KVVec::new());
+    verify_rename_path(sb, mount, geometry, (mount.checkpoint.inode_root, next.inode_root), RenameTree::Inode(records), pages, &mut inode_path)?;
+    verify_rename_path(sb, mount, geometry, (mount.checkpoint.directory_root, next.directory_root), RenameTree::Directory(&plan), pages, &mut directory_path)?;
+    let leaf = directory_path.last().ok_or(euclean())?.after;
+    let mut names = KVVec::with_capacity(name_len, GFP_KERNEL)?;
+    let mut directory = KVVec::with_capacity(count, GFP_KERNEL)?;
+    for (index, row) in plan.rows.iter().enumerate() {
+        let parent_slot = u32::try_from(mount.inode_index(row.parent)?).map_err(|_| euclean())?;
+        let inode_slot = u32::try_from(mount.inode_index(row.inode)?).map_err(|_| euclean())?;
+        directory.push(Name { leaf, parent: row.parent, inode: row.inode, parent_slot, inode_slot,
+            start: name_start + names.len(), len: row.name.len() as u8, leaf_remaining: (count - index) as u8 }, GFP_KERNEL)?;
+        names.extend_from_slice(row.name, GFP_KERNEL)?;
+    }
+    drop(plan);
+    let mut delta = ClaimDelta::default();
+    let inode_pages = rename_page_claims(&mount.inode_pages, &inode_path, Index::Inode, &mut delta)?;
+    let directory_pages = rename_page_claims(&mount.directory_pages, &directory_path, Index::Directory, &mut delta)?;
+    delta.retired.sort_unstable_by_key(|row| row.start);
+    sort_paged_claims(&mut delta.added);
+    let (claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
+    let Some((space, gaps, current_gaps)) = merge_retained_gaps(free, |_| false, &delta, claims.payload, next.capacity)? else {
+        return Ok(false);
+    };
+    let patch = mount.claim_segments.stage(&claims.sorted, &delta)?;
+    mount.claim_segments.0.reserve(patch.len(), GFP_KERNEL)?;
+    let mut inodes = KVVec::new();
+    inodes.extend_from_slice(records, GFP_KERNEL)?;
+    let staged = KBox::new(IndexedUpdate {
+        current: mount.checkpoint, next, attribute_roots: mount.attribute_root.map(|root| (root, root)),
+        changes: IndexedChanges::Rename(LocalRename {
+            inode_path, directory_path, inodes, directory, names, directory_slot: slot, name_start,
+            inode_pages, directory_pages, patch, space, gaps, current_gaps,
+        }),
+        slot: Buffer::new(PAGE)?, deferred_chunks: 0, deferred_bytes: 0,
+    }, GFP_KERNEL)?;
+    // SAFETY: The caller owns the output and takes ownership of the update.
+    unsafe { prepared.write(KBox::into_raw(staged)) };
+    Ok(true)
+}
+
 #[no_mangle]
 unsafe extern "C" fn cfs_prepare_indexed_rename(
     sb: *mut c_void,
@@ -7071,6 +7390,12 @@ unsafe extern "C" fn cfs_prepare_indexed_rename(
             ..current
         };
         // SAFETY: C pins the device, serializes staging, and lends the output.
+        if !exchange && other.is_none() && !source_is_dir && old_parent == new_parent
+            && old_name.len() == new_name.len() && unsafe { cfs_indexed_cache_namespace_leaves() }
+            && unsafe { prepare_local_rename(sb, mount, next, &rows, edits, scratch, prepared) }?
+        {
+            return Ok(());
+        }
         unsafe { prepare_indexed_root_update(sb, mount, next, attribute_root, &[], !source_is_dir && !target_is_dir, scratch, prepared)? };
         Ok(())
     });
