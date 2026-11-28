@@ -1618,7 +1618,7 @@ fn replace_inode_page_claims(
 enum InodeDeltaKind {
     Update,
     PunchAll,
-    PunchRange { first: u32, last: u32, surviving_end: Option<u64> },
+    RemoveRange { first: u32, last: u32, surviving_end: Option<u64>, shrink: bool },
     Append,
     Retire,
 }
@@ -4156,16 +4156,23 @@ enum IndexedChanges {
     Reclaim { gaps: PagedGaps, space: PagedSpace },
 }
 
-fn declared_punch_range_invalid(
+fn declared_extent_removal_invalid(
     first: u32,
     last: u32,
     surviving_end: Option<u64>,
+    shrink: bool,
     prior: &MountedInode,
     expected: InodeRecord,
     edits: &[IndexedExtentEdit],
 ) -> bool {
     let chunk = format::CHUNK as u64;
-    if first > last || expected.size != prior.record.size || edits.is_empty() {
+    let size_valid = if shrink {
+        surviving_end.is_some() && expected.size == u64::from(first) * chunk
+            && expected.size < prior.record.size
+    } else {
+        expected.size == prior.record.size
+    };
+    if first > last || !size_valid || edits.is_empty() {
         return true;
     }
     if let Some(surviving_end) = surviving_end {
@@ -4260,8 +4267,8 @@ unsafe fn prepare_indexed_write_delta(
         {
             return Err(euclean());
         }
-        if let InodeDeltaKind::PunchRange { first, last, surviving_end } = kind {
-            if declared_punch_range_invalid(first, last, surviving_end, &prior, expected, edits) {
+        if let InodeDeltaKind::RemoveRange { first, last, surviving_end, shrink } = kind {
+            if declared_extent_removal_invalid(first, last, surviving_end, shrink, &prior, expected, edits) {
                 return Err(euclean());
             }
             if let Some(end) = surviving_end {
@@ -4269,7 +4276,8 @@ unsafe fn prepare_indexed_write_delta(
             }
         }
         let payload_limit = if punch_all { 0 } else { size };
-        let clipped = payload_limit < prior.payload_end;
+        let explicit_range = matches!(kind, InodeDeltaKind::RemoveRange { .. });
+        let clipped = !explicit_range && payload_limit < prior.payload_end;
         if clipped && (punch_all || size == 0 && edits.len() > 1) {
             if edits.len() as u64 != prior.payload.raw + prior.payload.zstd {
                 return Err(euclean());
@@ -4317,7 +4325,7 @@ unsafe fn prepare_indexed_write_delta(
                 }
                 inode.payload_end = 0;
             }
-        } else if !edits.is_empty() && expected.size < prior.record.size {
+        } else if !explicit_range && !edits.is_empty() && expected.size < prior.record.size {
             return Err(euclean());
         }
         let old_path = &verified.replaced[..verified.height];
@@ -4346,7 +4354,7 @@ unsafe fn prepare_indexed_write_delta(
                     || next_extent.is_some_and(|(key, extent)| {
                         key != old_key || (!clipped && extent.visible < old.visible)
                     })
-                    || (next_extent.is_none() && !clipped && !matches!(kind, InodeDeltaKind::PunchRange { .. }))
+                    || (next_extent.is_none() && !clipped && !explicit_range)
                 {
                     return Err(euclean());
                 }
@@ -5042,7 +5050,7 @@ unsafe extern "C" fn cfs_apply_update_indexed(
                 let index = write.metadata.edited;
                 install_inode_checkpoint(mount, next, write.metadata, (write.kind == InodeDeltaKind::Append).then_some(write.inode));
                 match write.kind {
-                    InodeDeltaKind::Update | InodeDeltaKind::PunchAll | InodeDeltaKind::PunchRange { .. } => {
+                    InodeDeltaKind::Update | InodeDeltaKind::PunchAll | InodeDeltaKind::RemoveRange { .. } => {
                         mount.inodes[index].payload = write.inode.payload;
                         mount.inodes[index].payload_end = write.inode.payload_end;
                     }
@@ -5399,7 +5407,7 @@ unsafe fn stage_indexed_remove_extent_leaf_rows(
     };
     let (pages, staging) = scratch.bytes_mut().as_chunks_mut::<PAGE>().0.split_at_mut(WALK_PAGES + 1);
     let (first_chunk, last_chunk) = match kind {
-        InodeDeltaKind::PunchRange { first, last, .. } => (first, last),
+        InodeDeltaKind::RemoveRange { first, last, .. } => (first, last),
         _ => (0, u32::MAX),
     };
     let range = (expected.number, first_chunk)..=(expected.number, last_chunk);
@@ -5415,11 +5423,11 @@ unsafe fn stage_indexed_remove_extent_leaf_rows(
         removed = removed.checked_add(extent_wire::PayloadTotals::from_extent(extent).allocated).ok_or(euclean())?;
         Ok(())
     });
-    if walked == Err(E2BIG) && matches!(kind, InodeDeltaKind::PunchRange { .. }) {
+    if walked == Err(E2BIG) && matches!(kind, InodeDeltaKind::RemoveRange { .. }) {
         return Ok(None);
     }
     walked?;
-    if let InodeDeltaKind::PunchRange { .. } = kind {
+    if let InodeDeltaKind::RemoveRange { .. } = kind {
         if count == 0 {
             return Ok(None);
         }
@@ -5492,7 +5500,7 @@ unsafe fn stage_indexed_remove_extent_leaf_rows(
     extent_wire::walk_inode_range(extent_root, successor, range, pages, read, |_, _| {
         Err::<(), _>(euclean())
     })?;
-    if let InodeDeltaKind::PunchRange { first, surviving_end: Some(end), .. } = &mut kind {
+    if let InodeDeltaKind::RemoveRange { first, surviving_end: Some(end), .. } = &mut kind {
         // The bounded tail case needs the last surviving mapping to keep
         // subsequent writes and seeks consistent with the new extent tree.
         *end = 0;
@@ -5617,22 +5625,26 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
                 return Ok(());
             }
         }
+        let shrink_tail = local_resize && offset != 0 && offset < payload_end;
         let punch_tail = offset < payload_end && punch_end >= payload_end;
-        if local_edit && offset < punch_end && offset.is_multiple_of(chunk)
-            && if punch_tail {
-                offset != 0 && mappings <= MAX_INDEXED_WRITE_BATCH_CHUNKS as u64
-            } else {
-                punch_end < payload_end && punch_end.is_multiple_of(chunk)
-            }
+        let remove_tail = shrink_tail || punch_tail;
+        let interior_punch = offset < punch_end && punch_end < payload_end
+            && punch_end.is_multiple_of(chunk);
+        if local_edit && offset.is_multiple_of(chunk)
+            && (interior_punch || (remove_tail && offset != 0
+                && mappings <= MAX_INDEXED_WRITE_BATCH_CHUNKS as u64))
         {
             let first = u32::try_from(offset / chunk).map_err(|_| EFBIG)?;
-            let last = if punch_tail {
+            let last = if remove_tail {
                 u32::MAX
             } else {
                 u32::try_from(punch_end / chunk - 1).map_err(|_| EFBIG)?
             };
-            let expected = InodeRecord { mtime_ns: now_ns, ctime_ns: now_ns, ..inode };
-            let kind = InodeDeltaKind::PunchRange { first, last, surviving_end: punch_tail.then_some(0) };
+            let size = if shrink_tail { offset } else { inode.size };
+            let expected = InodeRecord { size, mtime_ns: now_ns, ctime_ns: now_ns, ..inode };
+            let kind = InodeDeltaKind::RemoveRange {
+                first, last, surviving_end: remove_tail.then_some(0), shrink: shrink_tail,
+            };
             // SAFETY: The checkpoint slot and snapshot lock pin the reservations.
             if let Some((staged, blocks)) = unsafe {
                 stage_indexed_remove_extent_leaf_rows(sb, mount, expected, 0, kind, scratch)?
