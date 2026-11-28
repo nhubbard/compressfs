@@ -1571,6 +1571,18 @@ fn local_inode_retirement(mount: &IndexedMount, index: usize) -> bool {
         && suffix.iter().all(|inode| !directory(inode.record))
 }
 
+fn local_inode_append(mount: &IndexedMount, last: usize) -> bool {
+    if inode_leaf_range(mount, last).len() < inode_page::MAX_RECORDS {
+        return true;
+    }
+    let Some(parent) = mount.inode_branches.get(1).and_then(|level| level.last()) else {
+        return false;
+    };
+    let leaves = &mount.inode_branches[0];
+    let first = leaves.partition_point(|leaf| leaf.first_entry < parent.first_entry);
+    (1..namespace_tree::MAX_INODE_CHILDREN).contains(&(leaves.len() - first))
+}
+
 fn verify_inode_leaf_edit(
     mount: &IndexedMount,
     edited: usize,
@@ -1659,6 +1671,8 @@ fn verify_indexed_write_inode(
     let mut old_path = [0; WALK_PAGES];
     let mut new_path = [0; WALK_PAGES];
     let height = usize::from(mount.inode_height);
+    let add_leaf = kind == InodeDeltaKind::Append
+        && inode_leaf_range(mount, index).len() >= inode_page::MAX_RECORDS;
     let drop_leaf = kind == InodeDeltaKind::Retire && inode_leaf_range(mount, index).len() == 1;
     if height == 0 || height > WALK_PAGES {
         return Err(euclean());
@@ -1725,6 +1739,12 @@ fn verify_indexed_write_inode(
                 continue;
             }
             let candidate = children.next().ok_or(euclean())?;
+            if add_leaf && level == 1 {
+                if candidate != prior {
+                    return Err(euclean());
+                }
+                continue;
+            }
             if prior.lower == selected.lower {
                 if candidate.lower != prior.lower {
                     return Err(euclean());
@@ -1733,6 +1753,22 @@ fn verify_indexed_write_inode(
             } else if candidate != prior {
                 return Err(euclean());
             }
+        }
+        if add_leaf && level == 1 {
+            let appended = children.next().ok_or(euclean())?;
+            if appended.lower.number != expected.number || children.next().is_some()
+                || selected.address != mount.inodes[index].leaf()
+            {
+                return Err(euclean());
+            }
+            new = appended.address;
+            new_path[depth + 1] = new;
+            read_page(new, old_page)?;
+            let leaf = InodeLeaf::decode(old_page, new, START, next.capacity).map_err(|_| euclean())?;
+            if !leaf.fits_timestamps() || !leaf.records().eq(core::iter::once(expected)) {
+                return Err(euclean());
+            }
+            break;
         }
         if children.next().is_some() {
             return Err(euclean());
@@ -3873,7 +3909,7 @@ unsafe fn prepare_indexed_attrs(
         attribute_roots: mount.attribute_root.map(|root| (root, root)),
         changes: IndexedChanges::Attributes(IndexedAttributeEdits {
             inode_path: KVVec::new(),
-            edited, new_leaf, expected, inode_pages, claims: Some(claims), gaps, current_gaps, space,
+            edited, new_leaf, appended_leaf: false, expected, inode_pages, claims: Some(claims), gaps, current_gaps, space,
         }),
         slot: Buffer::new(PAGE)?,
         deferred_chunks: 0,
@@ -4157,6 +4193,7 @@ struct IndexedAttributeEdits {
     inode_path: KVVec<u64>,
     edited: usize,
     new_leaf: u64,
+    appended_leaf: bool,
     expected: InodeRecord,
     inode_pages: KVVec<PagedClaim>,
     claims: Option<PagedClaims>,
@@ -4360,7 +4397,12 @@ unsafe fn prepare_indexed_write_delta(
         } else if !explicit_range && !edits.is_empty() && expected.size < prior.record.size {
             return Err(euclean());
         }
-        let old_path = &verified.replaced[..verified.height];
+        let appended_leaf = kind == InodeDeltaKind::Append && verified.replaced[verified.height - 1] == 0;
+        if appended_leaf {
+            mount.inode_branches[0].reserve(1, GFP_KERNEL)?;
+        }
+        let old_height = verified.height - usize::from(appended_leaf);
+        let old_path = &verified.replaced[..old_height];
         let new_height = verified.height - usize::from(verified.leaf == 0);
         let new_path = &verified.added[..new_height];
         let inode_pages = replace_inode_page_claims(mount, old_path, new_path)?;
@@ -4372,7 +4414,7 @@ unsafe fn prepare_indexed_write_delta(
         for (claim, &offset) in added.iter_mut().zip(new_path) {
             *claim = PagedClaim::metadata(offset, Index::Inode as u32);
         }
-        let removed = &mut removed[..verified.height];
+        let removed = &mut removed[..old_height];
         let added = &mut added[..new_height];
         sort_paged_claims(removed);
         sort_paged_claims(added);
@@ -4485,7 +4527,8 @@ unsafe fn prepare_indexed_write_delta(
             kind,
             metadata: IndexedAttributeEdits {
                 inode_path,
-                edited: verified.index, new_leaf: verified.leaf, expected, inode_pages, claims, gaps, current_gaps, space,
+                edited: verified.index, new_leaf: verified.leaf, appended_leaf,
+                expected, inode_pages, claims, gaps, current_gaps, space,
             },
             totals,
             orphan_bytes,
@@ -4542,6 +4585,11 @@ fn install_inode_checkpoint(
             leaves.truncate(leaves.len() - 1);
         }
         for (level, &address) in mount.inode_branches.iter_mut().skip(usize::from(dropped_leaf)).zip(attrs.inode_path.iter().rev()) {
+            if attrs.appended_leaf && address == attrs.new_leaf {
+                level.push(NamespaceBranch { first_entry: mount.inodes.len(), address }, GFP_KERNEL)
+                    .expect("reserved appended inode leaf");
+                continue;
+            }
             if let Some(slot) = level.partition_point(|branch| branch.first_entry <= attrs.edited).checked_sub(1) {
                 level[slot].address = address;
             }
@@ -4556,7 +4604,7 @@ fn install_inode_checkpoint(
     if appended.is_none() {
         mount.inodes[attrs.edited].record = attrs.expected;
     }
-    let leaf = inode_leaf_range(mount, attrs.edited);
+    let leaf = if attrs.appended_leaf { 0..0 } else { inode_leaf_range(mount, attrs.edited) };
     mount.spare_inodes.advance(previous_sequence, next.sequence, leaf.clone());
     if !dropped_leaf {
         for inode in &mut mount.inodes[leaf] {
@@ -7162,7 +7210,7 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
         let local_tmpfile = name.is_none() && attribute_root == mount.attribute_root
             && mount.totals.is_some()
             && mount.inodes.len().checked_sub(1).is_some_and(|last| {
-                inode_leaf_range(mount, last).len() < inode_page::MAX_RECORDS
+                local_inode_append(mount, last)
             })
             // SAFETY: The policy is immutable for this mount.
             && unsafe { cfs_indexed_cache_namespace_leaves() };
@@ -8157,7 +8205,7 @@ unsafe fn stage_local_inode_metadata(
         attribute_roots: mount.attribute_root.map(|old| (old, root.unwrap_or(old))),
         changes: IndexedChanges::LocalMetadata {
             metadata: IndexedAttributeEdits {
-                inode_path, edited: edit.index, new_leaf: edit.leaf, expected,
+                inode_path, edited: edit.index, new_leaf: edit.leaf, appended_leaf: false, expected,
                 inode_pages, claims: None, gaps, current_gaps, space,
             },
             tree,

@@ -16,6 +16,8 @@ const MAGIC: &[u8; 8] = b"CFSIDX01";
 const HEADER: usize = 32;
 const CRC: usize = PAGE_SIZE - 4;
 const PREFIX: usize = 17;
+#[allow(dead_code, reason = "used by the indexed kernel writer")]
+pub(crate) const MAX_INODE_CHILDREN: usize = (CRC - HEADER) / PREFIX;
 pub const MAX_LEVEL: u8 = 8;
 
 #[allow(dead_code, reason = "used by the indexed kernel writer")]
