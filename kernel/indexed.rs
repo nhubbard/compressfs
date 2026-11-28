@@ -5842,7 +5842,7 @@ unsafe fn stage_packed_leaf_batch(
     scratch: &mut Buffer,
     number: u64,
     offset: u64,
-    length: usize,
+    input: &[u8],
     now_ns: i64,
     encoded: Option<&EncodedIndexedWrite>,
     edits: &mut KVVec<IndexedExtentEdit>,
@@ -5851,6 +5851,7 @@ unsafe fn stage_packed_leaf_batch(
     // Leave room for an unaligned first sector in the native write window.
     const MAX_PAYLOAD: u64 = 63 * PAGE as u64;
     let current = mount.checkpoint;
+    let length = input.len();
     let full_chunks = length / CHUNK;
     let Some(encoded) = encoded.filter(|batch| batch.start == 0 && batch.merged.is_none()
         && batch.chunks.len() >= full_chunks)
@@ -5885,9 +5886,15 @@ unsafe fn stage_packed_leaf_batch(
     } else {
         full_chunks
     };
+    let allocated_bytes = |frame: &EncodedIndexedChunk| {
+        frame.payload.as_ref().map_or_else(
+            || (frame.stored as u64).next_multiple_of(extent_wire::PACKED_ALIGNMENT),
+            |(_, bytes)| *bytes,
+        )
+    };
     let mut total_bytes = 0;
     let count = encoded.chunks.iter().take(path.same_leaf_prefix(eligible)).take_while(|frame| {
-        let Some((_, bytes)) = frame.payload.as_ref() else { return false };
+        let bytes = allocated_bytes(frame);
         if total_bytes + bytes > MAX_PAYLOAD {
             return false;
         }
@@ -5918,7 +5925,7 @@ unsafe fn stage_packed_leaf_batch(
     let mut allocated = inode.record.allocated;
     for (index, frame) in encoded.chunks[..count].iter().enumerate() {
         let key = (number, first.1.checked_add(index as u32).ok_or(EFBIG)?);
-        let (_, bytes) = frame.payload.as_ref().ok_or(euclean())?;
+        let bytes = allocated_bytes(frame);
         let old = path.inode_rows().find_map(|(at, old)| (at == key).then_some(old));
         if old.is_some_and(|extent| {
             u64::from(key.1) * CHUNK as u64 + u64::from(extent.visible) > inode.record.size
@@ -5926,17 +5933,24 @@ unsafe fn stage_packed_leaf_batch(
             return Err(euclean());
         }
         allocated = allocated.checked_sub(old.map_or(0, |extent| extent.allocated()))
-            .and_then(|allocated| allocated.checked_add(*bytes)).ok_or(euclean())?;
+            .and_then(|allocated| allocated.checked_add(bytes)).ok_or(euclean())?;
         let visible = (length - index * CHUNK).min(CHUNK) as u32;
+        let codec = if frame.payload.is_some() {
+            super::disk_v2::ZSTD
+        } else {
+            if frame.stored != visible as usize {
+                return Err(euclean());
+            }
+            super::disk_v2::RAW
+        };
         let extent = extent_wire::Extent {
             offset: physical, generation: sequence, stored: frame.stored as u32,
-            logical: visible, visible,
-            codec: super::disk_v2::ZSTD | extent_wire::PACKED_CODEC, crc: frame.crc,
+            logical: visible, visible, codec: codec | extent_wire::PACKED_CODEC, crc: frame.crc,
         };
-        if extent.allocated() != *bytes {
+        if extent.allocated() != bytes {
             return Err(euclean());
         }
-        let reservation = plan.payload_subrange(physical, *bytes, index == 0).ok_or(euclean())?;
+        let reservation = plan.payload_subrange(physical, bytes, index == 0).ok_or(euclean())?;
         replacements.push((key, extent), GFP_KERNEL)?;
         pending.push(IndexedExtentEdit {
             reservation,
@@ -5952,11 +5966,16 @@ unsafe fn stage_packed_leaf_batch(
     }
     let mut payload = Buffer::new(total_bytes as usize)?;
     let mut at = 0;
-    for frame in &encoded.chunks[..count] {
-        let (frame, bytes) = frame.payload.as_ref().ok_or(euclean())?;
-        let end = at + *bytes as usize;
-        payload.bytes_mut()[at..end].copy_from_slice(&frame.bytes()[..*bytes as usize]);
-        at = end;
+    for (index, frame) in encoded.chunks[..count].iter().enumerate() {
+        let bytes = allocated_bytes(frame) as usize;
+        let source = if let Some((buffer, _)) = &frame.payload {
+            &buffer.bytes()[..bytes]
+        } else {
+            let start = index * CHUNK;
+            &input[start..start + frame.stored]
+        };
+        payload.bytes_mut()[at..at + source.len()].copy_from_slice(source);
+        at += bytes;
     }
     let staged_pages = plan.metadata().len() + inode_reservations.len();
     let mut batch = IndexedWriteBatch::from_storage(
@@ -6040,7 +6059,7 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
             // SAFETY: The checkpoint lock pins the free map and input.
             if let Some(chunk) = unsafe {
                 stage_packed_leaf_batch(mount, state.sb, scratch, number,
-                    offset, input.len(), now_ns, encoded, &mut edits)?
+                    offset, input, now_ns, encoded, &mut edits)?
             } {
                 accepted = (edits.len() * format::CHUNK).min(input.len());
                 last = Some(chunk);
