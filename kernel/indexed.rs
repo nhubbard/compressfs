@@ -5053,12 +5053,13 @@ unsafe extern "C" fn cfs_publish_update_indexed(
 }
 
 fn indexed_retire_hint(mount: &IndexedMount) -> u64 {
-    let [.., previous, tail] = &mount.inodes[..] else { return 0 };
+    let Some(tail) = mount.inodes.last() else { return 0 };
     let mappings = tail.payload.raw + tail.payload.zstd;
     if tail.links != 0 || tail.payload_end == 0
         || !(1..=MAX_INDEXED_REMOVAL_CHUNKS as u64).contains(&mappings)
-        || !tail.fits_timestamps() || previous.leaf() != tail.leaf() || mount.totals.is_none()
+        || !tail.fits_timestamps() || mount.totals.is_none()
         || mount.attribute_owners.binary_search_by_key(&tail.record.number, |owner| owner.inode).is_ok()
+        || !local_inode_retirement(mount, mount.inodes.len() - 1)
     {
         return 0;
     }
