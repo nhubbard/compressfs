@@ -1341,18 +1341,18 @@ impl ClaimSegments {
     }
 
     fn stage(&self, base: &[PagedClaim], delta: &ClaimDelta) -> Result<KVVec<ClaimSegment>> {
-        let mut numbers = KVVec::new();
-        for range in &delta.retired {
-            numbers.push(range.start >> CLAIM_SEGMENT_SHIFT, GFP_KERNEL)?;
-        }
-        for row in &delta.added {
-            numbers.push(row.offset >> CLAIM_SEGMENT_SHIFT, GFP_KERNEL)?;
-        }
-        numbers.sort_unstable();
+        let mut retired_segments = delta.retired.iter()
+            .map(|range| range.start >> CLAIM_SEGMENT_SHIFT).peekable();
+        let mut added_segments = delta.added.iter()
+            .map(|claim| claim.offset >> CLAIM_SEGMENT_SHIFT).peekable();
         let mut staged = KVVec::new();
-        let mut numbers = numbers.iter().copied().peekable();
-        while let Some(number) = numbers.next() {
-            while numbers.next_if_eq(&number).is_some() {}
+        while let Some(number) = match (retired_segments.peek(), added_segments.peek()) {
+            (Some(retired), Some(added)) if retired <= added => retired_segments.next(),
+            (_, Some(_)) => added_segments.next(),
+            (_, None) => retired_segments.next(),
+        } {
+            while retired_segments.next_if_eq(&number).is_some() {}
+            while added_segments.next_if_eq(&number).is_some() {}
             let previous = self.rows(base, number);
             let start = delta.added.partition_point(|row| row.offset >> CLAIM_SEGMENT_SHIFT < number);
             let end = delta.added.partition_point(|row| row.offset >> CLAIM_SEGMENT_SHIFT <= number);
