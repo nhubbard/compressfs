@@ -73,6 +73,11 @@ If installation is interrupted after the image is published, use
 to reinstall it. Keep the image until the migrated volume has been checked
 and mounted successfully.
 
+Packing and installation show progress on standard error. The tool reports
+metadata checks, payload verification, copying, and checkpoint publication
+as separate stages. Redirected output uses periodic lines.
+
+
 
 ## Build the kernel module
 

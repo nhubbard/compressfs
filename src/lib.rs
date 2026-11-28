@@ -17,6 +17,7 @@ mod checksum;
 #[path = "../format/v1.rs"]
 mod format;
 mod indexed_check;
+mod migration_progress;
 #[path = "../format/indexed_checkpoint.rs"]
 pub mod indexed_checkpoint;
 mod indexed_image;

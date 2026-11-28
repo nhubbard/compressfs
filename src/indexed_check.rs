@@ -12,6 +12,7 @@ use crate::{
         InvalidIndexedCheckpoint,
     },
     inode_page::{InodeLeaf, InodeRecord},
+    migration_progress::{self, Progress},
     namespace_tree::{self, Index},
     paged_wire::DATA_START,
 };
@@ -287,7 +288,7 @@ pub(crate) fn verify(
     retained: &IndexedCheckpoints,
 ) -> io::Result<(NamespaceTotals, extent_tree::AllocationUsage)> {
     let (totals, usage) = verify_layout(file, retained)?;
-    verify_payloads(file, retained, &usage)?;
+    verify_payloads(file, retained, &usage, None)?;
     Ok((totals, usage))
 }
 
@@ -295,7 +296,9 @@ fn verify_payloads(
     file: &File,
     retained: &IndexedCheckpoints,
     usage: &extent_tree::AllocationUsage,
+    label: Option<&str>,
 ) -> io::Result<()> {
+    let mut progress = label.map(|label| Progress::new(label, usage.payloads, "payloads"));
     let mut decoded = vec![0; CHUNK];
     let mut decoder = crate::codec::Decoder::default();
     let mut sequences = [retained.current.sequence; 2];
@@ -305,8 +308,18 @@ fn verify_payloads(
     usage.verify_payloads(
         sequences,
         |offset, bytes| file.read_exact_at(bytes, offset),
-        |extent, bytes| verify_paged_payload_bytes(extent, bytes, &mut decoded, &mut decoder),
-    )
+        |extent, bytes| {
+            verify_paged_payload_bytes(extent, bytes, &mut decoded, &mut decoder)?;
+            if let Some(progress) = &mut progress {
+                progress.advance(1);
+            }
+            Ok(())
+        },
+    )?;
+    if let Some(progress) = progress {
+        progress.finish();
+    }
+    Ok(())
 }
 
 pub(crate) fn read_link_target(
@@ -545,8 +558,20 @@ pub(crate) fn verify_attributes(
     current: AttributeCheckpoint,
     previous: Option<AttributeCheckpoint>,
 ) -> io::Result<(NamespaceTotals, extent_tree::AllocationUsage)> {
+    verify_attributes_with_progress(file, current, previous, None)
+}
+
+pub(crate) fn verify_attributes_with_progress(
+    file: &File,
+    current: AttributeCheckpoint,
+    previous: Option<AttributeCheckpoint>,
+    label: Option<&str>,
+) -> io::Result<(NamespaceTotals, extent_tree::AllocationUsage)> {
+    if let Some(label) = label {
+        migration_progress::stage(&format!("{label} metadata"));
+    }
     let (retained, totals, usage) = attribute_layout(file, current, previous, false, FileSelection::None, true)?;
-    verify_payloads(file, &retained, &usage)?;
+    verify_payloads(file, &retained, &usage, label)?;
     Ok((totals, usage))
 }
 
@@ -1276,7 +1301,8 @@ pub(crate) fn pack_copy(
 fn rebuild_copy(
     file: &File, capacity: u64, output: &std::path::Path, pack: bool, recompress: bool,
 ) -> io::Result<()> {
-    let (selected, attributes) = if pack {
+    let (selected, attributes, payloads) = if pack {
+        migration_progress::stage("Checking source metadata");
         let require_healthy = || crate::invalid("packing requires a healthy indexed checkpoint set");
         match load(file, capacity) {
             Err(error) if unsupported_fields(&error) => {
@@ -1284,16 +1310,18 @@ fn rebuild_copy(
                 if degraded {
                     return Err(require_healthy());
                 }
-                verify_attribute_allocations(file, current, previous)?;
-                (current.base, Some(current))
+                let usage = verify_attribute_allocations(file, current, previous)?;
+                let payload = usage.payload_per_root[usize::from(previous.is_some())];
+                (current.base, Some(current), payload.raw + payload.zstd)
             }
             result => {
                 let retained = result?;
                 if retained.degraded {
                     return Err(require_healthy());
                 }
-                verify_layout(file, &retained)?;
-                (retained.current, None)
+                let (_, usage) = verify_layout(file, &retained)?;
+                let payload = usage.payload_per_root[usize::from(retained.previous.is_some())];
+                (retained.current, None, payload.raw + payload.zstd)
             }
         }
     } else {
@@ -1307,9 +1335,9 @@ fn rebuild_copy(
                     pair.1.filter(|slot| slot.base == retained.current)
                         .ok_or_else(|| malformed("missing selected attribute checkpoint"))?
                 };
-                (selected.base, Some(selected))
+                (selected.base, Some(selected), 0)
             }
-            result => (result?.0.current, None),
+            result => (result?.0.current, None, 0),
         }
     };
     let capacity = selected.capacity;
@@ -1363,6 +1391,11 @@ fn rebuild_copy(
         let mut decoder = crate::codec::Decoder::default();
         let mut encoder = crate::codec::Encoder::default();
         let mut encoded = if recompress { vec![0; MAX_STORED] } else { Vec::new() };
+        let mut progress = pack.then(|| Progress::new(
+            if recompress { "Packing and recompressing" } else { "Packing payloads" },
+            payloads,
+            "payloads",
+        ));
         extent_tree::walk_with_geometry(
             selected.extent_root,
             selected.geometry()?,
@@ -1441,9 +1474,16 @@ fn rebuild_copy(
                     .checked_add(blocks)
                     .ok_or_else(|| malformed("salvage inode allocation count overflow"))?;
                 offset = end;
+                if let Some(progress) = &mut progress {
+                    progress.advance(1);
+                }
                 Ok(())
             },
         )?;
+        if let Some(progress) = progress {
+            progress.finish();
+            migration_progress::stage("Writing and flushing packed metadata");
+        }
         if !pack && damage.is_empty() && attributes.is_none() {
             return Err(crate::invalid("no damaged indexed payloads to salvage"));
         }
@@ -1517,7 +1557,8 @@ fn rebuild_copy(
             if load_attributes(destination, capacity, true)? != (current, Some(first), false) {
                 return Err(malformed("indexed attribute salvage readback mismatch"));
             }
-            verify_attributes(destination, current, Some(first))?;
+            verify_attributes_with_progress(destination, current, Some(first),
+                pack.then_some("Verifying packed image"))?;
             return Ok(());
         }
         let expected = IndexedCheckpoints {

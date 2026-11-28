@@ -9,6 +9,7 @@ use crate::{
     indexed_checkpoint::{AttributeCheckpoint, IndexedCheckpoint, IndexedCheckpoints, IndexedFormat},
     inode_page::{InodeLeaf, InodeRecord, MAX_LINK_TARGET, MAX_RECORDS},
     invalid,
+    migration_progress::{self, Progress},
     namespace_tree::{self, Branch, Child, Index, Key, MAX_LEVEL},
     paged_image::{encode_payload_aligned, mapped_chunks},
     paged_wire::{publish_slot, PublishFailure, DATA_START},
@@ -1296,7 +1297,7 @@ fn install_packed_image(image: &Path, device: &File, capacity: u64) -> io::Resul
     if current.base.format != IndexedFormat::Packed || current.base.capacity > capacity {
         return Err(invalid("packed image does not fit the target device"));
     }
-    let (_, usage) = indexed_check::verify_attributes(&input, current, Some(previous))?;
+    let (_, usage) = indexed_check::verify_attributes_with_progress(&input, current, Some(previous), Some("Verifying staging image"))?;
     let mut slot = [0; PAGE_SIZE];
     for address in [0, PAGE_SIZE as u64] {
         device.read_exact_at(&mut slot, address)?;
@@ -1308,11 +1309,14 @@ fn install_packed_image(image: &Path, device: &File, capacity: u64) -> io::Resul
         }
     }
 
+    let mut buffer = vec![0; 4 * 1024 * 1024];
+    let total = usage.allocated_ranges().map(|range| range.end - range.start).sum();
     // Flush both invalidated slots before overwriting any reachable allocation.
     // The verified source image can be installed again after an interruption.
+    migration_progress::stage("Preparing target checkpoint slots");
     device.write_all_at(&[0; DATA_START as usize], 0)?;
     device.sync_all()?;
-    let mut buffer = vec![0; 4 * 1024 * 1024];
+    let mut progress = Progress::new("Installing packed data", total, "bytes");
     for range in usage.allocated_ranges() {
         let mut offset = range.start;
         while offset < range.end {
@@ -1320,11 +1324,16 @@ fn install_packed_image(image: &Path, device: &File, capacity: u64) -> io::Resul
             input.read_exact_at(&mut buffer[..len], offset)?;
             device.write_all_at(&buffer[..len], offset)?;
             offset += len as u64;
+            progress.advance(len as u64);
         }
     }
+    progress.finish();
+    migration_progress::stage("Flushing target data");
     device.sync_all()?;
     // Verify the copied data before exposing it through either slot.
-    indexed_check::verify_attributes(device, current, Some(previous))?;
+    indexed_check::verify_attributes_with_progress(device, current, Some(previous),
+        Some("Verifying installed data"))?;
+    migration_progress::stage("Publishing target checkpoints");
     for checkpoint in [previous, current] {
         checkpoint.encode(&mut slot)?;
         device.write_all_at(&slot, checkpoint.base.slot_offset())?;
