@@ -2650,9 +2650,12 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 	nofs = memalloc_nofs_save();
 	/*
 	 * Complete chunks are independent of the currently published roots.
-	 * Leave raw deferral decisions to the locked allocator.
+	 * When space is tight, prepare compression even with deferral enabled.
+	 * The locked allocator still decides whether the raw reservation fits.
 	 */
-	if (indexed && input && !READ_ONCE(s->cold_seconds) &&
+	if (indexed && input &&
+	    (!READ_ONCE(s->cold_seconds) ||
+	     READ_ONCE(s->info.free_blocks) <= 2 * (s->info.chunk_size / CFS_BLOCK) + 1) &&
 	    len >= s->info.chunk_size + (round_up(offset, s->info.chunk_size) - offset)) {
 		struct cfs_indexed_encode_slot *slot = cfs_lock_indexed_encoder(s);
 
