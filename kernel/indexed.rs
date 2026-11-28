@@ -223,6 +223,7 @@ struct IndexedMount {
     enforce_acl: bool,
     attribute_allocations: KVVec<AttributeAllocation>,
     attribute_owners: KVVec<AttributeOwner>,
+    attribute_pages: KVVec<PagedClaim>,
     inodes: KVVec<MountedInode>,
     inode_height: u8,
     inode_branches: InodeBranches,
@@ -2411,6 +2412,7 @@ fn load_namespace(
         enforce_acl: false,
         attribute_allocations: KVVec::new(),
         attribute_owners: KVVec::new(),
+        attribute_pages: KVVec::new(),
         inodes: KVVec::new(),
         inode_height: 0,
         inode_branches: KVVec::new(),
@@ -3009,15 +3011,50 @@ fn load_attribute_claims(
     claims: &mut PagedClaims,
     pages: &mut [extent_wire::Page],
 ) -> Result {
+    let attributes = verify_attribute_tree(sb, attribute_root, enforce_acl, mount.checkpoint,
+        |inode| mount.inode(inode), pages)?;
+    claims.sorted.extend_from_slice(&attributes.pages, GFP_KERNEL)?;
+    if !attributes.pages.is_empty() {
+        sort_paged_claims(&mut claims.sorted);
+        if claims.sorted.windows(2).any(|pair| pair[0].end() > pair[1].offset) {
+            return Err(euclean());
+        }
+    }
+    install_attribute_tree(mount, attributes);
+    mount.enforce_acl = enforce_acl;
+    Ok(())
+}
+
+struct VerifiedAttributeTree {
+    root: Option<u64>,
+    pages: KVVec<PagedClaim>,
+    values: KVVec<AttributeAllocation>,
+    owners: KVVec<AttributeOwner>,
+}
+
+fn install_attribute_tree(mount: &mut IndexedMount, attributes: VerifiedAttributeTree) {
+    mount.attribute_root = attributes.root;
+    mount.attribute_pages = attributes.pages;
+    mount.attribute_allocations = attributes.values;
+    mount.attribute_owners = attributes.owners;
+}
+
+fn verify_attribute_tree(
+    sb: *mut c_void,
+    attribute_root: Option<u64>,
+    enforce_acl: bool,
+    checkpoint: IndexedCheckpoint,
+    mut inode: impl FnMut(u64) -> Result<InodeRecord>,
+    pages: &mut [extent_wire::Page],
+) -> Result<VerifiedAttributeTree> {
     use super::attribute_page::{self, Value};
 
-    let checkpoint = mount.checkpoint;
+    let mut metadata = KVVec::new();
     let mut values = KVVec::new();
     let mut owners = KVVec::<AttributeOwner>::new();
     if let Some(attribute_root) = attribute_root.filter(|&root| root != 0) {
         let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
         let mut scratch = Buffer::new(64 * 1024)?;
-        let mut metadata = KVVec::new();
         let mut verified_pages = 0;
         let result = attribute_page::verify_tree(
             attribute_root,
@@ -3038,7 +3075,7 @@ fn load_attribute_claims(
                     // metadata that can affect VFS or LSM permission decisions.
                     return Err(eopnotsupp());
                 }
-                let record = mount.inode(entry.inode).map_err(|_| euclean())?;
+                let record = inode(entry.inode).map_err(|_| euclean())?;
                 if owners.last().is_none_or(|owner| owner.inode != entry.inode) {
                     owners.push(AttributeOwner {
                         inode: entry.inode,
@@ -3052,10 +3089,6 @@ fn load_attribute_claims(
                 Ok(record.mode)
             },
             |range, owner| {
-                let before_end = claims.sorted.partition_point(|claim| claim.offset < range.end);
-                if before_end != 0 && claims.sorted[before_end - 1].end() > range.start {
-                    return Err(euclean());
-                }
                 let kind = if let Some(record) = owner {
                     let Value::External { len, checksum, .. } = record.value else {
                         return Err(euclean());
@@ -3079,18 +3112,13 @@ fn load_attribute_claims(
         // SAFETY: Verification keeps the superblock pinned.
         unsafe { super::cfs_account_indexed_attribute_validation(sb, verified_pages, false) };
         result?;
-        claims.sorted.extend_from_slice(&metadata, GFP_KERNEL)?;
-        sort_paged_claims(&mut claims.sorted);
-        if claims.sorted.windows(2).any(|pair| pair[0].end() > pair[1].offset) {
+        sort_paged_claims(&mut metadata);
+        if metadata.windows(2).any(|pair| pair[0].end() > pair[1].offset) {
             return Err(euclean());
         }
         values.sort_unstable_by_key(|claim| claim.range.start);
     }
-    mount.attribute_root = attribute_root;
-    mount.enforce_acl = enforce_acl;
-    mount.attribute_allocations = values;
-    mount.attribute_owners = owners;
-    Ok(())
+    Ok(VerifiedAttributeTree { root: attribute_root, pages: metadata, values, owners })
 }
 
 fn verify_retained_attribute_values(
@@ -3943,6 +3971,7 @@ fn apply_indexed_update(mount: &mut IndexedMount, mut updated: KBox<IndexedMount
         // The immutable tree keeps the same external value owners.
         updated.attribute_allocations = core::mem::take(&mut mount.attribute_allocations);
         updated.attribute_owners = core::mem::take(&mut mount.attribute_owners);
+        updated.attribute_pages = core::mem::take(&mut mount.attribute_pages);
     }
     if updated.checkpoint.directory_root == mount.checkpoint.directory_root {
         // A staged update can validate an unchanged tree using borrowed
@@ -4083,6 +4112,11 @@ struct IndexedWriteEdits {
 enum IndexedChanges {
     Replace(KBox<IndexedMount>),
     Attributes(IndexedAttributeEdits),
+    AttributeTree {
+        metadata: IndexedAttributeEdits,
+        tree: VerifiedAttributeTree,
+        patch: KVVec<ClaimSegment>,
+    },
     Write(IndexedWriteEdits),
     Reclaim { gaps: PagedGaps, space: PagedSpace },
 }
@@ -4913,6 +4947,11 @@ unsafe extern "C" fn cfs_apply_update_indexed(
         match changes {
             IndexedChanges::Replace(updated) => apply_indexed_update(mount, updated),
             IndexedChanges::Attributes(attrs) => install_inode_checkpoint(mount, next, attrs, None),
+            IndexedChanges::AttributeTree { metadata, tree, patch } => {
+                mount.claim_segments.publish(patch);
+                install_inode_checkpoint(mount, next, metadata, None);
+                install_attribute_tree(mount, tree);
+            }
             IndexedChanges::Write(write) => {
                 mount.claim_segments.publish(write.claim_patch);
                 let index = write.metadata.edited;
@@ -7398,7 +7437,106 @@ unsafe fn stage_attribute_edit(
     drop(offsets);
     let next = IndexedCheckpoint { sequence, inode_root, ..current };
     // SAFETY: C keeps the snapshot locked and the device pinned through validation.
+    if unsafe { stage_local_attribute_tree(sb, mount, next, root, updated, scratch, prepared) }? {
+        return Ok(());
+    }
     unsafe { prepare_indexed_root_update(sb, mount, next, Some(root), &[], false, scratch, prepared) }
+}
+
+// SAFETY: The caller owns the checkpoint slot, the snapshot lock, and the output.
+unsafe fn stage_local_attribute_tree(
+    sb: *mut c_void,
+    mount: &mut IndexedMount,
+    next: IndexedCheckpoint,
+    root: u64,
+    expected: InodeRecord,
+    scratch: &mut Buffer,
+    prepared: *mut *mut IndexedUpdate,
+) -> Result<bool> {
+    let Some(gaps) = &mount.current_gaps else { return Ok(false) };
+    let index = mount.inode_index(expected.number)?;
+    if !mount.inodes[index].fits_timestamps() || mount.claim_segments.0.len() >= 128 {
+        return Ok(false);
+    }
+    // Attribute edits can change permissions and ctime. The established
+    // inode-delta validator proves the rest of the inode tree is identical.
+    let prior = mount.inodes[index].record;
+    if expected != (InodeRecord { mode: expected.mode, ctime_ns: expected.ctime_ns, ..prior })
+        || expected.mode & !0o777 != prior.mode & !0o777
+    {
+        return Ok(false);
+    }
+    let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
+    let edit = verify_indexed_write_inode(sb, mount, next, expected, InodeDeltaKind::Update, pages)?;
+    let tree = verify_attribute_tree(sb, Some(root), mount.enforce_acl, next, |number| {
+        if number == expected.number { Ok(expected) } else { mount.inode(number) }
+    }, pages)?;
+    verify_retained_attribute_values(&tree.values, &mount.attribute_allocations)?;
+
+    let (claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
+    let lookup = |offset| mount.claim_segments.lookup(&claims.sorted, offset);
+    let mut delta = ClaimDelta::default();
+    for &address in &edit.replaced[..edit.height] {
+        let claim = PagedClaim::metadata(address, Index::Inode as u32);
+        if lookup(address) != Some(&claim) {
+            return Err(euclean());
+        }
+        delta.retired.push(address..claim.end(), GFP_KERNEL)?;
+    }
+    for &address in &edit.added[..edit.height] {
+        delta.added.push(PagedClaim::metadata(address, Index::Inode as u32), GFP_KERNEL)?;
+    }
+    for claim in &mount.attribute_pages {
+        if lookup(claim.offset) != Some(claim) {
+            return Err(euclean());
+        }
+        if tree.pages.binary_search_by_key(&claim.offset, |row| row.offset).is_err() {
+            delta.retired.push(claim.offset..claim.end(), GFP_KERNEL)?;
+        }
+    }
+    for &claim in &tree.pages {
+        match lookup(claim.offset) {
+            Some(previous) if previous == &claim && claim.node_kind() == ATTRIBUTE_VALUE_CLAIM => {
+                // Shared external values were also matched by owner, length
+                // and checksum above. Their claims already exist in the map.
+            }
+            Some(_) => return Err(euclean()),
+            None => delta.added.push(claim, GFP_KERNEL)?,
+        }
+    }
+    sort_paged_claims(&mut delta.added);
+    delta.retired.sort_unstable_by_key(|range| range.start);
+    delta.retained_metadata_bytes = delta.retired.iter().map(|range| range.end - range.start).sum();
+    let Some((space, gaps, current_gaps)) = merge_retained_gaps(
+        gaps, |_| false, &delta, claims.payload, next.capacity,
+    )? else {
+        return Ok(false);
+    };
+    let patch = mount.claim_segments.stage(&claims.sorted, &delta)?;
+    let inode_pages = replace_inode_page_claims(mount, &edit.replaced[..edit.height], &edit.added[..edit.height])?;
+    let mut inode_path = KVVec::new();
+    inode_path.extend_from_slice(&edit.added[..edit.height], GFP_KERNEL)?;
+    // Publication consumes these reserved descriptors without allocating.
+    mount.claim_segments.0.reserve(patch.len(), GFP_KERNEL)?;
+    let staged = KBox::new(IndexedUpdate {
+        current: mount.checkpoint,
+        next,
+        attribute_roots: mount.attribute_root.map(|old| (old, root)),
+        changes: IndexedChanges::AttributeTree {
+            metadata: IndexedAttributeEdits {
+                inode_path, edited: edit.index, new_leaf: edit.leaf, expected,
+                inode_pages, claims: None, gaps, current_gaps, space,
+            },
+            tree,
+            patch,
+        },
+        slot: Buffer::new(PAGE)?,
+        deferred_chunks: 0,
+        deferred_bytes: 0,
+    }, GFP_KERNEL)?;
+    // SAFETY: The caller exclusively owns the output and takes the staged update.
+    unsafe { prepared.write(KBox::into_raw(staged)) };
+    Ok(true)
 }
 
 #[no_mangle]
