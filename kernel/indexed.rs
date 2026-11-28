@@ -7680,7 +7680,7 @@ unsafe fn stage_namespace(
                         }
                         let mut changes = KVVec::new();
                         verify_name_edit_path(sb, geometry, (current.directory_root, root),
-                            NameEditTree::Directory(mount, &plan, split == Some(DirectorySplit::Parent)),
+                            NameEditTree::Directory(mount, core::slice::from_ref(&plan), split == Some(DirectorySplit::Parent)),
                             None, directory, &mut changes)?;
                         Ok(Some(changes))
                     }).and_then(Result::transpose);
@@ -8111,6 +8111,7 @@ struct LocalNameEdit {
     created: Option<(MountedInode, usize)>,
     removed_directory: Option<RemovedDirectory>,
     row_shift: isize,
+    interleaf_shift: Option<(usize, isize)>,
     move_prefix: bool,
     payload: extent_wire::PayloadTotals,
     totals: Option<(u64, u64)>,
@@ -8265,6 +8266,17 @@ impl LocalNameEdit {
                 }
             }
         }
+        if let Some((end, shift)) = self.interleaf_shift {
+            // Moving a row between leaves changes the branch positions
+            // between them even though the full edit has zero net rows.
+            for level in &mut mount.directory_branches {
+                let start = level.partition_point(|branch| branch.first_entry <= range.start);
+                let end = level.partition_point(|branch| branch.first_entry <= end);
+                for branch in &mut level[start..end] {
+                    branch.first_entry = branch.first_entry.wrapping_add_signed(shift);
+                }
+            }
+        }
         if let Some(edit) = self.directory_path.iter().find(|edit| edit.level == 1 && edit.before == 0) {
             let branches = &mut mount.directory_branches[0];
             branches.push(NamespaceBranch { first_entry: edit.rows, address: edit.after }, GFP_KERNEL)
@@ -8322,7 +8334,7 @@ struct InodeNameEditView<'a> {
 #[derive(Clone, Copy)]
 enum NameEditTree<'a> {
     Inode(InodeNameEditView<'a>, &'a [InodeRecord], Option<u64>),
-    Directory(&'a IndexedMount, &'a DirectoryLeafPlan<'a>, bool),
+    Directory(&'a IndexedMount, &'a [DirectoryLeafPlan<'a>], bool),
 }
 
 fn verify_name_edit_path(
@@ -8365,7 +8377,7 @@ fn verify_name_edit_path(
         }
         changes.push(NamePathEdit { before, after, level: old.level, slot, rows: 0 }, GFP_KERNEL)?;
         let (sibling_branch, rest) = if let Some(sibling) = sibling {
-            let NameEditTree::Directory(mount, plan, true) = tree else { return Err(euclean()) };
+            let NameEditTree::Directory(mount, [plan], true) = tree else { return Err(euclean()) };
             if old.level != 1 || sibling.address == before || sibling.address == after {
                 return Err(euclean());
             }
@@ -8401,7 +8413,10 @@ fn verify_name_edit_path(
                 }
             }
         }
-        let mut verified_dir = false;
+        let mut directory_plans = match tree {
+            NameEditTree::Directory(_, plans, _) => plans,
+            _ => &[],
+        };
         while let Some(child) = old_children.next() {
             if let NameEditTree::Inode(view, _, Some(number)) = tree {
                 if old.level == 1 && child.lower.number == number {
@@ -8433,14 +8448,20 @@ fn verify_name_edit_path(
                     pending = remaining;
                     (!wanted.is_empty() || removal.is_some()).then_some(NameEditTree::Inode(view, wanted, removal))
                 }
-                NameEditTree::Directory(mount, plan, parent_split) if child.lower <= plan.lower && upper.is_none_or(|upper| plan.lower < upper) => {
-                    verified_dir = true;
-                    Some(NameEditTree::Directory(mount, plan, parent_split))
+                NameEditTree::Directory(mount, _, parent_split) => {
+                    let count = upper.map_or(directory_plans.len(), |upper| {
+                        directory_plans.partition_point(|plan| plan.lower < upper)
+                    });
+                    let (plans, rest) = directory_plans.split_at(count);
+                    directory_plans = rest;
+                    if plans.first().is_some_and(|plan| plan.lower < child.lower) {
+                        return Err(euclean());
+                    }
+                    (!plans.is_empty()).then_some(NameEditTree::Directory(mount, plans, parent_split))
                 }
-                NameEditTree::Directory(..) => None,
             };
             let expected_lower = match nested {
-                Some(NameEditTree::Directory(_, plan, _)) if child.lower == plan.lower => {
+                Some(NameEditTree::Directory(_, [plan, ..], _)) if child.lower == plan.lower => {
                     plan.new_lower.unwrap_or(child.lower)
                 }
                 Some(NameEditTree::Inode(view, _, Some(number))) if child.lower.number == number => {
@@ -8454,7 +8475,7 @@ fn verify_name_edit_path(
                 return Err(euclean());
             }
             if let Some(nested) = nested {
-                let sibling = if let NameEditTree::Directory(_, plan, true) = nested {
+                let sibling = if let NameEditTree::Directory(_, [plan], true) = nested {
                     if old.level == 2 {
                         let split = plan.split.ok_or(euclean())?;
                         let extra = new_children.next().ok_or(euclean())?;
@@ -8471,7 +8492,7 @@ fn verify_name_edit_path(
                     None
                 };
                 verify_name_edit_path(sb, geometry, (child.address, replacement.address), nested, sibling, rest, changes)?;
-                if let NameEditTree::Directory(_, plan, _) = nested {
+                if let NameEditTree::Directory(_, [plan], _) = nested {
                     if let Some(split) = plan.split.filter(|_| old.level == 1) {
                         let extra = new_children.next().ok_or(euclean())?;
                         let right = &plan.rows[split..];
@@ -8512,7 +8533,7 @@ fn verify_name_edit_path(
                 before: 0, after: child.address, level: 0, slot, rows: 0,
             }, GFP_KERNEL)?;
         }
-        if new_children.next().is_some() || !pending.is_empty() || (index == Index::Directory && !verified_dir) {
+        if new_children.next().is_some() || !pending.is_empty() || !directory_plans.is_empty() {
             return Err(euclean());
         }
         return Ok(());
@@ -8568,7 +8589,7 @@ fn verify_name_edit_path(
             if wanted.next().is_some() { return Err(euclean()); }
             (slot, span.len())
         }
-        NameEditTree::Directory(_, plan, _) => {
+        NameEditTree::Directory(_, [plan], _) => {
             let leaf = DirectoryLeaf::decode(new_page, after, START, geometry.capacity).map_err(|_| euclean())?;
             let slot = plan.first_slot;
             let rows = &plan.rows[..plan.split.unwrap_or(plan.rows.len())];
@@ -8579,6 +8600,7 @@ fn verify_name_edit_path(
             }
             (slot, rows.len())
         }
+        NameEditTree::Directory(..) => return Err(euclean()),
     };
     changes.push(NamePathEdit { before, after, level: 0, slot, rows }, GFP_KERNEL)?;
     Ok(())
@@ -8858,18 +8880,42 @@ unsafe fn prepare_local_name_edit(
     {
         return Ok(false);
     }
-    let Some(plan) = plan_directory_leaf(mount, edits)? else { return Ok(false) };
-    // A longer separator can force staging to repack the tree. Local
-    // verification requires the existing shape with only one edited leaf.
-    if plan.split.is_some() != split_staged.is_some()
-        || plan.new_lower.is_some_and(|key| key.name.len() > plan.lower.name.len())
+    enum Plans<'a> {
+        Single([DirectoryLeafPlan<'a>; 1]),
+        Pair([DirectoryLeafPlan<'a>; 2]),
+    }
+    let planned = if let Some(plan) = plan_directory_leaf(mount, edits)? {
+        Plans::Single([plan])
+    } else if change == LocalNameChange::Rename && edits.len() == 2 {
+        let Some(left) = plan_directory_leaf(mount, &edits[..1])? else { return Ok(false) };
+        let Some(right) = plan_directory_leaf(mount, &edits[1..])? else { return Ok(false) };
+        if left.first_slot >= right.first_slot || left.split.is_some() || right.split.is_some() {
+            return Ok(false);
+        }
+        Plans::Pair([left, right])
+    } else {
+        return Ok(false);
+    };
+    let plans = match &planned {
+        Plans::Single(plan) => &plan[..],
+        Plans::Pair(plans) => &plans[..],
+    };
+    // A longer separator can force staging to repack the tree.
+    if plans.iter().any(|plan| plan.split.is_some() != split_staged.is_some()
+        || plan.new_lower.is_some_and(|key| key.name.len() > plan.lower.name.len()))
     {
         return Ok(false);
     }
-    let slot = plan.first_slot;
-    let count = usize::from(mount.directory_row(slot).ok_or(euclean())?.leaf_remaining);
+    let slot = plans[0].first_slot;
+    let last_plan = plans.last().ok_or(euclean())?;
+    let leaf_count = |slot| mount.directory_row(slot)
+        .map(|row| usize::from(row.leaf_remaining)).ok_or(euclean());
+    let end = last_plan.first_slot + leaf_count(last_plan.first_slot)?;
     let directory_section = mount.directory_section(slot);
-    if directory_section.is_some_and(|index| mount.directory_sections[index].rows.len() >= 8192) {
+    if mount.directory_section(end - 1) != directory_section
+        || directory_section.is_some_and(|index| mount.directory_sections[index].rows.len() >= 8192)
+        || end - slot >= 8192
+    {
         return Ok(false);
     }
     let row_shift = match change {
@@ -8877,14 +8923,26 @@ unsafe fn prepare_local_name_edit(
         LocalNameChange::RemoveDirectory(_) => -1,
         _ => link.as_ref().map_or(0, |link| if link.remove { -1 } else { 1 }),
     };
-    if count.checked_add_signed(row_shift) != Some(plan.rows.len()) { return Ok(false); }
-    let old_rows = mount.directory_leaf_rows(slot, count);
-    let first = old_rows.first().ok_or(euclean())?;
-    let last = old_rows.last().ok_or(euclean())?;
+    let mut edited_rows = 0;
+    let mut edited_bytes = 0;
+    let mut replacement_rows = 0;
+    let mut replacement_bytes = 0;
+    for plan in plans {
+        let rows = mount.directory_leaf_rows(plan.first_slot, leaf_count(plan.first_slot)?);
+        edited_rows += rows.len();
+        edited_bytes += rows.iter().map(|row| usize::from(row.len)).sum::<usize>();
+        replacement_rows += plan.rows.len();
+        replacement_bytes += plan.rows.iter().map(|row| row.name.len()).sum::<usize>();
+    }
+    if edited_rows.checked_add_signed(row_shift) != Some(replacement_rows) {
+        return Ok(false);
+    }
+    let first = mount.directory_row(slot).ok_or(euclean())?;
+    let last = mount.directory_row(end - 1).ok_or(euclean())?;
     let name_start = first.start;
     let old_name_end = last.start.checked_add(usize::from(last.len)).ok_or(euclean())?;
     let old_name_len = old_name_end.checked_sub(name_start).ok_or(euclean())?;
-    let new_name_len = plan.rows.iter().map(|row| row.name.len()).sum::<usize>();
+    let new_name_len = old_name_len.checked_sub(edited_bytes).ok_or(euclean())? + replacement_bytes;
     let growth = new_name_len.saturating_sub(old_name_len);
     let names_len = directory_section.map_or(mount.names.len(), |index| mount.directory_sections[index].names.len());
     if old_name_end > names_len || names_len.checked_add(growth).is_none_or(|len| len > isize::MAX as usize) {
@@ -8916,21 +8974,15 @@ unsafe fn prepare_local_name_edit(
             indexed_parallel(sb, false,
                 || device.verify_name_edit(geometry, inode_roots, view, records, removal, inode_pages, &mut inode_path),
                 || verify_name_edit_path(sb, geometry, directory_roots,
-                    NameEditTree::Directory(mount, &plan, split_parent), None, directory_pages, &mut directory_path),
+                    NameEditTree::Directory(mount, plans, split_parent), None, directory_pages, &mut directory_path),
             )?;
         } else {
             verify_name_edit_path(sb, geometry, inode_roots,
                 NameEditTree::Inode(view, records, removal), None, pages, &mut inode_path)?;
             verify_name_edit_path(sb, geometry, directory_roots,
-                NameEditTree::Directory(mount, &plan, split_parent), None, pages, &mut directory_path)?;
+                NameEditTree::Directory(mount, plans, split_parent), None, pages, &mut directory_path)?;
         }
         (inode_path, directory_path)
-    };
-    let last_leaf = directory_path.last().ok_or(euclean())?.after;
-    let first_leaf = if plan.split.is_some() {
-        directory_path.get(directory_path.len() - 2).ok_or(euclean())?.after
-    } else {
-        last_leaf
     };
     let mut added_payload = extent_wire::PayloadTotals::default();
     let mut totals = mount.totals;
@@ -8976,39 +9028,64 @@ unsafe fn prepare_local_name_edit(
     };
     let new_name_start = if move_prefix { old_name_end - new_name_len } else { name_start };
     let mut names = KVVec::with_capacity(new_name_len, GFP_KERNEL)?;
-    let count = plan.rows.len();
-    let mut directory = KVVec::with_capacity(count, GFP_KERNEL)?;
-    for (index, row) in plan.rows.iter().enumerate() {
-        // The single-edit plan kept every other row in its original order.
-        let prior = plan.edit_slot.and_then(|slot| {
-            if index < slot {
-                old_rows.get(index)
-            } else if row_shift == -1 || index > slot {
-                old_rows.get(index.wrapping_add_signed(-row_shift))
-            } else {
-                None
-            }
-        });
-        let (parent_slot, inode_slot) = if let Some(prior) = prior {
-            (prior.parent_slot, prior.inode_slot)
+    let mut directory = KVVec::with_capacity(end - slot - edited_rows + replacement_rows, GFP_KERNEL)?;
+    let mut prior_end = slot;
+    for plan in plans {
+        for row in mount.directory_range(prior_end..plan.first_slot) {
+            let mut unchanged = *row;
+            unchanged.start = new_name_start + names.len();
+            directory.push(unchanged, GFP_KERNEL)?;
+            names.extend_from_slice(mount.label(row), GFP_KERNEL)?;
+        }
+        let old_rows = mount.directory_leaf_rows(plan.first_slot, leaf_count(plan.first_slot)?);
+        prior_end = plan.first_slot + old_rows.len();
+        let leaf_shift = plan.rows.len() as isize - old_rows.len() as isize;
+        let first_leaf = directory_path.iter().find(|edit| edit.level == 0 && edit.before == plan.address)
+            .ok_or(euclean())?.after;
+        let last_leaf = if plan.split.is_some() {
+            directory_path.last().ok_or(euclean())?.after
         } else {
-            let parent = mount.inode_index(row.parent)?;
-            let inode = if creation.is_some_and(|(inode, _)| inode.number == row.inode) {
-                mount.inodes.len()
+            first_leaf
+        };
+        let count = plan.rows.len();
+        for (index, row) in plan.rows.iter().enumerate() {
+            // The single-edit plan kept every other row in its original order.
+            let prior = plan.edit_slot.and_then(|slot| {
+                if index < slot {
+                    old_rows.get(index)
+                } else if leaf_shift == -1 || index > slot {
+                    old_rows.get(index.wrapping_add_signed(-leaf_shift))
+                } else {
+                    None
+                }
+            });
+            let (parent_slot, inode_slot) = if let Some(prior) = prior {
+                (prior.parent_slot, prior.inode_slot)
             } else {
-                mount.inode_index(row.inode)?
+                let parent = mount.inode_index(row.parent)?;
+                let inode = if creation.is_some_and(|(inode, _)| inode.number == row.inode) {
+                    mount.inodes.len()
+                } else {
+                    mount.inode_index(row.inode)?
+                };
+                (u32::try_from(parent).map_err(|_| euclean())?, u32::try_from(inode).map_err(|_| euclean())?)
             };
-            (u32::try_from(parent).map_err(|_| euclean())?, u32::try_from(inode).map_err(|_| euclean())?)
-        };
-        let (leaf, end) = match plan.split {
-            Some(split) if index < split => (first_leaf, split),
-            _ => (last_leaf, count),
-        };
-        directory.push(Name { leaf, parent: row.parent, inode: row.inode, parent_slot, inode_slot,
-            section: directory_section.unwrap_or(0) as u32, start: new_name_start + names.len(), len: row.name.len() as u8, leaf_remaining: (end - index) as u8 }, GFP_KERNEL)?;
-        names.extend_from_slice(row.name, GFP_KERNEL)?;
+            let (leaf, end) = match plan.split {
+                Some(split) if index < split => (first_leaf, split),
+                _ => (last_leaf, count),
+            };
+            directory.push(Name { leaf, parent: row.parent, inode: row.inode, parent_slot, inode_slot,
+                section: directory_section.unwrap_or(0) as u32, start: new_name_start + names.len(), len: row.name.len() as u8, leaf_remaining: (end - index) as u8 }, GFP_KERNEL)?;
+            names.extend_from_slice(row.name, GFP_KERNEL)?;
+        }
     }
-    drop(plan);
+    let interleaf_shift = if let [left, right] = plans {
+        let shift = left.rows.len() as isize - leaf_count(left.first_slot)? as isize;
+        Some((right.first_slot, shift))
+    } else {
+        None
+    };
+    drop(planned);
     let (claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
     let mut delta = ClaimDelta::default();
     let mut payload = claims.payload;
@@ -9058,7 +9135,7 @@ unsafe fn prepare_local_name_edit(
         current: mount.checkpoint, next, attribute_roots: mount.attribute_root.map(|root| (root, root)),
         changes: IndexedChanges::NameEdit(LocalNameEdit {
             inode_path, directory_path, inodes, directory, names, directory_slot: slot, directory_section, name_start, old_name_end,
-            inode_pages, directory_pages, patch, space, gaps, current_gaps, link, created, removed_directory, row_shift, move_prefix, payload, totals,
+            inode_pages, directory_pages, patch, space, gaps, current_gaps, link, created, removed_directory, row_shift, interleaf_shift, move_prefix, payload, totals,
         }),
         slot: mount.take_checkpoint_slot()?, deferred_chunks: 0, deferred_bytes: 0,
     }, GFP_KERNEL)?;
