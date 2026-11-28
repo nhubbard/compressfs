@@ -825,6 +825,28 @@ impl UpdatePath<'_> {
             .map(|row| (key(row), decode_extent(row)))
     }
 
+    #[allow(dead_code, reason = "used by the indexed kernel writer")]
+    pub(crate) fn same_leaf_prefix(&self, chunks: usize) -> usize {
+        let mut rows = self.inode_rows().peekable();
+        let mut free = (CRC_OFFSET - HEADER) / LEAF_ROW - u32_at(self.page, 20) as usize;
+        (0..chunks).take_while(|&index| {
+            let Some(chunk) = self.target.1.checked_add(index as u32) else { return false };
+            let key = (self.target.0, chunk);
+            if self.leaf.upper.is_some_and(|upper| key >= upper) {
+                return false;
+            }
+            if rows.peek().is_some_and(|(at, _)| *at == key) {
+                rows.next();
+                return true;
+            }
+            if free == 0 {
+                return false;
+            }
+            free -= 1;
+            true
+        }).count()
+    }
+
     /// Stage the tail of a same-leaf replacement before relocating the path.
     ///
     /// The caller reserves every payload against retained allocations and then

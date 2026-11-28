@@ -5831,6 +5831,7 @@ unsafe fn stage_indexed_chunk(
 }
 
 // SAFETY: The caller pins the device and holds the exclusive snapshot lock.
+#[inline(never)]
 unsafe fn stage_packed_leaf_batch(
     mount: &IndexedMount,
     sb: *mut c_void,
@@ -5859,12 +5860,7 @@ unsafe fn stage_packed_leaf_batch(
     if !inode.fits_timestamps() || directory(inode.record) {
         return Ok(None);
     }
-    let total_bytes = encoded.chunks.iter().try_fold(0u64, |sum, frame| {
-        sum.checked_add(frame.payload.as_ref()?.1)
-    });
-    let Some(total_bytes) = total_bytes.filter(|&bytes| bytes <= MAX_PAYLOAD)
-    else { return Ok(None) };
-    let end = offset.checked_add(length as u64)
+    offset.checked_add(length as u64)
         .filter(|&end| end <= super::disk_v2::MAX_SIZE).ok_or(EFBIG)?;
     let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
     let geometry = current.geometry()?;
@@ -5879,6 +5875,19 @@ unsafe fn stage_packed_leaf_batch(
     let mut path = extent_wire::update_path::<kernel::error::Error>(
         current.extent_root, geometry, first, true, page, ancestors, read,
     )?;
+    let mut total_bytes = 0;
+    let count = encoded.chunks.iter().take(path.same_leaf_prefix(count)).take_while(|frame| {
+        let Some((_, bytes)) = frame.payload.as_ref() else { return false };
+        if total_bytes + bytes > MAX_PAYLOAD {
+            return false;
+        }
+        total_bytes += bytes;
+        true
+    }).count();
+    if count < 4 {
+        return Ok(None);
+    }
+    let end = offset + (count * CHUNK) as u64;
     let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
     let Some(plan) = extent_wire::Reservation::plan_verified_packed(gaps, total_bytes, path.required())
     else { return Ok(None) };
@@ -5891,13 +5900,13 @@ unsafe fn stage_packed_leaf_batch(
     let mut inode_reservations = KVVec::with_capacity(mount.inode_height as usize, GFP_KERNEL)?;
     for _ in 0..mount.inode_height {
         let Some(address) = free.next() else { return Ok(None) };
-        inode_reservations.push(address, GFP_KERNEL)?;
+        inode_reservations.push(address..address + PAGE as u64, GFP_KERNEL)?;
     }
     let mut replacements = KVVec::with_capacity(count, GFP_KERNEL)?;
     let mut pending = KVVec::with_capacity(count, GFP_KERNEL)?;
     let mut physical = payload_range.start;
     let mut allocated = inode.record.allocated;
-    for (index, frame) in encoded.chunks.iter().enumerate() {
+    for (index, frame) in encoded.chunks[..count].iter().enumerate() {
         let key = (number, first.1.checked_add(index as u32).ok_or(EFBIG)?);
         let (_, bytes) = frame.payload.as_ref().ok_or(euclean())?;
         let old = path.inode_rows().find_map(|(at, old)| (at == key).then_some(old));
@@ -5932,7 +5941,7 @@ unsafe fn stage_packed_leaf_batch(
     }
     let mut payload = Buffer::new(total_bytes as usize)?;
     let mut at = 0;
-    for frame in &encoded.chunks {
+    for frame in &encoded.chunks[..count] {
         let (frame, bytes) = frame.payload.as_ref().ok_or(euclean())?;
         let end = at + *bytes as usize;
         payload.bytes_mut()[at..end].copy_from_slice(&frame.bytes()[..*bytes as usize]);
@@ -5953,7 +5962,7 @@ unsafe fn stage_packed_leaf_batch(
         },
     )?;
     let size = inode.record.size.max(end);
-    let mut inode_reservations = inode_reservations.iter().copied();
+    let mut inode_pages = inode_reservations.iter().map(|range| range.start);
     let inode_root = edit_inode_tree(
         mount, geometry, number, true,
         |record| {
@@ -5962,7 +5971,7 @@ unsafe fn stage_packed_leaf_batch(
             record.mtime_ns = now_ns;
             record.ctime_ns = now_ns;
         },
-        pages, read, || inode_reservations.next().ok_or(ENOSPC),
+        pages, read, || inode_pages.next().ok_or(ENOSPC),
         |at, page| batch.push(at, page),
     )?;
     // SAFETY: All submitted ranges are reserved outside both retained roots.
@@ -5970,7 +5979,7 @@ unsafe fn stage_packed_leaf_batch(
     edits.extend_from_slice(&pending, GFP_KERNEL)?;
     Ok(Some(StagedIndexedChunk {
         checkpoint: IndexedCheckpoint { sequence, extent_root, inode_root, ..current },
-        edit: pending[0], size, allocated, deferred_bytes: 0, inode_reservations: KVVec::new(),
+        edit: pending[0], size, allocated, deferred_bytes: 0, inode_reservations,
     }))
 }
 
@@ -6022,14 +6031,25 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
                 stage_packed_leaf_batch(mount, state.sb, scratch, number,
                     offset, input.len(), now_ns, encoded, &mut edits)?
             } {
-                accepted = input.len();
+                accepted = edits.len() * format::CHUNK;
                 last = Some(chunk);
-            } else {
+            }
+            if accepted < input.len() {
                 // The published map remains immutable until the whole batch finishes.
                 // An unavailable index falls back to the regular verified scan.
                 let gap_maxima = packed_gap_maxima(mount, (within + input.len()).div_ceil(format::CHUNK))
                     .unwrap_or_default();
                 let mut reservations = KVVec::new();
+                if let Some(prefix) = &last {
+                    for edit in &edits {
+                        reservations.push(edit.reservation.payload_range(), GFP_KERNEL)?;
+                        for &at in edit.reservation.metadata() {
+                            reservations.push(at..at + PAGE as u64, GFP_KERNEL)?;
+                        }
+                    }
+                    reservations.extend_from_slice(&prefix.inode_reservations, GFP_KERNEL)?;
+                    reservations.sort_unstable_by_key(|range| range.start);
+                }
                 let fits_timestamps = mount.inodes[mount.inode_index(number)?].fits_timestamps();
                 while accepted < input.len() {
                     let next_offset = offset + accepted as u64;

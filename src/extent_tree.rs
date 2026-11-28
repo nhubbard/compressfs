@@ -911,6 +911,7 @@ mod tests {
         let mut path = extent_wire::update_path::<io::Error>(
             8192, geometry, (1, 0), true, &mut scratch, &mut ancestors, read,
         ).unwrap();
+        assert_eq!(path.same_leaf_prefix(8), 4);
         let replacement = |offset| Extent {
             offset, generation: 1, stored: 1, logical: 1, visible: 1, codec: 0, crc: 42,
         };
