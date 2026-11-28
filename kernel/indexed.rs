@@ -7738,7 +7738,7 @@ unsafe extern "C" fn cfs_prepare_reap_indexed(
             return Ok(());
         }
         let mappings = orphan.payload.raw + orphan.payload.zstd;
-        if local_retire && (2..=MAX_INDEXED_WRITE_BATCH_CHUNKS as u64).contains(&mappings) {
+        if local_retire && (2..=MAX_INDEXED_REMOVAL_CHUNKS as u64).contains(&mappings) {
             // SAFETY: The snapshot lock pins both roots and excludes allocation races.
             if let Some((staged, _)) = unsafe {
                 stage_indexed_remove_extent_rows(sb, mount, orphan.record, mappings as usize, InodeDeltaKind::Retire, scratch)?
