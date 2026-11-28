@@ -624,26 +624,18 @@ pub(crate) fn update_inode<E: From<Invalid>>(
                 return Err(Invalid("inode branch level mismatch").into());
             }
             reference.validate_bounds(branch.first, branch.last)?;
-            let mut children = branch.children().enumerate().peekable();
-            let mut selected = None;
-            while children
-                .peek()
-                .is_some_and(|(_, child)| child.lower.number <= update.number)
-            {
-                selected = children.next();
-            }
-            let Some((index, child)) = selected else {
+            let Some((lower, child)) = branch.inode_child_slot(update.number) else {
                 return Ok(None);
             };
+            let next_row = child.offset - HEADER + PREFIX;
+            let upper = branch.records.get(next_row..next_row + 8)
+                .map(|row| Key { number: u64_at(row, 0), name: &[] });
             let Some(updated) = descend(
                 Reference {
                     address: child.address,
                     level: Some(branch.level - 1),
-                    lower: Some(child.lower),
-                    upper: children
-                        .peek()
-                        .map(|(_, next)| next.lower)
-                        .or(reference.upper),
+                    lower: Some(Key { number: lower, name: &[] }),
+                    upper: upper.or(reference.upper),
                 },
                 update,
                 edit,
@@ -655,8 +647,7 @@ pub(crate) fn update_inode<E: From<Invalid>>(
             else {
                 return Ok(None);
             };
-            drop(children);
-            let pointer = HEADER + index * PREFIX + 8;
+            let pointer = child.offset + 8;
             page[pointer..pointer + 8].copy_from_slice(&updated.to_le_bytes());
         } else {
             if reference.level.is_some_and(|level| level != 0) {
@@ -736,6 +727,39 @@ mod tests {
         children[1].address = address(5);
         let branch = Branch::decode(&page, Index::Inode, geometry, address(4)).unwrap();
         assert!(branch.children().eq(children));
+    }
+
+    #[test]
+    fn inode_update_checks_the_next_separator_before_writing() {
+        use crate::inode_page::InodeRecord;
+
+        let start = 8192;
+        let root = start + PAGE_SIZE as u64;
+        let next = root + PAGE_SIZE as u64;
+        let geometry = Geometry::new(start, next + PAGE_SIZE as u64, 0).unwrap();
+        let inode = InodeRecord {
+            number: 2, size: 0, allocated: 0, uid: 0, gid: 0, links: 1,
+            mode: 0o100644, atime_ns: 0, mtime_ns: 0, ctime_ns: 0,
+        };
+        let mut leaf = [0; PAGE_SIZE];
+        InodeLeaf::encode(&mut leaf, start, start, geometry.capacity,
+            &[inode, InodeRecord { number: 5, ..inode }]).unwrap();
+        let mut branch = [0; PAGE_SIZE];
+        Branch::encode(&mut branch, Index::Inode, geometry, root, 1, &[
+            Child { lower: Key { number: 2, name: &[] }, address: start },
+            Child { lower: Key { number: 5, name: &[] }, address: next },
+        ]).unwrap();
+        let result = update_inode::<Invalid>(
+            root, geometry, 2, |record| record.uid = 123,
+            &mut [[0; PAGE_SIZE]; 2],
+            |address, page| {
+                *page = if address == root { branch } else { leaf };
+                Ok(())
+            },
+            || panic!("out-of-range leaf reached reservation"),
+            |_, _| panic!("out-of-range leaf reached write"),
+        );
+        assert!(result.is_err());
     }
 
     #[test]

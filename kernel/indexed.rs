@@ -2017,9 +2017,8 @@ fn verify_indexed_write_inode(
         if usize::from(old_branch.level) != level || usize::from(new_branch.level) != level {
             return Err(euclean());
         }
-        let selected = old_branch.children()
-            .take_while(|child| child.lower.number <= expected.number)
-            .last().ok_or(euclean())?;
+        let (lower, child) = old_branch.inode_child_slot(expected.number).ok_or(euclean())?;
+        let selected = Child { lower: Key { number: lower, name: &[] }, address: child.address };
         let mut children = new_branch.children();
         for prior in old_branch.children() {
             if drop_leaf && level == 1 && prior.lower == selected.lower {
