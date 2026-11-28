@@ -5411,8 +5411,22 @@ unsafe extern "C" fn cfs_encode_indexed_write(
 ) -> *mut EncodedIndexedWrite {
     const CHUNK: usize = format::CHUNK;
     // SAFETY: C transfers the sole owner of this optional read result.
-    let merged = (!merge.is_null()).then(|| unsafe { KBox::from_raw(merge) });
-    let start = if merged.is_some() { 0 } else { (CHUNK - (offset % CHUNK as u64) as usize) % CHUNK };
+    let mut merged = (!merge.is_null()).then(|| unsafe { KBox::from_raw(merge) });
+    let within = (offset % CHUNK as u64) as usize;
+    if sparse_chunk && within != 0 && merged.is_none() {
+        let make_merge = || -> Result<KBox<IndexedWriteMerge>> {
+            let end = within.checked_add(length).filter(|&end| end <= CHUNK).ok_or(EINVAL)?;
+            let mut data = Buffer::new(end)?;
+            // SAFETY: The caller pins the initialized input for this call.
+            data.bytes_mut()[within..].copy_from_slice(unsafe { slice::from_raw_parts(input, length) });
+            Ok(KBox::new(IndexedWriteMerge { old: None, data }, GFP_KERNEL)?)
+        };
+        match make_merge() {
+            Ok(sparse) => merged = Some(sparse),
+            Err(_) => return core::ptr::null_mut(),
+        }
+    }
+    let start = if merged.is_some() { 0 } else { (CHUNK - within) % CHUNK };
     let count = if merged.is_some() || (sparse_chunk && start == 0 && (PAGE + 1..CHUNK).contains(&length)) {
         1
     } else {

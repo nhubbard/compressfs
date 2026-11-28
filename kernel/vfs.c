@@ -2660,8 +2660,10 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 	if (ret)
 		goto unlock_mapping;
 	nofs = memalloc_nofs_save();
-	sparse_chunk = indexed && input && offset >= old_size && len > CFS_BLOCK &&
-		       len < s->info.chunk_size && !(offset % s->info.chunk_size);
+	sparse_chunk = indexed && input && round_down(offset, s->info.chunk_size) >= old_size &&
+		       len < s->info.chunk_size &&
+		       len <= s->info.chunk_size - (offset % s->info.chunk_size) &&
+		       len + offset % s->info.chunk_size > CFS_BLOCK;
 	partial_chunk = indexed && input && offset < old_size &&
 			(len > CFS_BLOCK ||
 			 old_size - round_down(offset, s->info.chunk_size) >= s->info.chunk_size) &&
