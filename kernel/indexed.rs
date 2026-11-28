@@ -4064,14 +4064,16 @@ fn merge_retained_gaps(
     payload: extent_wire::PayloadTotals,
     capacity: u64,
 ) -> Result<Option<(PagedSpace, PagedGaps, Option<PagedGaps>)>> {
-    let mut retained = PagedGaps::new();
+    let mut retained = PagedGaps::with_capacity(
+        predecessor.len().checked_add(delta.added.len()).ok_or(EOVERFLOW)?, GFP_KERNEL,
+    )?;
     let mut space = PagedSpace {
         payload,
         retained_payload_bytes: delta.retained_payload_bytes,
         retained_metadata_bytes: delta.retained_metadata_bytes,
         ..PagedSpace::default()
     };
-    let mut add_gap = |gap: core::ops::Range<u64>| -> Result {
+    let add_gap = |retained: &mut PagedGaps, space: &mut PagedSpace, gap: core::ops::Range<u64>| -> Result {
         if !gap.is_empty() {
             space.add_gap(gap.end - gap.start);
             retained.push(gap, GFP_KERNEL)?;
@@ -4093,32 +4095,52 @@ fn merge_retained_gaps(
             return Ok(None);
         }
     }
-    for gap in predecessor {
+    // Untouched gaps are already validated and can be copied in runs.
+    let mut gaps = predecessor;
+    while !gaps.is_empty() {
+        let count = additions.peek().map_or(gaps.len(), |claim| {
+            gaps.partition_point(|gap| gap.end <= claim.offset)
+        });
+        let (untouched, rest) = gaps.split_at(count);
+        for gap in untouched {
+            space.add_gap(gap.end - gap.start);
+        }
+        retained.extend_from_slice(untouched, GFP_KERNEL)?;
+        let Some((gap, remainder)) = rest.split_first() else { break };
+        gaps = remainder;
         let mut start = gap.start;
         while let Some(claim) = additions.peek().filter(|claim| claim.offset < gap.end) {
             if claim.offset < start || claim.end() > gap.end {
                 return Ok(None);
             }
-            add_gap(start..claim.offset)?;
+            add_gap(&mut retained, &mut space, start..claim.offset)?;
             start = claim.end();
             additions.next();
         }
-        add_gap(start..gap.end)?;
+        add_gap(&mut retained, &mut space, start..gap.end)?;
     }
     if additions.next().is_some() {
         return Ok(None);
     }
 
-    let mut successor = PagedGaps::new();
-    let mut retired = delta.retired.iter().peekable();
-    for gap in &retained {
-        while let Some(range) = retired.next_if(|range| range.start < gap.start) {
-            extend_free_gap(&mut successor, range.clone())?;
+    let mut successor = PagedGaps::with_capacity(
+        retained.len().checked_add(delta.retired.len()).ok_or(EOVERFLOW)?, GFP_KERNEL,
+    )?;
+    // Only the first gap in each run can join a preceding retired range.
+    let mut gaps = &retained[..];
+    for range in &delta.retired {
+        let count = gaps.partition_point(|gap| gap.start < range.start);
+        let (untouched, remaining) = gaps.split_at(count);
+        if let Some((first, rest)) = untouched.split_first() {
+            extend_free_gap(&mut successor, first.clone())?;
+            successor.extend_from_slice(rest, GFP_KERNEL)?;
         }
-        extend_free_gap(&mut successor, gap.clone())?;
-    }
-    for range in retired {
         extend_free_gap(&mut successor, range.clone())?;
+        gaps = remaining;
+    }
+    if let Some((first, rest)) = gaps.split_first() {
+        extend_free_gap(&mut successor, first.clone())?;
+        successor.extend_from_slice(rest, GFP_KERNEL)?;
     }
     // The auxiliary map is optional for heavily fragmented volumes.
     let cache = (successor.len() <= MAX_CACHED_RANGES).then_some(successor);
