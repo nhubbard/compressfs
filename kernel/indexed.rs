@@ -8056,7 +8056,7 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
         }
         if local_name && attribute_root == mount.attribute_root {
             // SAFETY: The snapshot lock pins the mounted trees and staged paths.
-            if unsafe { prepare_local_name_edit(sb, mount, next, local_records, edits, change, extent_edit.as_ref(), split_staged, scratch, prepared, paths) }? {
+            if unsafe { prepare_local_name_edit::<false>(sb, mount, next, local_records, edits, change, extent_edit.as_ref(), split_staged, scratch, prepared, paths) }? {
                 return Ok(());
             }
         }
@@ -8083,7 +8083,7 @@ struct NameLinkChange {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LocalNameChange {
-    Rename,
+    Rename(Option<u64>),
     Link(u64),
     Create,
     RemoveDirectory(u64),
@@ -8225,22 +8225,24 @@ impl DirectoryCacheEdit {
                 section.first = section.first.wrapping_add_signed(row_shift);
             }
         }
-        if row_shift != 0 {
+        if let Some((boundary, shift)) = interleaf_shift {
+            for level in &mut mount.directory_branches {
+                let start = level.partition_point(|branch| branch.first_entry <= range.start);
+                let end = level.partition_point(|branch| branch.first_entry <= boundary);
+                for branch in &mut level[start..end] {
+                    branch.first_entry = branch.first_entry.wrapping_add_signed(shift);
+                }
+                if row_shift != 0 {
+                    for branch in &mut level[end..] {
+                        branch.first_entry = branch.first_entry.wrapping_add_signed(row_shift);
+                    }
+                }
+            }
+        } else if row_shift != 0 {
             for level in &mut mount.directory_branches {
                 let start = level.partition_point(|branch| branch.first_entry <= range.start);
                 for branch in &mut level[start..] {
                     branch.first_entry = branch.first_entry.wrapping_add_signed(row_shift);
-                }
-            }
-        }
-        if let Some((end, shift)) = interleaf_shift {
-            // Moving a row between leaves changes the branch positions
-            // between them even though the full edit has zero net rows.
-            for level in &mut mount.directory_branches {
-                let start = level.partition_point(|branch| branch.first_entry <= range.start);
-                let end = level.partition_point(|branch| branch.first_entry <= end);
-                for branch in &mut level[start..end] {
-                    branch.first_entry = branch.first_entry.wrapping_add_signed(shift);
                 }
             }
         }
@@ -8939,7 +8941,7 @@ fn verify_moved_directory(
 
 // SAFETY: The caller pins the device and owns the exclusive checkpoint slot.
 #[inline(never)]
-unsafe fn prepare_local_name_edit(
+unsafe fn prepare_local_name_edit<const REPLACING: bool>(
     sb: *mut c_void,
     mount: &mut IndexedMount,
     next: IndexedCheckpoint,
@@ -8965,13 +8967,21 @@ unsafe fn prepare_local_name_edit(
         LocalNameChange::RemoveDirectory(number) => Some(number),
         _ => None,
     };
-    let moved_between_parents = change == LocalNameChange::Rename
+    let rename = matches!(change, LocalNameChange::Rename(_));
+    let replaced = if REPLACING {
+        let LocalNameChange::Rename(Some(number)) = change else { return Err(euclean()) };
+        Some(number)
+    } else {
+        None
+    };
+    let moved_between_parents = rename
         && matches!(edits, [left, right] if left.row.parent != right.row.parent);
-    let expected_records = 2 - usize::from(removal.is_some()) + usize::from(moved_between_parents);
+    let expected_records = 2 - usize::from(removal.is_some())
+        + usize::from(moved_between_parents) + usize::from(replaced.is_some());
     if mount.claim_segments.0.len() >= 128 || records.len() != expected_records {
         return Ok(false);
     }
-    let move_prefix = if change != LocalNameChange::Rename {
+    let move_prefix = if !rename {
         let [edit] = edits else { return Err(euclean()) };
         // Bound bytes moved while holding the checkpoint lock. Small
         // systems keep the short suffix limit and use the existing scan.
@@ -9017,13 +9027,28 @@ unsafe fn prepare_local_name_edit(
             mount.spare_directory.matches.truncate(0);
         }
     }
-    let link = if let LocalNameChange::Link(number) = change {
+    let link_edit = if let Some(number) = replaced {
+        let target = edits.iter().find(|edit| !edit.remove).ok_or(euclean())?;
+        let slot = mount.directory_slot(target.row.parent, target.row.name).map_err(|_| euclean())?;
+        if mount.directory_row(slot).ok_or(euclean())?.inode != number {
+            return Err(euclean());
+        }
+        Some((number, true))
+    } else if let LocalNameChange::Link(number) = change {
         let [edit] = edits else { return Err(euclean()) };
+        if edit.row.inode != number {
+            return Err(euclean());
+        }
+        Some((number, edit.remove))
+    } else {
+        None
+    };
+    let link = if let Some((number, remove)) = link_edit {
         let target = mount.inode_index(number)?;
         let inode = &mount.inodes[target];
-        let links = if edit.remove { inode.links.checked_sub(1) } else { inode.links.checked_add(1) };
+        let links = if remove { inode.links.checked_sub(1) } else { inode.links.checked_add(1) };
         let links = links.ok_or(euclean())?;
-        if edit.row.inode != number || !records.iter().any(|row| row.number == number && row.links == links) {
+        if directory(inode.record) || !records.iter().any(|row| row.number == number && row.links == links) {
             return Err(euclean());
         }
         let orphan = if inode.links == 0 || links == 0 {
@@ -9031,7 +9056,7 @@ unsafe fn prepare_local_name_edit(
                 return Ok(false);
             }
             let slot = mount.orphan_numbers.binary_search(&number);
-            if edit.remove {
+            if remove {
                 mount.orphans.inodes.checked_add(1).ok_or(euclean())?;
                 mount.orphans.allocated_bytes.checked_add(inode.record.allocated).ok_or(euclean())?;
                 Some(slot.err().ok_or(euclean())?)
@@ -9044,7 +9069,7 @@ unsafe fn prepare_local_name_edit(
         } else {
             None
         };
-        Some(NameLinkChange { target, orphan, remove: edit.remove })
+        Some(NameLinkChange { target, orphan, remove })
     } else {
         None
     };
@@ -9110,7 +9135,7 @@ unsafe fn prepare_local_name_edit(
     }
     let planned = if let Some(plan) = plan_directory_leaf(mount, edits)? {
         Plans::Single([plan])
-    } else if change == LocalNameChange::Rename && edits.len() == 2 {
+    } else if rename && edits.len() == 2 {
         let Some(left) = plan_directory_leaf(mount, &edits[..1])? else { return Ok(false) };
         let Some(right) = plan_directory_leaf(mount, &edits[1..])? else { return Ok(false) };
         if left.first_slot >= right.first_slot || left.split.is_some() || right.split.is_some() {
@@ -9376,7 +9401,10 @@ unsafe extern "C" fn cfs_prepare_indexed_rename(
             remove: false,
         };
         let source = DirectoryEdit {
-            row: DirectoryRecord { parent: old_parent, name: old_name, inode: other.unwrap_or(number) },
+            row: DirectoryRecord {
+                parent: old_parent, name: old_name,
+                inode: if exchange { other.unwrap_or(number) } else { number },
+            },
             remove: !exchange,
         };
         let mut edits = [moved, source];
@@ -9406,11 +9434,21 @@ unsafe extern "C" fn cfs_prepare_indexed_rename(
             ..current
         };
         // SAFETY: C pins the device, serializes staging, and lends the output.
-        if !exchange && other.is_none()
+        if !exchange && !target_is_dir && other != Some(number)
             && unsafe { cfs_indexed_cache_namespace_leaves() }
-            && unsafe { prepare_local_name_edit(sb, mount, next, &rows, edits, LocalNameChange::Rename, None, split_staged, scratch, prepared, None) }?
         {
-            return Ok(());
+            let change = LocalNameChange::Rename(other);
+            // SAFETY: The device and both retained roots stay pinned through readback.
+            let local = unsafe {
+                if other.is_some() {
+                    prepare_local_name_edit::<true>(sb, mount, next, &rows, edits, change, None, split_staged, scratch, prepared, None)?
+                } else {
+                    prepare_local_name_edit::<false>(sb, mount, next, &rows, edits, change, None, split_staged, scratch, prepared, None)?
+                }
+            };
+            if local {
+                return Ok(());
+            }
         }
         unsafe { prepare_indexed_root_update(sb, mount, next, attribute_root, &[], !source_is_dir && !target_is_dir, scratch, prepared)? };
         Ok(())
@@ -9499,7 +9537,7 @@ unsafe extern "C" fn cfs_prepare_indexed_remove(
         {
             if let Some(change) = local_change {
                 // SAFETY: The snapshot lock pins the mounted trees and staged paths.
-                if unsafe { prepare_local_name_edit(sb, mount, next, &rows, edits, change, None, split_staged, scratch, prepared, None) }? {
+                if unsafe { prepare_local_name_edit::<false>(sb, mount, next, &rows, edits, change, None, split_staged, scratch, prepared, None) }? {
                     return Ok(());
                 }
             }
