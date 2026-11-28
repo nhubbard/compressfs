@@ -5852,7 +5852,7 @@ unsafe fn stage_packed_leaf_batch(
         && batch.chunks.len() == count)
     else { return Ok(None) };
     if current.format != indexed_checkpoint::IndexedFormat::Packed || current.extent_root == 0
-        || count < 4 || !offset.is_multiple_of(CHUNK as u64) || !length.is_multiple_of(CHUNK)
+        || count < 4 || !offset.is_multiple_of(CHUNK as u64)
     {
         return Ok(None);
     }
