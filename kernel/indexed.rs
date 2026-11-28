@@ -5598,6 +5598,7 @@ struct StagedIndexedChunk {
 
 // SAFETY: The caller pins the device and serializes access to the mount and
 // decoder. Allocations must exclude both published checkpoints.
+#[inline(never)]
 unsafe fn stage_indexed_chunk(
     mount: &mut IndexedMount,
     scratch: &mut Buffer,
@@ -6548,7 +6549,11 @@ impl<'a> IndexedWriteBatch<'a> {
         }
         let mut start = 1;
         if let Some((offset, payload)) = self.payload {
-            if offset.is_multiple_of(PAGE as u64) && payload.len().is_multiple_of(PAGE) {
+            let aligned = offset.is_multiple_of(PAGE as u64) && payload.len().is_multiple_of(PAGE);
+            // Large packed runs can use one BIO per window even when block aligned.
+            // SAFETY: The caller pins the device.
+            let packed_run = payload.len() >= format::CHUNK && unsafe { cfs_can_write_packed(sb) };
+            if aligned && !packed_run {
                 segments[0] = super::WriteSegment::new(offset, payload);
                 start = 0;
             } else {

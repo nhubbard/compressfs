@@ -1282,15 +1282,22 @@ static int cfs_submit_write_window(struct buffer_head **buffers, const u8 **sour
 	return cfs_wait_write_buffers(buffers, count);
 }
 
+struct cfs_write_window {
+	struct buffer_head *buffers[CFS_WRITE_BATCH_BLOCKS];
+	const u8 *sources[CFS_WRITE_BATCH_BLOCKS];
+};
+
 int cfs_write_segments(struct super_block *sb, const struct cfs_write_segment *segments,
 		       size_t count)
 {
 	struct cfs_sb *s = sb->s_fs_info;
 	u64 capacity = bdev_nr_bytes(sb->s_bdev);
-	struct buffer_head *buffers[CFS_WRITE_BATCH_BLOCKS];
-	const u8 *sources[CFS_WRITE_BATCH_BLOCKS];
+	struct cfs_write_window *work;
 	size_t segment, consumed = 0;
+	int ret = 0;
 
+	if (!count)
+		return 0;
 	for (segment = 0; segment < count; segment++) {
 		const struct cfs_write_segment *part = &segments[segment];
 
@@ -1299,25 +1306,28 @@ int cfs_write_segments(struct super_block *sb, const struct cfs_write_segment *s
 			return -EINVAL;
 	}
 
+	/* A packed payload can call this while its own I/O is in flight. */
+	work = kmalloc(sizeof(*work), GFP_NOFS);
+	if (!work)
+		return -ENOMEM;
 	segment = 0;
 	while (segment < count) {
 		u64 start = ktime_get_ns();
 		u64 elapsed;
 		unsigned int pinned = 0;
-		int ret = 0;
 
-		while (segment < count && pinned < ARRAY_SIZE(buffers)) {
+		while (segment < count && pinned < ARRAY_SIZE(work->buffers)) {
 			const struct cfs_write_segment *part = &segments[segment];
 			unsigned int blocks = min_t(size_t, (part->len - consumed) / CFS_BLOCK,
-						    ARRAY_SIZE(buffers) - pinned);
+						    ARRAY_SIZE(work->buffers) - pinned);
 			unsigned int i;
 
 			ret = cfs_pin_buffers(sb, (part->offset + consumed) / CFS_BLOCK,
-					      buffers + pinned, blocks, GFP_NOFS);
+					      work->buffers + pinned, blocks, GFP_NOFS);
 			if (ret)
 				break;
 			for (i = 0; i < blocks; i++)
-				sources[pinned + i] = part->src + consumed + i * CFS_BLOCK;
+				work->sources[pinned + i] = part->src + consumed + i * CFS_BLOCK;
 			pinned += blocks;
 			consumed += blocks * CFS_BLOCK;
 			if (consumed == part->len) {
@@ -1326,8 +1336,8 @@ int cfs_write_segments(struct super_block *sb, const struct cfs_write_segment *s
 			}
 		}
 		if (!ret)
-			ret = cfs_submit_write_window(buffers, sources, pinned);
-		cfs_put_buffers(buffers, pinned);
+			ret = cfs_submit_write_window(work->buffers, work->sources, pinned);
+		cfs_put_buffers(work->buffers, pinned);
 		elapsed = ktime_get_ns() - start;
 		atomic64_inc(&s->metrics[CFS_WRITE_WINDOWS]);
 		atomic64_add(elapsed, &s->metrics[CFS_WRITE_NS]);
@@ -1335,11 +1345,12 @@ int cfs_write_segments(struct super_block *sb, const struct cfs_write_segment *s
 			atomic64_add(elapsed, &s->metrics[CFS_INDEXED_PREPARE_WRITE_NS]);
 		if (ret) {
 			atomic64_inc(&s->metrics[CFS_WRITE_ERRORS]);
-			return ret;
+			break;
 		}
 		atomic64_add(pinned * CFS_BLOCK, &s->metrics[CFS_WRITE_BYTES]);
 	}
-	return 0;
+	kfree(work);
+	return ret;
 }
 
 bool cfs_can_write_packed(struct super_block *sb)
@@ -1358,7 +1369,7 @@ static int cfs_write_packed_window(struct super_block *sb, u64 offset, const u8 
 {
 	struct cfs_sb *s = sb->s_fs_info;
 	u64 start = ktime_get_ns(), elapsed, metadata_ns = 0;
-	struct buffer_head *buffers[CFS_WRITE_BATCH_BLOCKS];
+	struct buffer_head **buffers;
 	unsigned int within = offset % CFS_BLOCK, blocks, locked = 0;
 	size_t consumed = 0;
 	DECLARE_COMPLETION_ONSTACK(done);
@@ -1369,11 +1380,16 @@ static int cfs_write_packed_window(struct super_block *sb, u64 offset, const u8 
 	bool cold_lookup = direct;
 
 	blocks = DIV_ROUND_UP(within + len, CFS_BLOCK);
+	buffers = kmalloc_array(blocks, sizeof(*buffers), GFP_NOFS);
+	if (!buffers)
+		return -ENOMEM;
 	bio = bio_alloc(sb->s_bdev, max_t(unsigned int, blocks,
 			direct ? bio_add_max_vecs((void *)src, len) : 0),
 			REQ_OP_WRITE | REQ_SYNC, GFP_NOFS);
-	if (!bio)
+	if (!bio) {
+		kfree(buffers);
 		return -ENOMEM;
+	}
 	bio->bi_iter.bi_sector = offset >> SECTOR_SHIFT;
 pin:
 	if (cold_lookup) {
@@ -1488,6 +1504,7 @@ unlock:
 	cfs_put_buffers(buffers, blocks);
 put_bio:
 	bio_put(bio);
+	kfree(buffers);
 	elapsed = ktime_get_ns() - start - metadata_ns;
 	atomic64_inc(&s->metrics[CFS_WRITE_WINDOWS]);
 	atomic64_add(elapsed, &s->metrics[CFS_WRITE_NS]);
