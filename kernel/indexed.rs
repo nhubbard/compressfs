@@ -7129,6 +7129,8 @@ enum DirectorySplit {
 
 struct DirectoryLeafPlan<'a> {
     address: u64,
+    first_slot: usize,
+    edit_slot: Option<usize>,
     lower: Key<'a>,
     new_lower: Option<Key<'a>>,
     split: Option<usize>,
@@ -7140,8 +7142,8 @@ fn plan_directory_leaf<'a>(
     edits: &[DirectoryEdit<'a>],
 ) -> Result<Option<DirectoryLeafPlan<'a>>> {
     let first = edits.first().ok_or(euclean())?.row;
-    let previous = mount.directory_slot(first.parent, first.name)
-        .unwrap_or_else(|slot| slot.saturating_sub(1));
+    let found = mount.directory_slot(first.parent, first.name);
+    let previous = found.unwrap_or_else(|slot| slot.saturating_sub(1));
     let Some(entry) = mount.directory_row(previous) else { return Ok(None) };
     let mut start = previous;
     while start > 0 && mount.directory_row(start - 1).is_some_and(|row| row.leaf == entry.leaf) {
@@ -7155,8 +7157,28 @@ fn plan_directory_leaf<'a>(
     if mount.directory_row(end).is_some_and(|row| mount.directory_record(row).key() <= last) {
         return Ok(None);
     }
-    let mut rows = KVVec::new();
-    merge_directory_rows(mount, mount.directory_leaf_rows(start, end - start), edits, &mut rows)?;
+    let old = mount.directory_leaf_rows(start, end - start);
+    let mut rows = KVVec::with_capacity(old.len() + usize::from(matches!(edits, [edit] if !edit.remove)), GFP_KERNEL)?;
+    let edit_slot = if let [edit] = edits {
+        let slot = found.unwrap_or_else(|slot| slot).checked_sub(start).ok_or(euclean())?;
+        let replaced = usize::from(found.is_ok());
+        if slot + replaced > old.len() || (edit.remove && replaced == 0) {
+            return Err(euclean());
+        }
+        for row in &old[..slot] {
+            rows.push(mount.directory_record(row), GFP_KERNEL)?;
+        }
+        if !edit.remove {
+            rows.push(edit.row, GFP_KERNEL)?;
+        }
+        for row in &old[slot + replaced..] {
+            rows.push(mount.directory_record(row), GFP_KERNEL)?;
+        }
+        Some(slot)
+    } else {
+        merge_directory_rows(mount, old, edits, &mut rows)?;
+        None
+    };
     let Some(first) = rows.first() else { return Ok(None) };
     let split = if DirectoryLeaf::fit(&rows) == rows.len() {
         None
@@ -7173,7 +7195,7 @@ fn plan_directory_leaf<'a>(
     };
     let lower = Key { number: key.0, name: key.1 };
     let new_lower = (first.key() != key).then_some(Key { number: first.parent, name: first.name });
-    Ok(Some(DirectoryLeafPlan { address: leaf, lower, new_lower, split, rows }))
+    Ok(Some(DirectoryLeafPlan { address: leaf, first_slot: start, edit_slot, lower, new_lower, split, rows }))
 }
 
 /// Stage a leaf split and, if needed, split its parent at the new key.
@@ -8364,7 +8386,7 @@ fn verify_name_edit_path(
         }
         NameEditTree::Directory(plan, _) => {
             let leaf = DirectoryLeaf::decode(new_page, after, START, geometry.capacity).map_err(|_| euclean())?;
-            let slot = mount.directory_slot(plan.lower.number, plan.lower.name).map_err(|_| euclean())?;
+            let slot = plan.first_slot;
             let rows = &plan.rows[..plan.split.unwrap_or(plan.rows.len())];
             if before != plan.address || leaf.records().len() != rows.len()
                 || leaf.records().zip(rows).any(|(row, expected)| row.key() != expected.key() || row.inode != expected.inode)
@@ -8639,7 +8661,7 @@ unsafe fn prepare_local_name_edit(
     {
         return Ok(false);
     }
-    let slot = mount.directory_slot(plan.lower.number, plan.lower.name).map_err(|_| euclean())?;
+    let slot = plan.first_slot;
     let count = usize::from(mount.directory_row(slot).ok_or(euclean())?.leaf_remaining);
     let directory_section = mount.directory_section(slot);
     if directory_section.is_some_and(|index| mount.directory_sections[index].rows.len() >= 8192) {
@@ -8722,13 +8744,27 @@ unsafe fn prepare_local_name_edit(
     let count = plan.rows.len();
     let mut directory = KVVec::with_capacity(count, GFP_KERNEL)?;
     for (index, row) in plan.rows.iter().enumerate() {
-        let parent_slot = u32::try_from(mount.inode_index(row.parent)?).map_err(|_| euclean())?;
-        let inode_slot = if creation.is_some_and(|(inode, _)| inode.number == row.inode) {
-            mount.inodes.len()
+        // The single-edit plan kept every other row in its original order.
+        let prior = plan.edit_slot.and_then(|slot| {
+            if index < slot {
+                old_rows.get(index)
+            } else if row_shift == -1 || index > slot {
+                old_rows.get(index.wrapping_add_signed(-row_shift))
+            } else {
+                None
+            }
+        });
+        let (parent_slot, inode_slot) = if let Some(prior) = prior {
+            (prior.parent_slot, prior.inode_slot)
         } else {
-            mount.inode_index(row.inode)?
+            let parent = mount.inode_index(row.parent)?;
+            let inode = if creation.is_some_and(|(inode, _)| inode.number == row.inode) {
+                mount.inodes.len()
+            } else {
+                mount.inode_index(row.inode)?
+            };
+            (u32::try_from(parent).map_err(|_| euclean())?, u32::try_from(inode).map_err(|_| euclean())?)
         };
-        let inode_slot = u32::try_from(inode_slot).map_err(|_| euclean())?;
         let (leaf, end) = match plan.split {
             Some(split) if index < split => (first_leaf, split),
             _ => (last_leaf, count),
