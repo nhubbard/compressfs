@@ -2135,6 +2135,13 @@ static void cfs_readahead(struct readahead_control *ractl)
 		ssize_t len;
 
 		workspace = cfs_begin_read(s, inode, start, true);
+		/*
+		 * Fill a whole packed chunk under one snapshot. Otherwise a
+		 * contended readahead turns into separate locked folio reads.
+		 */
+		if (!workspace && snapshot && s->indexed_packed &&
+		    span == s->info.chunk_size && end - start >= span)
+			workspace = cfs_begin_read(s, inode, start, false);
 		if (IS_ERR_OR_NULL(workspace)) {
 			if (!workspace)
 				atomic64_inc(&s->metrics[CFS_READAHEAD_LOCK_SKIPS]);

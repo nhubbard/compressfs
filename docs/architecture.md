@@ -89,10 +89,12 @@ changes publish synchronously under their respective inode locks.
 Readahead holds the selected lock for one logical chunk at a time, resolves
 the span once, and copies into each requested folio in order. It uses the
 pending write overlay when applicable. A failed prefetch leaves its folio
-non-uptodate for demand retry. If a snapshot or decode workspace is busy,
-readahead leaves the folio for demand read and increments
-`readahead_lock_skips`. Block I/O and decoding are synchronous in
-this callback. This is a correctness baseline for later I/O batching. [VFS folio contracts](https://docs.kernel.org/filesystems/vfs.html)
+non-uptodate for demand retry. On writable packed mounts, an aligned request
+covering a full chunk waits for the workspace and snapshot when its first
+attempt finds either busy. This lets one snapshot acquisition serve the
+requested folios in that chunk. Other requests leave the folio for demand
+read and increment `readahead_lock_skips` on contention. Block I/O and
+decoding are synchronous in this callback. [VFS folio contracts](https://docs.kernel.org/filesystems/vfs.html)
 
 With `pair_readahead`, a request that crosses a chunk boundary can
 submit a physically adjacent pair under a block plug. Writable paged
@@ -436,7 +438,7 @@ a volume sample.
 - `read_lock_contentions` counts contended acquisitions of the workspace
   mutex and, on mounts opened writable, the shared snapshot lock.
   Readers acquire the workspace first so a wait for scratch does not
-  hold the checkpoint lock. Readahead tries both locks without waiting.
+  hold the checkpoint lock. Readahead first tries both locks without waiting.
   `read_lock_wait_ns` sums the wait time for those acquisitions. Warm
   page-cache reads bypass these callbacks.
   `snapshot_read_contentions` and `snapshot_read_wait_ns` count the subset
