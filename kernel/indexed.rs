@@ -5302,8 +5302,26 @@ unsafe fn prepare_indexed_root_update(
 
 // Reservations are sorted and drawn from the published free ranges. Pin
 // the last complete private root until the next edit has been fully staged.
+const PACKED_GAP_GROUP: usize = 128;
+
+fn packed_gap_maxima(mount: &IndexedMount, chunks: usize) -> Result<KVVec<u64>> {
+    let mut maxima = KVVec::new();
+    if chunks < 4 || mount.checkpoint.format != indexed_checkpoint::IndexedFormat::Packed {
+        return Ok(maxima);
+    }
+    let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
+    if gaps.len() >= 1024 {
+        maxima.reserve(gaps.len().div_ceil(PACKED_GAP_GROUP), GFP_KERNEL)?;
+        for group in gaps.chunks(PACKED_GAP_GROUP) {
+            let largest = group.iter().map(|gap| gap.end - gap.start).max().unwrap_or(0);
+            maxima.push(largest, GFP_KERNEL)?;
+        }
+    }
+    Ok(maxima)
+}
+
 fn indexed_write_gaps<'a>(
-    published: &'a PagedGaps,
+    published: &'a [core::ops::Range<u64>],
     reservations: &'a [core::ops::Range<u64>],
 ) -> impl Iterator<Item = core::ops::Range<u64>> + 'a {
     let mut gaps = published.iter().cloned();
@@ -5524,6 +5542,7 @@ unsafe fn stage_indexed_chunk(
     previous: Option<&StagedIndexedChunk>,
     reservations: &[core::ops::Range<u64>],
     track_inode_pages: bool,
+    gap_maxima: &[u64],
     encoded: Option<&EncodedIndexedChunk>,
     merged_input: Option<&IndexedWriteMerge>,
 ) -> Result<StagedIndexedChunk> {
@@ -5624,6 +5643,21 @@ unsafe fn stage_indexed_chunk(
     let plan_payload = |bytes| {
         let count = path.required();
         if geometry.packed {
+            if bytes > PAGE as u64 && !reservations.is_empty() && !gap_maxima.is_empty() {
+                let mut payload = None;
+                for (group, &largest) in gaps.chunks(PACKED_GAP_GROUP).zip(gap_maxima) {
+                    if largest < bytes {
+                        continue;
+                    }
+                    if let Some(gap) = indexed_write_gaps(group, reservations)
+                        .find(|gap| gap.end - gap.start >= bytes)
+                    {
+                        payload = Some(gap.start..gap.start + bytes);
+                        break;
+                    }
+                }
+                return extent_wire::Reservation::plan_packed_at(free_gaps(), payload?, count);
+            }
             return if bytes > PAGE as u64 && reservations.is_empty() && gaps.len() >= 128 {
                 extent_wire::Reservation::plan_verified_packed(gaps, bytes, count)
             } else {
@@ -5824,6 +5858,10 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
             let mut edits = KVVec::with_capacity(
                 (within + input.len()).div_ceil(format::CHUNK), GFP_KERNEL,
             )?;
+            // The published map remains immutable until the whole batch finishes.
+            // An unavailable index falls back to the regular verified scan.
+            let gap_maxima = packed_gap_maxima(mount, (within + input.len()).div_ceil(format::CHUNK))
+                .unwrap_or_default();
             let mut reservations = KVVec::new();
             let fits_timestamps = mount.inodes[mount.inode_index(number)?].fits_timestamps();
             let mut deferred_bytes = 0;
@@ -5844,7 +5882,7 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
                     stage_indexed_chunk(
                         mount, scratch, state, number, next_offset,
                         &input[accepted..accepted + size], now_ns, defer_raw,
-                        last.as_ref(), &reservations, more, prepared_chunk,
+                        last.as_ref(), &reservations, more, &gap_maxima, prepared_chunk,
                         encoded.and_then(|batch| batch.merged.as_deref()),
                     )
                 };

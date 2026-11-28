@@ -1246,6 +1246,22 @@ impl Reservation {
         Some(plan)
     }
 
+    /// Pair a payload selected from the verified free map with metadata pages.
+    pub(crate) fn plan_packed_at(
+        gaps: impl IntoIterator<Item = core::ops::Range<u64>>,
+        payload: core::ops::Range<u64>,
+        count: usize,
+    ) -> Option<Self> {
+        let pages = gaps.into_iter().flat_map(|gap| {
+            let start = if gap.start == payload.start { payload.end } else { gap.start };
+            page_offsets(start..gap.end)
+        });
+        let mut plan = Self::metadata_only(pages, count)?;
+        plan.payload = payload.start;
+        plan.payload_bytes = payload.end - payload.start;
+        Some(plan)
+    }
+
     pub(crate) fn metadata_only(
         offsets: impl IntoIterator<Item = u64>,
         count: usize,
