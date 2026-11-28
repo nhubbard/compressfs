@@ -654,6 +654,21 @@ pub(super) fn open_format_device(path: &Path) -> io::Result<(File, u64)> {
     Ok((file, capacity))
 }
 
+pub(super) fn open_packed_device(path: &Path) -> io::Result<(File, u64)> {
+    let (file, capacity) = open_format_device(path)?;
+    for request in [libc::_IO(0x12, 104), libc::_IO(0x12, 123)] {
+        let mut sector_size: libc::c_int = 0;
+        // SAFETY: BLKSSZGET and BLKPBSZGET write one int to the supplied storage.
+        if unsafe { libc::ioctl(file.as_raw_fd(), request, &mut sector_size) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if sector_size != 512 {
+            return Err(invalid("writable packing requires 512-byte logical and physical sectors"));
+        }
+    }
+    Ok((file, capacity))
+}
+
 fn invalid_v1(_: format::Invalid) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid v1 metadata")
 }

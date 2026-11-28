@@ -31,7 +31,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format|--attribute-format|--packed-format]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format|--attribute-format]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed verify-checkpoint SOURCE [--previous]\n       mkcompressfs --indexed inspect-file SOURCE INODE [--previous]\n       mkcompressfs --indexed convert-copy SOURCE OUTPUT [--attribute-format]\n       mkcompressfs --indexed pack-copy SOURCE OUTPUT [--recompress]\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE] [--previous]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous] [--output FILE]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed readlink SOURCE INODE [--previous]\n       mkcompressfs --indexed stat SOURCE INODE [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed chown SOURCE INODE UID GID\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format|--attribute-format|--packed-format]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format|--attribute-format]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed verify-checkpoint SOURCE [--previous]\n       mkcompressfs --indexed inspect-file SOURCE INODE [--previous]\n       mkcompressfs --indexed convert-copy SOURCE OUTPUT [--attribute-format]\n       mkcompressfs --indexed pack-copy SOURCE OUTPUT [--recompress]\n       mkcompressfs --indexed migrate-packed DEVICE OUTPUT --force [--recompress]\n       mkcompressfs --indexed install-packed IMAGE DEVICE --force\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE] [--previous]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous] [--output FILE]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed readlink SOURCE INODE [--previous]\n       mkcompressfs --indexed stat SOURCE INODE [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed chown SOURCE INODE UID GID\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
 
 struct Input {
     inode: InodeRecord,
@@ -1228,7 +1228,7 @@ fn write_inspection(
             output,
             "version=1\nformat=6\noffline=1\ninode_number=1\nvolume_uuid_hi={}\nvolume_uuid_lo={}\nindexed_extended={}",
             (uuid >> 64) as u64, uuid as u64,
-            u8::from(current.format == IndexedFormat::Extended),
+            u8::from(current.format != IndexedFormat::Classic),
         )?;
     } else {
         let uuid: String = current.uuid.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -1267,7 +1267,12 @@ fn write_inspection(
             "retained_only_bytes={}\nretained_metadata_bytes={}\nretained_payload_bytes={retained_payload}",
             totals.retained_only_bytes, totals.retained_only_bytes - retained_payload,
         )?;
-        let (free, ranges, largest) = usage.free_ranges(DATA_START, current.capacity).fold(
+        let alignment = if current.format == IndexedFormat::Packed {
+            crate::extent_wire::PACKED_ALIGNMENT
+        } else {
+            PAGE_SIZE as u64
+        };
+        let (free, ranges, largest) = usage.free_ranges_aligned(DATA_START, current.capacity, alignment).fold(
             (0, 0, 0),
             |(free, count, largest), gap| {
                 let length = gap.end - gap.start;
@@ -1284,11 +1289,76 @@ fn write_inspection(
     Ok(())
 }
 
+fn install_packed_image(image: &Path, device: &File, capacity: u64) -> io::Result<()> {
+    let (input, image_capacity) = crate::writable::open_image(image, false)?;
+    let (current, previous, degraded) = indexed_check::load_attributes(&input, image_capacity, true)?;
+    let previous = previous.filter(|_| !degraded).ok_or_else(|| invalid("packed image needs both checkpoints"))?;
+    if current.base.format != IndexedFormat::Packed || current.base.capacity > capacity {
+        return Err(invalid("packed image does not fit the target device"));
+    }
+    let (_, usage) = indexed_check::verify_attributes(&input, current, Some(previous))?;
+    let mut slot = [0; PAGE_SIZE];
+    for address in [0, PAGE_SIZE as u64] {
+        device.read_exact_at(&mut slot, address)?;
+        let checkpoint = AttributeCheckpoint::decode(&slot, address, capacity)
+            .map(|checkpoint| checkpoint.base)
+            .or_else(|_| IndexedCheckpoint::decode(&slot, address, capacity));
+        if checkpoint.is_ok_and(|checkpoint| checkpoint.uuid != current.base.uuid) {
+            return Err(invalid("device contains an indexed volume with a different UUID"));
+        }
+    }
+
+    // Flush both invalidated slots before overwriting any reachable allocation.
+    // The verified source image can be installed again after an interruption.
+    device.write_all_at(&[0; DATA_START as usize], 0)?;
+    device.sync_all()?;
+    let mut buffer = vec![0; 4 * 1024 * 1024];
+    for range in usage.allocated_ranges() {
+        let mut offset = range.start;
+        while offset < range.end {
+            let len = (range.end - offset).min(buffer.len() as u64) as usize;
+            input.read_exact_at(&mut buffer[..len], offset)?;
+            device.write_all_at(&buffer[..len], offset)?;
+            offset += len as u64;
+        }
+    }
+    device.sync_all()?;
+    // Verify the copied data before exposing it through either slot.
+    indexed_check::verify_attributes(device, current, Some(previous))?;
+    for checkpoint in [previous, current] {
+        checkpoint.encode(&mut slot)?;
+        device.write_all_at(&slot, checkpoint.base.slot_offset())?;
+        device.sync_all()?;
+    }
+    if indexed_check::load_attributes(device, capacity, true)? != (current, Some(previous), false) {
+        return Err(invalid("installed checkpoint readback mismatch"));
+    }
+    println!("Installed and verified the packed indexed volume");
+    Ok(())
+}
+
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let args: Vec<_> = args.collect();
     if args.as_slice() == ["--help"] {
         println!("{USAGE}");
         return Ok(());
+    }
+    if let [command, source, target, force, options @ ..] = args.as_slice() {
+        if command == "migrate-packed" && force == "--force" {
+            let recompress = match options {
+                [] => false,
+                [flag] if flag == "--recompress" => true,
+                _ => return Err(invalid(USAGE)),
+            };
+            let (device, capacity) = crate::check::open_packed_device(Path::new(source))?;
+            let image = Path::new(target);
+            indexed_check::pack_copy(&device, capacity, image, recompress)?;
+            return install_packed_image(image, &device, capacity);
+        }
+        if command == "install-packed" && force == "--force" && options.is_empty() {
+            let (device, capacity) = crate::check::open_packed_device(Path::new(target))?;
+            return install_packed_image(Path::new(source), &device, capacity);
+        }
     }
     if let [command, source, output, options @ ..] = args.as_slice() {
         if command == "pack-copy" {
@@ -1802,6 +1872,13 @@ mod tests {
             ).unwrap();
             extents
         };
+        let installed = scratch.0.join("installed.cfs");
+        fs::copy(&image, &installed).unwrap();
+        let installed = open(&installed);
+        install_packed_image(&packed, &installed, capacity).unwrap();
+        assert_eq!(indexed_check::load_attributes(&installed, capacity, true).unwrap(),
+            (current, previous, false));
+
         let packed_extents = extents(&output, current.base);
         assert!(packed_extents.windows(2).all(|pair| {
             pair[0].offset / PAGE_SIZE as u64 == pair[1].offset / PAGE_SIZE as u64
@@ -1809,6 +1886,8 @@ mod tests {
         }));
         output.write_all_at(b"X", packed_extents[1].offset).unwrap();
         assert!(indexed_check::verify_attributes(&output, current, previous).is_err());
+        assert!(install_packed_image(&packed, &installed, capacity).is_err());
+        indexed_check::verify_attributes(&installed, current, previous).unwrap();
 
         let (current, _, _) = indexed_check::load_attributes(&input, capacity, true).unwrap();
         input.write_all_at(b"X", extents(&input, current.base)[1].offset).unwrap();

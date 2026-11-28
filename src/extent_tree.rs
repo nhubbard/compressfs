@@ -281,6 +281,17 @@ impl AllocationUsage {
         })
     }
 
+    pub(crate) fn allocated_ranges(&self) -> impl Iterator<Item = core::ops::Range<u64>> + '_ {
+        let mut claims = self.occupied.iter().map(|(&start, allocation)| start..allocation.end).peekable();
+        core::iter::from_fn(move || {
+            let mut range = claims.next()?;
+            while let Some(next) = claims.next_if(|next| next.start == range.end) {
+                range.end = next.end;
+            }
+            Some(range)
+        })
+    }
+
     pub(crate) fn claim_namespace_page(&mut self, offset: u64) -> io::Result<()> {
         self.claim_metadata_range(offset..offset + PAGE_SIZE as u64)
     }
@@ -312,13 +323,21 @@ impl AllocationUsage {
         start: u64,
         capacity: u64,
     ) -> impl Iterator<Item = core::ops::Range<u64>> + '_ {
+        self.free_ranges_aligned(start, capacity, PAGE_SIZE as u64)
+    }
+
+    pub(crate) fn free_ranges_aligned(
+        &self,
+        start: u64,
+        capacity: u64,
+        alignment: u64,
+    ) -> impl Iterator<Item = core::ops::Range<u64>> + '_ {
         self.occupied
             .iter()
             .map(|(&offset, allocation)| (offset, allocation.end))
             .chain(core::iter::once((capacity, capacity)))
-            .scan(start, |cursor, (offset, end)| {
-                let gap = cursor.next_multiple_of(PAGE_SIZE as u64)
-                    ..(offset / PAGE_SIZE as u64 * PAGE_SIZE as u64);
+            .scan(start, move |cursor, (offset, end)| {
+                let gap = cursor.next_multiple_of(alignment)..(offset / alignment * alignment);
                 *cursor = end;
                 Some(gap)
             })

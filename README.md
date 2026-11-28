@@ -35,7 +35,7 @@ target/release/fsck-compressfs -n build/example.cfs
 make test
 ```
 
-### Pack an indexed volume for read-only use
+### Pack or migrate an indexed volume
 
 The packed indexed format places file payloads on 512-byte boundaries
 while keeping metadata pages at 4 KiB. To pack the latest checkpoint of
@@ -49,14 +49,30 @@ target/release/fsck-compressfs -n packed.cfs
 The copy keeps existing compression frames and preserves file metadata,
 hard links, symlinks, and extended attributes. Both new checkpoints
 reference the copied snapshot. The packed image requires a module that
-supports the packed format and mounts read-only. To create one directly
-from a source directory, use `mkcompressfs --indexed format` with
-`--packed-format`.
+supports the packed format. Writable packed mounts require backing devices
+with 512-byte logical and physical sectors. To create a packed image
+directly from a source directory, use `mkcompressfs --indexed format`
+with `--packed-format`.
 
 Add `--recompress` to `pack-copy` to run a synchronous Zstd level 19 pass
 on the latest checkpoint. The pass keeps a replacement frame only if it
 occupies fewer 512-byte sectors. It reports the savings beyond packing
 alone and publishes the new image after verification.
+
+To migrate an existing partition, unmount it and put the staging image on
+separate storage. This command holds the partition exclusively while it packs
+and verifies the image, then replaces the partition contents with that image.
+
+```sh
+sudo target/release/mkcompressfs --indexed migrate-packed DEVICE /other-disk/packed.cfs --force
+```
+
+The image retains the latest checkpoint and remains available for recovery.
+If installation is interrupted after the image is published, use
+`mkcompressfs --indexed install-packed /other-disk/packed.cfs DEVICE --force`
+to reinstall it. Keep the image until the migrated volume has been checked
+and mounted successfully.
+
 
 ## Build the kernel module
 
