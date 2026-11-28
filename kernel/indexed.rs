@@ -5386,11 +5386,11 @@ unsafe fn stage_indexed_last_extent(
     unsafe { stage_indexed_inode_delta(sb, mount, next, expected, core::slice::from_ref(&edit), kind, scratch) }
 }
 
-/// Remove all mappings of a small file if they occupy a single extent leaf.
+/// Stage a bounded removal across consecutive extent leaves.
 ///
 /// SAFETY: The caller pins the device and serializes allocation and publication.
 #[inline(never)]
-unsafe fn stage_indexed_remove_extent_leaf_rows(
+unsafe fn stage_indexed_remove_extent_rows(
     sb: *mut c_void,
     mount: &mut IndexedMount,
     mut expected: InodeRecord,
@@ -5411,16 +5411,23 @@ unsafe fn stage_indexed_remove_extent_leaf_rows(
         _ => (0, u32::MAX),
     };
     let range = (expected.number, first_chunk)..=(expected.number, last_chunk);
-    let mut first = None;
-    let mut count = 0usize;
+    let empty = extent_wire::Reservation::metadata_only(core::iter::empty(), 0)
+        .ok_or(euclean())?;
+    let mut edits = KVVec::new();
     let mut removed = 0u64;
     let walked = extent_wire::walk_inode_range(current.extent_root, geometry, range.clone(), pages, read, |key, extent| {
-        if count == MAX_INDEXED_WRITE_BATCH_CHUNKS {
+        if edits.len() == MAX_INDEXED_WRITE_BATCH_CHUNKS {
             return Err(E2BIG);
         }
-        first.get_or_insert(key);
-        count += 1;
-        removed = removed.checked_add(extent_wire::PayloadTotals::from_extent(extent).allocated).ok_or(euclean())?;
+        let claim = PagedClaim::payload(key, extent);
+        removed = removed.checked_add(claim.allocated()).ok_or(euclean())?;
+        edits.push(IndexedExtentEdit {
+            reservation: empty,
+            obsolete: [0; extent_wire::MAX_LEVEL as usize + 1],
+            obsolete_count: 0,
+            replaced: Some(claim),
+            payload: None,
+        }, GFP_KERNEL)?;
         Ok(())
     });
     if walked == Err(E2BIG) && matches!(kind, InodeDeltaKind::RemoveRange { .. }) {
@@ -5428,57 +5435,72 @@ unsafe fn stage_indexed_remove_extent_leaf_rows(
     }
     walked?;
     if let InodeDeltaKind::RemoveRange { .. } = kind {
-        if count == 0 {
+        if edits.is_empty() {
             return Ok(None);
         }
         expected.allocated = expected.allocated.checked_sub(removed).ok_or(euclean())?;
-    } else if count != full_count {
+    } else if edits.len() != full_count || edits.is_empty() {
         return Err(euclean());
     }
-    let first = first.ok_or(euclean())?;
-    let [page, ancestors @ ..] = pages else { return Err(euclean()) };
-    let path = extent_wire::update_path::<kernel::error::Error>(
-        current.extent_root, geometry, first, false, page, ancestors, read,
-    )?;
-    let rows = || path.inode_rows().take_while(|(key, _)| key.1 <= last_chunk);
-    if rows().count() != count {
-        return Ok(None);
-    }
 
-    let empty = extent_wire::Reservation::metadata_only(core::iter::empty(), 0).ok_or(euclean())?;
-    let mut edits = KVVec::with_capacity(count, GFP_KERNEL)?;
-    for (key, extent) in rows() {
-        edits.push(IndexedExtentEdit {
-            reservation: empty,
-            obsolete: [0; extent_wire::MAX_LEVEL as usize + 1],
-            obsolete_count: 0,
-            replaced: Some(PagedClaim::payload(key, extent)),
-            payload: None,
-        }, GFP_KERNEL)?;
-    }
-    let edit = &mut edits[0];
     let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
     let mut free = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
     let storage = IndexedBatchStorage::Borrowed(&mut staging[..INDEXED_METADATA_BATCH_PAGES]);
     let mut batch = IndexedWriteBatch::from_storage(storage, None)?;
-    let mut written = [0; extent_wire::MAX_UPDATE_PAGES];
-    let mut written_count = 0;
-    let extent_root = path.remove_rows(count, read, |page| {
-        let offset = free.next().ok_or(ENOSPC)?;
-        // SAFETY: The locked allocator owns this page.
-        extent_wire::write_relocated_page(page, offset, &mut |offset, page| unsafe {
-            batch.queue_metadata(sb, offset, page)
+    let successor = extent_wire::Geometry::new(START, current.capacity, sequence)?;
+    let mut extent_root = current.extent_root;
+    let mut consumed = 0;
+    while consumed < edits.len() {
+        let (key, _) = edits[consumed].replaced.and_then(|claim| claim.as_payload()).ok_or(euclean())?;
+        let [page, ancestors @ ..] = pages else { return Err(euclean()) };
+        let path = extent_wire::update_path::<kernel::error::Error>(
+            extent_root, successor, key, false, page, ancestors, read,
+        )?;
+        let mut count = 0;
+        for (key, extent) in path.inode_rows().take_while(|(key, _)| key.1 <= last_chunk) {
+            if edits.get(consumed + count).and_then(|edit| edit.replaced) != Some(PagedClaim::payload(key, extent)) {
+                return Err(euclean());
+            }
+            count += 1;
+        }
+        if count == 0 {
+            return Err(euclean());
+        }
+        if consumed == 0 && count < edits.len() {
+            // Leave low-space cases to the general edit, which may
+            // reserve fewer pages by rewriting shared ancestors once.
+            let max_pages = edits.len() * (usize::from(extent_wire::MAX_LEVEL) + 1)
+                + usize::from(mount.inode_height);
+            if mount.space.free_bytes / (PAGE as u64) < max_pages as u64 {
+                return Ok(None);
+            }
+        }
+        let edit = &mut edits[consumed];
+        let mut written = [0; extent_wire::MAX_UPDATE_PAGES];
+        let mut written_count = 0;
+        extent_root = path.remove_rows(count, read, |page| {
+            let offset = free.next().ok_or(ENOSPC)?;
+            // SAFETY: The locked allocator owns this page.
+            extent_wire::write_relocated_page(page, offset, &mut |offset, page| unsafe {
+                batch.queue_metadata(sb, offset, page)
+            })?;
+            written[written_count] = offset;
+            written_count += 1;
+            Ok::<_, kernel::error::Error>(offset)
+        }, |offset| {
+            edit.obsolete[edit.obsolete_count] = offset;
+            edit.obsolete_count += 1;
         })?;
-        written[written_count] = offset;
-        written_count += 1;
-        Ok::<_, kernel::error::Error>(offset)
-    }, |offset| {
-        edit.obsolete[edit.obsolete_count] = offset;
-        edit.obsolete_count += 1;
-    })?;
-    edit.reservation = extent_wire::Reservation::metadata_only(
-        written[..written_count].iter().copied(), written_count,
-    ).ok_or(euclean())?;
+        edit.reservation = extent_wire::Reservation::metadata_only(
+            written[..written_count].iter().copied(), written_count,
+        ).ok_or(euclean())?;
+        consumed += count;
+        if consumed < edits.len() {
+            // The next lookup reads the private root. Reservations are
+            // never reused by this transaction, even for superseded pages.
+            unsafe { batch.flush_metadata(sb)? };
+        }
+    }
     let inode_root = if kind == InodeDeltaKind::Retire {
         stage_inode_paths(
             current.inode_root, geometry, &[], None, Some(expected.number),
@@ -5496,7 +5518,6 @@ unsafe fn stage_indexed_remove_extent_leaf_rows(
     };
     // SAFETY: The transaction owns all written pages until submission finishes.
     unsafe { batch.submit(sb)? };
-    let successor = extent_wire::Geometry::new(START, current.capacity, sequence)?;
     extent_wire::walk_inode_range(extent_root, successor, range, pages, read, |_, _| {
         Err::<(), _>(euclean())
     })?;
@@ -5593,7 +5614,7 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
         if local_resize && offset == 0 && (2..=MAX_INDEXED_WRITE_BATCH_CHUNKS as u64).contains(&mappings) {
             let expected = InodeRecord { size: 0, allocated: 0, mtime_ns: now_ns, ctime_ns: now_ns, ..inode };
             // SAFETY: The device and mount are pinned under the snapshot lock.
-            if let Some((staged, _)) = unsafe { stage_indexed_remove_extent_leaf_rows(sb, mount, expected, mappings as usize, InodeDeltaKind::Update, scratch)? } {
+            if let Some((staged, _)) = unsafe { stage_indexed_remove_extent_rows(sb, mount, expected, mappings as usize, InodeDeltaKind::Update, scratch)? } {
                 // SAFETY: C lends distinct outputs and takes ownership of the staged update.
                 unsafe {
                     prepared.write(KBox::into_raw(staged));
@@ -5609,7 +5630,7 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
             // logical size. The staged extent walk proves none remain.
             let expected = InodeRecord { allocated: 0, mtime_ns: now_ns, ctime_ns: now_ns, ..inode };
             // SAFETY: The device and mount are pinned under the snapshot lock.
-            if let Some((staged, _)) = unsafe { stage_indexed_remove_extent_leaf_rows(sb, mount, expected, mappings as usize, InodeDeltaKind::PunchAll, scratch)? } {
+            if let Some((staged, _)) = unsafe { stage_indexed_remove_extent_rows(sb, mount, expected, mappings as usize, InodeDeltaKind::PunchAll, scratch)? } {
                 // SAFETY: C lends distinct outputs and takes ownership of the staged update.
                 unsafe {
                     prepared.write(KBox::into_raw(staged));
@@ -5639,7 +5660,7 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
             };
             // SAFETY: The checkpoint slot and snapshot lock pin the reservations.
             if let Some((staged, blocks)) = unsafe {
-                stage_indexed_remove_extent_leaf_rows(sb, mount, expected, 0, kind, scratch)?
+                stage_indexed_remove_extent_rows(sb, mount, expected, 0, kind, scratch)?
             } {
                 // SAFETY: C owns both result slots and takes the staged update.
                 unsafe {
@@ -7696,7 +7717,7 @@ unsafe extern "C" fn cfs_prepare_reap_indexed(
         if local_retire && (2..=MAX_INDEXED_WRITE_BATCH_CHUNKS as u64).contains(&mappings) {
             // SAFETY: The snapshot lock pins both roots and excludes allocation races.
             if let Some((staged, _)) = unsafe {
-                stage_indexed_remove_extent_leaf_rows(sb, mount, orphan.record, mappings as usize, InodeDeltaKind::Retire, scratch)?
+                stage_indexed_remove_extent_rows(sb, mount, orphan.record, mappings as usize, InodeDeltaKind::Retire, scratch)?
             } {
                 // SAFETY: C owns the exclusive output slot.
                 unsafe { prepared.write(KBox::into_raw(staged)) };
