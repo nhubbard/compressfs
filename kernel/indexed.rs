@@ -7687,9 +7687,6 @@ fn verify_name_edit_path(
                 }
             }
             let replacement = new_children.next().ok_or(euclean())?;
-            if child.lower != replacement.lower {
-                return Err(euclean());
-            }
             let upper = old_children.peek().map(|next| next.lower);
             let nested = match tree {
                 NameEditTree::Inode(_, removal) => {
@@ -7706,6 +7703,15 @@ fn verify_name_edit_path(
                 }
                 NameEditTree::Directory(_) => None,
             };
+            let expected_lower = match nested {
+                Some(NameEditTree::Directory(plan)) if child.lower == plan.lower => {
+                    plan.new_lower.unwrap_or(child.lower)
+                }
+                _ => child.lower,
+            };
+            if replacement.lower != expected_lower {
+                return Err(euclean());
+            }
             if let Some(nested) = nested {
                 verify_name_edit_path(sb, mount, geometry, (child.address, replacement.address), nested, rest, changes)?;
             } else if child.address != replacement.address {
@@ -7947,8 +7953,11 @@ unsafe fn prepare_local_name_edit(
         return Ok(false);
     }
     let Some(plan) = plan_directory_leaf(mount, edits)? else { return Ok(false) };
-    if plan.new_lower.is_some() { return Ok(false); }
-    // The directory leaf stays under its original separator.
+    // A longer separator can force staging to repack the tree. Local
+    // verification requires the existing shape with only one edited leaf.
+    if plan.new_lower.is_some_and(|key| key.name.len() > plan.lower.name.len()) {
+        return Ok(false);
+    }
     let slot = mount.directory_slot(plan.lower.number, plan.lower.name).map_err(|_| euclean())?;
     let count = directory_leaf_len(&mount.entries[slot..]);
     let row_shift = match change {
