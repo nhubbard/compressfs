@@ -1566,13 +1566,12 @@ fn local_inode_retirement(mount: &IndexedMount, index: usize) -> bool {
     const MAX_SHIFTED_INODES: usize = 256;
     let leaf = inode_leaf_range(mount, index);
     let suffix = &mount.inodes[index + 1..];
-    // The leaf separator can change when an earlier child keeps the
-    // parent's own separator unchanged.
+    // Removing a singleton still needs another child to keep its parent.
     let stable_parent = mount.inode_branches.get(1).is_some_and(|branches| {
         let slot = branches.partition_point(|branch| branch.first_entry <= index);
         slot.checked_sub(1).is_some_and(|slot| branches[slot].first_entry < index)
     });
-    (leaf.start < index || stable_parent) && suffix.len() <= MAX_SHIFTED_INODES
+    (leaf.len() > 1 || stable_parent) && suffix.len() <= MAX_SHIFTED_INODES
         && suffix.iter().all(|inode| !directory(inode.record))
 }
 
@@ -1755,16 +1754,10 @@ fn verify_indexed_write_inode(
                 continue;
             }
             if prior.lower == selected.lower {
-                let lower = if let Some(number) = rekey_leaf.filter(|_| level == 1) {
-                    if selected.lower.number != expected.number
-                        || old_branch.children().next().is_none_or(|child| child == selected)
-                    {
-                        return Err(euclean());
-                    }
-                    Key { number, name: &[] }
-                } else {
-                    prior.lower
-                };
+                // The retired key occurs on the chosen edge at each level
+                // where that inode used to be the subtree's first record.
+                let lower = rekey_leaf.filter(|_| prior.lower.number == expected.number)
+                    .map_or(prior.lower, |number| Key { number, name: &[] });
                 if candidate.lower != lower {
                     return Err(euclean());
                 }
