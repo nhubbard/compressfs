@@ -207,10 +207,45 @@ impl DirectoryRows {
         }
         Ok(())
     }
-    fn move_prefix(&mut self, count: usize, row_shift: isize) {
-        let next = self.first.wrapping_add_signed(-row_shift);
-        self.storage.copy_within(self.first..self.first + count, next);
+    fn move_prefix(&mut self, sb: *mut c_void, count: usize, direction: isize, shift: isize, parallel: bool) {
+        let next = self.first.wrapping_add_signed(direction);
+        let rows = &mut self.storage[self.first.min(next)..self.first.max(next) + count];
+        shift_name_rows(sb, rows, direction, shift, parallel);
         self.first = next;
+    }
+}
+
+// The span contains both source and destination, which differ by one row.
+fn shift_name_rows(sb: *mut c_void, rows: &mut [Name], direction: isize, shift: isize, parallel: bool) {
+    let rebase = |mut row: Name| {
+        row.start = row.start.wrapping_add_signed(shift);
+        row
+    };
+    let move_rows = |rows: &mut [Name]| {
+        if direction < 0 {
+            for slot in 1..rows.len() {
+                rows[slot - 1] = rebase(rows[slot]);
+            }
+        } else {
+            for slot in (1..rows.len()).rev() {
+                rows[slot] = rebase(rows[slot - 1]);
+            }
+        }
+        Ok(())
+    };
+    if parallel {
+        let (left, right) = rows.split_at_mut(rows.len() / 2);
+        // Save the boundary row before either worker writes its side.
+        let boundary = rebase(if direction < 0 { right[0] } else { left[left.len() - 1] });
+        indexed_parallel(sb, false, || move_rows(left), || move_rows(right))
+            .expect("infallible directory row shift");
+        if direction < 0 {
+            left[left.len() - 1] = boundary;
+        } else {
+            right[0] = boundary;
+        }
+    } else {
+        move_rows(rows).expect("infallible directory row shift");
     }
 }
 
@@ -7584,19 +7619,16 @@ impl LocalNameEdit {
         let new_name_end = self.name_start + self.names.len();
         let shift = new_name_end as isize - self.old_name_end as isize;
         // Row and name storage can move independently. Only split large
-        // suffixes so worker scheduling does not dominate nearby edits.
+        // moves so worker scheduling does not dominate nearby edits.
+        let shifted_rows = if self.move_prefix { range.start } else { mount.entries.len() - old_end };
         // SAFETY: The capability query only reads the kernel CPU mask.
-        let parallel = !self.move_prefix && row_shift != 0 && mount.entries.len().saturating_sub(old_end) >= 131_072
-            && unsafe { cfs_indexed_can_split_scan() };
+        let parallel = row_shift != 0 && shifted_rows >= 131_072 && unsafe { cfs_indexed_can_split_scan() };
         let prefix_name_begin = mount.entries.first().map_or(0, |row| row.start);
         let entries = &mut mount.entries;
         let names = &mut mount.names;
         let mut move_rows = || {
             if self.move_prefix {
-                entries.move_prefix(range.start, row_shift);
-                for entry in &mut entries[..range.start] {
-                    entry.start = entry.start.wrapping_add_signed(-shift);
-                }
+                entries.move_prefix(sb, range.start, -row_shift, -shift, parallel);
             } else if row_shift != 0 {
                 let len = entries.len();
                 if row_shift > 0 {
@@ -7604,37 +7636,7 @@ impl LocalNameEdit {
                         .expect("reserved directory row");
                 }
                 let rows = &mut entries[old_end.min(range.end)..];
-                let rebase = |mut row: Name| {
-                    row.start = row.start.wrapping_add_signed(shift);
-                    row
-                };
-                let move_rows = |rows: &mut [Name]| {
-                    if row_shift < 0 {
-                        for slot in 1..rows.len() {
-                            rows[slot - 1] = rebase(rows[slot]);
-                        }
-                    } else {
-                        for slot in (1..rows.len()).rev() {
-                            rows[slot] = rebase(rows[slot - 1]);
-                        }
-                    }
-                    Ok(())
-                };
-                // Only one record crosses the split. Save it before either
-                // worker can move the overlapping range on its side.
-                if parallel {
-                    let (left, right) = rows.split_at_mut(rows.len() / 2);
-                    let boundary = rebase(if row_shift < 0 { right[0] } else { left[left.len() - 1] });
-                    indexed_parallel(sb, false, || move_rows(left), || move_rows(right))
-                        .expect("infallible directory row shift");
-                    if row_shift < 0 {
-                        left[left.len() - 1] = boundary;
-                    } else {
-                        right[0] = boundary;
-                    }
-                } else {
-                    move_rows(rows).expect("infallible directory row shift");
-                }
+                shift_name_rows(sb, rows, row_shift, shift, parallel);
                 if row_shift < 0 {
                     entries.truncate(len - 1);
                 }
@@ -7991,13 +7993,10 @@ unsafe fn prepare_local_name_edit(
             _ => return Err(euclean()),
         };
         let suffix = mount.entries.len() - slot;
-        if suffix <= max_shifted_names {
-            false
-        } else if slot <= 4096 {
-            true
-        } else {
+        if slot.min(suffix) > max_shifted_names {
             return Ok(false);
         }
+        slot < suffix
     } else {
         false
     };
