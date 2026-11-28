@@ -4466,6 +4466,11 @@ fn apply_indexed_update(mount: &mut IndexedMount, mut updated: KBox<IndexedMount
     *mount = KBox::into_inner(updated);
 }
 
+unsafe extern "C" {
+    fn cfs_indexed_ordered_slot(sb: *mut c_void) -> bool;
+    fn cfs_write_ordered_slot(sb: *mut c_void, offset: u64, page: *const u8) -> i32;
+}
+
 // SAFETY: The caller pins the device, owns the failure output, and serializes publication.
 unsafe fn publish_indexed_checkpoint(
     sb: *mut c_void,
@@ -4487,8 +4492,22 @@ unsafe fn publish_indexed_checkpoint(
     let started = super::monotonic::now_ns();
     // SAFETY: The caller pins the live device for sleepable publication.
     let io = unsafe { super::BlockIo::from_raw(sb) };
-    let write = |offset, page: &[u8; PAGE]| io.write(offset, page);
+    // SAFETY: The live device is pinned for this publication.
+    let ordered = unsafe { cfs_indexed_ordered_slot(sb) };
+    let write = |offset, page: &[u8; PAGE]| {
+        if ordered {
+            // SAFETY: The device and full checkpoint page stay live until
+            // the ordered slot write completes.
+            kernel::error::to_result(unsafe { cfs_write_ordered_slot(sb, offset, page.as_ptr()) })
+        } else {
+            io.write(offset, page)
+        }
+    };
     let flush = || {
+        if ordered {
+            // The slot request supplies both durability barriers.
+            return Ok(());
+        }
         reached_final_flush = final_flush;
         let result = io.flush(final_flush);
         final_flush = true;

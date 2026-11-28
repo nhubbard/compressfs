@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <linux/atomic.h>
+#include <linux/bio.h>
 #include <linux/blkdev.h>
 #ifndef COMPRESSFS_LINUX_6_18
 #include <linux/blk_plug.h>
@@ -1295,6 +1296,62 @@ int cfs_write_segments(struct super_block *sb, const struct cfs_write_segment *s
 		atomic64_add(pinned * CFS_BLOCK, &s->metrics[CFS_WRITE_BYTES]);
 	}
 	return 0;
+}
+
+bool cfs_indexed_ordered_slot(struct super_block *sb)
+{
+	return indexed_safety_level == 2 && bdev_fua(sb->s_bdev) &&
+	       bdev_write_cache(sb->s_bdev);
+}
+
+int cfs_write_ordered_slot(struct super_block *sb, u64 offset, const u8 *page)
+{
+	struct cfs_sb *s = sb->s_fs_info;
+	struct buffer_head *bh;
+	struct bio *bio;
+	u64 start = ktime_get_ns();
+	int ret;
+
+	if (offset != 0 && offset != CFS_BLOCK)
+		return -EINVAL;
+	ret = cfs_pin_buffers(sb, offset / CFS_BLOCK, &bh, 1, GFP_NOFS);
+	if (ret)
+		goto account;
+	bio = bio_alloc(sb->s_bdev, 1, REQ_OP_WRITE | REQ_SYNC | REQ_PREFLUSH | REQ_FUA,
+			GFP_NOFS);
+	if (!bio) {
+		ret = -ENOMEM;
+		goto release;
+	}
+	bio->bi_iter.bi_sector = offset >> SECTOR_SHIFT;
+	lock_buffer(bh);
+	if (buffer_dirty(bh) ||
+	    !bio_add_folio(bio, bh->b_folio, CFS_BLOCK, bh_offset(bh))) {
+		ret = -EIO;
+	} else {
+		/* Bypass buffer writeback so the slot cannot be submitted
+		 * without the preflush and FUA flags.
+		 */
+		clear_buffer_uptodate(bh);
+		memcpy(bh->b_data, page, CFS_BLOCK);
+		ret = submit_bio_wait(bio);
+		if (!ret) {
+			clear_buffer_write_io_error(bh);
+			set_buffer_uptodate(bh);
+		}
+	}
+	unlock_buffer(bh);
+	bio_put(bio);
+release:
+	brelse(bh);
+account:
+	atomic64_inc(&s->metrics[CFS_WRITE_WINDOWS]);
+	atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_WRITE_NS]);
+	if (ret)
+		atomic64_inc(&s->metrics[CFS_WRITE_ERRORS]);
+	else
+		atomic64_add(CFS_BLOCK, &s->metrics[CFS_WRITE_BYTES]);
+	return ret;
 }
 
 struct block_device *cfs_backing_device(struct super_block *sb)

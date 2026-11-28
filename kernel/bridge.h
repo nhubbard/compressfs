@@ -233,6 +233,8 @@ u8 *cfs_alloc_zeroed_nofs(size_t len);
 u64 cfs_find_trim_range(const struct cfs_commit_state *commit, u64 capacity,
 			u64 start, u64 length, u64 minlen, u64 resume, u64 *offset);
 /* The output is usable only on success. A failed read may initialize a prefix. */
+bool cfs_indexed_ordered_slot(struct super_block *sb);
+int cfs_write_ordered_slot(struct super_block *sb, u64 offset, const u8 *page);
 int cfs_read_bytes(struct super_block *sb, u64 offset, u8 *dst, size_t len);
 void cfs_account_chunk_cache(struct super_block *sb, bool hit);
 /* Keep in sync with Rust IndexedLayoutPhase. */
