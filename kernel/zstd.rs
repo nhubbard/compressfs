@@ -55,12 +55,16 @@ impl Decoder {
 
 #[derive(Default)]
 pub(crate) struct Encoder {
-    workspace: Option<Buffer>,
+    #[cfg(CONFIG_ZSTD_COMPRESS)]
+    workspace: Option<super::zstd_encode::CompressionWorkspace>,
 }
 
 impl Encoder {
     pub(crate) fn workspace_bytes(&self) -> usize {
-        self.workspace.as_ref().map_or(0, |buffer| buffer.bytes().len())
+        #[cfg(CONFIG_ZSTD_COMPRESS)]
+        return self.workspace.as_ref().map_or(0, |workspace| workspace.len());
+        #[cfg(not(CONFIG_ZSTD_COMPRESS))]
+        0
     }
 
     pub(crate) fn encode_chunk(&mut self, src: &[u8], dst: &mut [u8]) -> Result<(usize, bool)> {
@@ -94,11 +98,11 @@ impl Encoder {
         if self
             .workspace
             .as_ref()
-            .is_none_or(|buffer| buffer.bytes().len() < required)
+            .is_none_or(|workspace| workspace.len() < required)
         {
-            self.workspace = Some(Buffer::new(required)?);
+            self.workspace = Some(super::zstd_encode::CompressionWorkspace::new(required)?);
         }
-        let workspace = self.workspace.as_mut().ok_or(EIO)?.bytes_mut();
+        let workspace = self.workspace.as_mut().ok_or(EIO)?;
         let stored = plan.compress(workspace, src, dst).unwrap_or(0);
         let Some(frame) = dst.get(..stored) else {
             return Ok((0, false));

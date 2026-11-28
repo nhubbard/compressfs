@@ -32,6 +32,26 @@ unsafe extern "C" {
     fn zstd_is_error(code: usize) -> u32;
 }
 
+pub(super) struct CompressionWorkspace {
+    buffer: crate::Buffer,
+    context: NonNull<RawEncodeContext>,
+}
+
+impl CompressionWorkspace {
+    pub(super) fn new(size: usize) -> kernel::prelude::Result<Self> {
+        let mut buffer = crate::Buffer::new(size)?;
+        // SAFETY: Buffer owns aligned workspace and keeps its address stable.
+        let context = NonNull::new(unsafe {
+            zstd_init_cctx(buffer.bytes_mut().as_mut_ptr().cast(), size)
+        }).ok_or(kernel::error::code::EIO)?;
+        Ok(Self { buffer, context })
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.buffer.bytes().len()
+    }
+}
+
 /// Single-pass compression parameters for a fixed source length.
 pub(super) struct CompressionPlan {
     level: i32,
@@ -88,20 +108,11 @@ unsafe extern "C" fn encode_with_params(data: *mut c_void, parameters: *const c_
 impl CompressionPlan {
     /// Compresses a frame with its content size recorded and returns the output size.
     ///
-    /// The workspace must be eight-byte aligned and large enough for the level and
-    /// input size. The kernel context stays inside the workspace for the call.
-    pub(super) fn compress(&self, workspace: &mut [u8], src: &[u8], dst: &mut [u8]) -> Option<usize> {
-        if workspace.as_ptr().align_offset(8) != 0
-            || workspace.len() < self.workspace_size
-            || src.len() != self.src_len
-        {
+    pub(super) fn compress(&self, workspace: &mut CompressionWorkspace, src: &[u8], dst: &mut [u8]) -> Option<usize> {
+        if workspace.len() < self.workspace_size || src.len() != self.src_len {
             return None;
         }
-        // SAFETY: The aligned workspace is exclusively borrowed through compression.
-        let context = NonNull::new(unsafe {
-            zstd_init_cctx(workspace.as_mut_ptr().cast(), workspace.len())
-        })?;
-        let mut encode = Encode { context, src, dst };
+        let mut encode = Encode { context: workspace.context, src, dst };
         // SAFETY: The helper calls encode_with_params synchronously with this state
         // and retains neither the callback nor the state pointer.
         let stored = unsafe {
