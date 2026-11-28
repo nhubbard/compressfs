@@ -5307,20 +5307,48 @@ unsafe fn prepare_indexed_root_update(
 // the last complete private root until the next edit has been fully staged.
 const PACKED_GAP_GROUP: usize = 128;
 
-fn packed_gap_maxima(mount: &IndexedMount, chunks: usize) -> Result<KVVec<u64>> {
-    let mut maxima = KVVec::new();
-    if chunks < 4 || mount.checkpoint.format != indexed_checkpoint::IndexedFormat::Packed {
-        return Ok(maxima);
+struct PackedGapSearch {
+    enabled: bool,
+    // Published gaps stay fixed during preparation. Private reservations
+    // can shrink them, so each cached maximum is an upper bound.
+    maxima: KVVec<u64>,
+}
+
+impl PackedGapSearch {
+    fn new(chunks: usize) -> Self {
+        Self { enabled: chunks >= 4, maxima: KVVec::new() }
     }
-    let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
-    if gaps.len() >= 1024 {
-        maxima.reserve(gaps.len().div_ceil(PACKED_GAP_GROUP), GFP_KERNEL)?;
-        for group in gaps.chunks(PACKED_GAP_GROUP) {
-            let largest = group.iter().map(|gap| gap.end - gap.start).max().unwrap_or(0);
-            maxima.push(largest, GFP_KERNEL)?;
+
+    fn find(
+        &mut self,
+        gaps: &[core::ops::Range<u64>],
+        reservations: &[core::ops::Range<u64>],
+        bytes: u64,
+    ) -> Option<core::ops::Range<u64>> {
+        if !self.enabled || gaps.len() < 1024 || bytes <= PAGE as u64 {
+            return indexed_write_gaps(gaps, reservations)
+                .find(|gap| gap.end - gap.start >= bytes);
         }
+        for (index, group) in gaps.chunks(PACKED_GAP_GROUP).enumerate() {
+            let largest = self.maxima.get(index).copied().unwrap_or_else(|| {
+                let largest = group.iter().map(|gap| gap.end - gap.start).max().unwrap_or(0);
+                if index == self.maxima.len() {
+                    let _ = self.maxima.push(largest, GFP_KERNEL);
+                }
+                largest
+            });
+            if largest < bytes {
+                continue;
+            }
+            let first = reservations.partition_point(|range| range.end <= group[0].start);
+            if let Some(gap) = indexed_write_gaps(group, &reservations[first..])
+                .find(|gap| gap.end - gap.start >= bytes)
+            {
+                return Some(gap);
+            }
+        }
+        None
     }
-    Ok(maxima)
 }
 
 fn indexed_write_gaps<'a>(
@@ -5559,7 +5587,7 @@ unsafe fn stage_indexed_chunk(
     previous: Option<&StagedIndexedChunk>,
     reservations: &[core::ops::Range<u64>],
     track_inode_pages: bool,
-    gap_maxima: &[u64],
+    gap_search: &mut PackedGapSearch,
     encoded: Option<&EncodedIndexedChunk>,
     merged_input: Option<&IndexedWriteMerge>,
 ) -> Result<StagedIndexedChunk> {
@@ -5657,23 +5685,12 @@ unsafe fn stage_indexed_chunk(
     let raw_bytes = (visible as u64).next_multiple_of(alignment);
     let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
     let free_gaps = || indexed_write_gaps(gaps, reservations);
-    let plan_payload = |bytes| {
+    let mut plan_payload = |bytes| {
         let count = path.required();
         if geometry.packed {
-            if bytes > PAGE as u64 && !reservations.is_empty() && !gap_maxima.is_empty() {
-                let mut payload = None;
-                for (group, &largest) in gaps.chunks(PACKED_GAP_GROUP).zip(gap_maxima) {
-                    if largest < bytes {
-                        continue;
-                    }
-                    if let Some(gap) = indexed_write_gaps(group, reservations)
-                        .find(|gap| gap.end - gap.start >= bytes)
-                    {
-                        payload = Some(gap.start..gap.start + bytes);
-                        break;
-                    }
-                }
-                return extent_wire::Reservation::plan_packed_at(free_gaps(), payload?, count);
+            if bytes > PAGE as u64 && !reservations.is_empty() && gap_search.enabled && gaps.len() >= 1024 {
+                let gap = gap_search.find(gaps, reservations, bytes)?;
+                return extent_wire::Reservation::plan_packed_at(free_gaps(), gap.start..gap.start + bytes, count);
             }
             return if bytes > PAGE as u64 && reservations.is_empty() && gaps.len() >= 128 {
                 extent_wire::Reservation::plan_verified_packed(gaps, bytes, count)
@@ -5847,6 +5864,7 @@ unsafe fn stage_packed_leaf_batch(
     encoded: Option<&[EncodedIndexedChunk]>,
     previous: Option<&StagedIndexedChunk>,
     reservations: &[core::ops::Range<u64>],
+    gap_search: &mut PackedGapSearch,
     edits: &mut KVVec<IndexedExtentEdit>,
 ) -> Result<Option<StagedIndexedChunk>> {
     const CHUNK: usize = format::CHUNK;
@@ -5923,7 +5941,7 @@ unsafe fn stage_packed_leaf_batch(
         extent_wire::Reservation::plan_verified_packed(gaps, total_bytes, path.required())
     } else {
         let free = || indexed_write_gaps(gaps, reservations);
-        free().find(|gap| gap.end - gap.start >= total_bytes).and_then(|gap| {
+        gap_search.find(gaps, reservations, total_bytes).and_then(|gap| {
             extent_wire::Reservation::plan_packed_at(free(), gap.start..gap.start + total_bytes, path.required())
         })
     };
@@ -6086,6 +6104,7 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
             )?;
             let mut deferred_bytes = 0;
             let mut deferred_chunks = 0;
+            let mut gap_search = PackedGapSearch::new((within + input.len()).div_ceil(format::CHUNK));
             let batch_frames = encoded.filter(|batch| batch.start == 0 && batch.merged.is_none())
                 .map(|batch| &batch.chunks[..]);
             // Mixed frames are more likely to stop at the copied-payload limit.
@@ -6094,16 +6113,12 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
             // SAFETY: The checkpoint lock pins the free map and input.
             if let Some(chunk) = unsafe {
                 stage_packed_leaf_batch(mount, state.sb, scratch, number,
-                    offset, input, now_ns, batch_frames, None, &[], &mut edits)?
+                    offset, input, now_ns, batch_frames, None, &[], &mut gap_search, &mut edits)?
             } {
                 accepted = (edits.len() * format::CHUNK).min(input.len());
                 last = Some(chunk);
             }
             if accepted < input.len() {
-                // The published map remains immutable until the whole batch finishes.
-                // An unavailable index falls back to the regular verified scan.
-                let gap_maxima = packed_gap_maxima(mount, (within + input.len()).div_ceil(format::CHUNK))
-                    .unwrap_or_default();
                 let mut reservations = KVVec::new();
                 if let Some(prefix) = &last {
                     for edit in &edits {
@@ -6125,7 +6140,7 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
                             // SAFETY: The snapshot and current private reservations remain pinned.
                             match unsafe { stage_packed_leaf_batch(mount, state.sb, scratch, number,
                                 next_offset, &input[accepted..], now_ns, frames, Some(previous),
-                                &reservations, &mut edits) }
+                                &reservations, &mut gap_search, &mut edits) }
                             {
                                 Ok(Some(next)) => {
                                     accepted = input.len();
@@ -6150,7 +6165,7 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
                         stage_indexed_chunk(
                             mount, scratch, state, number, next_offset,
                             &input[accepted..accepted + size], now_ns, defer_raw,
-                            last.as_ref(), &reservations, more, &gap_maxima, prepared_chunk,
+                            last.as_ref(), &reservations, more, &mut gap_search, prepared_chunk,
                             encoded.and_then(|batch| batch.merged.as_deref()),
                         )
                     };
