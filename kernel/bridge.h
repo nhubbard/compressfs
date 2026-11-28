@@ -270,6 +270,8 @@ struct cfs_write_segment {
 	const u8 *src;
 	size_t len;
 };
+bool cfs_can_write_packed(struct super_block *sb);
+int cfs_write_packed(struct super_block *sb, u64 offset, const u8 *src, size_t len);
 int cfs_write_segments(struct super_block *sb, const struct cfs_write_segment *segments,
 		       size_t count);
 void cfs_account_paged_raw_deferral(struct super_block *sb, size_t bytes);

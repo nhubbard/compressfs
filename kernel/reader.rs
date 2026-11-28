@@ -980,21 +980,18 @@ fn merge_paged_claims_with_retained(
         if claim.offset < cursor {
             return Err(euclean());
         }
-        let start = cursor.next_multiple_of(extent_wire::PAGE_SIZE as u64);
-        let end = claim.offset / extent_wire::PAGE_SIZE as u64 * extent_wire::PAGE_SIZE as u64;
-        if start < end {
-            range(start..end, false)?;
-            space.add_gap(end - start);
+        if cursor < claim.offset {
+            range(cursor..claim.offset, false)?;
+            space.add_gap(claim.offset - cursor);
         }
         if retained {
             range(claim.offset..claim.end(), true)?;
         }
         cursor = claim.end();
     }
-    let start = cursor.next_multiple_of(extent_wire::PAGE_SIZE as u64);
-    if start < capacity {
-        range(start..capacity, false)?;
-        space.add_gap(capacity - start);
+    if cursor < capacity {
+        range(cursor..capacity, false)?;
+        space.add_gap(capacity - cursor);
     }
     Ok(space)
 }
@@ -4289,13 +4286,14 @@ fn find_paged_trim_range(
     let cursor = start_aligned.max(resume);
     let first = gaps.partition_point(|gap| gap.end <= cursor);
     for gap in &gaps[first..] {
-        let last = gap.end.min(end);
-        let next = gap.start.max(cursor);
+        let last = gap.end.min(end) / block * block;
+        let gap_start = gap.start.checked_next_multiple_of(block)?;
+        let next = gap_start.max(cursor);
         if next >= end {
             break;
         }
         // Keep the original gap start for the minlen check on later batches.
-        if last > next && last - gap.start.max(start_aligned) >= minlen {
+        if last > next && last - gap_start.max(start_aligned) >= minlen {
             return Some(next..last);
         }
     }

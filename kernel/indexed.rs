@@ -40,6 +40,11 @@ use indexed_checkpoint::{load_attribute_pair, AttributeCheckpoint, IndexedCheckp
 use inode_page::{InodeLeaf, InodeRecord};
 use namespace_tree::{Branch, Child, Index, Key};
 
+unsafe extern "C" {
+    fn cfs_can_write_packed(sb: *mut c_void) -> bool;
+    fn cfs_write_packed(sb: *mut c_void, offset: u64, data: *const u8, len: usize) -> i32;
+}
+
 const PAGE: usize = extent_wire::PAGE_SIZE;
 // Retain one bounded spare map per writable mount.
 const WALK_PAGES: usize = if namespace_tree::MAX_LEVEL > extent_wire::MAX_LEVEL {
@@ -363,7 +368,7 @@ impl IndexedMount {
 
     fn free_offsets(&self) -> Result<impl Iterator<Item = u64> + Send + '_> {
         let (_, gaps) = self.allocator.as_ref().ok_or(EROFS)?;
-        Ok(gaps.iter().cloned().flat_map(|range| range.step_by(PAGE)))
+        Ok(gaps.iter().cloned().flat_map(extent_wire::page_offsets))
     }
 
     fn update_totals(&mut self) {
@@ -2050,7 +2055,7 @@ fn verify_indexed_write_inode(
     } else {
         inode_index_in(view.inodes, expected.number)?
     };
-    let geometry = extent_wire::Geometry::new(START, next.capacity, next.sequence)?;
+    let geometry = next.geometry()?;
     let [old_page, new_page, ..] = scratch else { return Err(euclean()) };
     let (mut old, mut new) = (view.root, next.inode_root);
     let mut old_path = [0; WALK_PAGES];
@@ -3678,7 +3683,10 @@ unsafe extern "C" fn cfs_load_indexed(
             }
             selected => selected.map_err(|error| if read_error { EIO } else { error })?,
         };
-        if writable && retained.current.format == indexed_checkpoint::IndexedFormat::Packed {
+        // SAFETY: The mount pins the backing device.
+        if writable && retained.current.format == indexed_checkpoint::IndexedFormat::Packed
+            && !unsafe { cfs_can_write_packed(sb) }
+        {
             return Err(eopnotsupp());
         }
         // Attribute ownership must be verified before exposing xattrs or ACLs,
@@ -3906,8 +3914,8 @@ unsafe extern "C" fn cfs_prepare_set_indexed_attrs(
                 };
                 IndexedWriteBatch::from_storage(IndexedBatchStorage::Owned(buffer), None)?
             };
-            let mut free = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
-            let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+            let mut free = gaps.iter().cloned().flat_map(extent_wire::page_offsets);
+            let geometry = current.geometry()?;
             let edit = |inode: &mut InodeRecord| {
                 inode.mode = (inode.mode & !0o3777) | mode;
                 inode.uid = uid;
@@ -4335,7 +4343,7 @@ unsafe fn prepare_indexed_attrs(
     let old_leaf = mount.inodes[edited].leaf();
     let mut new_leaf = None;
     let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
-    let geometry = extent_wire::Geometry::new(START, next.capacity, next.sequence)?;
+    let geometry = next.geometry()?;
     let mut claim_cache = core::mem::take(&mut mount.claim_cache);
     let started = super::monotonic::now_ns();
     let checked = (|| -> Result<_> {
@@ -5451,7 +5459,7 @@ unsafe extern "C" fn cfs_encode_indexed_write(
         for data in bytes[start..].chunks(CHUNK).take(count) {
             // SAFETY: The mount is pinned and the slot lock protects both buffers.
             let packed = unsafe {
-                encode_indexed_payload(sb, &mut workspace.encoder, &mut workspace.output, data)?
+                encode_indexed_payload(sb, &mut workspace.encoder, &mut workspace.output, data, PAGE as u64)?
             };
             let chunk = if let Some((stored, blocks)) = packed {
                 let encoded = workspace.output.as_ref().ok_or(euclean())?;
@@ -5542,7 +5550,7 @@ unsafe fn stage_indexed_chunk(
             extent_wire::EditGeneration::Successor,
         )
     };
-    let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+    let geometry = current.geometry()?;
     let read = |offset, page: &mut extent_wire::Page| {
         // SAFETY: The transaction pins sb and exclusively lends the scratch page.
         kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
@@ -5600,11 +5608,15 @@ unsafe fn stage_indexed_chunk(
         merged.bytes_mut()[within..within + length].copy_from_slice(input);
         merged.bytes()
     };
-    let raw_bytes = disk_v2::blocks(visible as u64);
+    let alignment = if geometry.packed { extent_wire::PACKED_ALIGNMENT } else { PAGE as u64 };
+    let raw_bytes = (visible as u64).next_multiple_of(alignment);
     let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
     let free_gaps = || indexed_write_gaps(gaps, reservations);
     let plan_payload = |bytes| {
         let count = path.required();
+        if geometry.packed {
+            return extent_wire::Reservation::plan_packed(free_gaps(), bytes, count);
+        }
         // A fragmented volume often has enough small holes for metadata
         // and a contiguous tail for payload. Try those known free ranges
         // before walking every gap. Private prefix reservations still
@@ -5622,7 +5634,7 @@ unsafe fn stage_indexed_chunk(
     let raw_blocks = raw_bytes / PAGE as u64;
     let reserve_blocks = (CHUNK / PAGE + 1) as u64;
     let required_blocks = raw_blocks + metadata_pages + reserve_blocks;
-    let allow_raw = defer_raw
+    let allow_raw = defer_raw && !geometry.packed
         && raw_blocks > 1
         && fits_timestamps
         && required_blocks <= free_blocks
@@ -5633,16 +5645,16 @@ unsafe fn stage_indexed_chunk(
         None
     };
     let defer = raw_plan.is_some();
-    let encoded = encoded.filter(|_| !defer && if had_merge {
+    let encoded = encoded.filter(|_| !geometry.packed && !defer && if had_merge {
         merged_input.is_some()
     } else {
         within == 0 && visible == length
     });
     let packed = if let Some(encoded) = encoded {
         encoded.payload.as_ref().map(|payload| (encoded.stored, payload.bytes().len() as u64))
-    } else if !defer && raw_bytes > PAGE as u64 {
+    } else if !defer && raw_bytes > alignment {
         // SAFETY: The transaction pins the device and owns the encoder workspace.
-        unsafe { encode_indexed_payload(sb, &mut mount.encoder, &mut mount.encode_output, data)? }
+        unsafe { encode_indexed_payload(sb, &mut mount.encoder, &mut mount.encode_output, data, alignment)? }
     } else {
         None
     };
@@ -5675,7 +5687,7 @@ unsafe fn stage_indexed_chunk(
         stored: stored as u32,
         logical: visible as u32,
         visible: visible as u32,
-        codec,
+        codec: codec | if geometry.packed { extent_wire::PACKED_CODEC } else { 0 },
         crc: encoded.map_or_else(|| kernel_crc32(&payload[..stored]), |chunk| chunk.crc),
     };
     // SAFETY: The transaction keeps the superblock pinned for accounting.
@@ -5683,7 +5695,7 @@ unsafe fn stage_indexed_chunk(
     let size = inode.size.max(end);
     let total = inode
         .allocated
-        .checked_sub(old.map_or(0, |extent| disk_v2::blocks(u64::from(extent.stored))))
+        .checked_sub(old.map_or(0, |extent| extent.allocated()))
         .and_then(|bytes| bytes.checked_add(blocks))
         .ok_or(euclean())?;
     // SAFETY: C pins the device and the exclusive snapshot lock protects the gaps.
@@ -5702,10 +5714,13 @@ unsafe fn stage_indexed_chunk(
     };
     let plan = &edit.reservation;
     let mut free = free_gaps()
-        .flat_map(|range| range.step_by(PAGE))
+        .flat_map(extent_wire::page_offsets)
         .filter(|address| {
             !plan.metadata().contains(address)
-                && !plan.payload_range().contains(address)
+                && {
+                    let range = plan.payload_range();
+                    range.end <= *address || range.start >= *address + PAGE as u64
+                }
         });
     let mut inode_reservations = KVVec::new();
     let reserve = || -> Result<u64> {
@@ -6050,6 +6065,7 @@ unsafe fn encode_indexed_payload(
     encoder: &mut super::zstd::Encoder,
     output: &mut Option<Buffer>,
     data: &[u8],
+    alignment: u64,
 ) -> Result<Option<(usize, u64)>> {
     use super::disk_v2;
 
@@ -6068,8 +6084,8 @@ unsafe fn encode_indexed_payload(
         )
     };
     let (stored, _) = result?;
-    let blocks = disk_v2::blocks(stored as u64);
-    if stored == 0 || blocks >= disk_v2::blocks(data.len() as u64) {
+    let blocks = (stored as u64).next_multiple_of(alignment);
+    if stored == 0 || blocks >= (data.len() as u64).next_multiple_of(alignment) {
         return Ok(None);
     }
     buffer.bytes_mut()[stored..blocks as usize].fill(0);
@@ -6168,9 +6184,17 @@ impl<'a> IndexedWriteBatch<'a> {
     // reserved outside both retained roots. I/O completes before returning.
     unsafe fn submit(&self, sb: *mut c_void) -> Result {
         let mut segments = [super::WriteSegment::new(0, &[]); INDEXED_BATCH_PAGES + 1];
-        let prefix = usize::from(self.payload.is_some());
+        let mut prefix = 0;
         if let Some((offset, payload)) = self.payload {
-            segments[0] = super::WriteSegment::new(offset, payload);
+            if offset.is_multiple_of(PAGE as u64) && payload.len().is_multiple_of(PAGE) {
+                segments[0] = super::WriteSegment::new(offset, payload);
+                prefix = 1;
+            } else {
+                // SAFETY: The transaction owns each reserved sector until I/O completes.
+                kernel::error::to_result(unsafe {
+                    cfs_write_packed(sb, offset, payload.as_ptr(), payload.len())
+                })?;
+            }
         }
         let pages = self.staged.pages();
         for (index, (&offset, page)) in self.offsets[..self.count].iter().zip(pages).enumerate() {
@@ -6205,7 +6229,7 @@ unsafe fn stage_indexed_extent<'a>(
 ) -> Result<(u64, IndexedExtentEdit, IndexedWriteBatch<'a>)> {
     let range = plan.payload_range();
     let reserved = range.end - range.start;
-    if reserved != payload.len() as u64 || reserved != super::disk_v2::blocks(u64::from(extent.stored)) {
+    if reserved != payload.len() as u64 || reserved != extent.allocated() {
         return Err(euclean());
     }
     extent.offset = range.start;
@@ -6263,7 +6287,7 @@ unsafe fn stage_indexed_last_extent(
 ) -> Result<KBox<IndexedUpdate>> {
     let current = mount.checkpoint;
     let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
-    let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+    let geometry = current.geometry()?;
     let cutoff = match kind {
         InodeDeltaKind::PunchLast { start, .. } => start,
         _ => expected.size,
@@ -6274,7 +6298,7 @@ unsafe fn stage_indexed_last_extent(
         kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
     };
     let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
-    let mut free = gaps.iter().cloned().flat_map(|gap| gap.step_by(PAGE));
+    let mut free = gaps.iter().cloned().flat_map(extent_wire::page_offsets);
     let (pages, staging) = scratch.bytes_mut().as_chunks_mut::<PAGE>().0.split_at_mut(WALK_PAGES + 1);
     let [page, sibling, ancestors @ ..] = pages else { return Err(euclean()) };
     let path = extent_wire::update_path::<kernel::error::Error>(
@@ -6330,7 +6354,7 @@ unsafe fn stage_indexed_last_extent(
     };
     // SAFETY: The device and all reservations are pinned through submission.
     unsafe { batch.submit(sb)? };
-    if extent_wire::lookup(extent_root, START, current.capacity, sequence, key, &mut pages[0], read)? != replacement {
+    if extent_wire::lookup_with_geometry(extent_root, IndexedCheckpoint { sequence, ..current }.geometry()?, key, &mut pages[0], read)? != replacement {
         return Err(euclean());
     }
     let next = IndexedCheckpoint { sequence, inode_root, extent_root, ..current };
@@ -6363,7 +6387,7 @@ unsafe fn stage_indexed_remove_extent_rows(
 ) -> Result<Option<(KBox<IndexedUpdate>, u64)>> {
     let current = mount.checkpoint;
     let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
-    let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+    let geometry = current.geometry()?;
     let read = |offset, page: &mut extent_wire::Page| {
         // SAFETY: The device is pinned and the walker lends exclusive page storage.
         kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
@@ -6423,10 +6447,10 @@ unsafe fn stage_indexed_remove_extent_rows(
     }
 
     let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
-    let mut free = gaps.iter().cloned().flat_map(|range| range.step_by(PAGE));
+    let mut free = gaps.iter().cloned().flat_map(extent_wire::page_offsets);
     let storage = IndexedBatchStorage::Borrowed(&mut staging[..INDEXED_METADATA_BATCH_PAGES]);
     let mut batch = IndexedWriteBatch::from_storage(storage, None)?;
-    let successor = extent_wire::Geometry::new(START, current.capacity, sequence)?;
+    let successor = IndexedCheckpoint { sequence, ..current }.geometry()?;
     let mut extent_root = current.extent_root;
     let mut consumed = 0;
     while consumed < edits.len() {
@@ -6524,7 +6548,7 @@ unsafe fn stage_indexed_remove_extent_rows(
     // SAFETY: The transaction owns all written pages until submission finishes.
     unsafe { batch.submit(sb)? };
     if let Some((key, extent)) = clipped {
-        if extent_wire::lookup(extent_root, START, current.capacity, sequence, key, &mut pages[0], read)? != Some(extent) {
+        if extent_wire::lookup_with_geometry(extent_root, IndexedCheckpoint { sequence, ..current }.geometry()?, key, &mut pages[0], read)? != Some(extent) {
             return Err(euclean());
         }
     }
@@ -6671,7 +6695,7 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
         if whole_punch {
             let page = &mut scratch.bytes_mut().as_chunks_mut::<PAGE>().0[0];
             let lookup = |key, page: &mut extent_wire::Page| {
-                extent_wire::lookup(current.extent_root, START, current.capacity, current.sequence, key, page, |offset, page| {
+                extent_wire::lookup_with_geometry(current.extent_root, current.geometry()?, key, page, |offset, page| {
                     // SAFETY: The caller pins the device and lends one scratch page.
                     kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
                 })
@@ -6714,7 +6738,7 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
             }
         }
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
-        let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+        let geometry = current.geometry()?;
         let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
 
         let (pages, staging) = scratch.bytes_mut().as_chunks_mut::<PAGE>().0.split_at_mut(WALK_PAGES);
@@ -6747,16 +6771,15 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
         let mut free = gaps
             .iter()
             .cloned()
-            .flat_map(|range| range.step_by(PAGE))
+            .flat_map(extent_wire::page_offsets)
             .filter(|address| {
                 !replacements
                     .iter()
                     .flatten()
                     .filter_map(|edit| edit.extent)
                     .any(|extent| {
-                        (extent.offset
-                            ..extent.offset + super::disk_v2::blocks(u64::from(extent.stored)))
-                            .contains(address)
+                        extent.offset < *address + PAGE as u64
+                            && extent.offset + extent.allocated() > *address
                     })
             });
         let mut extent_root = current.extent_root;
@@ -6806,7 +6829,7 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
                 unsafe { batch.flush_metadata(sb)? };
                 total = 0;
                 let updated_geometry =
-                    extent_wire::Geometry::new(START, current.capacity, sequence)?;
+                    IndexedCheckpoint { sequence, ..current }.geometry()?;
                 extent_wire::walk_inode(
                     extent_root,
                     updated_geometry,
@@ -6815,7 +6838,7 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
                     read,
                     |_, extent| {
                         total = total
-                            .checked_add(crate::disk_v2::blocks(u64::from(extent.stored)))
+                            .checked_add(extent.allocated())
                             .ok_or(euclean())?;
                         Ok::<_, kernel::error::Error>(())
                     },
@@ -6900,11 +6923,9 @@ unsafe fn stage_punch_boundaries(
             continue;
         }
         let key = (number, chunk as u32);
-        let Some(old) = extent_wire::lookup(
+        let Some(old) = extent_wire::lookup_with_geometry(
             current.extent_root,
-            geometry.start,
-            geometry.capacity,
-            geometry.sequence,
+            geometry,
             key,
             page,
             |at, page| {
@@ -6941,7 +6962,7 @@ unsafe fn stage_punch_boundaries(
         raw.bytes_mut()[lo..hi].fill(0);
         let packed = if raw_blocks > PAGE as u64 {
             // SAFETY: C pins the device and lends the foreground encoder exclusively.
-            unsafe { encode_indexed_payload(state.sb, encoder, encode_output, &raw.bytes()[..visible])? }
+            unsafe { encode_indexed_payload(state.sb, encoder, encode_output, &raw.bytes()[..visible], PAGE as u64)? }
         } else {
             None
         };
@@ -6954,16 +6975,16 @@ unsafe fn stage_punch_boundaries(
         let prior_end = replacements[0]
             .and_then(|edit| edit.extent)
             .map_or(0, |extent| {
-                extent.offset + disk_v2::blocks(u64::from(extent.stored))
+                extent.offset + extent.allocated()
             });
         // The second replacement uses space after the first or a disjoint earlier gap.
         let offset = gaps
             .iter()
             .find_map(|gap| {
-                let mut start = gap.start;
+                let mut start = gap.start.checked_next_multiple_of(PAGE as u64)?;
                 if let Some(prior) = replacements[0].and_then(|edit| edit.extent) {
                     if start < prior_end && start.checked_add(blocks)? > prior.offset {
-                        start = prior_end;
+                        start = prior_end.checked_next_multiple_of(PAGE as u64)?;
                     }
                 }
                 (start.checked_add(blocks)? <= gap.end).then_some(start)
@@ -7182,10 +7203,12 @@ unsafe fn stage_attribute_values<'a>(
             Value::Inline(bytes)
         } else {
             let blocks = super::disk_v2::blocks(bytes.len() as u64);
-            let gap = indexed_write_gaps(gaps, &reserved)
-                .find(|range| range.end - range.start >= blocks)
+            let offset = indexed_write_gaps(gaps, &reserved)
+                .find_map(|range| {
+                    let start = range.start.checked_next_multiple_of(PAGE as u64)?;
+                    (start.checked_add(blocks)? <= range.end).then_some(start)
+                })
                 .ok_or(ENOSPC)?;
-            let offset = gap.start;
             let range = offset..offset + blocks;
             let slot = reserved.partition_point(|prior| prior.start < offset);
             // One extra slot keeps the insertion fallible under memory pressure.
@@ -8151,7 +8174,7 @@ unsafe fn stage_namespace(
         });
         (record, fits)
     };
-    let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+    let geometry = current.geometry()?;
     let pack_start = super::monotonic::now_ns();
     let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
     if let NamespaceInodes::Paths { updates, append, remove } = &inodes {
@@ -8166,7 +8189,7 @@ unsafe fn stage_namespace(
             let device = InodeScanDevice(sb);
             let verify = readback.as_ref().map(|(records, _)| -> Result<_> {
                 let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
-                let geometry = extent_wire::Geometry::new(START, current.capacity, sequence)?;
+                let geometry = IndexedCheckpoint { sequence, ..current }.geometry()?;
                 let view = InodeNameEditView {
                     inodes: &mount.inodes,
                     branches: &mount.inode_branches,
@@ -8293,9 +8316,11 @@ unsafe fn stage_indexed_symlink(
     scratch: &mut Buffer,
 ) -> Result<(u64, IndexedExtentEdit)> {
     let current = mount.checkpoint;
-    let mut payload = Buffer::new(PAGE)?;
+    let geometry = current.geometry()?;
+    let alignment = if geometry.packed { extent_wire::PACKED_ALIGNMENT } else { PAGE as u64 };
+    let bytes = (target.len() as u64).next_multiple_of(alignment);
+    let mut payload = Buffer::new(bytes as usize)?;
     payload.bytes_mut()[..target.len()].copy_from_slice(target);
-    let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
     let [page, sibling, ancestors @ ..] = scratch.bytes_mut().as_chunks_mut::<PAGE>().0 else {
         return Err(euclean());
     };
@@ -8315,13 +8340,15 @@ unsafe fn stage_indexed_symlink(
         stored: target.len() as u32,
         logical: target.len() as u32,
         visible: target.len() as u32,
-        codec: super::disk_v2::RAW,
+        codec: if geometry.packed { extent_wire::PACKED_CODEC } else { super::disk_v2::RAW },
         crc: super::kernel_crc32(target),
     };
     let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
-    let plan = extent_wire::Reservation::plan(
-        gaps.iter().cloned(), payload.bytes().len() as u64, path.required(),
-    ).ok_or(ENOSPC)?;
+    let plan = if geometry.packed {
+        extent_wire::Reservation::plan_packed(gaps.iter().cloned(), bytes, path.required())
+    } else {
+        extent_wire::Reservation::plan(gaps.iter().cloned(), bytes, path.required())
+    }.ok_or(ENOSPC)?;
     // SAFETY: The device and reservations remain pinned under the checkpoint lock.
     let (root, edit, batch) = unsafe {
         stage_indexed_extent(sb, plan, path, extent_wire::EditGeneration::Successor,
@@ -8377,7 +8404,7 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
             Some(unsafe { slice::from_raw_parts(entry.name, entry.len) })
         };
         let target = if symlink {
-            if current.format != indexed_checkpoint::IndexedFormat::Extended {
+            if current.format == indexed_checkpoint::IndexedFormat::Classic {
                 return Err(eopnotsupp());
             }
             if link || entry.directory || entry.mode != 0o120777
@@ -8420,7 +8447,13 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
             gid: entry.gid,
             links: if entry.directory { 2 } else { u32::from(name.is_some()) },
             size: target.len() as u64,
-            allocated: if symlink { PAGE as u64 } else { 0 },
+            allocated: if current.format == indexed_checkpoint::IndexedFormat::Packed {
+                (target.len() as u64).next_multiple_of(extent_wire::PACKED_ALIGNMENT)
+            } else if symlink {
+                PAGE as u64
+            } else {
+                0
+            },
             atime_ns: entry.atime_ns as i64,
             mtime_ns: entry.mtime_ns as i64,
             ctime_ns: entry.ctime_ns as i64,
@@ -8486,7 +8519,7 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
                 return Err(EINVAL);
             }
             let root = attribute_root.ok_or(eopnotsupp())?;
-            let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+            let geometry = current.geometry()?;
             let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
             attribute_rows.load(sb, root, geometry, pages, |_| true)?;
             let values = [
@@ -8512,7 +8545,9 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
             !attribute_reservations.iter().any(|range| range.contains(offset))
                 && extent_edit.as_ref().is_none_or(|edit| {
                 let plan = &edit.reservation;
-                !plan.payload_range().contains(offset) && !plan.metadata().contains(offset)
+                let payload = plan.payload_range();
+                (payload.end <= *offset || payload.start >= *offset + PAGE as u64)
+                    && !plan.metadata().contains(offset)
             })
         });
         // SAFETY: The snapshot lock serializes reservations and the iterator
@@ -9697,7 +9732,7 @@ unsafe fn prepare_local_name_edit<const REPLACING: bool>(
     let separate_sections = plans.len() == 2
         && mount.directory_section(plans[0].first_slot) != mount.directory_section(plans[1].first_slot);
 
-    let geometry = extent_wire::Geometry::new(START, next.capacity, next.sequence)?;
+    let geometry = next.geometry()?;
     let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
     let (inode_path, directory_path) = if let Some(paths) = readback {
         (paths.inode?, paths.directory?)
@@ -9744,7 +9779,7 @@ unsafe fn prepare_local_name_edit<const REPLACING: bool>(
             // A symlink is a single raw target block in a new inode.
             let (key, extent) = edit.payload.and_then(|claim| claim.as_payload()).ok_or(euclean())?;
             if edit.replaced.is_some() || key != (record.number, 0)
-                || edit.reservation.payload_range() != (extent.offset..extent.offset + PAGE as u64)
+                || edit.reservation.payload_range() != (extent.offset..extent.offset + extent.allocated())
                 || extent.generation != next.sequence
             {
                 return Err(euclean());
@@ -9753,7 +9788,7 @@ unsafe fn prepare_local_name_edit<const REPLACING: bool>(
                 // SAFETY: The verified predecessor and staged blocks stay pinned.
                 kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
             };
-            if extent_wire::lookup(next.extent_root, START, next.capacity, next.sequence, key, &mut pages[0], read)?
+            if extent_wire::lookup_with_geometry(next.extent_root, next.geometry()?, key, &mut pages[0], read)?
                 != Some(extent)
             {
                 return Err(euclean());
@@ -10108,7 +10143,7 @@ unsafe extern "C" fn cfs_prepare_reap_indexed(
         }
         let current = mount.checkpoint;
         let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
-        let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+        let geometry = current.geometry()?;
         let retired_attributes = attributes_after_retirement(sb, mount, number, scratch)?;
         let local_retire = orphan.fits_timestamps() && retired_attributes.is_none()
             && local_inode_retirement(mount, index) && mount.totals.is_some()
@@ -10413,13 +10448,13 @@ unsafe fn stage_attribute_edit(
     }
     let current = mount.checkpoint;
     let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
-    let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
+    let geometry = current.geometry()?;
     let (pages, staging) = scratch.bytes_mut().as_chunks_mut::<PAGE>().0.split_at_mut(WALK_PAGES + 1);
     let storage = IndexedBatchStorage::Borrowed(&mut staging[..INDEXED_METADATA_BATCH_PAGES]);
     let mut batch = IndexedWriteBatch::from_storage(storage, None)?;
     let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
     let mut external = KVVec::new();
-    let blocks = |range: core::ops::Range<u64>| range.step_by(PAGE);
+    let blocks = extent_wire::page_offsets;
     let mut offsets = indexed_write_gaps(gaps, &external).flat_map(blocks);
     let mut put = |offset, page: &extent_wire::Page| {
         // SAFETY: The device is pinned and the allocator returned a private block.
@@ -10780,7 +10815,7 @@ unsafe extern "C" fn cfs_indexed_totals(
             allocated.write(blocks);
             stats.write(space);
             report.write(IndexedReport {
-                extended_format: mount.checkpoint.format == indexed_checkpoint::IndexedFormat::Extended,
+                extended_format: mount.checkpoint.format != indexed_checkpoint::IndexedFormat::Classic,
                 orphans: if number == 1 { mount.orphans } else { IndexedOrphans::default() },
                 recompress_candidates: mount
                     .recompressible_offsets
@@ -11069,7 +11104,7 @@ unsafe extern "C" fn cfs_recompress_pick_indexed(
             let ((number, chunk), extent) = claim.as_payload().ok_or(euclean())?;
             let index = number.checked_sub(2).ok_or(euclean())?;
             let (slot, levels) = recompress_attempt_slot(attempts, extent.generation, index, chunk);
-            let (level, bit) = if extent.codec == super::disk_v2::RAW && levels & 1 == 0 {
+            let (level, bit) = if !extent.compressed() && levels & 1 == 0 {
                 (10, 1)
             } else {
                 (19, 2)
@@ -11134,7 +11169,10 @@ unsafe extern "C" fn cfs_recompress_prepare_indexed(
     // SAFETY: The caller pins the writable mount with the exclusive snapshot lock.
     let mount = unsafe { &mut *state.cast::<IndexedMount>() };
     let result = mount.with_write_scratch(WALK_PAGES.max(2 + usize::from(extent_wire::MAX_LEVEL)), |mount, scratch| -> Result<bool> {
-        let bytes = disk_v2::blocks(stored as u64);
+        let current = mount.checkpoint;
+        let geometry = current.geometry()?;
+        let alignment = if geometry.packed { extent_wire::PACKED_ALIGNMENT } else { PAGE as u64 };
+        let bytes = (stored as u64).next_multiple_of(alignment);
         // SAFETY: The snapshot lock pins the mount. The worker lends its candidate
         // and its output buffer, including initialized zero padding to a block boundary.
         let (candidate, payload) =
@@ -11148,8 +11186,6 @@ unsafe extern "C" fn cfs_recompress_prepare_indexed(
         {
             return Err(EAGAIN);
         }
-        let current = mount.checkpoint;
-        let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
         let read = |offset, page: &mut extent_wire::Page| {
             // SAFETY: The caller pins the device and the walker lends writable scratch.
             kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
@@ -11173,7 +11209,7 @@ unsafe extern "C" fn cfs_recompress_prepare_indexed(
         {
             return Err(EAGAIN);
         }
-        let old_bytes = disk_v2::blocks(u64::from(old.stored));
+        let old_bytes = old.allocated();
         if bytes >= old_bytes {
             return Ok(false);
         }
@@ -11192,13 +11228,15 @@ unsafe extern "C" fn cfs_recompress_prepare_indexed(
             stored: stored as u32,
             logical: old.visible,
             visible: old.visible,
-            codec: disk_v2::ZSTD,
+            codec: disk_v2::ZSTD | if geometry.packed { extent_wire::PACKED_CODEC } else { 0 },
             crc: super::kernel_crc32(&payload[..stored]),
         };
         let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
-        let plan = extent_wire::Reservation::plan(
-            gaps.iter().cloned(), bytes, path.required(),
-        ).ok_or(ENOSPC)?;
+        let plan = if geometry.packed {
+            extent_wire::Reservation::plan_packed(gaps.iter().cloned(), bytes, path.required())
+        } else {
+            extent_wire::Reservation::plan(gaps.iter().cloned(), bytes, path.required())
+        }.ok_or(ENOSPC)?;
         // SAFETY: The snapshot lock protects the reservation and pins the transaction.
         let (extent_root, edit, mut batch) = unsafe {
             stage_indexed_extent(
@@ -11211,10 +11249,13 @@ unsafe extern "C" fn cfs_recompress_prepare_indexed(
         let mut free = gaps
             .iter()
             .cloned()
-            .flat_map(|range| range.step_by(PAGE))
+            .flat_map(extent_wire::page_offsets)
             .filter(|address| {
                 !plan.metadata().contains(address)
-                    && !plan.payload_range().contains(address)
+                    && {
+                    let range = plan.payload_range();
+                    range.end <= *address || range.start >= *address + PAGE as u64
+                }
             });
         let inode_root = edit_inode_tree(
             mount,

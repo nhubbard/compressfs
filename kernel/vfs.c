@@ -1340,6 +1340,85 @@ int cfs_write_segments(struct super_block *sb, const struct cfs_write_segment *s
 	return 0;
 }
 
+bool cfs_can_write_packed(struct super_block *sb)
+{
+	return bdev_logical_block_size(sb->s_bdev) == SECTOR_SIZE &&
+	       bdev_physical_block_size(sb->s_bdev) == SECTOR_SIZE;
+}
+
+int cfs_write_packed(struct super_block *sb, u64 offset, const u8 *src, size_t len)
+{
+	struct cfs_sb *s = sb->s_fs_info;
+	u64 capacity = bdev_nr_bytes(sb->s_bdev), start = ktime_get_ns(), elapsed;
+	struct buffer_head *buffers[CFS_WRITE_BATCH_BLOCKS];
+	unsigned int within = offset % CFS_BLOCK, blocks, locked = 0;
+	size_t consumed = 0;
+	struct bio *bio;
+	int ret;
+
+	if (!cfs_can_write_packed(sb) || (offset | len) % SECTOR_SIZE || !len ||
+	    offset > capacity || len > capacity - offset ||
+	    len > CFS_WRITE_BATCH_BLOCKS * CFS_BLOCK - within)
+		return -EINVAL;
+	blocks = DIV_ROUND_UP(within + len, CFS_BLOCK);
+	ret = cfs_pin_buffers(sb, offset / CFS_BLOCK, buffers, blocks, GFP_NOFS);
+	if (ret)
+		return ret;
+	bio = bio_alloc(sb->s_bdev, blocks, REQ_OP_WRITE | REQ_SYNC, GFP_NOFS);
+	if (!bio) {
+		ret = -ENOMEM;
+		goto release;
+	}
+	bio->bi_iter.bi_sector = offset >> SECTOR_SHIFT;
+
+	while (locked < blocks) {
+		struct buffer_head *bh = buffers[locked++];
+		unsigned int bytes = min_t(size_t, len - consumed, CFS_BLOCK - within);
+
+		lock_buffer(bh);
+		if (buffer_dirty(bh) ||
+		    !bio_add_folio(bio, bh->b_folio, bytes, bh_offset(bh) + within)) {
+			ret = -EIO;
+			goto unlock;
+		}
+		consumed += bytes;
+		within = 0;
+	}
+
+	/* Write only reserved sectors. Other sectors can belong to either root.
+	 * A partially initialized cache buffer stays invalid until read back.
+	 */
+	within = offset % CFS_BLOCK;
+	consumed = 0;
+	for (unsigned int i = 0; i < blocks; i++) {
+		unsigned int bytes = min_t(size_t, len - consumed, CFS_BLOCK - within);
+
+		memcpy(buffers[i]->b_data + within, src + consumed, bytes);
+		consumed += bytes;
+		within = 0;
+	}
+	ret = submit_bio_wait(bio);
+	if (ret)
+		for (unsigned int i = 0; i < blocks; i++)
+			clear_buffer_uptodate(buffers[i]);
+unlock:
+	while (locked)
+		unlock_buffer(buffers[--locked]);
+	bio_put(bio);
+release:
+	cfs_put_buffers(buffers, blocks);
+	elapsed = ktime_get_ns() - start;
+	atomic64_inc(&s->metrics[CFS_WRITE_WINDOWS]);
+	atomic64_add(elapsed, &s->metrics[CFS_WRITE_NS]);
+	if (cfs_measuring_indexed_prepare(s))
+		atomic64_add(elapsed, &s->metrics[CFS_INDEXED_PREPARE_WRITE_NS]);
+	if (ret)
+		atomic64_inc(&s->metrics[CFS_WRITE_ERRORS]);
+	else
+		atomic64_add(len, &s->metrics[CFS_WRITE_BYTES]);
+	return ret;
+}
+
 bool cfs_indexed_ordered_slot(struct super_block *sb)
 {
 	return indexed_safety_level == 2 && bdev_fua(sb->s_bdev) &&

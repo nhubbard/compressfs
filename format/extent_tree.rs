@@ -936,13 +936,15 @@ impl UpdatePath<'_> {
         let mut row = [0; LEAF_ROW];
         put_extent(&mut row, target, replacement);
         extent(&row, Geometry { sequence, ..geometry })?;
-        let payload_end =
-            replacement.offset + u64::from(replacement.stored).next_multiple_of(PAGE_SIZE as u64);
+        let payload_end = replacement.offset + replacement.allocated();
+        let touches_page = |payload: &core::ops::Range<u64>, address| {
+            payload.start < address + PAGE_SIZE as u64 && address < payload.end
+        };
         for (index, &address) in metadata.iter().enumerate() {
             if !geometry.contains_page(address) || metadata[..index].contains(&address) {
                 return Err(Invalid("invalid replacement metadata reservation").into());
             }
-            if (replacement.offset..payload_end).contains(&address) {
+            if touches_page(&(replacement.offset..payload_end), address) {
                 return Err(Invalid("replacement payload overlaps metadata reservation").into());
             }
         }
@@ -951,16 +953,15 @@ impl UpdatePath<'_> {
         }
         if root != 0 {
             let payload = replacement.offset..payload_end;
-            let overlaps = |address| metadata.contains(&address) || payload.contains(&address);
+            let overlaps = |address| metadata.contains(&address) || touches_page(&payload, address);
             if overlaps(leaf.offset) || parents[..depth].iter().any(|(node, _)| overlaps(node.offset)) {
                 return Err(Invalid("replacement reservation overlaps the old path").into());
             }
             if let Some(previous) = old {
-                let previous_end = previous.offset
-                    + u64::from(previous.stored).next_multiple_of(PAGE_SIZE as u64);
+                let previous_end = previous.offset + previous.allocated();
                 let previous_payload = previous.offset..previous_end;
                 if (!clip && payload.start < previous_payload.end && previous_payload.start < payload.end)
-                    || metadata.iter().any(|address| previous_payload.contains(address))
+                    || metadata.iter().any(|&address| touches_page(&previous_payload, address))
                 {
                     return Err(Invalid("replacement reservation overlaps the old payload").into());
                 }
@@ -1121,6 +1122,12 @@ fn put_key(row: &mut [u8], key: Key) {
     put32(row, 8, key.1);
 }
 
+pub(crate) fn page_offsets(range: core::ops::Range<u64>) -> impl Iterator<Item = u64> {
+    let page = PAGE_SIZE as u64;
+    let start = range.start.checked_next_multiple_of(page).unwrap_or(u64::MAX);
+    (start..range.end / page * page).step_by(PAGE_SIZE)
+}
+
 /// A detached reservation for a payload and its replacement metadata path.
 #[allow(dead_code, reason = "used by offline overwrite")]
 #[derive(Clone, Copy)]
@@ -1176,6 +1183,43 @@ impl Reservation {
                         count,
                     });
                 }
+            }
+        }
+        None
+    }
+
+    /// Reserve a sector-aligned payload and disjoint, fully free metadata pages.
+    pub(crate) fn plan_packed(
+        gaps: impl IntoIterator<Item = core::ops::Range<u64>>,
+        payload_bytes: u64,
+        count: usize,
+    ) -> Option<Self> {
+        if payload_bytes == 0 || !payload_bytes.is_multiple_of(PACKED_ALIGNMENT)
+            || !(1..=MAX_UPDATE_PAGES).contains(&count)
+        {
+            return None;
+        }
+        let mut pages = [0; MAX_UPDATE_PAGES];
+        let mut filled = 0;
+        let mut payload = None;
+        let mut previous_end = 0;
+        for mut gap in gaps {
+            if gap.start < previous_end || gap.end < gap.start
+                || !gap.start.is_multiple_of(PACKED_ALIGNMENT) || !gap.end.is_multiple_of(PACKED_ALIGNMENT)
+            {
+                return None;
+            }
+            previous_end = gap.end;
+            if payload.is_none() && gap.end - gap.start >= payload_bytes {
+                payload = Some(gap.start);
+                gap.start += payload_bytes;
+            }
+            for offset in page_offsets(gap).take(count - filled) {
+                pages[filled] = offset;
+                filled += 1;
+            }
+            if let Some(payload) = payload.filter(|_| filled == count) {
+                return Some(Self { payload, payload_bytes, pages, count });
             }
         }
         None
@@ -1438,10 +1482,9 @@ fn cut_inode<E: From<Invalid>>(
             let first = key(&page[offset..offset + width]);
             let kept_offset = HEADER + kept * width;
             if level == 0 {
-                let old_bytes = || u32_at(&page[offset..offset + width], 28);
-                let allocated = |stored| u64::from(stored).next_multiple_of(PAGE_SIZE as u64) as i64;
+                let old_bytes = || decode_extent(&page[offset..offset + width]).allocated() as i64;
                 if first >= cut.remove && first < cut.end {
-                    *delta = delta.and_then(|value| value.checked_sub(allocated(old_bytes())));
+                    *delta = delta.and_then(|value| value.checked_sub(old_bytes()));
                     changed = true;
                     continue;
                 }
@@ -1451,13 +1494,13 @@ fn cut_inode<E: From<Invalid>>(
                     .flatten()
                     .find(|edit| edit.key == first);
                 if edit.is_some_and(|edit| edit.extent.is_none()) {
-                    *delta = delta.and_then(|value| value.checked_sub(allocated(old_bytes())));
+                    *delta = delta.and_then(|value| value.checked_sub(old_bytes()));
                     changed = true;
                     continue;
                 }
                 if let Some(extent) = edit.and_then(|edit| edit.extent) {
                     *delta = delta.and_then(|value| {
-                        value.checked_add(allocated(extent.stored) - allocated(old_bytes()))
+                        value.checked_add(extent.allocated() as i64 - old_bytes())
                     });
                 }
                 page.copy_within(offset..offset + width, kept_offset);
