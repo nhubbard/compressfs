@@ -5190,11 +5190,16 @@ unsafe extern "C" fn cfs_encode_indexed_write(
     input: *const u8,
     length: usize,
     offset: u64,
+    sparse_chunk: bool,
     workspace: *mut *mut IndexedEncodeWorkspace,
 ) -> *mut EncodedIndexedWrite {
     const CHUNK: usize = format::CHUNK;
     let start = (CHUNK - (offset % CHUNK as u64) as usize) % CHUNK;
-    let count = length.saturating_sub(start) / CHUNK;
+    let count = if sparse_chunk && start == 0 && (PAGE + 1..CHUNK).contains(&length) {
+        1
+    } else {
+        length.saturating_sub(start) / CHUNK
+    };
     if count == 0 || count > MAX_INDEXED_WRITE_BATCH_CHUNKS {
         return core::ptr::null_mut();
     }
@@ -5207,7 +5212,7 @@ unsafe extern "C" fn cfs_encode_indexed_write(
         let workspace = unsafe { &mut **slot };
         let bytes = unsafe { slice::from_raw_parts(input, length) };
         let mut chunks = KVVec::with_capacity(count, GFP_KERNEL)?;
-        for data in bytes[start..].chunks_exact(CHUNK) {
+        for data in bytes[start..].chunks(CHUNK).take(count) {
             // SAFETY: The mount is pinned and the slot lock protects both buffers.
             let packed = unsafe {
                 encode_indexed_payload(sb, &mut workspace.encoder, &mut workspace.output, data)?
@@ -5218,7 +5223,7 @@ unsafe extern "C" fn cfs_encode_indexed_write(
                 payload.bytes_mut().copy_from_slice(&encoded.bytes()[..blocks as usize]);
                 EncodedIndexedChunk { crc: super::kernel_crc32(&payload.bytes()[..stored]), payload: Some(payload), stored }
             } else {
-                EncodedIndexedChunk { payload: None, stored: CHUNK, crc: super::kernel_crc32(data) }
+                EncodedIndexedChunk { payload: None, stored: data.len(), crc: super::kernel_crc32(data) }
             };
             chunks.push(chunk, GFP_KERNEL)?;
         }
@@ -5369,7 +5374,7 @@ unsafe fn stage_indexed_chunk(
         None
     };
     let defer = raw_plan.is_some();
-    let encoded = encoded.filter(|_| !defer);
+    let encoded = encoded.filter(|_| !defer && visible == length);
     let packed = if let Some(encoded) = encoded {
         encoded.payload.as_ref().map(|payload| (encoded.stored, payload.bytes().len() as u64))
     } else if !defer && raw_bytes > PAGE as u64 {
@@ -5537,7 +5542,7 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
                 let within_chunk = (next_offset % format::CHUNK as u64) as usize;
                 let size = (input.len() - accepted).min(format::CHUNK - within_chunk);
                 let more = accepted + size < input.len();
-                let prepared_chunk = encoded.filter(|_| within_chunk == 0 && size == format::CHUNK)
+                let prepared_chunk = encoded.filter(|_| within_chunk == 0)
                     .and_then(|batch| {
                         let relative = accepted.checked_sub(batch.start)?;
                         batch.chunks.get(relative / format::CHUNK)

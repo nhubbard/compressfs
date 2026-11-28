@@ -339,7 +339,7 @@ int cfs_overwrite_paged(struct cfs_read_state *read, u8 *state, u64 offset,
 struct cfs_indexed_encode_workspace;
 struct cfs_encoded_indexed_write;
 struct cfs_encoded_indexed_write *cfs_encode_indexed_write(struct super_block *sb,
-		const u8 *input, size_t length, u64 offset,
+		const u8 *input, size_t length, u64 offset, bool sparse_chunk,
 		struct cfs_indexed_encode_workspace **workspace);
 void cfs_drop_indexed_encode_workspace(struct cfs_indexed_encode_workspace *workspace);
 void cfs_drop_encoded_indexed_write(struct cfs_encoded_indexed_write *encoded);
