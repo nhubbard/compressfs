@@ -310,6 +310,7 @@ struct cfs_sb {
 	struct mutex checkpoint_admission;
 	struct cfs_indexed_encode_slot indexed_encode[CFS_INDEXED_ENCODE_WORKSPACES];
 	u64 indexed_largest_free_range;
+	bool indexed_packed;
 	wait_queue_head_t checkpoint_wait;
 	bool private_checkpoint;
 	struct task_struct *indexed_prepare_task;
@@ -2754,7 +2755,7 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 	 * The locked allocator still decides whether the raw reservation fits.
 	 */
 	if (indexed && input &&
-	    (!READ_ONCE(s->cold_seconds) ||
+	    (s->indexed_packed || !READ_ONCE(s->cold_seconds) ||
 	     READ_ONCE(s->info.free_blocks) <= 2 * (s->info.chunk_size / CFS_BLOCK) + 1 ||
 	     READ_ONCE(s->indexed_largest_free_range) < s->info.chunk_size) &&
 	    (partial_chunk || sparse_chunk || len >= s->info.chunk_size +
@@ -2774,6 +2775,7 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 			struct cfs_indexed_encode_slot *slot = cfs_lock_indexed_encoder(s);
 
 			encoded = cfs_encode_indexed_write(inode->i_sb, input, len, offset, sparse_chunk,
+							   s->indexed_packed,
 							   merge, &slot->workspace);
 			mutex_unlock(&slot->lock);
 		}
@@ -4791,6 +4793,7 @@ int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			pr_debug("compressfs mount (%s): indexed load returned %d\n", sb->s_id, ret);
 			if (!ret) {
 				s->commit.version = CFS_INDEXED_VERSION;
+				s->indexed_packed = cfs_indexed_is_packed(s->metadata);
 				if (cfs_indexed_has_attribute_index(s->metadata)) {
 					verify = true;
 					if (IS_ENABLED(CONFIG_FS_POSIX_ACL))

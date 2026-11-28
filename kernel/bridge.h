@@ -345,7 +345,8 @@ void cfs_unlock_indexed_merge_snapshot(struct super_block *sb);
 struct cfs_indexed_write_merge *cfs_read_indexed_write_merge(struct cfs_read_state *state,
 		const u8 *metadata, u64 number, u64 offset, const u8 *input, size_t length);
 struct cfs_encoded_indexed_write *cfs_encode_indexed_write(struct super_block *sb,
-		const u8 *input, size_t length, u64 offset, bool sparse_chunk, struct cfs_indexed_write_merge *merge,
+		const u8 *input, size_t length, u64 offset, bool sparse_chunk, bool packed,
+		struct cfs_indexed_write_merge *merge,
 		struct cfs_indexed_encode_workspace **workspace);
 void cfs_drop_indexed_encode_workspace(struct cfs_indexed_encode_workspace *workspace);
 void cfs_drop_encoded_indexed_write(struct cfs_encoded_indexed_write *encoded);
@@ -385,6 +386,7 @@ struct cfs_indexed_report {
 	bool extended_format;
 };
 
+bool cfs_indexed_is_packed(const u8 *state);
 bool cfs_indexed_has_attribute_index(const u8 *state);
 int cfs_prepare_indexed_acl(struct super_block *sb, u8 *state, u64 inode, bool default_acl,
 				const u8 *value, size_t size, u16 mode, s64 ctime_ns,

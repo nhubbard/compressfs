@@ -5414,10 +5414,12 @@ unsafe extern "C" fn cfs_encode_indexed_write(
     length: usize,
     offset: u64,
     sparse_chunk: bool,
+    packed_layout: bool,
     merge: *mut IndexedWriteMerge,
     workspace: *mut *mut IndexedEncodeWorkspace,
 ) -> *mut EncodedIndexedWrite {
     const CHUNK: usize = format::CHUNK;
+    let alignment = if packed_layout { extent_wire::PACKED_ALIGNMENT } else { PAGE as u64 };
     // SAFETY: C transfers the sole owner of this optional read result.
     let mut merged = (!merge.is_null()).then(|| unsafe { KBox::from_raw(merge) });
     let within = (offset % CHUNK as u64) as usize;
@@ -5435,7 +5437,7 @@ unsafe extern "C" fn cfs_encode_indexed_write(
         }
     }
     let start = if merged.is_some() { 0 } else { (CHUNK - within) % CHUNK };
-    let count = if merged.is_some() || (sparse_chunk && start == 0 && (PAGE + 1..CHUNK).contains(&length)) {
+    let count = if merged.is_some() || (sparse_chunk && start == 0 && (alignment as usize + 1..CHUNK).contains(&length)) {
         1
     } else {
         length.saturating_sub(start) / CHUNK
@@ -5458,8 +5460,10 @@ unsafe extern "C" fn cfs_encode_indexed_write(
         let mut chunks = KVVec::with_capacity(count, GFP_KERNEL)?;
         for data in bytes[start..].chunks(CHUNK).take(count) {
             // SAFETY: The mount is pinned and the slot lock protects both buffers.
-            let packed = unsafe {
-                encode_indexed_payload(sb, &mut workspace.encoder, &mut workspace.output, data, PAGE as u64)?
+            let packed = if data.len() as u64 > alignment {
+                unsafe { encode_indexed_payload(sb, &mut workspace.encoder, &mut workspace.output, data, alignment)? }
+            } else {
+                None
             };
             let chunk = if let Some((stored, blocks)) = packed {
                 let encoded = workspace.output.as_ref().ok_or(euclean())?;
@@ -5645,7 +5649,7 @@ unsafe fn stage_indexed_chunk(
         None
     };
     let defer = raw_plan.is_some();
-    let encoded = encoded.filter(|_| !geometry.packed && !defer && if had_merge {
+    let encoded = encoded.filter(|_| !defer && if had_merge {
         merged_input.is_some()
     } else {
         within == 0 && visible == length
@@ -10260,6 +10264,12 @@ unsafe extern "C" fn cfs_prepare_reap_indexed(
         Ok(())
     });
     result.map_or_else(|error| error.to_errno(), |()| 0)
+}
+
+#[no_mangle]
+unsafe extern "C" fn cfs_indexed_is_packed(metadata: *const u8) -> bool {
+    // SAFETY: The mount initializer lends the initialized indexed state.
+    unsafe { &*metadata.cast::<IndexedMount>() }.checkpoint.format == indexed_checkpoint::IndexedFormat::Packed
 }
 
 #[no_mangle]
