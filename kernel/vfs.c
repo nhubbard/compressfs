@@ -1833,7 +1833,7 @@ static int cfs_sync_fs(struct super_block *sb, int wait)
 /* The selected mutex pins the decoded span until the caller finishes copying. */
 static ssize_t cfs_read_span_locked(struct cfs_sb *s, struct cfs_read_state *state,
 				   struct inode *inode,
-				   loff_t offset, size_t length, const u8 **data)
+				   loff_t offset, size_t length, bool *snapshot, const u8 **data)
 {
 	size_t index = inode->i_ino - CFS_FIRST_INO;
 	ssize_t len = -1;
@@ -1842,7 +1842,7 @@ static ssize_t cfs_read_span_locked(struct cfs_sb *s, struct cfs_read_state *sta
 		len = cfs_pending_span(s->pending, index, offset, length, data);
 	if (len == -1)
 		len = cfs_read_span(s->v2, state, s->metadata, s->length,
-				    index, offset, length, data);
+				    index, offset, length, s->indexed_packed ? snapshot : NULL, data);
 	return len;
 }
 
@@ -1894,19 +1894,16 @@ static struct cfs_read_workspace *cfs_lock_read_span(struct cfs_sb *s, unsigned 
 	return preferred;
 }
 
-/*
- * Pin both the committed snapshot and pending writes until the folio copy
- * completes. Initially read-only mounts have immutable metadata.
- */
-static void cfs_end_read(struct cfs_sb *s, struct cfs_read_workspace *workspace)
+/* The packed reader can release its snapshot after loading a private frame. */
+static void cfs_end_read(struct cfs_sb *s, struct cfs_read_workspace *workspace, bool snapshot)
 {
-	if (s->mounted_writable)
+	if (snapshot)
 		up_read(&s->snapshot_lock);
 	mutex_unlock(&workspace->lock);
 }
 
-/* The overwrite has copied the old frame into an exclusive workspace. */
-void cfs_unlock_indexed_merge_snapshot(struct super_block *sb)
+/* The frame is now private to the caller's workspace. */
+void cfs_unlock_indexed_read_snapshot(struct super_block *sb)
 {
 	struct cfs_sb *s = sb->s_fs_info;
 
@@ -1980,6 +1977,7 @@ static int cfs_read_folio(struct file *file, struct folio *folio)
 	const u8 *data = NULL;
 	struct cfs_read_workspace *workspace;
 	bool track = READ_ONCE(s->last_touch) != NULL;
+	bool snapshot = s->mounted_writable;
 	ssize_t len;
 
 	/* Demand faults can enter here without passing through read_iter. */
@@ -1991,10 +1989,10 @@ static int cfs_read_folio(struct file *file, struct folio *folio)
 		len = PTR_ERR(workspace);
 		goto unlock;
 	}
-	len = cfs_read_span_locked(s, &workspace->state, inode, folio_pos(folio), folio_size(folio), &data);
+	len = cfs_read_span_locked(s, &workspace->state, inode, folio_pos(folio), folio_size(folio), &snapshot, &data);
 	if (len >= 0)
 		cfs_fill_folio(s, folio, data, len);
-	cfs_end_read(s, workspace);
+	cfs_end_read(s, workspace, snapshot);
 unlock:
 	folio_unlock(folio);
 	if (track)
@@ -2050,6 +2048,7 @@ static void cfs_readahead(struct readahead_control *ractl)
 		size_t span = s->info.chunk_size - (start % s->info.chunk_size);
 		const u8 *data = NULL;
 		struct cfs_read_workspace *workspace;
+		bool snapshot = s->mounted_writable;
 		ssize_t len;
 
 		workspace = cfs_begin_read(s, inode, start, true);
@@ -2085,9 +2084,9 @@ static void cfs_readahead(struct readahead_control *ractl)
 				}
 			}
 		}
-		len = cfs_read_span_locked(s, &workspace->state, inode, start, span, &data);
+		len = cfs_read_span_locked(s, &workspace->state, inode, start, span, &snapshot, &data);
 		if (len < 0) {
-			cfs_end_read(s, workspace);
+			cfs_end_read(s, workspace, snapshot);
 			/* Leave this folio non-uptodate for the demand-read retry. */
 			folio_unlock(folio);
 			return;
@@ -2101,7 +2100,7 @@ static void cfs_readahead(struct readahead_control *ractl)
 			folio_unlock(folio);
 			folio = readahead_folio(ractl);
 		} while (folio && folio_pos(folio) - start < span);
-		cfs_end_read(s, workspace);
+		cfs_end_read(s, workspace, snapshot);
 	}
 }
 

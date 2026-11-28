@@ -342,7 +342,7 @@ int cfs_overwrite_paged(struct cfs_read_state *read, u8 *state, u64 offset,
 struct cfs_indexed_encode_workspace;
 struct cfs_encoded_indexed_write;
 struct cfs_indexed_write_merge;
-void cfs_unlock_indexed_merge_snapshot(struct super_block *sb);
+void cfs_unlock_indexed_read_snapshot(struct super_block *sb);
 struct cfs_indexed_write_merge *cfs_read_indexed_write_merge(struct cfs_read_state *state,
 		const u8 *metadata, u64 number, u64 offset, const u8 *input, size_t length);
 struct cfs_encoded_indexed_write *cfs_encode_indexed_write(struct super_block *sb,
@@ -431,7 +431,7 @@ int cfs_entry(u32 version, const u8 *bytes, size_t length, size_t selector,
 	      u16 parent, const u8 *name, bool with_inode_stats, struct cfs_entry *out);
 ssize_t cfs_read_span(bool v2, struct cfs_read_state *state, const u8 *bytes,
 		      size_t length, size_t index, u64 offset, size_t span_len,
-		      const u8 **out);
+		      bool *snapshot, const u8 **out);
 size_t cfs_prefetch_pair(struct cfs_read_state *read, u32 version, const u8 *bytes, size_t length, size_t index,
 			   u64 offset, u64 *physical, struct cfs_prefetch_hint *next);
 

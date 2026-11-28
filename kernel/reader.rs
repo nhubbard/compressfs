@@ -1770,15 +1770,16 @@ unsafe extern "C" fn cfs_read_span(
     index: usize,
     offset: u64,
     span_len: usize,
+    snapshot: *mut bool,
     out: *mut *const u8,
 ) -> isize {
-    // SAFETY: C holds the scratch/cache mutex throughout the call and the
-    // subsequent copy. Metadata is immutable and valid for the call.
+    // SAFETY: C holds the workspace mutex through the subsequent copy. The
+    // indexed reader may return the snapshot lock after loading its frame.
     let state = unsafe { &mut *state };
     // SAFETY: The mount allocated both disjoint scratch buffers using MountInfo.
     let result = unsafe {
         if state.version == INDEXED_VERSION {
-            indexed::read_span(state, bytes, index, offset, span_len)
+            indexed::read_span(state, bytes, index, offset, span_len, snapshot)
         } else if state.version == PAGED_VERSION {
             let checkpoint = &(*bytes.cast::<PagedMount>()).index.retained.current;
             paged_read_span(state, checkpoint, index, offset, span_len)

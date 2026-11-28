@@ -5376,7 +5376,7 @@ unsafe extern "C" fn cfs_read_indexed_write_merge(
     input: *const u8, length: usize,
 ) -> *mut IndexedWriteMerge {
     unsafe extern "C" {
-        fn cfs_unlock_indexed_merge_snapshot(sb: *mut c_void);
+        fn cfs_unlock_indexed_read_snapshot(sb: *mut c_void);
     }
     // SAFETY: C exclusively lends the live workspace and input for this call.
     let state = unsafe { &mut *state };
@@ -5408,7 +5408,7 @@ unsafe extern "C" fn cfs_read_indexed_write_merge(
     let loaded = read();
     // SAFETY: C transferred one shared snapshot lock. No metadata borrows
     // survive the read closure. The loaded bytes belong to the workspace.
-    unsafe { cfs_unlock_indexed_merge_snapshot(state.sb) };
+    unsafe { cfs_unlock_indexed_read_snapshot(state.sb) };
     let merge = || -> Result<KBox<IndexedWriteMerge>> {
         let (old, old_visible, end, copy_old, pending) = loaded?;
         if let Some(chunk) = pending {
@@ -10987,6 +10987,7 @@ pub(super) unsafe fn read_span(
     index: usize,
     offset: u64,
     span_len: usize,
+    snapshot: *mut bool,
 ) -> Result<(*const u8, usize)> {
     // SAFETY: The caller pins immutable indexed metadata and exclusive scratch.
     let mount = unsafe { &*bytes.cast::<IndexedMount>() };
@@ -11036,10 +11037,24 @@ pub(super) unsafe fn read_span(
     if len == 0 {
         return Ok((state.decoded, 0));
     }
-    // SAFETY: Bounds above and the extent decoder establish the valid span.
+    let symlink = inode.record.is_symlink();
+    let frame = super::ChunkRead::from(extent);
+    // SAFETY: The checkpoint pins this extent while the workspace copies it.
+    let loaded = unsafe { super::load_chunk(state, &frame)? };
+    // SAFETY: C lends its read lock through this flag. No mount data is
+    // accessed after releasing it, and C retains the locked target folios.
     unsafe {
-        fill_paged_chunk(state, extent)?;
-        if inode.record.is_symlink()
+        if let Some(snapshot) = snapshot.as_mut().filter(|held| **held) {
+            extern "C" {
+                fn cfs_unlock_indexed_read_snapshot(sb: *mut c_void);
+            }
+            cfs_unlock_indexed_read_snapshot(state.sb);
+            *snapshot = false;
+        }
+        if loaded {
+            super::decode_loaded_chunk(state, &frame)?;
+        }
+        if symlink
             && slice::from_raw_parts(state.decoded, extent.logical as usize).contains(&0)
         {
             return Err(euclean());
