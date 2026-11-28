@@ -7360,7 +7360,7 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
         let local_create = !link && !symlink && name.is_some()
             && matches!(&inodes, NamespaceInodes::Paths { .. })
             && mount.inodes.len().checked_sub(1).is_some_and(|last| {
-                inode_leaf_range(mount, last).len() < inode_page::MAX_RECORDS
+                local_inode_append(mount, last)
             });
         // SAFETY: The device remains pinned as the edit moves to namespace packing.
         unsafe { cfs_account_indexed_layout_phase(sb, edit_start, IndexedLayoutPhase::NamespaceEdit) };
@@ -7468,6 +7468,11 @@ impl LocalNameEdit {
                 // Cached subtree walks use the leaf index to collect
                 // claims even when they never read the individual leaves.
                 let leaves = &mut mount.inode_branches[0];
+                if edit.before == 0 {
+                    leaves.push(NamespaceBranch { first_entry: edit.slot, address: edit.after }, GFP_KERNEL)
+                        .expect("reserved named inode leaf");
+                    continue;
+                }
                 let leaf = leaves.binary_search_by_key(&edit.slot, |entry| entry.first_entry)
                     .expect("verified rename inode leaf");
                 if edit.after == 0 {
@@ -7652,6 +7657,15 @@ fn verify_name_edit_path(
         let mut old_children = old.children().peekable();
         let mut new_children = new.children();
         let mut pending = match tree { NameEditTree::Inode(inodes, _) => inodes, _ => &[] };
+        let mut appended = None;
+        if old.level == 1 && pending.last().is_some_and(|inode| inode.number == mount.checkpoint.next_inode) {
+            let last = mount.inodes.len().checked_sub(1).ok_or_else(euclean)?;
+            if inode_leaf_range(mount, last).len() >= inode_page::MAX_RECORDS {
+                let (record, existing) = pending.split_last().ok_or_else(euclean)?;
+                appended = Some(*record);
+                pending = existing;
+            }
+        }
         let mut verified_dir = false;
         while let Some(child) = old_children.next() {
             if let NameEditTree::Inode(_, Some(number)) = tree {
@@ -7697,6 +7711,22 @@ fn verify_name_edit_path(
             } else if child.address != replacement.address {
                 return Err(euclean());
             }
+        }
+        if let Some(record) = appended {
+            let child = new_children.next().ok_or_else(euclean)?;
+            if child.lower.number != record.number {
+                return Err(euclean());
+            }
+            let page = rest.first_mut().ok_or_else(euclean)?;
+            // SAFETY: The verifier owns the buffer and C pins the device.
+            kernel::error::to_result(unsafe { cfs_read_bytes(sb, child.address, page.as_mut_ptr(), PAGE) })?;
+            let leaf = InodeLeaf::decode(page, child.address, START, geometry.capacity).map_err(|_| euclean())?;
+            if !leaf.fits_timestamps() || !leaf.records().eq(core::iter::once(record)) {
+                return Err(euclean());
+            }
+            changes.push(NamePathEdit {
+                before: 0, after: child.address, level: 0, slot: mount.inodes.len(), rows: 0,
+            }, GFP_KERNEL)?;
         }
         if new_children.next().is_some() || !pending.is_empty() || (index == Index::Directory && !verified_dir) {
             return Err(euclean());
@@ -7772,18 +7802,22 @@ fn name_edit_page_claims(
     let mut removed = KVVec::new();
     let mut added = KVVec::new();
     for edit in path {
-        removed.push(edit.before, GFP_KERNEL)?;
+        if edit.before != 0 {
+            removed.push(edit.before, GFP_KERNEL)?;
+            delta.retired.push(edit.before..edit.before + PAGE as u64, GFP_KERNEL)?;
+            delta.retained_metadata_bytes += PAGE as u64;
+        }
         if edit.after != 0 {
             let claim = PagedClaim::metadata(edit.after, kind as u32);
             added.push(claim, GFP_KERNEL)?;
             delta.added.push(claim, GFP_KERNEL)?;
         }
-        delta.retired.push(edit.before..edit.before + PAGE as u64, GFP_KERNEL)?;
-        delta.retained_metadata_bytes += PAGE as u64;
     }
     removed.sort_unstable();
     sort_paged_claims(&mut added);
-    let mut kept = KVVec::with_capacity(prior.len(), GFP_KERNEL)?;
+    let capacity = prior.len().checked_sub(removed.len()).ok_or(euclean())?
+        .checked_add(added.len()).ok_or(EOVERFLOW)?;
+    let mut kept = KVVec::with_capacity(capacity, GFP_KERNEL)?;
     let mut other = prior;
     let mut remove = removed.iter().copied().peekable();
     let mut insert = added.iter().copied().peekable();
@@ -7943,7 +7977,7 @@ unsafe fn prepare_local_name_edit(
     let leaf = directory_path.last().ok_or(euclean())?.after;
     let created = if let Some((record, parent)) = creation {
         let last = mount.inodes.len() - 1;
-        let leaf = inode_path.iter().find(|edit| edit.level == 0 && edit.slot + edit.rows == last + 1)
+        let leaf = inode_path.iter().rev().find(|edit| edit.level == 0 && edit.slot + edit.rows == last + 1)
             .ok_or(euclean())?.after;
         let mut inode = mounted_inode(next, record, leaf, true)?;
         inode.links = record.links;
@@ -7992,6 +8026,9 @@ unsafe fn prepare_local_name_edit(
     let mut inodes = KVVec::new();
     if created.is_some() {
         mount.inodes.reserve(1, GFP_KERNEL)?;
+        if inode_path.last().is_some_and(|edit| edit.before == 0) {
+            mount.inode_branches[0].reserve(1, GFP_KERNEL)?;
+        }
         inodes.extend_from_slice(&records[..1], GFP_KERNEL)?;
     } else {
         inodes.extend_from_slice(records, GFP_KERNEL)?;
