@@ -1564,6 +1564,7 @@ fn inode_leaf_range(mount: &IndexedMount, edited: usize) -> core::ops::Range<usi
 
 fn local_inode_retirement(mount: &IndexedMount, index: usize) -> bool {
     const MAX_SHIFTED_INODES: usize = 1024;
+    const MAX_PARENT_ROWS: usize = 4096;
     let leaf = inode_leaf_range(mount, index);
     let suffix = &mount.inodes[index + 1..];
     // Removing a singleton still needs another child to keep its parent.
@@ -1572,9 +1573,44 @@ fn local_inode_retirement(mount: &IndexedMount, index: usize) -> bool {
         slot.checked_sub(1).is_some_and(|slot| branches[slot].first_entry < index)
     });
     (leaf.len() > 1 || stable_parent) && suffix.len() <= MAX_SHIFTED_INODES
-        // Only child directories keep a cached parent slot. A verified
-        // directory with two links has no child directories.
-        && suffix.iter().all(|inode| !directory(inode.record) || inode.links == 2)
+        && suffix.iter().filter(|inode| directory(inode.record) && inode.links > 2)
+            .try_fold(0usize, |count, inode| {
+                let count = count + retirement_directory_rows(mount, inode.record.number).len();
+                (count <= MAX_PARENT_ROWS).then_some(count)
+            }).is_some()
+}
+
+fn retirement_directory_rows(mount: &IndexedMount, number: u64) -> &[Name] {
+    let first = mount.entries.partition_point(|entry| entry.parent < number);
+    let count = mount.entries[first..].partition_point(|entry| entry.parent == number);
+    &mount.entries[first..first + count]
+}
+
+fn retirement_parent_fixups(
+    mount: &IndexedMount,
+    retired: usize,
+) -> Result<KVVec<(usize, core::num::NonZeroU32)>> {
+    let mut fixups = KVVec::new();
+    for (index, inode) in mount.inodes.iter().enumerate().skip(retired + 1) {
+        if !directory(inode.record) || inode.links == 2 {
+            continue;
+        }
+        let parent = MountedInode::encode_parent(index - 1)?;
+        let start = fixups.len();
+        for row in retirement_directory_rows(mount, inode.record.number) {
+            let child = mount.inode_index_from_hint(row.inode, row.inode_slot)?;
+            if directory(mount.inodes[child].record) {
+                if mount.inodes[child].parent_slot() != Some(index) {
+                    return Err(euclean());
+                }
+                fixups.push((child, parent), GFP_KERNEL)?;
+            }
+        }
+        if fixups.len() - start != inode.links.checked_sub(2).ok_or(euclean())? as usize {
+            return Err(euclean());
+        }
+    }
+    Ok(fixups)
 }
 
 fn local_inode_append(mount: &IndexedMount, last: usize) -> bool {
@@ -4217,6 +4253,7 @@ struct IndexedAttributeEdits {
 }
 
 struct IndexedWriteEdits {
+    parent_fixups: KVVec<(usize, core::num::NonZeroU32)>,
     claim_patch: KVVec<ClaimSegment>,
     inode: MountedInode,
     kind: InodeDeltaKind,
@@ -4560,6 +4597,7 @@ unsafe fn prepare_indexed_write_delta(
         let mut inode_path = KVVec::new();
         inode_path.extend_from_slice(new_path, GFP_KERNEL)?;
         Ok(IndexedWriteEdits {
+            parent_fixups: if retire { retirement_parent_fixups(mount, verified.index)? } else { KVVec::new() },
             claim_patch,
             inode,
             kind,
@@ -5192,6 +5230,9 @@ unsafe extern "C" fn cfs_apply_update_indexed(
                     }
                     InodeDeltaKind::Append => {}
                     InodeDeltaKind::Retire => {
+                        for (child, parent) in write.parent_fixups {
+                            mount.inodes[child].parent = Some(parent);
+                        }
                         let last = mount.inodes.len() - 1;
                         if index < last {
                             mount.inodes.copy_within(index + 1.., index);
