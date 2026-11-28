@@ -341,9 +341,14 @@ struct IndexedMount {
     encoder: super::zstd::Encoder,
     encode_output: Option<Buffer>,
     write_scratch: Option<Buffer>,
+    checkpoint_slot: Option<Buffer>,
 }
 
 impl IndexedMount {
+    fn take_checkpoint_slot(&mut self) -> Result<Buffer> {
+        self.checkpoint_slot.take().map_or_else(|| Buffer::new(PAGE), Ok)
+    }
+
     fn free_offsets(&self) -> Result<impl Iterator<Item = u64> + '_> {
         let (_, gaps) = self.allocator.as_ref().ok_or(EROFS)?;
         Ok(gaps.iter().cloned().flat_map(|range| range.step_by(PAGE)))
@@ -2672,6 +2677,7 @@ fn load_namespace(
         encoder: super::zstd::Encoder::default(),
         encode_output: None,
         write_scratch: None,
+        checkpoint_slot: None,
     }, GFP_KERNEL)?;
     let geometry = extent_wire::Geometry::new(START, checkpoint.capacity, checkpoint.sequence)?;
     let read = |offset, page: &mut extent_wire::Page| {
@@ -4850,7 +4856,7 @@ unsafe fn prepare_indexed_root_update(
         next,
         attribute_roots: mount.attribute_root.zip(attribute_root),
         changes: IndexedChanges::Replace(updated),
-        slot: Buffer::new(PAGE)?,
+        slot: mount.take_checkpoint_slot()?,
         deferred_chunks: 0,
         deferred_bytes: 0,
     }, GFP_KERNEL)?;
@@ -5257,7 +5263,7 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
                 next: chunk.checkpoint,
                 attribute_roots: mount.attribute_root.map(|root| (root, root)),
                 changes,
-                slot: Buffer::new(PAGE)?,
+                slot: mount.take_checkpoint_slot()?,
                 deferred_chunks,
                 deferred_bytes,
             }, GFP_KERNEL)?;
@@ -5317,11 +5323,11 @@ unsafe extern "C" fn cfs_apply_update_indexed(
 ) {
     // SAFETY: C transfers its owned job back exactly once.
     let staged = unsafe { KBox::from_raw(prepared) };
+    let IndexedUpdate { next, changes, deferred_chunks, deferred_bytes, slot, .. } =
+        KBox::into_inner(staged);
+    // SAFETY: The exclusive lock has been reacquired and pins the live mount.
+    let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
     if published {
-        let IndexedUpdate { next, changes, deferred_chunks, deferred_bytes, .. } =
-            KBox::into_inner(staged);
-        // SAFETY: The exclusive lock has been reacquired and pins the live mount.
-        let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
         match changes {
             IndexedChanges::Replace(updated) => apply_indexed_update(mount, updated),
             IndexedChanges::NameEdit(rename) => rename.apply(sb, mount, next),
@@ -5402,6 +5408,9 @@ unsafe extern "C" fn cfs_apply_update_indexed(
             }
         }
     }
+    // Publication I/O has completed and the checkpoint encoder overwrites
+    // the whole page on the next use, even after a failed publication.
+    mount.checkpoint_slot = Some(slot);
 }
 
 // SAFETY: The caller pins sb for accounting and exclusively owns the workspace.
@@ -5909,7 +5918,7 @@ unsafe fn stage_indexed_inode_delta(
     Ok(KBox::new(IndexedUpdate {
         current, next, changes,
         attribute_roots: mount.attribute_root.map(|root| (root, root)),
-        slot: Buffer::new(PAGE)?,
+        slot: mount.take_checkpoint_slot()?,
         deferred_chunks: 0,
         deferred_bytes: 0,
     }, GFP_KERNEL)?)
@@ -8431,7 +8440,7 @@ unsafe fn prepare_local_name_edit(
             inode_path, directory_path, inodes, directory, names, directory_slot: slot, name_start, old_name_end,
             inode_pages, directory_pages, patch, space, gaps, current_gaps, link, created, removed_directory_parent, row_shift, move_prefix, payload, totals,
         }),
-        slot: Buffer::new(PAGE)?, deferred_chunks: 0, deferred_bytes: 0,
+        slot: mount.take_checkpoint_slot()?, deferred_chunks: 0, deferred_bytes: 0,
     }, GFP_KERNEL)?;
     // SAFETY: The caller owns the output and takes ownership of the update.
     unsafe { prepared.write(KBox::into_raw(staged)) };
