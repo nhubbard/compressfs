@@ -2,7 +2,7 @@
 
 use crate::{
     attribute_page::{self, Value},
-    check::{verify_paged_payload, verify_paged_payload_bytes},
+    check::{read_checked_paged_payload, verify_paged_payload, verify_paged_payload_bytes},
     directory_page::{DirectoryLeaf, DirectoryRecord},
     extent_tree::{self, PAGE_SIZE},
     extent_wire::{Geometry, PayloadTotals},
@@ -1263,15 +1263,19 @@ fn salvage_attribute_tree(
 /// Recover readable payloads from the newest structurally readable generation.
 /// Damaged regular-file extents become holes. Bad link targets lose all names.
 pub(crate) fn salvage(file: &File, capacity: u64, output: &std::path::Path) -> io::Result<u8> {
-    rebuild_copy(file, capacity, output, false)?;
+    rebuild_copy(file, capacity, output, false, false)?;
     Ok(1)
 }
 
-pub(crate) fn pack_copy(file: &File, capacity: u64, output: &std::path::Path) -> io::Result<()> {
-    rebuild_copy(file, capacity, output, true)
+pub(crate) fn pack_copy(
+    file: &File, capacity: u64, output: &std::path::Path, recompress: bool,
+) -> io::Result<()> {
+    rebuild_copy(file, capacity, output, true, recompress)
 }
 
-fn rebuild_copy(file: &File, capacity: u64, output: &std::path::Path, pack: bool) -> io::Result<()> {
+fn rebuild_copy(
+    file: &File, capacity: u64, output: &std::path::Path, pack: bool, recompress: bool,
+) -> io::Result<()> {
     let (selected, attributes) = if pack {
         let require_healthy = || crate::invalid("packing requires a healthy indexed checkpoint set");
         match load(file, capacity) {
@@ -1347,6 +1351,8 @@ fn rebuild_copy(file: &File, capacity: u64, output: &std::path::Path, pack: bool
 
     let mut damage = Vec::new();
     let mut omitted_attributes = 0;
+    let mut rewritten_extents = 0u64;
+    let mut saved_bytes = 0u64;
     crate::publish(output, |destination| {
         destination.set_len(capacity)?;
         let mut offset = DATA_START;
@@ -1355,6 +1361,8 @@ fn rebuild_copy(file: &File, capacity: u64, output: &std::path::Path, pack: bool
         let mut decoded = vec![0; CHUNK];
         let mut target = [0; PAGE_SIZE];
         let mut decoder = crate::codec::Decoder::default();
+        let mut encoder = crate::codec::Encoder::default();
+        let mut encoded = if recompress { vec![0; MAX_STORED] } else { Vec::new() };
         extent_tree::walk_with_geometry(
             selected.extent_root,
             selected.geometry()?,
@@ -1365,9 +1373,19 @@ fn rebuild_copy(file: &File, capacity: u64, output: &std::path::Path, pack: bool
                     .ok_or_else(|| malformed("salvage extent has no inode"))?
                     .record;
                 let symlink = inode.is_symlink();
+                let try_recompress = recompress && !symlink
+                    && (extent.stored as u64).next_multiple_of(crate::extent_wire::PACKED_ALIGNMENT)
+                        > crate::extent_wire::PACKED_ALIGNMENT;
                 let bytes = if symlink {
                     read_link_target(file, *inode, chunk, extent, &mut target)
                         .map(|length| &target[..length])
+                } else if try_recompress {
+                    read_checked_paged_payload(file, extent, &mut packed).and_then(|bytes| {
+                        if extent.compressed() {
+                            decoder.decode(bytes, &mut decoded[..extent.logical as usize])?;
+                        }
+                        Ok(bytes)
+                    })
                 } else {
                     verify_paged_payload(file, extent, &mut packed, &mut decoded, &mut decoder)
                         .map(|()| &packed[..extent.stored as usize])
@@ -1380,12 +1398,37 @@ fn rebuild_copy(file: &File, capacity: u64, output: &std::path::Path, pack: bool
                     }
                     Err(error) => return Err(error),
                 };
-                let extent = extent_tree::Extent {
+                let mut extent = extent_tree::Extent {
                     offset,
                     generation: 0,
                     codec: extent.codec | if packed_output { crate::extent_wire::PACKED_CODEC } else { 0 },
                     ..extent
                 };
+                let mut bytes = bytes;
+                if try_recompress {
+                    let visible = extent.visible as usize;
+                    let input = if extent.compressed() {
+                        &decoded[..visible]
+                    } else {
+                        &bytes[..visible]
+                    };
+                    let length = encoder.encode_into(input, &mut encoded, 19)?;
+                    let mut candidate = extent_tree::Extent {
+                        codec: extent.codec | crate::disk_v2::ZSTD,
+                        logical: extent.visible,
+                        stored: length as u32,
+                        ..extent
+                    };
+                    let old_bytes = extent.allocated();
+                    let new_bytes = candidate.allocated();
+                    if new_bytes < old_bytes {
+                        bytes = &encoded[..length];
+                        candidate.crc = crate::format::crc32(bytes);
+                        extent = candidate;
+                        rewritten_extents += 1;
+                        saved_bytes += old_bytes - new_bytes;
+                    }
+                }
                 let blocks = extent.allocated();
                 let end = offset
                     .checked_add(blocks)
@@ -1499,6 +1542,9 @@ fn rebuild_copy(file: &File, capacity: u64, output: &std::path::Path, pack: bool
     })?;
     if pack {
         println!("Published a verified packed copy of indexed sequence {}", selected.sequence);
+        if recompress {
+            println!("Recompressed {rewritten_extents} extents at level 19, saving {saved_bytes} additional allocated payload bytes");
+        }
         return Ok(());
     }
     for (number, chunk, extent, symlink, error) in &damage {

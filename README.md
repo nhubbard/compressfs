@@ -53,6 +53,11 @@ supports the packed format and mounts read-only. To create one directly
 from a source directory, use `mkcompressfs --indexed format` with
 `--packed-format`.
 
+Add `--recompress` to `pack-copy` to run a synchronous Zstd level 19 pass
+on the latest checkpoint. The pass keeps a replacement frame only if it
+occupies fewer 512-byte sectors. It reports the savings beyond packing
+alone and publishes the new image after verification.
+
 ## Build the kernel module
 
 Use a prepared, Rust-enabled Linux kernel build tree and its matching

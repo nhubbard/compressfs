@@ -563,7 +563,7 @@ pub(super) fn verify_paged_payload_bytes(
     Ok(())
 }
 
-fn read_checked_paged_payload<'a>(
+pub(super) fn read_checked_paged_payload<'a>(
     file: &File,
     extent: crate::extent_tree::Extent,
     packed: &'a mut [u8],

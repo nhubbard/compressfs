@@ -31,7 +31,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format|--attribute-format|--packed-format]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format|--attribute-format]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed verify-checkpoint SOURCE [--previous]\n       mkcompressfs --indexed inspect-file SOURCE INODE [--previous]\n       mkcompressfs --indexed convert-copy SOURCE OUTPUT [--attribute-format]\n       mkcompressfs --indexed pack-copy SOURCE OUTPUT\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE] [--previous]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous] [--output FILE]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed readlink SOURCE INODE [--previous]\n       mkcompressfs --indexed stat SOURCE INODE [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed chown SOURCE INODE UID GID\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
+const USAGE: &str = "Usage: mkcompressfs --indexed format IMAGE CAPACITY UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format|--attribute-format|--packed-format]\n       mkcompressfs --indexed format-device DEVICE --force UUID SOURCE_DIRECTORY [--preserve-mtime] [--extended-format|--attribute-format]\n       mkcompressfs --indexed inspect SOURCE [--require-healthy]\n       mkcompressfs --indexed verify-checkpoint SOURCE [--previous]\n       mkcompressfs --indexed inspect-file SOURCE INODE [--previous]\n       mkcompressfs --indexed convert-copy SOURCE OUTPUT [--attribute-format]\n       mkcompressfs --indexed pack-copy SOURCE OUTPUT [--recompress]\n       mkcompressfs --indexed ls SOURCE [PARENT_INODE] [--previous]\n       mkcompressfs --indexed read SOURCE INODE OFFSET LENGTH [--previous] [--output FILE]\n       mkcompressfs --indexed read-chunk SOURCE INODE CHUNK [--previous]\n       mkcompressfs --indexed readlink SOURCE INODE [--previous]\n       mkcompressfs --indexed stat SOURCE INODE [--previous]\n       mkcompressfs --indexed recompress SOURCE INODE CHUNK LEVEL\n       mkcompressfs --indexed reclaim SOURCE\n       mkcompressfs --indexed grow SOURCE\n       mkcompressfs --indexed chmod SOURCE INODE MODE\n       mkcompressfs --indexed chown SOURCE INODE UID GID\n       mkcompressfs --indexed trim-image IMAGE\n       mkcompressfs --indexed trim-device DEVICE --force";
 
 struct Input {
     inode: InodeRecord,
@@ -1290,10 +1290,15 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
-    if let [command, source, output] = args.as_slice() {
+    if let [command, source, output, options @ ..] = args.as_slice() {
         if command == "pack-copy" {
+            let recompress = match options {
+                [] => false,
+                [flag] if flag == "--recompress" => true,
+                _ => return Err(invalid(USAGE)),
+            };
             let (file, capacity) = crate::check::open_source(Path::new(source), false)?;
-            return indexed_check::pack_copy(&file, capacity, Path::new(output));
+            return indexed_check::pack_copy(&file, capacity, Path::new(output), recompress);
         }
     }
     if let [command, target, options @ ..] = args.as_slice() {
@@ -1781,7 +1786,7 @@ mod tests {
             .open(&image).unwrap();
         input.set_len(capacity).unwrap();
         format(&input, capacity, [1; 16], &source, false, IndexedFormat::Extended, true).unwrap();
-        indexed_check::pack_copy(&input, capacity, &packed).unwrap();
+        indexed_check::pack_copy(&input, capacity, &packed, false).unwrap();
 
         let output = open(&packed);
         let (current, previous, _) = indexed_check::load_attributes(&output, capacity, true).unwrap();
@@ -1808,8 +1813,51 @@ mod tests {
         let (current, _, _) = indexed_check::load_attributes(&input, capacity, true).unwrap();
         input.write_all_at(b"X", extents(&input, current.base)[1].offset).unwrap();
         let rejected = scratch.0.join("rejected.cfs");
-        assert!(indexed_check::pack_copy(&input, capacity, &rejected).is_err());
+        assert!(indexed_check::pack_copy(&input, capacity, &rejected, true).is_err());
         assert!(!rejected.exists());
+    }
+
+    #[test]
+    fn pack_copy_recompresses_a_small_raw_extent_without_changing_its_bytes() {
+        let scratch = crate::tests::Scratch::new();
+        let source = scratch.0.join("source");
+        fs::create_dir(&source).unwrap();
+        let data = b"CompressFS recompression fixture.\n".repeat(80);
+        fs::write(source.join("file"), &data).unwrap();
+
+        let capacity = 32 * PAGE_SIZE as u64;
+        let input = File::options().read(true).write(true).create_new(true)
+            .open(scratch.0.join("input.cfs")).unwrap();
+        input.set_len(capacity).unwrap();
+        format(&input, capacity, [1; 16], &source, false, IndexedFormat::Extended, true).unwrap();
+        let read_extent = |file: &File| {
+            let (current, _, _) = indexed_check::load_attributes(file, capacity, true).unwrap();
+            let mut extent = None;
+            extent_tree::walk_with_geometry(
+                current.base.extent_root, current.base.geometry().unwrap(),
+                |offset, page| file.read_exact_at(page, offset),
+                |_, row| { extent = Some(row); Ok(()) },
+            ).unwrap();
+            extent.unwrap()
+        };
+        let packed = scratch.0.join("packed.cfs");
+        indexed_check::pack_copy(&input, capacity, &packed, false).unwrap();
+        let original = read_extent(&File::open(&packed).unwrap());
+        assert!(!original.compressed());
+
+        let recompressed = scratch.0.join("recompressed.cfs");
+        indexed_check::pack_copy(&input, capacity, &recompressed, true).unwrap();
+        let output = File::open(&recompressed).unwrap();
+        let extent = read_extent(&output);
+        assert!(extent.compressed());
+        assert_eq!(extent.allocated(), crate::extent_wire::PACKED_ALIGNMENT);
+        assert!(extent.allocated() < original.allocated());
+        assert_eq!(extent.visible, original.visible);
+        let mut frame = vec![0; extent.stored as usize];
+        output.read_exact_at(&mut frame, extent.offset).unwrap();
+        let mut decoded = vec![0; extent.logical as usize];
+        crate::codec::decode(&frame, &mut decoded).unwrap();
+        assert_eq!(decoded, data);
     }
 
     #[test]
