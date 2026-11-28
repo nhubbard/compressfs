@@ -5359,7 +5359,7 @@ struct IndexedEncodeWorkspace {
 }
 
 struct EncodedIndexedChunk {
-    payload: Option<Buffer>,
+    payload: Option<(Buffer, u64)>,
     stored: usize,
     crc: u32,
 }
@@ -5492,10 +5492,20 @@ unsafe extern "C" fn cfs_encode_indexed_write(
                 None
             };
             let chunk = if let Some((stored, blocks)) = packed {
-                let encoded = workspace.output.as_ref().ok_or(euclean())?;
-                let mut payload = Buffer::new(blocks as usize)?;
-                payload.bytes_mut().copy_from_slice(&encoded.bytes()[..blocks as usize]);
-                EncodedIndexedChunk { crc: super::kernel_crc32(&payload.bytes()[..stored]), payload: Some(payload), stored }
+                // Bulk packed writes can retain the padded encoder output directly.
+                let payload = if packed_layout && count >= 4 {
+                    workspace.output.take().ok_or(euclean())?
+                } else {
+                    let encoded = workspace.output.as_ref().ok_or(euclean())?;
+                    let mut compact = Buffer::new(blocks as usize)?;
+                    compact.bytes_mut().copy_from_slice(&encoded.bytes()[..blocks as usize]);
+                    compact
+                };
+                EncodedIndexedChunk {
+                    crc: super::kernel_crc32(&payload.bytes()[..stored]),
+                    payload: Some((payload, blocks)),
+                    stored,
+                }
             } else {
                 EncodedIndexedChunk { payload: None, stored: data.len(), crc: super::kernel_crc32(data) }
             };
@@ -5701,7 +5711,7 @@ unsafe fn stage_indexed_chunk(
         within == 0 && visible == length
     });
     let packed = if let Some(encoded) = encoded {
-        encoded.payload.as_ref().map(|payload| (encoded.stored, payload.bytes().len() as u64))
+        encoded.payload.as_ref().map(|(_, blocks)| (encoded.stored, *blocks))
     } else if !defer && raw_bytes > alignment {
         // SAFETY: The transaction pins the device and owns the encoder workspace.
         unsafe { encode_indexed_payload(sb, &mut mount.encoder, &mut mount.encode_output, data, alignment)? }
@@ -5721,7 +5731,7 @@ unsafe fn stage_indexed_chunk(
 
     let mut padded_raw;
     let (payload, stored, codec) = if let Some((stored, _)) = packed {
-        let buffer = encoded.and_then(|chunk| chunk.payload.as_ref())
+        let buffer = encoded.and_then(|chunk| chunk.payload.as_ref().map(|(buffer, _)| buffer))
             .or(mount.encode_output.as_ref()).ok_or(euclean())?;
         (&buffer.bytes()[..blocks as usize], stored, disk_v2::ZSTD)
     } else if raw_bytes == visible as u64 {
