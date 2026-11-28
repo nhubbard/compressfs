@@ -5551,6 +5551,27 @@ unsafe extern "C" fn cfs_encode_indexed_write(
 }
 
 #[no_mangle]
+unsafe extern "C" fn cfs_join_encoded_indexed_write(
+    head: *mut EncodedIndexedWrite,
+    tail: *mut EncodedIndexedWrite,
+) -> *mut EncodedIndexedWrite {
+    // SAFETY: C transfers both job results after the workers finish.
+    let head = (!head.is_null()).then(|| unsafe { KBox::from_raw(head) });
+    let tail = (!tail.is_null()).then(|| unsafe { KBox::from_raw(tail) });
+    let (Some(mut head), Some(tail)) = (head, tail) else { return core::ptr::null_mut() };
+    let tail = KBox::into_inner(tail);
+    if head.chunks.reserve(tail.chunks.len(), GFP_KERNEL).is_err() {
+        return core::ptr::null_mut();
+    }
+    for chunk in tail.chunks {
+        if head.chunks.push(chunk, GFP_KERNEL).is_err() {
+            return core::ptr::null_mut();
+        }
+    }
+    KBox::into_raw(head)
+}
+
+#[no_mangle]
 unsafe extern "C" fn cfs_drop_indexed_encode_workspace(workspace: *mut IndexedEncodeWorkspace) {
     if !workspace.is_null() {
         // SAFETY: Mount teardown transfers the sole workspace owner.

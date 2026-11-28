@@ -2831,6 +2831,58 @@ static struct cfs_indexed_encode_slot *cfs_lock_indexed_encoder(struct cfs_sb *s
 	return &s->indexed_encode[first];
 }
 
+struct cfs_encode_job {
+	struct super_block *sb;
+	const u8 *input;
+	size_t len;
+	u64 offset;
+	bool prepare_tail;
+	struct cfs_indexed_encode_slot *slot;
+	struct cfs_encoded_indexed_write *result;
+};
+
+static void cfs_encode_job(void *context)
+{
+	struct cfs_encode_job *job = context;
+
+	job->result = cfs_encode_indexed_write(job->sb, job->input, job->len,
+		job->offset, false, true, job->prepare_tail, NULL, &job->slot->workspace);
+}
+
+static noinline struct cfs_encoded_indexed_write *cfs_encode_indexed_parallel(
+		struct cfs_sb *s, struct cfs_indexed_encode_slot *first,
+		const u8 *input, size_t len, u64 offset, bool prepare_tail)
+{
+	size_t split = (len / s->info.chunk_size / 2) * s->info.chunk_size;
+	struct cfs_indexed_encode_slot *second = NULL;
+	struct super_block *sb = s->read.sb;
+	struct cfs_encode_job head = {
+		.sb = sb, .input = input, .len = split, .offset = offset, .slot = first,
+	};
+	struct cfs_encode_job tail = {
+		.sb = sb, .input = input + split, .len = len - split, .offset = offset + split,
+		.prepare_tail = prepare_tail,
+	};
+
+	/* Never wait for a second slot while another writer owns it. */
+	for (unsigned int i = 0; i < ARRAY_SIZE(s->indexed_encode); i++) {
+		struct cfs_indexed_encode_slot *slot = &s->indexed_encode[i];
+
+		if (slot != first && mutex_trylock(&slot->lock)) {
+			second = slot;
+			break;
+		}
+	}
+	if (!second)
+		return cfs_encode_indexed_write(sb, input, len, offset, false, true,
+					       prepare_tail, NULL, &first->workspace);
+	tail.slot = second;
+	/* Each job owns its workspace until the synchronous join returns. */
+	cfs_indexed_parallel(sb, false, cfs_encode_job, &tail, cfs_encode_job, &head);
+	mutex_unlock(&second->lock);
+	return cfs_join_encoded_indexed_write(head.result, tail.result);
+}
+
 /* The caller holds i_rwsem exclusively. Paged writes publish synchronously. */
 static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input, size_t len, u64 punch_end)
 {
@@ -2904,7 +2956,12 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 
 			bool prepare_tail = s->indexed_packed && offset + len >= old_size;
 
-			encoded = cfs_encode_indexed_write(inode->i_sb, input, len, offset, sparse_chunk,
+			if (s->indexed_packed && !merge && cfs_indexed_can_split_scan() &&
+			    atomic_read(&s->foreground) <= 2 &&
+			    len >= 8 * s->info.chunk_size && !(offset % s->info.chunk_size))
+				encoded = cfs_encode_indexed_parallel(s, slot, input, len, offset, prepare_tail);
+			else
+				encoded = cfs_encode_indexed_write(inode->i_sb, input, len, offset, sparse_chunk,
 							   s->indexed_packed, prepare_tail,
 							   merge, &slot->workspace);
 			mutex_unlock(&slot->lock);

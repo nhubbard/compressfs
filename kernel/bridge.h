@@ -351,6 +351,8 @@ struct cfs_encoded_indexed_write *cfs_encode_indexed_write(struct super_block *s
 		struct cfs_indexed_encode_workspace **workspace);
 void cfs_drop_indexed_encode_workspace(struct cfs_indexed_encode_workspace *workspace);
 void cfs_drop_encoded_indexed_write(struct cfs_encoded_indexed_write *encoded);
+struct cfs_encoded_indexed_write *cfs_join_encoded_indexed_write(
+		struct cfs_encoded_indexed_write *head, struct cfs_encoded_indexed_write *tail);
 
 int cfs_prepare_write_indexed(struct cfs_read_state *read, u8 *state, u64 number,
 			      u64 offset, const u8 *input, size_t length, s64 now_ns, bool defer_raw,
