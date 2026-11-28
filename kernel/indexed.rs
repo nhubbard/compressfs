@@ -3032,6 +3032,11 @@ struct VerifiedAttributeTree {
     owners: KVVec<AttributeOwner>,
 }
 
+fn cached_access_mode(mount: &IndexedMount, inode: u64) -> Option<u16> {
+    let index = mount.attribute_owners.binary_search_by_key(&inode, |owner| owner.inode).ok()?;
+    mount.attribute_owners[index].access_mode
+}
+
 fn install_attribute_tree(mount: &mut IndexedMount, attributes: VerifiedAttributeTree) {
     mount.attribute_root = attributes.root;
     mount.attribute_pages = attributes.pages;
@@ -3391,7 +3396,11 @@ unsafe extern "C" fn cfs_prepare_set_indexed_attrs(
             return Ok(0);
         }
         let repack = update_times && !mounted_inode.fits_timestamps();
-        let full_validation = repack || (mount.enforce_acl && inode.mode & 0o777 != mode & 0o777);
+        // SAFETY: The validation policy is immutable while mounted.
+        let cached_policy = unsafe { cfs_indexed_cache_namespace_leaves() };
+        let acl_mode_changed = mount.enforce_acl && inode.mode & 0o777 != mode & 0o777
+            && (!cached_policy || cached_access_mode(mount, number).is_some());
+        let full_validation = repack || acl_mode_changed;
         mount.with_write_scratch(WALK_PAGES + INDEXED_METADATA_BATCH_PAGES, |mount, scratch| {
             let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
             let current = mount.checkpoint;
@@ -3714,17 +3723,10 @@ unsafe fn prepare_indexed_attrs(
     prepared: *mut *mut IndexedUpdate,
 ) -> Result {
     if validate_changed_path && mount.current_gaps.is_some() && mount.claim_segments.0.len() < 128 {
-        let expected = staged.expected;
-        let prior = mount.inode(expected.number)?;
-        if expected == (InodeRecord {
-            atime_ns: expected.atime_ns, mtime_ns: expected.mtime_ns,
-            ctime_ns: expected.ctime_ns, ..prior
-        }) {
-            verify_indexed_attr_readback(sb, staged, scratch)?;
-            // SAFETY: The caller pins the device and owns the checkpoint slot.
-            if unsafe { stage_local_inode_metadata(sb, mount, staged.next, None, expected, scratch, prepared) }? {
-                return Ok(());
-            }
+        verify_indexed_attr_readback(sb, staged, scratch)?;
+        // SAFETY: The caller pins the device and owns the checkpoint slot.
+        if unsafe { stage_local_inode_metadata(sb, mount, staged.next, None, staged.expected, scratch, prepared) }? {
+            return Ok(());
         }
     }
     mount.flatten_claim_segments(sb)?;
@@ -7491,8 +7493,16 @@ unsafe fn stage_local_inode_metadata(
         InodeRecord { mode: (prior.mode & !0o777) | (expected.mode & 0o777),
             ctime_ns: expected.ctime_ns, ..prior }
     } else {
-        InodeRecord { atime_ns: expected.atime_ns, mtime_ns: expected.mtime_ns,
-            ctime_ns: expected.ctime_ns, ..prior }
+        // An unchanged ACL still has to agree with the edited mode bits.
+        if cached_access_mode(mount, expected.number).is_some_and(|bits| bits != expected.mode & 0o777) {
+            return Ok(false);
+        }
+        InodeRecord {
+            mode: (prior.mode & !0o3777) | (expected.mode & 0o3777),
+            uid: expected.uid, gid: expected.gid,
+            atime_ns: expected.atime_ns, mtime_ns: expected.mtime_ns,
+            ctime_ns: expected.ctime_ns, ..prior
+        }
     };
     if expected != allowed {
         return Ok(false);
