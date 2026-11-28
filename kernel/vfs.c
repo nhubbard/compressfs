@@ -1682,8 +1682,11 @@ static u64 cfs_wait_checkpoint(struct cfs_sb *s, u32 generation)
 	return elapsed;
 }
 
-/* Return with the snapshot lock held and no checkpoint publisher active. */
-static void cfs_lock_checkpoint(struct cfs_sb *s)
+/*
+ * Return with the snapshot lock held and no checkpoint publisher active.
+ * A caller retaining admission releases it after dropping the snapshot lock.
+ */
+static void cfs_lock_checkpoint_admission(struct cfs_sb *s, bool keep_admission)
 {
 	u64 snapshot_ns = 0, slot_ns = 0;
 	bool waited = false;
@@ -1715,10 +1718,16 @@ static void cfs_lock_checkpoint(struct cfs_sb *s)
 		slot_ns += cfs_wait_checkpoint(s, generation);
 		waited = true;
 	}
-	mutex_unlock(&s->checkpoint_admission);
+	if (!keep_admission)
+		mutex_unlock(&s->checkpoint_admission);
 	atomic64_add(snapshot_ns, &s->metrics[CFS_CHECKPOINT_PUBLISHER_SNAPSHOT_NS]);
 	if (waited)
 		atomic64_add(slot_ns, &s->metrics[CFS_CHECKPOINT_PUBLISHER_SLOT_NS]);
+}
+
+static void cfs_lock_checkpoint(struct cfs_sb *s)
+{
+	cfs_lock_checkpoint_admission(s, false);
 }
 
 /*
@@ -2901,7 +2910,10 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 			mutex_unlock(&slot->lock);
 		}
 	}
-	cfs_lock_checkpoint(s);
+	/* Keep other publishers off snapshot_lock while indexed publication
+	 * releases it for checkpoint I/O.
+	 */
+	cfs_lock_checkpoint_admission(s, indexed);
 	if (s->remounting_ro)
 		ret = -EROFS;
 	else if (s->commit.frozen)
@@ -2957,6 +2969,8 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 		inode->i_blocks = allocated == U64_MAX ? 0 : allocated / 512;
 	}
 	up_write(&s->snapshot_lock);
+	if (indexed)
+		mutex_unlock(&s->checkpoint_admission);
 	cfs_drop_encoded_indexed_write(encoded);
 	memalloc_nofs_restore(nofs);
 	/* The initial invalidation leaves anonymous MAP_PRIVATE copies alone. */
