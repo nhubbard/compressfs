@@ -2,7 +2,7 @@
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, FileTimes, Metadata, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -264,6 +264,45 @@ fn temporary_file(target: &Path) -> io::Result<(Temporary, File)> {
     }
 }
 
+fn proc_fd_directory() -> Option<File> {
+    let directory = File::open("/proc/self/fd").ok()?;
+    // SAFETY: fstatfs writes into a live, suitably aligned output.
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(directory.as_raw_fd(), &mut stat) } != 0
+        || stat.f_type != libc::PROC_SUPER_MAGIC
+    {
+        return None;
+    }
+    Some(directory)
+}
+
+fn open_staging_file(target: &Path, anonymous: bool) -> io::Result<(Option<Temporary>, File)> {
+    if anonymous {
+        let parent = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let path = CString::new(parent.as_os_str().as_bytes())?;
+        // SAFETY: The path is NUL terminated and open returns an owned fd.
+        let fd = unsafe {
+            libc::open(
+                path.as_ptr(),
+                libc::O_TMPFILE | libc::O_WRONLY | libc::O_CLOEXEC,
+                0o600u32,
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: A successful open transfers the descriptor to this File.
+            return Ok((None, unsafe { File::from_raw_fd(fd) }));
+        }
+        let error = io::Error::last_os_error();
+        if !matches!(
+            error.raw_os_error(),
+            Some(libc::EOPNOTSUPP | libc::EINVAL | libc::EISDIR)
+        ) {
+            return Err(error);
+        }
+    }
+    temporary_file(target).map(|(name, file)| (Some(name), file))
+}
+
 fn restore_metadata(file: &File, metadata: &Metadata) -> io::Result<()> {
     let mode = metadata.permissions().mode() & 0o7777;
     if file.metadata()?.permissions().mode() & 0o7777 != mode {
@@ -413,8 +452,9 @@ fn copy_file(
     buffer: &mut Vec<u8>,
     progress: &Progress,
     batch_bytes: usize,
+    fd_directory: Option<&File>,
 ) -> io::Result<u64> {
-    let (mut temp, mut target) = temporary_file(&entry.target)?;
+    let (temp, mut target) = open_staging_file(&entry.target, fd_directory.is_some())?;
     let metadata = if let Some(staged) = staged {
         for batch in staged.data.chunks(batch_bytes) {
             target.write_all(batch)?;
@@ -426,22 +466,40 @@ fn copy_file(
         stream_file(entry, &mut target, buffer, progress)?
     };
     restore_metadata(&target, &metadata)?;
-    let from = CString::new(temp.0.as_os_str().as_bytes())?;
     let to = CString::new(entry.target.as_os_str().as_bytes())?;
-    // Both paths live in the same directory. Keep any existing destination intact.
-    if unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            from.as_ptr(),
-            libc::AT_FDCWD,
-            to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    } != 0
-    {
-        return Err(io::Error::last_os_error());
+    if let Some(mut temp) = temp {
+        let from = CString::new(temp.0.as_os_str().as_bytes())?;
+        // SAFETY: Both paths are NUL terminated and live through the call.
+        if unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        temp.0.clear();
+    } else {
+        let directory = fd_directory.ok_or(io::ErrorKind::Unsupported)?;
+        let fd_path = CString::new(target.as_raw_fd().to_string())?;
+        // SAFETY: The owned descriptor stays open and both paths are NUL terminated.
+        if unsafe {
+            libc::linkat(
+                directory.as_raw_fd(),
+                fd_path.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+                libc::AT_SYMLINK_FOLLOW,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
     }
-    temp.0.clear();
     Ok(metadata.len())
 }
 
@@ -657,6 +715,7 @@ fn import(
     settings: &Settings,
     progress: &Progress,
 ) -> Result<(u64, u64, u64)> {
+    let fd_directory = proc_fd_directory();
     let manifest = if settings.pre_scan {
         let manifest = scan(source, target, settings, progress)?;
         let _ = progress.plan.set(PlanProgress {
@@ -717,6 +776,7 @@ fn import(
                             &mut buffer,
                             progress,
                             settings.write_batch_bytes,
+                            fd_directory.as_ref(),
                         ),
                         Payload::Symlink(link, metadata) => {
                             copy_symlink(&entry, link, &metadata).map(|()| 0)
