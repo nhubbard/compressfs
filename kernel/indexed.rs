@@ -6892,6 +6892,7 @@ struct DirectoryLeafPlan<'a> {
     address: u64,
     lower: Key<'a>,
     new_lower: Option<Key<'a>>,
+    split: Option<usize>,
     rows: KVVec<DirectoryRecord<'a>>,
 }
 
@@ -6915,12 +6916,89 @@ fn plan_directory_leaf<'a>(
     let mut rows = KVVec::new();
     merge_directory_rows(mount, &mount.entries[start..end], edits, &mut rows)?;
     let Some(first) = rows.first() else { return Ok(None) };
-    if DirectoryLeaf::fit(&rows) != rows.len() {
-        return Ok(None);
-    }
+    let split = if DirectoryLeaf::fit(&rows) == rows.len() {
+        None
+    } else {
+        let half = rows.len() / 2;
+        if !matches!(edits, [change] if !change.remove)
+            || first.key() != key
+            || DirectoryLeaf::fit(&rows[..half]) != half
+            || DirectoryLeaf::fit(&rows[half..]) != rows.len() - half
+        {
+            return Ok(None);
+        }
+        Some(half)
+    };
     let lower = Key { number: key.0, name: key.1 };
     let new_lower = (first.key() != key).then_some(Key { number: first.parent, name: first.name });
-    Ok(Some(DirectoryLeafPlan { address: leaf, lower, new_lower, rows }))
+    Ok(Some(DirectoryLeafPlan { address: leaf, lower, new_lower, split, rows }))
+}
+
+/// Add a sibling under an existing parent with room for another key.
+/// The preflight is read-only so a full parent can use the general packer.
+fn stage_directory_leaf_split(
+    address: u64,
+    geometry: extent_wire::Geometry,
+    plan: &DirectoryLeafPlan<'_>,
+    split: usize,
+    stage: bool,
+    pages: &mut [extent_wire::Page],
+    read: &mut impl FnMut(u64, &mut extent_wire::Page) -> Result,
+    reserve: &mut impl FnMut() -> Result<u64>,
+    put: &mut impl FnMut(u64, &extent_wire::Page) -> Result,
+) -> Result<Option<u64>> {
+    if address == plan.address {
+        return Ok(None);
+    }
+    let (page, rest) = pages.split_first_mut().ok_or(euclean())?;
+    read(address, page)?;
+    let branch = Branch::decode(page, Index::Directory, geometry, address)?;
+    let child = branch.directory_child_slot(plan.lower).ok_or(euclean())?;
+    if branch.level > 1 {
+        let Some(replacement) = stage_directory_leaf_split(child.address, geometry, plan, split,
+            stage, rest, read, reserve, put)?
+        else {
+            return Ok(None);
+        };
+        if !stage {
+            return Ok(Some(address));
+        }
+        let next = reserve()?;
+        namespace_tree::retarget_directory_children(page, geometry, address, next, &[(child, replacement, None)])?;
+        put(next, page)?;
+        return Ok(Some(next));
+    }
+    if child.address != plan.address {
+        return Err(euclean());
+    }
+    let right = plan.rows[split];
+    let lower = Key { number: right.parent, name: right.name };
+    let child_count = branch.children().count();
+    let mut children = KVVec::with_capacity(child_count + 1, GFP_KERNEL)?;
+    for entry in branch.children() {
+        children.push(entry, GFP_KERNEL)?;
+        if entry.address == plan.address {
+            children.push(Child { lower, address: plan.address }, GFP_KERNEL)?;
+        }
+    }
+    if children.len() != child_count + 1 || Branch::fit(&children) != children.len() {
+        return Ok(None);
+    }
+    if !stage {
+        return Ok(Some(address));
+    }
+    let leaf = rest.first_mut().ok_or(euclean())?;
+    let slot = children.iter().position(|entry| entry.address == plan.address).ok_or(euclean())?;
+    for (index, rows) in [&plan.rows[..split], &plan.rows[split..]].into_iter().enumerate() {
+        let next = reserve()?;
+        DirectoryLeaf::encode(leaf, next, START, geometry.capacity, rows).map_err(|_| EINVAL)?;
+        put(next, leaf)?;
+        children[slot + index].address = next;
+    }
+    let next = reserve()?;
+    Branch::encode(leaf, Index::Directory, geometry, next, branch.level, &children)?;
+    put(next, leaf)?;
+    Ok(Some(next))
 }
 
 /// Stage the union of affected paths, reading and copying each ancestor once.
@@ -6933,6 +7011,7 @@ fn stage_directory_paths(
     mut read: impl FnMut(u64, &mut extent_wire::Page) -> Result,
     mut reserve: impl FnMut() -> Result<u64>,
     mut put: impl FnMut(u64, &extent_wire::Page) -> Result,
+    split_staged: &mut bool,
 ) -> Result<Option<u64>> {
     fn rewrite<'a>(
         address: u64,
@@ -7008,6 +7087,15 @@ fn stage_directory_paths(
         Ok(Some(next))
     };
     if let Some(plan) = plan_directory_leaf(mount, edits)? {
+        if let Some(split) = plan.split {
+            if stage_directory_leaf_split(root, geometry, &plan, split, false, pages, &mut read, &mut reserve, &mut put)?.is_none() {
+                return Ok(None);
+            }
+            let next = stage_directory_leaf_split(root, geometry, &plan, split, true, pages, &mut read, &mut reserve, &mut put)?
+                .ok_or(euclean())?;
+            *split_staged = true;
+            return Ok(Some(next));
+        }
         return stage_plans(&[plan]);
     }
     if edits.len() != 2 {
@@ -7015,7 +7103,7 @@ fn stage_directory_paths(
     }
     let Some(left) = plan_directory_leaf(mount, &edits[..1])? else { return Ok(None) };
     let Some(right) = plan_directory_leaf(mount, &edits[1..])? else { return Ok(None) };
-    if left.address == right.address {
+    if left.address == right.address || left.split.is_some() || right.split.is_some() {
         return Ok(None);
     }
     stage_plans(&[left, right])
@@ -7029,12 +7117,13 @@ fn pack_directory(
     mut read: impl FnMut(u64, &mut extent_wire::Page) -> Result,
     mut reserve: impl FnMut() -> Result<u64>,
     mut put: impl FnMut(u64, &extent_wire::Page) -> Result,
+    split_staged: &mut bool,
 ) -> Result<u64> {
     let mut children = KVVec::new();
     if edits.is_empty() {
         return Ok(mount.checkpoint.directory_root);
     }
-    if let Some(root) = stage_directory_paths(mount, geometry, edits, pages, &mut read, &mut reserve, &mut put)? {
+    if let Some(root) = stage_directory_paths(mount, geometry, edits, pages, &mut read, &mut reserve, &mut put, split_staged)? {
         return Ok(root);
     }
     let page = &mut pages[0];
@@ -7143,7 +7232,7 @@ unsafe fn stage_namespace(
     attributes: Option<&[super::attribute_page::Attribute<'_>]>,
     scratch: &mut Buffer,
     free: &mut impl Iterator<Item = u64>,
-) -> Result<(u64, u64, Option<u64>)> {
+) -> Result<(u64, u64, Option<u64>, bool)> {
     let (pages, staging) = scratch.bytes_mut().as_chunks_mut::<PAGE>().0
         .split_at_mut_checked(WALK_PAGES).ok_or(euclean())?;
     let storage = IndexedBatchStorage::Borrowed(
@@ -7171,8 +7260,9 @@ unsafe fn stage_namespace(
                 &mut read, &mut reserve, &mut put)?
         }
     };
+    let mut split_staged = false;
     let directory_root = pack_directory(
-        mount, geometry, edits, pages, &mut read, &mut reserve, &mut put,
+        mount, geometry, edits, pages, &mut read, &mut reserve, &mut put, &mut split_staged,
     )?;
     let page = &mut pages[0];
     let attribute_root = attributes.map(|records| {
@@ -7182,7 +7272,7 @@ unsafe fn stage_namespace(
     unsafe { batch.submit(sb)? };
     // SAFETY: The caller pins the device for the entire staging pass.
     unsafe { cfs_account_indexed_layout_phase(sb, pack_start, IndexedLayoutPhase::NamespacePack) };
-    Ok((inode_root, directory_root, attribute_root))
+    Ok((inode_root, directory_root, attribute_root, split_staged))
 }
 
 #[no_mangle]
@@ -7452,7 +7542,7 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
             });
         // SAFETY: The device remains pinned as the edit moves to namespace packing.
         unsafe { cfs_account_indexed_layout_phase(sb, edit_start, IndexedLayoutPhase::NamespaceEdit) };
-        let (inode_root, directory_root, staged_attributes) = unsafe {
+        let (inode_root, directory_root, staged_attributes, split_staged) = unsafe {
             stage_namespace(sb, mount, inodes, edits, attribute_records.as_deref(), scratch, &mut free)?
         };
         let attribute_root = staged_attributes.or(attribute_root);
@@ -7492,7 +7582,7 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
                 (&rows[..], LocalNameChange::Link(number))
             };
             // SAFETY: The snapshot lock pins the mounted trees and staged paths.
-            if unsafe { prepare_local_name_edit(sb, mount, next, records, edits, change, extent_edit.as_ref(), scratch, prepared) }? {
+            if unsafe { prepare_local_name_edit(sb, mount, next, records, edits, change, extent_edit.as_ref(), split_staged, scratch, prepared) }? {
                 return Ok(());
             }
         }
@@ -7727,6 +7817,7 @@ impl LocalNameEdit {
     }
 }
 
+#[derive(Clone, Copy)]
 enum NameEditTree<'a> {
     Inode(&'a [InodeRecord], Option<u64>),
     Directory(&'a DirectoryLeafPlan<'a>),
@@ -7831,6 +7922,27 @@ fn verify_name_edit_path(
             }
             if let Some(nested) = nested {
                 verify_name_edit_path(sb, mount, geometry, (child.address, replacement.address), nested, rest, changes)?;
+                if let NameEditTree::Directory(plan) = nested {
+                    if let Some(split) = plan.split.filter(|_| old.level == 1) {
+                        let extra = new_children.next().ok_or(euclean())?;
+                        let right = &plan.rows[split..];
+                        if (extra.lower.number, extra.lower.name) != right[0].key()
+                            || upper.is_some_and(|upper| extra.lower >= upper)
+                        {
+                            return Err(euclean());
+                        }
+                        let page = rest.first_mut().ok_or(euclean())?;
+                        // SAFETY: The staged sibling and buffer are pinned for readback.
+                        kernel::error::to_result(unsafe { cfs_read_bytes(sb, extra.address, page.as_mut_ptr(), PAGE) })?;
+                        let leaf = DirectoryLeaf::decode(page, extra.address, START, geometry.capacity).map_err(|_| euclean())?;
+                        if leaf.records().len() != right.len()
+                            || leaf.records().zip(right).any(|(row, want)| row.key() != want.key() || row.inode != want.inode)
+                        {
+                            return Err(euclean());
+                        }
+                        changes.push(NamePathEdit { before: 0, after: extra.address, level: 0, slot: 0, rows: right.len() }, GFP_KERNEL)?;
+                    }
+                }
             } else if child.address != replacement.address {
                 return Err(euclean());
             }
@@ -7904,12 +8016,13 @@ fn verify_name_edit_path(
         NameEditTree::Directory(plan) => {
             let leaf = DirectoryLeaf::decode(new_page, after, START, geometry.capacity).map_err(|_| euclean())?;
             let slot = mount.directory_slot(plan.lower.number, plan.lower.name).map_err(|_| euclean())?;
-            if before != plan.address || leaf.records().len() != plan.rows.len()
-                || leaf.records().zip(&plan.rows).any(|(row, expected)| row.key() != expected.key() || row.inode != expected.inode)
+            let rows = &plan.rows[..plan.split.unwrap_or(plan.rows.len())];
+            if before != plan.address || leaf.records().len() != rows.len()
+                || leaf.records().zip(rows).any(|(row, expected)| row.key() != expected.key() || row.inode != expected.inode)
             {
                 return Err(euclean());
             }
-            (slot, plan.rows.len())
+            (slot, rows.len())
         }
     };
     changes.push(NamePathEdit { before, after, level: 0, slot, rows }, GFP_KERNEL)?;
@@ -7972,6 +8085,7 @@ unsafe fn prepare_local_name_edit(
     edits: &[DirectoryEdit<'_>],
     change: LocalNameChange,
     extent_edit: Option<&IndexedExtentEdit>,
+    split_staged: bool,
     scratch: &mut Buffer,
     prepared: *mut *mut IndexedUpdate,
 ) -> Result<bool> {
@@ -8111,7 +8225,9 @@ unsafe fn prepare_local_name_edit(
     let Some(plan) = plan_directory_leaf(mount, edits)? else { return Ok(false) };
     // A longer separator can force staging to repack the tree. Local
     // verification requires the existing shape with only one edited leaf.
-    if plan.new_lower.is_some_and(|key| key.name.len() > plan.lower.name.len()) {
+    if plan.split.is_some() != split_staged
+        || plan.new_lower.is_some_and(|key| key.name.len() > plan.lower.name.len())
+    {
         return Ok(false);
     }
     let slot = mount.directory_slot(plan.lower.number, plan.lower.name).map_err(|_| euclean())?;
@@ -8139,7 +8255,12 @@ unsafe fn prepare_local_name_edit(
     let (mut inode_path, mut directory_path) = (KVVec::new(), KVVec::new());
     verify_name_edit_path(sb, mount, geometry, (mount.checkpoint.inode_root, next.inode_root), NameEditTree::Inode(records, removal), pages, &mut inode_path)?;
     verify_name_edit_path(sb, mount, geometry, (mount.checkpoint.directory_root, next.directory_root), NameEditTree::Directory(&plan), pages, &mut directory_path)?;
-    let leaf = directory_path.last().ok_or(euclean())?.after;
+    let last_leaf = directory_path.last().ok_or(euclean())?.after;
+    let first_leaf = if plan.split.is_some() {
+        directory_path.get(directory_path.len() - 2).ok_or(euclean())?.after
+    } else {
+        last_leaf
+    };
     let mut added_payload = extent_wire::PayloadTotals::default();
     let mut totals = mount.totals;
     let created = if let Some((record, parent)) = creation {
@@ -8194,8 +8315,12 @@ unsafe fn prepare_local_name_edit(
             mount.inode_index(row.inode)?
         };
         let inode_slot = u32::try_from(inode_slot).map_err(|_| euclean())?;
+        let (leaf, end) = match plan.split {
+            Some(split) if index < split => (first_leaf, split),
+            _ => (last_leaf, count),
+        };
         directory.push(Name { leaf, parent: row.parent, inode: row.inode, parent_slot, inode_slot,
-            start: new_name_start + names.len(), len: row.name.len() as u8, leaf_remaining: (count - index) as u8 }, GFP_KERNEL)?;
+            start: new_name_start + names.len(), len: row.name.len() as u8, leaf_remaining: (end - index) as u8 }, GFP_KERNEL)?;
         names.extend_from_slice(row.name, GFP_KERNEL)?;
     }
     drop(plan);
@@ -8358,7 +8483,7 @@ unsafe extern "C" fn cfs_prepare_indexed_rename(
         let mut free = mount.free_offsets()?;
         // SAFETY: The device remains pinned as the edit moves to namespace packing.
         unsafe { cfs_account_indexed_layout_phase(sb, edit_start, IndexedLayoutPhase::NamespaceEdit) };
-        let (inode_root, directory_root, staged_attributes) = unsafe {
+        let (inode_root, directory_root, staged_attributes, split_staged) = unsafe {
             stage_namespace(sb, mount, inodes, edits, attribute_records.as_deref(), scratch, &mut free)?
         };
         let attribute_root = staged_attributes.or(mount.attribute_root);
@@ -8372,7 +8497,7 @@ unsafe extern "C" fn cfs_prepare_indexed_rename(
         // SAFETY: C pins the device, serializes staging, and lends the output.
         if !exchange && other.is_none() && !source_is_dir && old_parent == new_parent
             && unsafe { cfs_indexed_cache_namespace_leaves() }
-            && unsafe { prepare_local_name_edit(sb, mount, next, &rows, edits, LocalNameChange::Rename, None, scratch, prepared) }?
+            && unsafe { prepare_local_name_edit(sb, mount, next, &rows, edits, LocalNameChange::Rename, None, split_staged, scratch, prepared) }?
         {
             return Ok(());
         }
@@ -8449,7 +8574,7 @@ unsafe extern "C" fn cfs_prepare_indexed_remove(
         let mut free = mount.free_offsets()?;
         // SAFETY: The device remains pinned as the edit moves to namespace packing.
         unsafe { cfs_account_indexed_layout_phase(sb, edit_start, IndexedLayoutPhase::NamespaceEdit) };
-        let (inode_root, directory_root, staged_attributes) = unsafe {
+        let (inode_root, directory_root, staged_attributes, split_staged) = unsafe {
             stage_namespace(sb, mount, inodes, edits, attribute_records.as_deref(), scratch, &mut free)?
         };
         let attribute_root = staged_attributes.or(mount.attribute_root);
@@ -8466,7 +8591,7 @@ unsafe extern "C" fn cfs_prepare_indexed_remove(
         {
             if let Some(change) = local_change {
                 // SAFETY: The snapshot lock pins the mounted trees and staged paths.
-                if unsafe { prepare_local_name_edit(sb, mount, next, &rows, edits, change, None, scratch, prepared) }? {
+                if unsafe { prepare_local_name_edit(sb, mount, next, &rows, edits, change, None, split_staged, scratch, prepared) }? {
                     return Ok(());
                 }
             }
