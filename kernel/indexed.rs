@@ -4226,7 +4226,7 @@ unsafe fn prepare_indexed_attrs(
             inode_path: KVVec::new(),
             edited, new_leaf, appended_leaf: false, expected, inode_pages: InodePageClaims::Full(inode_pages), claims: Some(claims), gaps, current_gaps, space,
         }),
-        slot: Buffer::new(PAGE)?,
+        slot: mount.take_checkpoint_slot()?,
         deferred_chunks: 0,
         deferred_bytes: 0,
     }, GFP_KERNEL)?;
@@ -9457,7 +9457,7 @@ unsafe fn stage_local_inode_metadata(
             tree,
             patch,
         },
-        slot: Buffer::new(PAGE)?,
+        slot: mount.take_checkpoint_slot()?,
         deferred_chunks: 0,
         deferred_bytes: 0,
     }, GFP_KERNEL)?;
