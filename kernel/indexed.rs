@@ -1572,7 +1572,9 @@ fn local_inode_retirement(mount: &IndexedMount, index: usize) -> bool {
         slot.checked_sub(1).is_some_and(|slot| branches[slot].first_entry < index)
     });
     (leaf.len() > 1 || stable_parent) && suffix.len() <= MAX_SHIFTED_INODES
-        && suffix.iter().all(|inode| !directory(inode.record))
+        // Only child directories keep a cached parent slot. A verified
+        // directory with two links has no child directories.
+        && suffix.iter().all(|inode| !directory(inode.record) || inode.links == 2)
 }
 
 fn local_inode_append(mount: &IndexedMount, last: usize) -> bool {
