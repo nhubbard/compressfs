@@ -1893,12 +1893,12 @@ fn local_inode_append(mount: &IndexedMount, last: usize) -> bool {
 }
 
 fn verify_inode_leaf_edit(
-    mount: &IndexedMount,
+    inodes: &[MountedInode],
     edited: usize,
     expected: InodeRecord,
     leaf: &InodeLeaf<'_>,
 ) -> Result {
-    let siblings = &mount.inodes[inode_leaf_range(mount, edited)];
+    let siblings = &inodes[inode_leaf_range_in(inodes, edited)];
     if leaf.records().len() != siblings.len()
         || leaf.records().zip(siblings).any(|(record, cached)| {
             let wanted = if cached.record.number == expected.number { expected } else { cached.record };
@@ -1980,31 +1980,62 @@ enum InodeDeltaKind {
 
 // Compare the two paths and require every sibling reference and separator
 // to be identical. The unchanged subtrees were verified by the predecessor.
+#[derive(Clone, Copy)]
+struct WriteInodeView<'a> {
+    inodes: &'a [MountedInode],
+    leaves: &'a [NamespaceBranch],
+    root: u64,
+    height: usize,
+}
+
+impl<'a> From<&'a IndexedMount> for WriteInodeView<'a> {
+    fn from(mount: &'a IndexedMount) -> Self {
+        Self {
+            inodes: &mount.inodes,
+            leaves: mount.inode_branches.first().map_or(&[], |leaves| &leaves[..]),
+            root: mount.checkpoint.inode_root,
+            height: usize::from(mount.inode_height),
+        }
+    }
+}
+
+impl InodeScanDevice {
+    fn verify_write_inode(
+        self,
+        view: WriteInodeView<'_>,
+        next: IndexedCheckpoint,
+        expected: InodeRecord,
+        pages: &mut [extent_wire::Page],
+    ) -> Result<VerifiedInodeEdit> {
+        verify_indexed_write_inode(self.0, view, next, expected, InodeDeltaKind::Update, pages)
+    }
+}
+
 fn verify_indexed_write_inode(
     sb: *mut c_void,
-    mount: &IndexedMount,
+    view: WriteInodeView<'_>,
     next: IndexedCheckpoint,
     expected: InodeRecord,
     kind: InodeDeltaKind,
     scratch: &mut [extent_wire::Page],
 ) -> Result<VerifiedInodeEdit> {
     let index = if kind == InodeDeltaKind::Append {
-        mount.inodes.len().checked_sub(1).ok_or(euclean())?
+        view.inodes.len().checked_sub(1).ok_or(euclean())?
     } else {
-        mount.inode_index(expected.number)?
+        inode_index_in(view.inodes, expected.number)?
     };
     let geometry = extent_wire::Geometry::new(START, next.capacity, next.sequence)?;
     let [old_page, new_page, ..] = scratch else { return Err(euclean()) };
-    let (mut old, mut new) = (mount.checkpoint.inode_root, next.inode_root);
+    let (mut old, mut new) = (view.root, next.inode_root);
     let mut old_path = [0; WALK_PAGES];
     let mut new_path = [0; WALK_PAGES];
-    let height = usize::from(mount.inode_height);
+    let height = view.height;
     let add_leaf = kind == InodeDeltaKind::Append
-        && inode_leaf_range(mount, index).len() >= inode_page::MAX_RECORDS;
-    let retired_leaf = (kind == InodeDeltaKind::Retire).then(|| inode_leaf_range(mount, index));
+        && inode_leaf_range_in(view.inodes, index).len() >= inode_page::MAX_RECORDS;
+    let retired_leaf = (kind == InodeDeltaKind::Retire).then(|| inode_leaf_range_in(view.inodes, index));
     let drop_leaf = retired_leaf.as_ref().is_some_and(|leaf| leaf.len() == 1);
     let rekey_leaf = retired_leaf.filter(|leaf| leaf.start == index && leaf.len() > 1)
-        .map(|_| mount.inodes[index + 1].record.number);
+        .map(|_| view.inodes[index + 1].record.number);
     if height == 0 || height > WALK_PAGES {
         return Err(euclean());
     }
@@ -2024,12 +2055,12 @@ fn verify_indexed_write_inode(
         read_page(new, new_page)?;
         let level = height - depth - 1;
         if level == 0 {
-            if mount.inodes[index].leaf() != old {
+            if view.inodes[index].leaf() != old {
                 return Err(euclean());
             }
             let leaf = InodeLeaf::decode(new_page, new, START, next.capacity).map_err(|_| euclean())?;
             if kind == InodeDeltaKind::Append {
-                let siblings = &mount.inodes[inode_leaf_range(mount, index)];
+                let siblings = &view.inodes[inode_leaf_range_in(view.inodes, index)];
                 let mut rows = leaf.records();
                 if rows.len() != siblings.len() + 1
                     || rows.next_back() != Some(expected)
@@ -2040,9 +2071,9 @@ fn verify_indexed_write_inode(
                     return Err(euclean());
                 }
             } else if kind == InodeDeltaKind::Retire {
-                let siblings = &mount.inodes[inode_leaf_range(mount, index)];
+                let siblings = &view.inodes[inode_leaf_range_in(view.inodes, index)];
                 let remaining = siblings.iter().filter(|inode| inode.record.number != expected.number);
-                if mount.inodes[index].record != expected || leaf.records().len() + 1 != siblings.len()
+                if view.inodes[index].record != expected || leaf.records().len() + 1 != siblings.len()
                     || leaf.records().zip(remaining).any(|(record, cached)| {
                         record != cached.record || leaf.fits_timestamps() != cached.fits_timestamps()
                     })
@@ -2050,7 +2081,7 @@ fn verify_indexed_write_inode(
                     return Err(euclean());
                 }
             } else {
-                verify_inode_leaf_edit(mount, index, expected, &leaf)?;
+                verify_inode_leaf_edit(view.inodes, index, expected, &leaf)?;
             }
             break;
         }
@@ -2091,7 +2122,7 @@ fn verify_indexed_write_inode(
         if add_leaf && level == 1 {
             let appended = children.next().ok_or(euclean())?;
             if appended.lower.number != expected.number || children.next().is_some()
-                || selected.address != mount.inodes[index].leaf()
+                || selected.address != view.inodes[index].leaf()
             {
                 return Err(euclean());
             }
@@ -2108,10 +2139,10 @@ fn verify_indexed_write_inode(
             return Err(euclean());
         }
         if drop_leaf && level == 1 {
-            if selected.lower.number != expected.number || selected.address != mount.inodes[index].leaf() {
+            if selected.lower.number != expected.number || selected.address != view.inodes[index].leaf() {
                 return Err(euclean());
             }
-            let leaves = &mount.inode_branches[0];
+            let leaves = view.leaves;
             let slot = leaves.binary_search_by_key(&index, |leaf| leaf.first_entry).map_err(|_| euclean())?;
             if leaves[slot].address != selected.address {
                 return Err(euclean());
@@ -4122,7 +4153,7 @@ fn validate_indexed_attr_path(
 
     let new_leaf = InodeLeaf::decode(&pages[0], new_path[0], START, staged.next.capacity)
         .map_err(|_| euclean())?;
-    verify_inode_leaf_edit(mount, edited, staged.expected, &new_leaf)?;
+    verify_inode_leaf_edit(&mount.inodes, edited, staged.expected, &new_leaf)?;
     verify_indexed_attr_readback(sb, staged, scratch)?;
     Ok((replace_inode_page_claims(&mount.inode_pages, old_path, new_path, KVVec::new())?, new_path[0]))
 }
@@ -4710,7 +4741,7 @@ unsafe fn prepare_indexed_write_delta(
             return Err(euclean());
         }
         let verified = verify_indexed_write_inode(
-            sb, mount, next, expected, kind, scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
+            sb, WriteInodeView::from(&*mount), next, expected, kind, scratch.bytes_mut().as_chunks_mut::<PAGE>().0,
         )?;
         let prior = if kind == InodeDeltaKind::Append {
             mount.inodes.reserve(1, GFP_KERNEL)?;
@@ -9952,14 +9983,31 @@ unsafe fn stage_local_inode_metadata(
         return Ok(false);
     }
     let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
-    let edit = verify_indexed_write_inode(sb, mount, next, expected, InodeDeltaKind::Update, pages)?;
-    let tree = root.map(|root| {
-        let tree = verify_attribute_tree(sb, Some(root), mount.enforce_acl, next, |number| {
-            if number == expected.number { Ok(expected) } else { mount.inode(number) }
-        }, pages)?;
-        verify_retained_attribute_values(&tree.values, &mount.attribute_allocations)?;
-        Ok::<_, kernel::error::Error>(tree)
-    }).transpose()?;
+    let current = &*mount;
+    let verify_attributes = |pages: &mut [extent_wire::Page]| {
+        root.map(|root| {
+            let tree = verify_attribute_tree(sb, Some(root), current.enforce_acl, next, |number| {
+                if number == expected.number { Ok(expected) } else { current.inode(number) }
+            }, pages)?;
+            verify_retained_attribute_values(&tree.values, &current.attribute_allocations)?;
+            Ok::<_, kernel::error::Error>(tree)
+        }).transpose()
+    };
+    let device = InodeScanDevice(sb);
+    let inode_view = WriteInodeView::from(current);
+    // SAFETY: The policy query only reads the online CPU mask. The workers
+    // read the same pinned checkpoint and own disjoint scratch pages.
+    let (edit, tree) = if root.is_some() && current.attribute_pages.len() >= 3
+        && pages.len() >= 2 + WALK_PAGES && unsafe { cfs_indexed_can_split_scan() }
+    {
+        let (inode, attributes) = pages.split_at_mut(2);
+        indexed_parallel(sb, true,
+            || device.verify_write_inode(inode_view, next, expected, inode),
+            || verify_attributes(attributes),
+        )?
+    } else {
+        (device.verify_write_inode(inode_view, next, expected, pages)?, verify_attributes(pages)?)
+    };
 
     let (claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
     let lookup = |offset| mount.claim_segments.lookup(&claims.sorted, offset);
