@@ -342,6 +342,7 @@ struct IndexedMount {
     roots: u32,
     allocator: Option<(PagedClaims, PagedGaps)>,
     current_gaps: Option<PagedGaps>,
+    spare_gaps: (PagedGaps, PagedGaps),
     claim_cache: KVVec<PagedClaim>,
     namespace_scratch: KVVec<PagedClaim>,
     claim_segments: ClaimSegments,
@@ -2876,6 +2877,7 @@ fn load_namespace(
         roots: 1,
         allocator: None,
         current_gaps: None,
+        spare_gaps: Default::default(),
         claim_cache: KVVec::new(),
         namespace_scratch: KVVec::new(),
         claim_segments: ClaimSegments::default(),
@@ -4064,9 +4066,25 @@ fn merge_retained_gaps(
     payload: extent_wire::PayloadTotals,
     capacity: u64,
 ) -> Result<Option<(PagedSpace, PagedGaps, Option<PagedGaps>)>> {
-    let mut retained = PagedGaps::with_capacity(
-        predecessor.len().checked_add(delta.added.len()).ok_or(EOVERFLOW)?, GFP_KERNEL,
-    )?;
+    merge_retained_gaps_with_spare(predecessor, shared_allocation, delta, payload, capacity, Default::default())
+}
+
+fn merge_retained_gaps_with_spare(
+    predecessor: &[core::ops::Range<u64>],
+    shared_allocation: impl Fn(&PagedClaim) -> bool,
+    delta: &ClaimDelta,
+    payload: extent_wire::PayloadTotals,
+    capacity: u64,
+    (mut retained, mut successor): (PagedGaps, PagedGaps),
+) -> Result<Option<(PagedSpace, PagedGaps, Option<PagedGaps>)>> {
+    let capacity_needed = predecessor.len().checked_add(delta.added.len()).ok_or(EOVERFLOW)?;
+    if retained.capacity() < capacity_needed {
+        if predecessor.len() >= 1024 {
+            retained.reserve(capacity_needed, GFP_KERNEL)?;
+        } else {
+            retained = PagedGaps::with_capacity(capacity_needed, GFP_KERNEL)?;
+        }
+    }
     let mut space = PagedSpace {
         payload,
         retained_payload_bytes: delta.retained_payload_bytes,
@@ -4123,9 +4141,14 @@ fn merge_retained_gaps(
         return Ok(None);
     }
 
-    let mut successor = PagedGaps::with_capacity(
-        retained.len().checked_add(delta.retired.len()).ok_or(EOVERFLOW)?, GFP_KERNEL,
-    )?;
+    let capacity_needed = retained.len().checked_add(delta.retired.len()).ok_or(EOVERFLOW)?;
+    if successor.capacity() < capacity_needed {
+        if predecessor.len() >= 1024 {
+            successor.reserve(capacity_needed, GFP_KERNEL)?;
+        } else {
+            successor = PagedGaps::with_capacity(capacity_needed, GFP_KERNEL)?;
+        }
+    }
     // Only the first gap in each run can join a preceding retired range.
     let mut gaps = &retained[..];
     for range in &delta.retired {
@@ -4945,10 +4968,10 @@ unsafe fn prepare_indexed_write_delta(
                 let mut delta = ClaimDelta::default();
                 merge_verified_claims(edits, current_claims, removed, &[], added, Some(&mut delta),
                     Some(&mount.claim_segments), true, |_| Ok(()))?;
-                let retained = merge_retained_gaps(current_gaps, |claim| {
+                let retained = merge_retained_gaps_with_spare(current_gaps, |claim| {
                     mount.claim_segments.lookup(&current_claims.sorted, claim.offset)
                         .is_some_and(|old| claim.same_allocation(old))
-                }, &delta, payload, next.capacity)?;
+                }, &delta, payload, next.capacity, core::mem::take(&mut mount.spare_gaps))?;
                 if let Some((space, gaps, Some(next_gaps))) = retained {
                     claim_patch = mount.claim_segments.stage(&current_claims.sorted, &delta)?;
                     mount.claim_segments.0.reserve(claim_patch.len(), GFP_KERNEL)?;
@@ -5105,16 +5128,28 @@ fn install_inode_checkpoint(
         mount.orphan_numbers.push(inode.record.number, GFP_KERNEL).expect("reserved indexed orphan slot");
         mount.orphans.inodes += 1;
     }
-    if let Some(claims) = attrs.claims {
-        if let Some((old_claims, _)) = mount.allocator.replace((claims, attrs.gaps)) {
+    let old_gaps = if let Some(claims) = attrs.claims {
+        mount.allocator.replace((claims, attrs.gaps)).map(|(old_claims, gaps)| {
             recycle_claim_map(&mut mount.claim_cache, old_claims.sorted);
-        }
+            gaps
+        })
     } else {
         let (claims, gaps) = mount.allocator.as_mut().expect("prepared indexed allocator");
         claims.payload = attrs.space.payload;
-        *gaps = attrs.gaps;
+        Some(core::mem::replace(gaps, attrs.gaps))
+    };
+    let old_current = core::mem::replace(&mut mount.current_gaps, attrs.current_gaps);
+    for (cache, old) in [&mut mount.spare_gaps.0, &mut mount.spare_gaps.1]
+        .into_iter().zip([old_gaps, old_current])
+    {
+        if let Some(mut old) = old.filter(|old| {
+            (1024..=2 * MAX_CACHED_RANGES).contains(&old.capacity())
+                && old.capacity() >= cache.capacity()
+        }) {
+            old.truncate(0);
+            *cache = old;
+        }
     }
-    mount.current_gaps = attrs.current_gaps;
     mount.space = attrs.space;
     mount.roots = 2;
 }
