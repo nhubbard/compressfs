@@ -1209,7 +1209,12 @@ fn merge_verified_claims(
     const REMOVED: usize = extent_wire::MAX_LEVEL as usize + 2;
     if edits.len() > MAX_INDEXED_REMOVAL_CHUNKS
         || (edits.len() > MAX_INDEXED_WRITE_BATCH_CHUNKS
-            && edits.iter().any(|edit| edit.payload.is_some()))
+            && edits.iter().any(|edit| {
+                !edit.reservation.payload_range().is_empty()
+                    || edit.payload.is_some_and(|payload| {
+                        edit.replaced.is_none_or(|old| !payload.same_allocation(&old))
+                    })
+            }))
     {
         return Err(euclean());
     }
@@ -5534,11 +5539,8 @@ unsafe fn stage_indexed_remove_extent_rows(
             u64::from(key.1) * format::CHUNK as u64 + u64::from(extent.visible) > expected.size
         })
     } else { None };
-    let removal_limit = if boundary.is_some() {
-        MAX_INDEXED_WRITE_BATCH_CHUNKS - 1
-    } else {
-        MAX_INDEXED_REMOVAL_CHUNKS
-    };
+    // The boundary clip adds a claim edit without allocating a payload.
+    let removal_limit = MAX_INDEXED_REMOVAL_CHUNKS - usize::from(boundary.is_some());
     let range = (expected.number, first_chunk)..=(expected.number, last_chunk);
     let empty = extent_wire::Reservation::metadata_only(core::iter::empty(), 0)
         .ok_or(euclean())?;
