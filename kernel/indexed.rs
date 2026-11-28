@@ -5501,18 +5501,11 @@ unsafe fn stage_indexed_remove_extent_leaf_rows(
         Err::<(), _>(euclean())
     })?;
     if let InodeDeltaKind::RemoveRange { first, surviving_end: Some(end), .. } = &mut kind {
-        // The bounded tail case needs the last surviving mapping to keep
-        // subsequent writes and seeks consistent with the new extent tree.
-        *end = 0;
-        if *first != 0 {
-            extent_wire::walk_inode_range(
-                extent_root, successor, (expected.number, 0)..=(expected.number, *first - 1),
-                pages, read, |key, extent| {
-                    *end = u64::from(key.1) * format::CHUNK as u64 + u64::from(extent.visible);
-                    Ok::<_, kernel::error::Error>(())
-                },
-            )?;
-        }
+        *end = extent_wire::last_inode_extent_before(
+            extent_root, successor, (expected.number, *first), &mut pages[0], read,
+        )?.map_or(0, |(key, extent)| {
+            u64::from(key.1) * format::CHUNK as u64 + u64::from(extent.visible)
+        });
     }
     let next = IndexedCheckpoint { sequence, inode_root, extent_root, ..current };
     // SAFETY: Both checkpoint roots remain pinned through validation.
@@ -5631,8 +5624,7 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
         let interior_punch = offset < punch_end && punch_end < payload_end
             && punch_end.is_multiple_of(chunk);
         if local_edit && offset.is_multiple_of(chunk)
-            && (interior_punch || (remove_tail && offset != 0
-                && mappings <= MAX_INDEXED_WRITE_BATCH_CHUNKS as u64))
+            && (interior_punch || (remove_tail && offset != 0))
         {
             let first = u32::try_from(offset / chunk).map_err(|_| EFBIG)?;
             let last = if remove_tail {

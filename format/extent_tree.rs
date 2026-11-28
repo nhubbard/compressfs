@@ -301,6 +301,30 @@ pub(crate) fn lookup<E: From<Invalid>>(
     ).map(Option::flatten)
 }
 
+/// Find the last mapping of this inode strictly before a chunk boundary.
+#[allow(dead_code, reason = "used by indexed tail removal")]
+pub(crate) fn last_inode_extent_before<E: From<Invalid>>(
+    root: u64,
+    geometry: Geometry,
+    boundary: Key,
+    page: &mut Page,
+    mut read: impl FnMut(u64, &mut Page) -> Result<(), E>,
+) -> Result<Option<(Key, Extent)>, E> {
+    let Some(chunk) = boundary.1.checked_sub(1) else { return Ok(None) };
+    let upper = (boundary.0, chunk);
+    with_leaf(
+        NodeRef { offset: root, ..NodeRef::default() },
+        geometry, upper, None, page, &mut read,
+        |leaf, _| {
+            // Each branch routes to the last child whose first key is at
+            // or below the bound, so the predecessor is in this leaf.
+            leaf.rows().take_while(|row| key(row) <= upper).last()
+                .filter(|row| key(row).0 == boundary.0)
+                .map(|row| (key(row), decode_extent(row)))
+        },
+    ).map(Option::flatten)
+}
+
 /// Find consecutive extents without rereading their common ancestors.
 #[allow(dead_code, reason = "kernel readahead")]
 pub(crate) fn lookup_pair<E: From<Invalid>>(
@@ -1488,4 +1512,49 @@ fn cut_inode<E: From<Invalid>>(
     )?
     .map_or(0, |(address, _)| address);
     Ok(CutResult { root, allocation_delta })
+}
+
+#[cfg(test)]
+mod predecessor_tests {
+    use super::*;
+    use std::{collections::BTreeMap, io};
+
+    #[test]
+    fn finds_mapping_before_sparse_boundary_without_crossing_inode() {
+        let start = 2 * PAGE_SIZE as u64;
+        let payload_start = 16 * PAGE_SIZE as u64;
+        let capacity = 256 * PAGE_SIZE as u64;
+        let keys = core::iter::once((1, 8))
+            .chain((0..130).map(|chunk| (2, 2 * chunk + 4)))
+            .chain(core::iter::once((3, 4)));
+        let records = keys.enumerate().map(|(index, key)| {
+            Ok((key, Extent {
+                offset: payload_start + index as u64 * PAGE_SIZE as u64,
+                generation: 0,
+                stored: 1,
+                logical: 1,
+                visible: 1,
+                codec: crate::disk_v2::RAW,
+                crc: 0,
+            }))
+        });
+        let mut pages = BTreeMap::new();
+        let root = crate::extent_tree::build(
+            start, payload_start, start, capacity, 0, records,
+            |offset, page| { pages.insert(offset, *page); Ok(()) },
+        ).unwrap();
+        let geometry = Geometry::new(start, capacity, 0).unwrap();
+        let lookup = |boundary| {
+            last_inode_extent_before::<io::Error>(root, geometry, boundary, &mut [0; PAGE_SIZE],
+                |offset, page| { *page = pages[&offset]; Ok(()) },
+            ).unwrap().map(|(key, _)| key)
+        };
+        assert_eq!(lookup((2, 0)), None);
+        assert_eq!(lookup((2, 4)), None);
+        assert_eq!(lookup((2, 5)), Some((2, 4)));
+        assert_eq!(lookup((2, 174)), Some((2, 172)));
+        assert_eq!(lookup((2, 175)), Some((2, 174)));
+        assert_eq!(lookup((2, u32::MAX)), Some((2, 262)));
+        assert_eq!(lookup((3, 4)), None);
+    }
 }
