@@ -7887,8 +7887,8 @@ struct LocalNameEdit {
     directory_section: Option<usize>,
     name_start: usize,
     old_name_end: usize,
-    inode_pages: KVVec<PagedClaim>,
-    directory_pages: KVVec<PagedClaim>,
+    inode_pages: NamespaceClaimEdit,
+    directory_pages: NamespaceClaimEdit,
     patch: KVVec<ClaimSegment>,
     space: PagedSpace,
     gaps: PagedGaps,
@@ -8083,8 +8083,8 @@ impl LocalNameEdit {
             }
         }
         mount.spare_directory.matches.truncate(kept);
-        install_namespace_pages(&mut mount.inode_pages, &mut mount.spare_inode_pages, self.inode_pages);
-        install_namespace_pages(&mut mount.directory_pages, &mut mount.spare_directory_pages, self.directory_pages);
+        self.inode_pages.apply(&mut mount.inode_pages);
+        self.directory_pages.apply(&mut mount.directory_pages);
         mount.claim_segments.publish(self.patch);
         let (claims, gaps) = mount.allocator.as_mut().expect("verified namespace allocator");
         *gaps = self.gaps;
@@ -8352,18 +8352,60 @@ fn verify_name_edit_path(
     Ok(())
 }
 
+struct NamespaceClaimEdit {
+    removed: KVVec<usize>,
+    // Positions in the compacted list, before any insertions.
+    inserted: KVVec<(usize, PagedClaim)>,
+}
+
+impl NamespaceClaimEdit {
+    fn apply(self, live: &mut KVVec<PagedClaim>) {
+        // The predecessor stays intact until checkpoint publication.
+        if !self.removed.is_empty() {
+            let mut source = self.removed[0];
+            let mut target = source;
+            let len = live.len();
+            for end in self.removed.iter().copied().skip(1).chain(core::iter::once(len)) {
+                let start = source + 1;
+                live.copy_within(start..end, target);
+                target += end - start;
+                source = end;
+            }
+            live.truncate(target);
+        }
+        if !self.inserted.is_empty() {
+            let mut source = live.len();
+            let mut target = source + self.inserted.len();
+            live.resize(target, PagedClaim::node(0), GFP_KERNEL).expect("reserved namespace claims");
+            for &(start, claim) in self.inserted.iter().rev() {
+                target -= source - start;
+                live.copy_within(start..source, target);
+                target -= 1;
+                live[target] = claim;
+                source = start;
+            }
+            debug_assert_eq!(target, source);
+        }
+    }
+}
+
 fn name_edit_page_claims(
-    prior: &[PagedClaim],
+    prior: &mut KVVec<PagedClaim>,
     path: &[NamePathEdit],
     kind: Index,
     delta: &mut ClaimDelta,
-    spare: KVVec<PagedClaim>,
-) -> Result<KVVec<PagedClaim>> {
+) -> Result<NamespaceClaimEdit> {
     let mut removed = KVVec::new();
     let mut added = KVVec::new();
     for edit in path {
         if edit.before != 0 {
-            removed.push(edit.before, GFP_KERNEL)?;
+            let claim = PagedClaim::metadata(edit.before, kind as u32);
+            let slot = prior.binary_search_by_key(&edit.before, |claim| claim.offset)
+                .map_err(|_| euclean())?;
+            if prior[slot] != claim {
+                return Err(euclean());
+            }
+            removed.push(slot, GFP_KERNEL)?;
             delta.retired.push(edit.before..edit.before + PAGE as u64, GFP_KERNEL)?;
             delta.retained_metadata_bytes += PAGE as u64;
         }
@@ -8375,28 +8417,24 @@ fn name_edit_page_claims(
     }
     removed.sort_unstable();
     sort_paged_claims(&mut added);
-    let capacity = prior.len().checked_sub(removed.len()).ok_or(euclean())?
-        .checked_add(added.len()).ok_or(EOVERFLOW)?;
-    let mut kept = reserve_namespace_pages(spare, capacity)?;
-    let mut other = prior;
-    let mut remove = removed.iter().copied().peekable();
-    let mut insert = added.iter().copied().peekable();
-    while let Some(offset) = remove.peek().copied().into_iter().chain(insert.peek().map(|claim| claim.offset)).min() {
-        let split = other.partition_point(|claim| claim.offset < offset);
-        kept.extend_from_slice(&other[..split], GFP_KERNEL)?;
-        other = &other[split..];
-        if remove.next_if_eq(&offset).is_some() {
-            if other.first() != Some(&PagedClaim::metadata(offset, kind as u32)) {
-                return Err(euclean());
-            }
-            other = &other[1..];
-        }
-        if let Some(claim) = insert.next_if(|claim| claim.offset == offset) {
-            kept.push(claim, GFP_KERNEL)?;
-        }
+    if removed.windows(2).any(|slots| slots[0] == slots[1])
+        || added.windows(2).any(|claims| claims[0].offset == claims[1].offset)
+    {
+        return Err(euclean());
     }
-    kept.extend_from_slice(other, GFP_KERNEL)?;
-    Ok(kept)
+    let mut inserted = KVVec::with_capacity(added.len(), GFP_KERNEL)?;
+    for claim in added {
+        let slot = prior.partition_point(|old| old.offset < claim.offset);
+        let retired = removed.partition_point(|&old| old < slot);
+        if prior.get(slot).is_some_and(|old| old.offset == claim.offset)
+            && removed.get(retired) != Some(&slot)
+        {
+            return Err(euclean());
+        }
+        inserted.push((slot - retired, claim), GFP_KERNEL)?;
+    }
+    prior.reserve(inserted.len().saturating_sub(removed.len()), GFP_KERNEL)?;
+    Ok(NamespaceClaimEdit { removed, inserted })
 }
 
 // SAFETY: The caller pins the device and owns the exclusive checkpoint slot.
@@ -8668,8 +8706,8 @@ unsafe fn prepare_local_name_edit(
             Some(&mount.claim_segments), true, |_| Ok(()))?;
         payload.add(added_payload)?;
     }
-    let inode_pages = name_edit_page_claims(&mount.inode_pages, &inode_path, Index::Inode, &mut delta, core::mem::take(&mut mount.spare_inode_pages))?;
-    let directory_pages = name_edit_page_claims(&mount.directory_pages, &directory_path, Index::Directory, &mut delta, core::mem::take(&mut mount.spare_directory_pages))?;
+    let inode_pages = name_edit_page_claims(&mut mount.inode_pages, &inode_path, Index::Inode, &mut delta)?;
+    let directory_pages = name_edit_page_claims(&mut mount.directory_pages, &directory_path, Index::Directory, &mut delta)?;
     delta.retired.sort_unstable_by_key(|row| row.start);
     sort_paged_claims(&mut delta.added);
     let Some((space, gaps, current_gaps)) = merge_retained_gaps(free, |_| false, &delta, payload, next.capacity)? else {
