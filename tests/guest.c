@@ -10112,6 +10112,20 @@ static void verify_indexed_attributes(void)
 	int status;
 	check(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status),
 	      "unprivileged process cannot list, read, or change trusted attributes");
+	for (int i = 31; i >= 0; i--) {
+		char name[32];
+		snprintf(name, sizeof(name), "user.ordered-%02d", i);
+		check(fsetxattr(fd, name, &i, sizeof(i), XATTR_CREATE) == 0,
+		      "insert attribute before existing sorted keys");
+	}
+	for (int i = 0; i < 32; i++) {
+		char name[32];
+		int stored;
+		snprintf(name, sizeof(name), "user.ordered-%02d", i);
+		check(fgetxattr(fd, name, &stored, sizeof(stored)) == sizeof(stored) &&
+		      stored == i && fremovexattr(fd, name) == 0,
+		      "find and remove attributes after ordered inserts");
+	}
 	attribute_pages = io_metric(root, "indexed_attribute_validation_pages");
 	attribute_reuses = io_metric(root, "indexed_attribute_claim_reuses");
 	check(link(ROOT "/sample", ROOT "/alias") == 0 &&

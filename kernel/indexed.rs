@@ -9557,7 +9557,13 @@ unsafe fn stage_attribute_edit(
         stage_attribute_values(sb, mount, inode, edit.value.map(|value| (edit.name, value)), &mut rows)?
     };
     let mut records = rows.records()?;
-    records.sort_unstable_by(|a, b| a.key().cmp(&b.key()));
+    if edit.value.is_some() {
+        // The tree walk preserves key order. Only the replacement was appended.
+        let last = records.len() - 1;
+        let key = records[last].key();
+        let slot = records[..last].partition_point(|record| record.key() < key);
+        records[slot..].rotate_right(1);
+    }
     let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
     let mut offsets = indexed_write_gaps(gaps, &external).flat_map(|range| range.step_by(PAGE));
     let mut reserve = || offsets.next().ok_or(ENOSPC);
