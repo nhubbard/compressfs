@@ -9,6 +9,7 @@
 #endif
 #include <linux/capability.h>
 #include <linux/buffer_head.h>
+#include <linux/completion.h>
 #include <linux/cpumask.h>
 #include <linux/fs_context.h>
 #include <linux/falloc.h>
@@ -1347,21 +1348,37 @@ bool cfs_can_write_packed(struct super_block *sb)
 	       bdev_physical_block_size(sb->s_bdev) == SECTOR_SIZE;
 }
 
-int cfs_write_packed(struct super_block *sb, u64 offset, const u8 *src, size_t len)
+static void cfs_packed_write_end_io(struct bio *bio)
+{
+	complete(bio->bi_private);
+}
+
+int cfs_write_packed(struct super_block *sb, u64 offset, const u8 *src, size_t len,
+		     const struct cfs_write_segment *metadata, size_t count)
 {
 	struct cfs_sb *s = sb->s_fs_info;
-	u64 capacity = bdev_nr_bytes(sb->s_bdev), start = ktime_get_ns(), elapsed;
+	u64 capacity = bdev_nr_bytes(sb->s_bdev), start = ktime_get_ns(), elapsed, metadata_ns = 0;
 	struct buffer_head *buffers[CFS_WRITE_BATCH_BLOCKS];
 	unsigned int within = offset % CFS_BLOCK, blocks, locked = 0;
 	size_t consumed = 0;
+	DECLARE_COMPLETION_ONSTACK(done);
 	struct bio *bio;
-	int ret;
+	int ret, metadata_ret = 0;
 
 	if (!cfs_can_write_packed(sb) || (offset | len) % SECTOR_SIZE || !len ||
 	    offset > capacity || len > capacity - offset ||
 	    len > CFS_WRITE_BATCH_BLOCKS * CFS_BLOCK - within)
 		return -EINVAL;
 	blocks = DIV_ROUND_UP(within + len, CFS_BLOCK);
+	/* The metadata writer must never pin one of our locked buffers. */
+	for (size_t i = 0; i < count; i++) {
+		u64 first = offset / CFS_BLOCK;
+		u64 block = metadata[i].offset / CFS_BLOCK;
+
+		if (metadata[i].len != CFS_BLOCK ||
+		    (block >= first && block - first < blocks))
+			return -EINVAL;
+	}
 	ret = cfs_pin_buffers(sb, offset / CFS_BLOCK, buffers, blocks, GFP_NOFS);
 	if (ret)
 		return ret;
@@ -1398,7 +1415,15 @@ int cfs_write_packed(struct super_block *sb, u64 offset, const u8 *src, size_t l
 		consumed += bytes;
 		within = 0;
 	}
-	ret = submit_bio_wait(bio);
+	/* Wait for both writes before allowing checkpoint publication. */
+	bio->bi_private = &done;
+	bio->bi_end_io = cfs_packed_write_end_io;
+	submit_bio(bio);
+	elapsed = ktime_get_ns();
+	metadata_ret = cfs_write_segments(sb, metadata, count);
+	metadata_ns = ktime_get_ns() - elapsed;
+	wait_for_completion_io(&done);
+	ret = blk_status_to_errno(bio->bi_status);
 	if (ret)
 		for (unsigned int i = 0; i < blocks; i++)
 			clear_buffer_uptodate(buffers[i]);
@@ -1408,7 +1433,7 @@ unlock:
 	bio_put(bio);
 release:
 	cfs_put_buffers(buffers, blocks);
-	elapsed = ktime_get_ns() - start;
+	elapsed = ktime_get_ns() - start - metadata_ns;
 	atomic64_inc(&s->metrics[CFS_WRITE_WINDOWS]);
 	atomic64_add(elapsed, &s->metrics[CFS_WRITE_NS]);
 	if (cfs_measuring_indexed_prepare(s))
@@ -1417,7 +1442,7 @@ release:
 		atomic64_inc(&s->metrics[CFS_WRITE_ERRORS]);
 	else
 		atomic64_add(len, &s->metrics[CFS_WRITE_BYTES]);
-	return ret;
+	return ret ?: metadata_ret;
 }
 
 bool cfs_indexed_ordered_slot(struct super_block *sb)

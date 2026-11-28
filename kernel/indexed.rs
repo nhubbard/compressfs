@@ -42,7 +42,10 @@ use namespace_tree::{Branch, Child, Index, Key};
 
 unsafe extern "C" {
     fn cfs_can_write_packed(sb: *mut c_void) -> bool;
-    fn cfs_write_packed(sb: *mut c_void, offset: u64, data: *const u8, len: usize) -> i32;
+    fn cfs_write_packed(
+        sb: *mut c_void, offset: u64, data: *const u8, len: usize,
+        metadata: *const super::WriteSegment<'_>, count: usize,
+    ) -> i32;
 }
 
 const PAGE: usize = extent_wire::PAGE_SIZE;
@@ -6235,29 +6238,27 @@ impl<'a> IndexedWriteBatch<'a> {
     // reserved outside both retained roots. I/O completes before returning.
     unsafe fn submit(&self, sb: *mut c_void) -> Result {
         let mut segments = [super::WriteSegment::new(0, &[]); INDEXED_BATCH_PAGES + 1];
-        let mut prefix = 0;
+        let pages = self.staged.pages();
+        for (index, (&offset, page)) in self.offsets[..self.count].iter().zip(pages).enumerate() {
+            segments[index + 1] = super::WriteSegment::new(offset, page);
+        }
+        let mut start = 1;
         if let Some((offset, payload)) = self.payload {
             if offset.is_multiple_of(PAGE as u64) && payload.len().is_multiple_of(PAGE) {
                 segments[0] = super::WriteSegment::new(offset, payload);
-                prefix = 1;
+                start = 0;
             } else {
-                // SAFETY: The transaction owns each reserved sector until I/O completes.
-                kernel::error::to_result(unsafe {
-                    cfs_write_packed(sb, offset, payload.as_ptr(), payload.len())
-                })?;
+                // SAFETY: The transaction owns the disjoint reservations through both writes.
+                return kernel::error::to_result(unsafe {
+                    cfs_write_packed(sb, offset, payload.as_ptr(), payload.len(),
+                        segments[1..].as_ptr(), self.count)
+                });
             }
         }
-        let pages = self.staged.pages();
-        for (index, (&offset, page)) in self.offsets[..self.count].iter().zip(pages).enumerate() {
-            segments[index + prefix] = super::WriteSegment::new(offset, page);
-        }
-        let count = self.count + prefix;
-        if count == 0 {
-            return Ok(());
-        }
+        let count = self.count + 1;
         // SAFETY: The caller pins the live device in a sleepable transaction.
         let io = unsafe { super::BlockIo::from_raw(sb) };
-        io.write_segments(&segments[..count])
+        io.write_segments(&segments[start..count])
     }
 }
 
