@@ -892,6 +892,55 @@ mod tests {
     }
 
     #[test]
+    fn same_leaf_batch_replaces_and_inserts_with_one_path_copy() {
+        use crate::extent_wire::{self, EditGeneration};
+
+        let geometry = Geometry::new(8192, 65536, 0).unwrap();
+        let old = BTreeMap::from([
+            (8192, page(8192, 1, &[((1, 0), 12288), ((1, 4), 16384)])),
+            (12288, page(12288, 0, &[((1, 0), 20480), ((1, 2), 24576)])),
+            (16384, page(16384, 0, &[((1, 4), 28672)])),
+        ]);
+        let read = |offset, output: &mut Page| -> io::Result<()> {
+            *output = old[&offset];
+            Ok(())
+        };
+        let mut scratch = [0; PAGE_SIZE];
+        let mut sibling = [0; PAGE_SIZE];
+        let mut ancestors = [[0; PAGE_SIZE]; 1];
+        let mut path = extent_wire::update_path::<io::Error>(
+            8192, geometry, (1, 0), true, &mut scratch, &mut ancestors, read,
+        ).unwrap();
+        let replacement = |offset| Extent {
+            offset, generation: 1, stored: 1, logical: 1, visible: 1, codec: 0, crc: 42,
+        };
+        let metadata = [32768, 36864];
+        let first = replacement(40960);
+        let second = replacement(45056);
+        let third = replacement(49152);
+        assert!(path.stage_leaf_tail(&[((1, 0), first), ((1, 4), second)], &metadata).is_err());
+        assert!(path.stage_leaf_tail(&[((1, 0), first), ((1, 1), first)], &metadata).is_err());
+        assert!(path.stage_leaf_tail(&[((1, 0), first), ((1, 1), replacement(24576))], &metadata).is_err());
+        path.stage_leaf_tail(&[((1, 0), first), ((1, 1), second), ((1, 2), third)], &metadata).unwrap();
+        let mut new = BTreeMap::new();
+        let mut retired = Vec::new();
+        let root = path.replace::<io::Error>(
+            first, EditGeneration::Successor, &metadata, &mut sibling, read,
+            |offset, page| { new.insert(offset, *page); Ok(()) },
+            |offset| retired.push(offset),
+        ).unwrap();
+        assert_eq!(new.len(), 2);
+        assert_eq!(retired, [12288, 8192]);
+        for (chunk, expected) in [(0, first.offset), (1, second.offset), (2, third.offset), (4, 28672)] {
+            let found = extent_wire::lookup_with_geometry::<io::Error>(
+                root, Geometry { sequence: 1, ..geometry }, (1, chunk), &mut scratch,
+                |offset, output| { *output = *new.get(&offset).unwrap_or_else(|| &old[&offset]); Ok(()) },
+            ).unwrap().unwrap();
+            assert_eq!(found.offset, expected);
+        }
+    }
+
+    #[test]
     fn replacement_copies_only_the_leaf_and_its_ancestors() {
         let checkpoint = crate::paged_checkpoint::Checkpoint {
             uuid: [1; 16],

@@ -825,6 +825,87 @@ impl UpdatePath<'_> {
             .map(|row| (key(row), decode_extent(row)))
     }
 
+    /// Stage the tail of a same-leaf replacement before relocating the path.
+    ///
+    /// The caller reserves every payload against retained allocations and then
+    /// calls `replace` for the first row. A split uses the ordinary path.
+    #[allow(dead_code, reason = "used by the indexed kernel writer")]
+    pub(crate) fn stage_leaf_tail(
+        &mut self,
+        replacements: &[(Key, Extent)],
+        metadata: &[u64],
+    ) -> Result<(), Invalid> {
+        let Some(&(first, _)) = replacements.first() else {
+            return Err(Invalid("empty extent replacement batch"));
+        };
+        if self.root == 0 || self.target != first
+            || replacements.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+            || replacements.iter().any(|&(key, _)| {
+                key.0 != first.0 || self.leaf.upper.is_some_and(|upper| key >= upper)
+            })
+        {
+            return Err(Invalid("extent batch crosses a leaf boundary"));
+        }
+        let sequence = self.geometry.sequence.checked_add(1)
+            .ok_or(Invalid("extent checkpoint sequence exhausted"))?;
+        let geometry = Geometry { sequence, ..self.geometry };
+        if metadata.iter().any(|&at| !geometry.contains_page(at)) {
+            return Err(Invalid("invalid batch metadata reservation"));
+        }
+        let count = u32_at(self.page, 20) as usize;
+        let rows = |page: &Page| HEADER..HEADER + u32_at(page, 20) as usize * LEAF_ROW;
+        let mut additions = 0;
+        for (index, &(key, replacement)) in replacements.iter().enumerate() {
+            let mut row = [0; LEAF_ROW];
+            put_extent(&mut row, key, replacement);
+            extent(&row, geometry)?;
+            if replacement.generation != sequence {
+                return Err(Invalid("extent batch has the wrong generation"));
+            }
+            let start = replacement.offset;
+            let end = start + replacement.allocated();
+            let overlaps = |at, len| start < at + len && at < end;
+            if metadata.iter().any(|&at| overlaps(at, PAGE_SIZE as u64))
+                || overlaps(self.leaf.offset, PAGE_SIZE as u64)
+                || self.parents[..self.depth].iter()
+                    .any(|(parent, _)| overlaps(parent.offset, PAGE_SIZE as u64))
+                || replacements[..index].iter().any(|(_, prior)| overlaps(prior.offset, prior.allocated()))
+            {
+                return Err(Invalid("extent batch overlaps a reservation"));
+            }
+            let mut found = false;
+            for row in self.page[rows(self.page)].chunks_exact(LEAF_ROW) {
+                let old = decode_extent(row);
+                if overlaps(old.offset, old.allocated())
+                    || metadata.iter().any(|&at| {
+                        at < old.offset + old.allocated()
+                            && old.offset < at + PAGE_SIZE as u64
+                    })
+                {
+                    return Err(Invalid("extent batch overlaps a retained payload"));
+                }
+                found |= self::key(row) == key;
+            }
+            additions += usize::from(!found);
+        }
+        if count + additions > (CRC_OFFSET - HEADER) / LEAF_ROW {
+            return Err(Invalid("extent batch requires a leaf split"));
+        }
+        for &(key, replacement) in replacements.iter().skip(1) {
+            let slot = self.page[rows(self.page)].chunks_exact(LEAF_ROW)
+                .take_while(|row| self::key(row) < key).count();
+            let start = HEADER + slot * LEAF_ROW;
+            if slot < u32_at(self.page, 20) as usize && self::key(&self.page[start..]) == key {
+                put_extent(&mut self.page[start..start + LEAF_ROW], key, replacement);
+            } else {
+                let mut row = [0; LEAF_ROW];
+                put_extent(&mut row, key, replacement);
+                insert_at(self.page, slot, &row);
+            }
+        }
+        Ok(())
+    }
+
     /// Remove a consecutive run, dropping any ancestor that becomes empty.
     #[allow(dead_code, reason = "used by indexed truncation")]
     pub(crate) fn remove_rows<E: From<Invalid>>(
@@ -1275,6 +1356,17 @@ impl Reservation {
             *page = offsets.next()?;
         }
         Some(Self { payload: 0, payload_bytes: 0, pages, count })
+    }
+
+    pub(crate) fn payload_subrange(
+        self, start: u64, bytes: u64, keep_metadata: bool,
+    ) -> Option<Self> {
+        let range = self.payload_range();
+        if bytes == 0 || start < range.start || start.checked_add(bytes)? > range.end {
+            return None;
+        }
+        Some(Self { payload: start, payload_bytes: bytes,
+            count: if keep_metadata { self.count } else { 0 }, ..self })
     }
 
     pub(crate) fn payload_range(&self) -> core::ops::Range<u64> {

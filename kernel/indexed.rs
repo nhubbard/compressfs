@@ -5830,6 +5830,150 @@ unsafe fn stage_indexed_chunk(
     })
 }
 
+// SAFETY: The caller pins the device and holds the exclusive snapshot lock.
+unsafe fn stage_packed_leaf_batch(
+    mount: &IndexedMount,
+    sb: *mut c_void,
+    scratch: &mut Buffer,
+    number: u64,
+    offset: u64,
+    length: usize,
+    now_ns: i64,
+    encoded: Option<&EncodedIndexedWrite>,
+    edits: &mut KVVec<IndexedExtentEdit>,
+) -> Result<Option<StagedIndexedChunk>> {
+    const CHUNK: usize = format::CHUNK;
+    // Leave room for an unaligned first sector in the native write window.
+    const MAX_PAYLOAD: u64 = 63 * PAGE as u64;
+    let current = mount.checkpoint;
+    let count = length / CHUNK;
+    let Some(encoded) = encoded.filter(|batch| batch.start == 0 && batch.merged.is_none()
+        && batch.chunks.len() == count)
+    else { return Ok(None) };
+    if current.format != indexed_checkpoint::IndexedFormat::Packed || current.extent_root == 0
+        || count < 4 || !offset.is_multiple_of(CHUNK as u64) || !length.is_multiple_of(CHUNK)
+    {
+        return Ok(None);
+    }
+    let inode = &mount.inodes[mount.inode_index(number)?];
+    if !inode.fits_timestamps() || directory(inode.record) {
+        return Ok(None);
+    }
+    let total_bytes = encoded.chunks.iter().try_fold(0u64, |sum, frame| {
+        sum.checked_add(frame.payload.as_ref()?.1)
+    });
+    let Some(total_bytes) = total_bytes.filter(|&bytes| bytes <= MAX_PAYLOAD)
+    else { return Ok(None) };
+    let end = offset.checked_add(length as u64)
+        .filter(|&end| end <= super::disk_v2::MAX_SIZE).ok_or(EFBIG)?;
+    let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
+    let geometry = current.geometry()?;
+    let first = (number, (offset / CHUNK as u64) as u32);
+    let read = |at, page: &mut extent_wire::Page| {
+        // SAFETY: The pinned transaction lends a complete scratch page.
+        kernel::error::to_result(unsafe { cfs_read_bytes(sb, at, page.as_mut_ptr(), PAGE) })
+    };
+    let (pages, staging) = scratch.bytes_mut().as_chunks_mut::<PAGE>().0
+        .split_at_mut(INDEXED_WRITE_WALK_PAGES);
+    let [page, sibling, ancestors @ ..] = pages else { return Err(euclean()) };
+    let mut path = extent_wire::update_path::<kernel::error::Error>(
+        current.extent_root, geometry, first, true, page, ancestors, read,
+    )?;
+    let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
+    let Some(plan) = extent_wire::Reservation::plan_verified_packed(gaps, total_bytes, path.required())
+    else { return Ok(None) };
+    let payload_range = plan.payload_range();
+    let mut free = gaps.iter().cloned().flat_map(extent_wire::page_offsets)
+        .filter(|&address| {
+            !plan.metadata().contains(&address)
+                && (address + PAGE as u64 <= payload_range.start || address >= payload_range.end)
+        });
+    let mut inode_reservations = KVVec::with_capacity(mount.inode_height as usize, GFP_KERNEL)?;
+    for _ in 0..mount.inode_height {
+        let Some(address) = free.next() else { return Ok(None) };
+        inode_reservations.push(address, GFP_KERNEL)?;
+    }
+    let mut replacements = KVVec::with_capacity(count, GFP_KERNEL)?;
+    let mut pending = KVVec::with_capacity(count, GFP_KERNEL)?;
+    let mut physical = payload_range.start;
+    let mut allocated = inode.record.allocated;
+    for (index, frame) in encoded.chunks.iter().enumerate() {
+        let key = (number, first.1.checked_add(index as u32).ok_or(EFBIG)?);
+        let (_, bytes) = frame.payload.as_ref().ok_or(euclean())?;
+        let old = path.inode_rows().find_map(|(at, old)| (at == key).then_some(old));
+        if old.is_some_and(|extent| {
+            u64::from(key.1) * CHUNK as u64 + u64::from(extent.visible) > inode.record.size
+        }) {
+            return Err(euclean());
+        }
+        allocated = allocated.checked_sub(old.map_or(0, |extent| extent.allocated()))
+            .and_then(|allocated| allocated.checked_add(*bytes)).ok_or(euclean())?;
+        let extent = extent_wire::Extent {
+            offset: physical, generation: sequence, stored: frame.stored as u32,
+            logical: CHUNK as u32, visible: CHUNK as u32,
+            codec: super::disk_v2::ZSTD | extent_wire::PACKED_CODEC, crc: frame.crc,
+        };
+        if extent.allocated() != *bytes {
+            return Err(euclean());
+        }
+        let reservation = plan.payload_subrange(physical, *bytes, index == 0).ok_or(euclean())?;
+        replacements.push((key, extent), GFP_KERNEL)?;
+        pending.push(IndexedExtentEdit {
+            reservation,
+            obsolete: [0; extent_wire::MAX_LEVEL as usize + 1],
+            obsolete_count: 0,
+            replaced: old.map(|extent| PagedClaim::payload(key, extent)),
+            payload: Some(PagedClaim::payload(key, extent)),
+        }, GFP_KERNEL)?;
+        physical += bytes;
+    }
+    if path.stage_leaf_tail(&replacements, plan.metadata()).is_err() {
+        return Ok(None);
+    }
+    let mut payload = Buffer::new(total_bytes as usize)?;
+    let mut at = 0;
+    for frame in &encoded.chunks {
+        let (frame, bytes) = frame.payload.as_ref().ok_or(euclean())?;
+        let end = at + *bytes as usize;
+        payload.bytes_mut()[at..end].copy_from_slice(&frame.bytes()[..*bytes as usize]);
+        at = end;
+    }
+    let staged_pages = plan.metadata().len() + inode_reservations.len();
+    let mut batch = IndexedWriteBatch::from_storage(
+        IndexedBatchStorage::Borrowed(staging.get_mut(..staged_pages).ok_or(euclean())?),
+        Some((payload_range.start, payload.bytes())),
+    )?;
+    let head = &mut pending[0];
+    let extent_root = path.replace(
+        replacements[0].1, extent_wire::EditGeneration::Successor, plan.metadata(),
+        sibling, read, |at, page| batch.push(at, page),
+        |at| {
+            head.obsolete[head.obsolete_count] = at;
+            head.obsolete_count += 1;
+        },
+    )?;
+    let size = inode.record.size.max(end);
+    let mut inode_reservations = inode_reservations.iter().copied();
+    let inode_root = edit_inode_tree(
+        mount, geometry, number, true,
+        |record| {
+            record.size = size;
+            record.allocated = allocated;
+            record.mtime_ns = now_ns;
+            record.ctime_ns = now_ns;
+        },
+        pages, read, || inode_reservations.next().ok_or(ENOSPC),
+        |at, page| batch.push(at, page),
+    )?;
+    // SAFETY: All submitted ranges are reserved outside both retained roots.
+    unsafe { batch.submit(sb)? };
+    edits.extend_from_slice(&pending, GFP_KERNEL)?;
+    Ok(Some(StagedIndexedChunk {
+        checkpoint: IndexedCheckpoint { sequence, extent_root, inode_root, ..current },
+        edit: pending[0], size, allocated, deferred_bytes: 0, inode_reservations: KVVec::new(),
+    }))
+}
+
 #[no_mangle]
 unsafe extern "C" fn cfs_prepare_write_indexed(
     read_state: *mut ReadState,
@@ -5871,82 +6015,91 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
             let mut edits = KVVec::with_capacity(
                 (within + input.len()).div_ceil(format::CHUNK), GFP_KERNEL,
             )?;
-            // The published map remains immutable until the whole batch finishes.
-            // An unavailable index falls back to the regular verified scan.
-            let gap_maxima = packed_gap_maxima(mount, (within + input.len()).div_ceil(format::CHUNK))
-                .unwrap_or_default();
-            let mut reservations = KVVec::new();
-            let fits_timestamps = mount.inodes[mount.inode_index(number)?].fits_timestamps();
             let mut deferred_bytes = 0;
             let mut deferred_chunks = 0;
-            while accepted < input.len() {
-                let next_offset = offset + accepted as u64;
-                let within_chunk = (next_offset % format::CHUNK as u64) as usize;
-                let size = (input.len() - accepted).min(format::CHUNK - within_chunk);
-                let more = accepted + size < input.len();
-                let prepared_chunk = encoded.filter(|batch| within_chunk == 0 || batch.merged.is_some())
-                    .and_then(|batch| {
-                        let relative = accepted.checked_sub(batch.start)?;
-                        batch.chunks.get(relative / format::CHUNK)
-                    });
-                // SAFETY: The snapshot lock pins both published generations.
-                // Every allocation excludes the complete private prefix.
-                let next = unsafe {
-                    stage_indexed_chunk(
-                        mount, scratch, state, number, next_offset,
-                        &input[accepted..accepted + size], now_ns, defer_raw,
-                        last.as_ref(), &reservations, more, &gap_maxima, prepared_chunk,
-                        encoded.and_then(|batch| batch.merged.as_deref()),
-                    )
-                };
-                let next = match next {
-                    Ok(next) => next,
-                    Err(_) if last.is_some() => break,
-                    Err(error) => return Err(error),
-                };
-                edits.push(next.edit, GFP_KERNEL)?;
-                deferred_chunks += usize::from(next.deferred_bytes != 0);
-                deferred_bytes += next.deferred_bytes;
-                accepted += size;
-                if more {
-                    // The replacement is complete. Its obsolete extent pages
-                    // and previous timestamp-capable inode path can be reused.
-                    let obsolete = &next.edit.obsolete[..next.edit.obsolete_count];
-                    let mut kept = 0;
-                    for index in 0..reservations.len() {
-                        let range: &core::ops::Range<u64> = &reservations[index];
-                        let obsolete_inode = fits_timestamps && last.as_ref().is_some_and(|previous| {
-                            previous.inode_reservations.contains(range)
+            // SAFETY: The checkpoint lock pins the free map and input.
+            if let Some(chunk) = unsafe {
+                stage_packed_leaf_batch(mount, state.sb, scratch, number,
+                    offset, input.len(), now_ns, encoded, &mut edits)?
+            } {
+                accepted = input.len();
+                last = Some(chunk);
+            } else {
+                // The published map remains immutable until the whole batch finishes.
+                // An unavailable index falls back to the regular verified scan.
+                let gap_maxima = packed_gap_maxima(mount, (within + input.len()).div_ceil(format::CHUNK))
+                    .unwrap_or_default();
+                let mut reservations = KVVec::new();
+                let fits_timestamps = mount.inodes[mount.inode_index(number)?].fits_timestamps();
+                while accepted < input.len() {
+                    let next_offset = offset + accepted as u64;
+                    let within_chunk = (next_offset % format::CHUNK as u64) as usize;
+                    let size = (input.len() - accepted).min(format::CHUNK - within_chunk);
+                    let more = accepted + size < input.len();
+                    let prepared_chunk = encoded.filter(|batch| within_chunk == 0 || batch.merged.is_some())
+                        .and_then(|batch| {
+                            let relative = accepted.checked_sub(batch.start)?;
+                            batch.chunks.get(relative / format::CHUNK)
                         });
-                        if obsolete_inode || obsolete.contains(&range.start) {
-                            continue;
+                    // SAFETY: The snapshot lock pins both published generations.
+                    // Every allocation excludes the complete private prefix.
+                    let next = unsafe {
+                        stage_indexed_chunk(
+                            mount, scratch, state, number, next_offset,
+                            &input[accepted..accepted + size], now_ns, defer_raw,
+                            last.as_ref(), &reservations, more, &gap_maxima, prepared_chunk,
+                            encoded.and_then(|batch| batch.merged.as_deref()),
+                        )
+                    };
+                    let next = match next {
+                        Ok(next) => next,
+                        Err(_) if last.is_some() => break,
+                        Err(error) => return Err(error),
+                    };
+                    edits.push(next.edit, GFP_KERNEL)?;
+                    deferred_chunks += usize::from(next.deferred_bytes != 0);
+                    deferred_bytes += next.deferred_bytes;
+                    accepted += size;
+                    if more {
+                        // The replacement is complete. Its obsolete extent pages
+                        // and previous timestamp-capable inode path can be reused.
+                        let obsolete = &next.edit.obsolete[..next.edit.obsolete_count];
+                        let mut kept = 0;
+                        for index in 0..reservations.len() {
+                            let range: &core::ops::Range<u64> = &reservations[index];
+                            let obsolete_inode = fits_timestamps && last.as_ref().is_some_and(|previous| {
+                                previous.inode_reservations.contains(range)
+                            });
+                            if obsolete_inode || obsolete.contains(&range.start) {
+                                continue;
+                            }
+                            reservations[kept] = range.clone();
+                            kept += 1;
                         }
-                        reservations[kept] = range.clone();
-                        kept += 1;
+                        reservations.truncate(kept);
+                        let reserve = (|| -> Result {
+                            reservations.push(next.edit.reservation.payload_range(), GFP_KERNEL)?;
+                            for &address in next.edit.reservation.metadata() {
+                                reservations.push(address..address + PAGE as u64, GFP_KERNEL)?;
+                            }
+                            reservations.extend_from_slice(&next.inode_reservations, GFP_KERNEL)?;
+                            // The retained prefix is already ordered. Insert
+                            // only the ranges added by this edit.
+                            for index in kept..reservations.len() {
+                                let start = reservations[index].start;
+                                let slot = reservations[..index]
+                                    .partition_point(|range| range.start <= start);
+                                reservations[slot..=index].rotate_right(1);
+                            }
+                            Ok(())
+                        })();
+                        if reserve.is_err() {
+                            last = Some(next);
+                            break;
+                        }
                     }
-                    reservations.truncate(kept);
-                    let reserve = (|| -> Result {
-                        reservations.push(next.edit.reservation.payload_range(), GFP_KERNEL)?;
-                        for &address in next.edit.reservation.metadata() {
-                            reservations.push(address..address + PAGE as u64, GFP_KERNEL)?;
-                        }
-                        reservations.extend_from_slice(&next.inode_reservations, GFP_KERNEL)?;
-                        // The retained prefix is already ordered. Insert
-                        // only the ranges added by this edit.
-                        for index in kept..reservations.len() {
-                            let start = reservations[index].start;
-                            let slot = reservations[..index]
-                                .partition_point(|range| range.start <= start);
-                            reservations[slot..=index].rotate_right(1);
-                        }
-                        Ok(())
-                    })();
-                    if reserve.is_err() {
-                        last = Some(next);
-                        break;
-                    }
+                    last = Some(next);
                 }
-                last = Some(next);
             }
             let chunk = last.ok_or(euclean())?;
             let mounted = &mount.inodes[mount.inode_index(number)?];
