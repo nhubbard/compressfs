@@ -2622,7 +2622,7 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 	loff_t old_size = i_size_read(inode);
 	bool indexed = s->commit.version == CFS_INDEXED_VERSION;
 	bool mark_foreground = !indexed || !input;
-	bool sparse_chunk;
+	bool sparse_chunk, partial_chunk;
 	struct cfs_encoded_indexed_write *encoded = NULL;
 	struct timespec64 now;
 	u64 logical, allocated;
@@ -2654,6 +2654,9 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 	nofs = memalloc_nofs_save();
 	sparse_chunk = indexed && input && offset >= old_size && len > CFS_BLOCK &&
 		       len < s->info.chunk_size && !(offset % s->info.chunk_size);
+	partial_chunk = indexed && input && offset < old_size && len > CFS_BLOCK &&
+			len < s->info.chunk_size &&
+			len <= s->info.chunk_size - (offset % s->info.chunk_size);
 	/*
 	 * Complete chunks are independent of the currently published roots.
 	 * When space is tight, prepare compression even with deferral enabled.
@@ -2663,13 +2666,26 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 	    (!READ_ONCE(s->cold_seconds) ||
 	     READ_ONCE(s->info.free_blocks) <= 2 * (s->info.chunk_size / CFS_BLOCK) + 1 ||
 	     READ_ONCE(s->indexed_largest_free_range) < s->info.chunk_size) &&
-	    (sparse_chunk || len >= s->info.chunk_size +
+	    (partial_chunk || sparse_chunk || len >= s->info.chunk_size +
 				 (round_up(offset, s->info.chunk_size) - offset))) {
-		struct cfs_indexed_encode_slot *slot = cfs_lock_indexed_encoder(s);
+		struct cfs_indexed_write_merge *merge = NULL;
 
-		encoded = cfs_encode_indexed_write(inode->i_sb, input, len, offset, sparse_chunk,
-						   &slot->workspace);
-		mutex_unlock(&slot->lock);
+		if (partial_chunk) {
+			struct cfs_read_workspace *workspace = cfs_begin_read(s, inode, offset, false);
+
+			if (!IS_ERR(workspace)) {
+				merge = cfs_read_indexed_write_merge(&workspace->state, s->metadata,
+							     inode->i_ino, offset, input, len);
+				cfs_end_read(s, workspace);
+			}
+		}
+		if (!partial_chunk || merge) {
+			struct cfs_indexed_encode_slot *slot = cfs_lock_indexed_encoder(s);
+
+			encoded = cfs_encode_indexed_write(inode->i_sb, input, len, offset, sparse_chunk,
+							   merge, &slot->workspace);
+			mutex_unlock(&slot->lock);
+		}
 	}
 	cfs_lock_checkpoint(s);
 	if (s->remounting_ro)

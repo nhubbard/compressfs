@@ -5178,9 +5178,53 @@ struct EncodedIndexedChunk {
     crc: u32,
 }
 
+struct IndexedWriteMerge {
+    old: Option<extent_wire::Extent>,
+    data: Buffer,
+}
+
+// C owns the read workspace and pins the published snapshot until we return.
+#[no_mangle]
+unsafe extern "C" fn cfs_read_indexed_write_merge(
+    state: *mut ReadState, metadata: *const u8, number: u64, offset: u64,
+    input: *const u8, length: usize,
+) -> *mut IndexedWriteMerge {
+    let read = || -> Result<KBox<IndexedWriteMerge>> {
+        // SAFETY: The snapshot and workspace are pinned by the caller.
+        let (state, mount, input) = unsafe {
+            (&mut *state, &*metadata.cast::<IndexedMount>(), slice::from_raw_parts(input, length))
+        };
+        let chunk = offset / format::CHUNK as u64;
+        let within = (offset % format::CHUNK as u64) as usize;
+        let end = within.checked_add(length).filter(|&end| end <= format::CHUNK).ok_or(EINVAL)?;
+        let checkpoint = mount.checkpoint;
+        // SAFETY: The workspace can hold a complete page.
+        let page = unsafe { &mut *state.stored.cast::<extent_wire::Page>() };
+        let old = extent_wire::lookup_with_geometry(
+            checkpoint.extent_root, checkpoint.geometry()?, (number, chunk as u32),
+            page, |at, page| kernel::error::to_result(unsafe {
+                cfs_read_bytes(state.sb, at, page.as_mut_ptr(), PAGE)
+            }),
+        )?;
+        let old_visible = old.map_or(0, |extent| extent.visible as usize);
+        let visible = old_visible.max(end);
+        let mut data = Buffer::new(visible)?;
+        if let Some(extent) = old.filter(|_| within != 0 || length < old_visible) {
+            // SAFETY: The extent has been validated and the workspace is exclusive.
+            unsafe { fill_paged_chunk(state, extent)? };
+            let decoded = unsafe { slice::from_raw_parts(state.decoded, old_visible) };
+            data.bytes_mut()[..old_visible].copy_from_slice(decoded);
+        }
+        data.bytes_mut()[within..end].copy_from_slice(input);
+        Ok(KBox::new(IndexedWriteMerge { old, data }, GFP_KERNEL)?)
+    };
+    read().map_or(core::ptr::null_mut(), KBox::into_raw)
+}
+
 struct EncodedIndexedWrite {
     start: usize,
     chunks: KVVec<EncodedIndexedChunk>,
+    merged: Option<KBox<IndexedWriteMerge>>,
 }
 
 // The caller exclusively owns the workspace slot and pins the input and device.
@@ -5191,11 +5235,14 @@ unsafe extern "C" fn cfs_encode_indexed_write(
     length: usize,
     offset: u64,
     sparse_chunk: bool,
+    merge: *mut IndexedWriteMerge,
     workspace: *mut *mut IndexedEncodeWorkspace,
 ) -> *mut EncodedIndexedWrite {
     const CHUNK: usize = format::CHUNK;
-    let start = (CHUNK - (offset % CHUNK as u64) as usize) % CHUNK;
-    let count = if sparse_chunk && start == 0 && (PAGE + 1..CHUNK).contains(&length) {
+    // SAFETY: C transfers the sole owner of this optional read result.
+    let merged = (!merge.is_null()).then(|| unsafe { KBox::from_raw(merge) });
+    let start = if merged.is_some() { 0 } else { (CHUNK - (offset % CHUNK as u64) as usize) % CHUNK };
+    let count = if merged.is_some() || (sparse_chunk && start == 0 && (PAGE + 1..CHUNK).contains(&length)) {
         1
     } else {
         length.saturating_sub(start) / CHUNK
@@ -5210,7 +5257,11 @@ unsafe extern "C" fn cfs_encode_indexed_write(
             *slot = KBox::into_raw(KBox::new(IndexedEncodeWorkspace::default(), GFP_KERNEL)?);
         }
         let workspace = unsafe { &mut **slot };
-        let bytes = unsafe { slice::from_raw_parts(input, length) };
+        let bytes = if let Some(merged) = &merged {
+            merged.data.bytes()
+        } else {
+            unsafe { slice::from_raw_parts(input, length) }
+        };
         let mut chunks = KVVec::with_capacity(count, GFP_KERNEL)?;
         for data in bytes[start..].chunks(CHUNK).take(count) {
             // SAFETY: The mount is pinned and the slot lock protects both buffers.
@@ -5227,7 +5278,7 @@ unsafe extern "C" fn cfs_encode_indexed_write(
             };
             chunks.push(chunk, GFP_KERNEL)?;
         }
-        Ok(KBox::new(EncodedIndexedWrite { start, chunks }, GFP_KERNEL)?)
+        Ok(KBox::new(EncodedIndexedWrite { start, chunks, merged }, GFP_KERNEL)?)
     };
     encode().map_or(core::ptr::null_mut(), KBox::into_raw)
 }
@@ -5272,6 +5323,7 @@ unsafe fn stage_indexed_chunk(
     reservations: &[core::ops::Range<u64>],
     track_inode_pages: bool,
     encoded: Option<&EncodedIndexedChunk>,
+    merged_input: Option<&IndexedWriteMerge>,
 ) -> Result<StagedIndexedChunk> {
     use super::{disk_v2, kernel_crc32};
     const CHUNK: usize = format::CHUNK;
@@ -5342,8 +5394,12 @@ unsafe fn stage_indexed_chunk(
         return Err(ENOSPC);
     }
     let payload_start = super::monotonic::now_ns();
+    let had_merge = merged_input.is_some();
+    let merged_input = merged_input.filter(|merged| merged.old == old && merged.data.bytes().len() == visible);
     let mut merged;
-    let data = if within == 0 && length >= old_visible {
+    let data = if let Some(merged) = merged_input {
+        merged.data.bytes()
+    } else if within == 0 && length >= old_visible {
         input
     } else {
         merged = Buffer::new(visible)?;
@@ -5374,7 +5430,11 @@ unsafe fn stage_indexed_chunk(
         None
     };
     let defer = raw_plan.is_some();
-    let encoded = encoded.filter(|_| !defer && visible == length);
+    let encoded = encoded.filter(|_| !defer && if had_merge {
+        merged_input.is_some()
+    } else {
+        within == 0 && visible == length
+    });
     let packed = if let Some(encoded) = encoded {
         encoded.payload.as_ref().map(|payload| (encoded.stored, payload.bytes().len() as u64))
     } else if !defer && raw_bytes > PAGE as u64 {
@@ -5542,7 +5602,7 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
                 let within_chunk = (next_offset % format::CHUNK as u64) as usize;
                 let size = (input.len() - accepted).min(format::CHUNK - within_chunk);
                 let more = accepted + size < input.len();
-                let prepared_chunk = encoded.filter(|_| within_chunk == 0)
+                let prepared_chunk = encoded.filter(|batch| within_chunk == 0 || batch.merged.is_some())
                     .and_then(|batch| {
                         let relative = accepted.checked_sub(batch.start)?;
                         batch.chunks.get(relative / format::CHUNK)
@@ -5554,6 +5614,7 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
                         mount, scratch, state, number, next_offset,
                         &input[accepted..accepted + size], now_ns, defer_raw,
                         last.as_ref(), &reservations, more, prepared_chunk,
+                        encoded.and_then(|batch| batch.merged.as_deref()),
                     )
                 };
                 let next = match next {
