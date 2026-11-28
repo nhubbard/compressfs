@@ -4177,7 +4177,7 @@ fn declared_extent_removal_invalid(
 ) -> bool {
     let chunk = format::CHUNK as u64;
     let size_valid = if shrink {
-        surviving_end.is_some() && expected.size == u64::from(first) * chunk
+        surviving_end.is_some() && expected.size.div_ceil(chunk) == u64::from(first)
             && expected.size < prior.record.size
     } else {
         expected.size == prior.record.size
@@ -4188,7 +4188,7 @@ fn declared_extent_removal_invalid(
     if let Some(surviving_end) = surviving_end {
         let last_mapping = edits.last().and_then(|edit| edit.replaced)
             .and_then(|claim| claim.as_payload());
-        if surviving_end > u64::from(first) * chunk
+        if surviving_end > u64::from(first) * chunk || surviving_end > expected.size
             || last_mapping.is_none_or(|(key, extent)| {
                 u64::from(key.1) * chunk + u64::from(extent.visible) != prior.payload_end
             })
@@ -5420,6 +5420,20 @@ unsafe fn stage_indexed_remove_extent_rows(
         InodeDeltaKind::RemoveRange { first, last, .. } => (first, last),
         _ => (0, u32::MAX),
     };
+    if matches!(kind, InodeDeltaKind::RemoveRange { shrink: true, .. })
+        && !expected.size.is_multiple_of(format::CHUNK as u64)
+    {
+        let prior = extent_wire::last_inode_extent_before(
+            current.extent_root, geometry, (expected.number, first_chunk), &mut pages[0], read,
+        )?;
+        if prior.is_some_and(|(key, extent)| {
+            u64::from(key.1) * format::CHUNK as u64 + u64::from(extent.visible) > expected.size
+        }) {
+            // Removing complete mappings would leave live bytes past EOF.
+            // Let the general path clip that surviving boundary extent.
+            return Ok(None);
+        }
+    }
     let range = (expected.number, first_chunk)..=(expected.number, last_chunk);
     let empty = extent_wire::Reservation::metadata_only(core::iter::empty(), 0)
         .ok_or(euclean())?;
@@ -5654,10 +5668,10 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
         let remove_tail = shrink_tail || punch_tail;
         let interior_punch = offset < punch_end && punch_end < payload_end
             && punch_end.is_multiple_of(chunk);
-        if local_edit && offset.is_multiple_of(chunk)
-            && (interior_punch || (remove_tail && offset != 0))
-        {
-            let first = u32::try_from(offset / chunk).map_err(|_| EFBIG)?;
+        let aligned_punch = offset.is_multiple_of(chunk)
+            && (interior_punch || (punch_tail && offset != 0));
+        if local_edit && (shrink_tail || aligned_punch) {
+            let first = u32::try_from(offset.div_ceil(chunk)).map_err(|_| EFBIG)?;
             let last = if remove_tail {
                 u32::MAX
             } else {
