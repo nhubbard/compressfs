@@ -65,6 +65,7 @@ static_assert(ENODATA == 61 && ENOTEMPTY == 39 && EUCLEAN == 117 && EOPNOTSUPP =
 #define CFS_RECOMPRESS_BATCH 8
 #define CFS_RECOMPRESS_BUDGET_NS (20 * NSEC_PER_MSEC)
 #define CFS_RECOMPRESS_ACTIVE_MS 100
+#define CFS_RECOMPRESS_PRESSURE_MS 20
 #define CFS_ORPHAN_DELAY_MS 100
 #define CFS_ORPHAN_SLOTS 256
 #define CFS_READ_WORKSPACES_DEFAULT 4
@@ -594,7 +595,13 @@ static bool cfs_recompress_foreground(struct cfs_sb *s)
 	return true;
 }
 
-static bool cfs_recompress_one(struct cfs_sb *s)
+enum cfs_recompress_result {
+	CFS_RECOMPRESS_IDLE,
+	CFS_RECOMPRESS_PROGRESS,
+	CFS_RECOMPRESS_CONTENDED,
+};
+
+static enum cfs_recompress_result cfs_recompress_one(struct cfs_sb *s)
 {
 	struct super_block *sb = s->read.sb;
 	struct cfs_recompress_candidate candidate;
@@ -605,7 +612,7 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	size_t workspace_bytes;
 	bool simple;
 	u64 start;
-	bool reclaim;
+	bool reclaim, contended = false;
 	bool paged = s->commit.version == CFS_PAGED_VERSION;
 	bool indexed = s->commit.version == CFS_INDEXED_VERSION;
 	int picked;
@@ -613,16 +620,18 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	/* Foreground operations win both snapshot lock acquisitions. */
 	if (!READ_ONCE(s->cold_seconds) ||
 	    !(READ_ONCE(sb->s_flags) & SB_ACTIVE) || sb_rdonly(sb))
-		return false;
-	if (cfs_recompress_foreground(s) || !sb_start_write_trylock(sb)) {
+		return CFS_RECOMPRESS_IDLE;
+	contended = cfs_recompress_foreground(s);
+	if (contended || !sb_start_write_trylock(sb)) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
-		return false;
+		return contended ? CFS_RECOMPRESS_CONTENDED : CFS_RECOMPRESS_IDLE;
 	}
 	nofs = memalloc_nofs_save();
 	if (!down_read_trylock(&s->snapshot_lock))
 		goto release;
 	picked = 0;
-	if (s->remounting_ro || s->private_checkpoint || s->pending || cfs_recompress_foreground(s)) {
+	contended = s->private_checkpoint || s->pending || cfs_recompress_foreground(s);
+	if (s->remounting_ro || contended) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
 	} else if (!s->commit.frozen && s->info.free_blocks <= (paged ? 2 : 1)) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_NO_SPACE]);
@@ -654,11 +663,11 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_ERRORS]);
 	}
 	if (picked <= 0)
-		return false;
+		return contended || picked == -EAGAIN ? CFS_RECOMPRESS_CONTENDED : CFS_RECOMPRESS_IDLE;
 	if (cfs_recompress_foreground(s)) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
 		cfs_recompress_retry(s->recompress_attempt_count, s->attempts, &candidate);
-		return false;
+		return CFS_RECOMPRESS_CONTENDED;
 	}
 
 	/* No device extent or filesystem lock is pinned during CPU work. */
@@ -671,18 +680,19 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 	if (stored < 0) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_ERRORS]);
 		cfs_recompress_retry(s->recompress_attempt_count, s->attempts, &candidate);
-		return false;
+		return CFS_RECOMPRESS_IDLE;
 	}
 	if (!stored || ((paged || indexed) && DIV_ROUND_UP(stored, CFS_BLOCK) >=
 					      DIV_ROUND_UP(candidate.stored, CFS_BLOCK)))
-		return true;
+		return CFS_RECOMPRESS_PROGRESS;
 	/* Paged and indexed publication borrow the worker's block-rounded buffer. */
 	if (paged || indexed)
 		memset(s->compress_output + stored, 0, round_up(stored, CFS_BLOCK) - stored);
-	if (cfs_recompress_foreground(s) || !sb_start_write_trylock(sb)) {
+	contended = cfs_recompress_foreground(s);
+	if (contended || !sb_start_write_trylock(sb)) {
 		atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
 		cfs_recompress_retry(s->recompress_attempt_count, s->attempts, &candidate);
-		return false;
+		return contended ? CFS_RECOMPRESS_CONTENDED : CFS_RECOMPRESS_IDLE;
 	}
 	nofs = memalloc_nofs_save();
 	picked = -EAGAIN;
@@ -773,12 +783,14 @@ static bool cfs_recompress_one(struct cfs_sb *s)
 		cfs_recompress_retry(s->recompress_attempt_count, s->attempts, &candidate);
 	memalloc_nofs_restore(nofs);
 	sb_end_write(sb);
-	return picked >= 0;
+	if (picked >= 0)
+		return CFS_RECOMPRESS_PROGRESS;
+	return picked == -EAGAIN ? CFS_RECOMPRESS_CONTENDED : CFS_RECOMPRESS_IDLE;
 release:
 	atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUSY]);
 	memalloc_nofs_restore(nofs);
 	sb_end_write(sb);
-	return false;
+	return CFS_RECOMPRESS_CONTENDED;
 }
 
 static void cfs_recompress_work(struct work_struct *work)
@@ -789,15 +801,28 @@ static void cfs_recompress_work(struct work_struct *work)
 	unsigned int i;
 
 	for (i = 0; i < CFS_RECOMPRESS_BATCH; i++) {
+		enum cfs_recompress_result result;
+		unsigned int active_ms = CFS_RECOMPRESS_ACTIVE_MS;
+		bool pressure;
+
 		if (need_resched()) {
 			atomic64_inc(&s->metrics[CFS_RECOMPRESS_CPU_YIELDS]);
 			break;
 		}
-		if (!cfs_recompress_one(s)) {
-			delay = HZ;
+		result = cfs_recompress_one(s);
+		pressure = s->commit.version == CFS_INDEXED_VERSION &&
+			READ_ONCE(s->info.free_blocks) < READ_ONCE(s->info.image_len) / CFS_BLOCK / 20;
+		if (pressure)
+			active_ms = CFS_RECOMPRESS_PRESSURE_MS;
+		if (result != CFS_RECOMPRESS_PROGRESS) {
+			/* Foreground still wins every acquisition. Retry sooner
+			 * only when work was deferred on a nearly full volume.
+			 */
+			delay = pressure && result == CFS_RECOMPRESS_CONTENDED ?
+				msecs_to_jiffies(active_ms) : HZ;
 			break;
 		}
-		delay = msecs_to_jiffies(CFS_RECOMPRESS_ACTIVE_MS);
+		delay = msecs_to_jiffies(active_ms);
 		if (ktime_get_ns() - start >= CFS_RECOMPRESS_BUDGET_NS) {
 			atomic64_inc(&s->metrics[CFS_RECOMPRESS_BUDGET_YIELDS]);
 			break;
