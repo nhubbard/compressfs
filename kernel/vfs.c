@@ -1366,28 +1366,63 @@ static int cfs_write_packed_window(struct super_block *sb, u64 offset, const u8 
 	struct blk_plug plug;
 	int ret, metadata_ret = 0;
 	bool direct = len >= 128 * 1024 && IS_ALIGNED((unsigned long)src, SECTOR_SIZE);
+	bool cold_lookup = direct;
 
 	blocks = DIV_ROUND_UP(within + len, CFS_BLOCK);
-	ret = cfs_pin_buffers(sb, offset / CFS_BLOCK, buffers, blocks, GFP_NOFS);
-	if (ret)
-		return ret;
 	bio = bio_alloc(sb->s_bdev, max_t(unsigned int, blocks,
 			direct ? bio_add_max_vecs((void *)src, len) : 0),
 			REQ_OP_WRITE | REQ_SYNC, GFP_NOFS);
-	if (!bio) {
-		ret = -ENOMEM;
-		goto release;
-	}
+	if (!bio)
+		return -ENOMEM;
 	bio->bi_iter.bi_sector = offset >> SECTOR_SHIFT;
+pin:
+	if (cold_lookup) {
+		sector_t first = offset / CFS_BLOCK;
+		unsigned int i;
+
+		/* No retained extent can reference a fully reserved block. Under
+		 * snapshot_lock there can be no filesystem read into a missing
+		 * interior cache buffer. Partial blocks may contain retained sectors.
+		 */
+		lockdep_assert_held_write(&s->snapshot_lock);
+		for (i = 0; i < blocks; i++) {
+			if ((i == 0 && within) ||
+			    (i == blocks - 1 && (within + len) % CFS_BLOCK)) {
+				ret = cfs_pin_buffers(sb, first + i, buffers + i, 1, GFP_NOFS);
+				if (ret) {
+					cfs_put_buffers(buffers, i);
+					goto put_bio;
+				}
+			} else {
+				buffers[i] = sb_find_get_block_nonatomic(sb, first + i);
+			}
+		}
+	} else {
+		ret = cfs_pin_buffers(sb, offset / CFS_BLOCK, buffers, blocks, GFP_NOFS);
+		if (ret)
+			goto put_bio;
+	}
 	while (locked < blocks) {
 		struct buffer_head *bh = buffers[locked++];
 
+		if (!bh)
+			continue;
 		lock_buffer(bh);
 		if (buffer_dirty(bh)) {
 			ret = -EIO;
 			goto unlock;
 		}
 		direct = direct && !buffer_uptodate(bh);
+		if (cold_lookup && !direct) {
+			while (locked) {
+				bh = buffers[--locked];
+				if (bh)
+					unlock_buffer(bh);
+			}
+			cfs_put_buffers(buffers, blocks);
+			cold_lookup = false;
+			goto pin;
+		}
 	}
 
 	if (direct) {
@@ -1441,13 +1476,18 @@ submit:
 	ret = blk_status_to_errno(bio->bi_status);
 	if (ret)
 		for (unsigned int i = 0; i < blocks; i++)
-			clear_buffer_uptodate(buffers[i]);
+			if (buffers[i])
+				clear_buffer_uptodate(buffers[i]);
 unlock:
-	while (locked)
-		unlock_buffer(buffers[--locked]);
-	bio_put(bio);
-release:
+	while (locked) {
+		struct buffer_head *bh = buffers[--locked];
+
+		if (bh)
+			unlock_buffer(bh);
+	}
 	cfs_put_buffers(buffers, blocks);
+put_bio:
+	bio_put(bio);
 	elapsed = ktime_get_ns() - start - metadata_ns;
 	atomic64_inc(&s->metrics[CFS_WRITE_WINDOWS]);
 	atomic64_add(elapsed, &s->metrics[CFS_WRITE_NS]);
