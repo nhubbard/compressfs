@@ -1818,6 +1818,41 @@ fn retirement_directory_rows(mount: &IndexedMount, number: u64) -> impl ExactSiz
     (first..end).map(|slot| mount.directory_row(slot).expect("verified directory position"))
 }
 
+// Directory rows carry checked inode-number hints, so shifting the inode
+// rows only requires repairing authoritative parent and branch positions.
+fn remove_cached_inode(
+    mount: &mut IndexedMount,
+    index: usize,
+    parent_fixups: KVVec<(usize, core::num::NonZeroU32)>,
+) {
+    let unchanged = parent_fixups.iter().map(|&(child, _)| child)
+        .fold(index, usize::min);
+    for (child, parent) in parent_fixups {
+        mount.inodes[child].parent = Some(parent);
+    }
+    let last = mount.inodes.len() - 1;
+    if index < last || unchanged < index {
+        // Earlier slots still match unless a parent fixup
+        // touched them. The shifted suffix needs a new copy.
+        let matches = &mut mount.spare_inodes.matches;
+        let count = matches.partition_point(|range| range.start < unchanged);
+        matches.truncate(count);
+        if let Some(range) = matches.last_mut() {
+            range.end = range.end.min(unchanged);
+        }
+    }
+    if index < last {
+        mount.inodes.copy_within(index + 1.., index);
+        for level in &mut mount.inode_branches {
+            let first = level.partition_point(|branch| branch.first_entry <= index);
+            for branch in &mut level[first..] {
+                branch.first_entry -= 1;
+            }
+        }
+    }
+    mount.inodes.truncate(last);
+}
+
 fn retirement_parent_fixups(
     mount: &IndexedMount,
     retired: usize,
@@ -5550,32 +5585,7 @@ unsafe extern "C" fn cfs_apply_update_indexed(
                     }
                     InodeDeltaKind::Append => {}
                     InodeDeltaKind::Retire => {
-                        let unchanged = write.parent_fixups.iter().map(|&(child, _)| child)
-                            .fold(index, usize::min);
-                        for (child, parent) in write.parent_fixups {
-                            mount.inodes[child].parent = Some(parent);
-                        }
-                        let last = mount.inodes.len() - 1;
-                        if index < last || unchanged < index {
-                            // Earlier slots still match unless a parent fixup
-                            // touched them. The shifted suffix needs a new copy.
-                            let matches = &mut mount.spare_inodes.matches;
-                            let count = matches.partition_point(|range| range.start < unchanged);
-                            matches.truncate(count);
-                            if let Some(range) = matches.last_mut() {
-                                range.end = range.end.min(unchanged);
-                            }
-                        }
-                        if index < last {
-                            mount.inodes.copy_within(index + 1.., index);
-                            for level in &mut mount.inode_branches {
-                                let first = level.partition_point(|branch| branch.first_entry <= index);
-                                for branch in &mut level[first..] {
-                                    branch.first_entry -= 1;
-                                }
-                            }
-                        }
-                        mount.inodes.truncate(last);
+                        remove_cached_inode(mount, index, write.parent_fixups);
                         let orphan = mount.orphan_numbers.binary_search(&write.inode.record.number)
                             .expect("verified orphan slot");
                         mount.orphan_numbers.copy_within(orphan + 1.., orphan);
@@ -8075,6 +8085,12 @@ enum LocalNameChange {
     RemoveDirectory(u64),
 }
 
+struct RemovedDirectory {
+    inode: usize,
+    parent: usize,
+    parent_fixups: KVVec<(usize, core::num::NonZeroU32)>,
+}
+
 struct LocalNameEdit {
     inode_path: KVVec<NamePathEdit>,
     directory_path: KVVec<NamePathEdit>,
@@ -8093,7 +8109,7 @@ struct LocalNameEdit {
     current_gaps: Option<PagedGaps>,
     link: Option<NameLinkChange>,
     created: Option<(MountedInode, usize)>,
-    removed_directory_parent: Option<usize>,
+    removed_directory: Option<RemovedDirectory>,
     row_shift: isize,
     move_prefix: bool,
     payload: extent_wire::PayloadTotals,
@@ -8137,9 +8153,9 @@ impl LocalNameEdit {
             mount.inodes[parent].links = mount.inodes[parent].record.links;
             mount.inodes.push(inode, GFP_KERNEL).expect("reserved local create inode");
         }
-        if let Some(parent) = self.removed_directory_parent {
-            mount.inodes[parent].links = mount.inodes[parent].record.links;
-            mount.inodes.truncate(mount.inodes.len() - 1);
+        if let Some(removed) = self.removed_directory {
+            mount.inodes[removed.parent].links = mount.inodes[removed.parent].record.links;
+            remove_cached_inode(mount, removed.inode, removed.parent_fixups);
         }
         if let Some(link) = &self.link {
             let inode = &mut mount.inodes[link.target];
@@ -8527,13 +8543,15 @@ fn verify_name_edit_path(
                 wanted
             };
             let mut wanted = wanted.iter().peekable();
-            if removal.is_some_and(|number| span.end != view.inodes.len()
-                || view.inodes[span.end - 1].record.number != number)
-            {
+            let existing = &view.inodes[span.clone()];
+            if removal.is_some_and(|number| existing.binary_search_by_key(
+                &number, |cached| cached.record.number,
+            ).is_err()) {
                 return Err(euclean());
             }
-            let existing = &view.inodes[span.start..span.end - usize::from(removal.is_some())];
-            for (record, cached) in records.zip(existing) {
+            for (record, cached) in records.zip(existing.iter().filter(|cached| {
+                removal != Some(cached.record.number)
+            })) {
                 let expected = wanted.next_if(|row| row.number == cached.record.number).copied().unwrap_or(cached.record);
                 if record != expected || leaf.fits_timestamps() != cached.fits_timestamps() {
                     return Err(euclean());
@@ -8801,21 +8819,25 @@ unsafe fn prepare_local_name_edit(
     } else {
         None
     };
-    let removed_directory_parent = if let Some(number) = removal {
+    let removed_directory = if let Some(number) = removal {
         let [edit] = edits else { return Err(euclean()) };
         let [parent] = records else { return Err(euclean()) };
-        let last = mount.inodes.last().ok_or(euclean())?;
+        let index = mount.inode_index(number)?;
+        let target = &mount.inodes[index];
         let parent_slot = mount.inode_index(parent.number)?;
         let prior = &mount.inodes[parent_slot];
         if !edit.remove || edit.row.inode != number || edit.row.parent != parent.number
-            || last.record.number != number || !directory(last.record)
-            || !last.rooted() || last.links != 2 || last.parent_slot() != Some(parent_slot)
-            || last.record.size != 0 || last.record.allocated != 0 || mount.has_directory_entries(number)
+            || !directory(target.record)
+            || !target.rooted() || target.links != 2 || target.parent_slot() != Some(parent_slot)
+            || target.record.size != 0 || target.record.allocated != 0 || mount.has_directory_entries(number)
             || prior.links.checked_sub(1) != Some(parent.links)
         {
             return Err(euclean());
         }
-        Some(parent_slot)
+        Some(RemovedDirectory {
+            inode: index, parent: parent_slot,
+            parent_fixups: retirement_parent_fixups(mount, index)?,
+        })
     } else {
         None
     };
@@ -9028,7 +9050,7 @@ unsafe fn prepare_local_name_edit(
         current: mount.checkpoint, next, attribute_roots: mount.attribute_root.map(|root| (root, root)),
         changes: IndexedChanges::NameEdit(LocalNameEdit {
             inode_path, directory_path, inodes, directory, names, directory_slot: slot, directory_section, name_start, old_name_end,
-            inode_pages, directory_pages, patch, space, gaps, current_gaps, link, created, removed_directory_parent, row_shift, move_prefix, payload, totals,
+            inode_pages, directory_pages, patch, space, gaps, current_gaps, link, created, removed_directory, row_shift, move_prefix, payload, totals,
         }),
         slot: mount.take_checkpoint_slot()?, deferred_chunks: 0, deferred_bytes: 0,
     }, GFP_KERNEL)?;
@@ -9220,11 +9242,13 @@ unsafe extern "C" fn cfs_prepare_indexed_remove(
         } else if !is_dir {
             Some(LocalNameChange::Link(number))
         } else {
-            mount.inodes.len().checked_sub(1).and_then(|last| {
-                (mount.inodes[last].record.number == number
-                    && local_inode_retirement(mount, last))
-                    .then_some(LocalNameChange::RemoveDirectory(number))
-            })
+            let index = mount.inode_index(number)?;
+            let leaf = inode_leaf_range(mount, index);
+            // A surviving leaf with the same first inode needs no separator
+            // changes. A singleton tail uses the existing child removal path.
+            ((index > leaf.start || index + 1 == mount.inodes.len())
+                && local_inode_retirement(mount, index))
+                .then_some(LocalNameChange::RemoveDirectory(number))
         };
         let edits = &[DirectoryEdit {
             row: DirectoryRecord { parent, name, inode: number },
