@@ -1363,6 +1363,7 @@ int cfs_write_packed(struct super_block *sb, u64 offset, const u8 *src, size_t l
 	size_t consumed = 0;
 	DECLARE_COMPLETION_ONSTACK(done);
 	struct bio *bio;
+	struct blk_plug plug;
 	int ret, metadata_ret = 0;
 
 	if (!cfs_can_write_packed(sb) || (offset | len) % SECTOR_SIZE || !len ||
@@ -1418,10 +1419,12 @@ int cfs_write_packed(struct super_block *sb, u64 offset, const u8 *src, size_t l
 	/* Wait for both writes before allowing checkpoint publication. */
 	bio->bi_private = &done;
 	bio->bi_end_io = cfs_packed_write_end_io;
+	blk_start_plug(&plug);
 	submit_bio(bio);
 	elapsed = ktime_get_ns();
 	metadata_ret = cfs_write_segments(sb, metadata, count);
 	metadata_ns = ktime_get_ns() - elapsed;
+	blk_finish_plug(&plug);
 	wait_for_completion_io(&done);
 	ret = blk_status_to_errno(bio->bi_status);
 	if (ret)
