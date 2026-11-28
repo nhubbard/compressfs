@@ -5854,10 +5854,10 @@ unsafe fn stage_packed_leaf_batch(
     let length = input.len();
     let full_chunks = length / CHUNK;
     let Some(encoded) = encoded.filter(|batch| batch.start == 0 && batch.merged.is_none()
-        && batch.chunks.len() >= full_chunks)
+        && batch.chunks.len() >= full_chunks.max(2))
     else { return Ok(None) };
     if current.format != indexed_checkpoint::IndexedFormat::Packed || current.extent_root == 0
-        || full_chunks < 2 || !offset.is_multiple_of(CHUNK as u64)
+        || length <= CHUNK || !offset.is_multiple_of(CHUNK as u64)
     {
         return Ok(None);
     }
