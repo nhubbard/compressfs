@@ -174,6 +174,9 @@ impl<'a> Branch<'a> {
         if !(1..=(CRC - HEADER) / PREFIX).contains(&children.len()) {
             return Err(Invalid("invalid namespace branch child count"));
         }
+        if !geometry.contains_page(address) || !(1..=MAX_LEVEL).contains(&level) {
+            return Err(Invalid("invalid namespace branch header"));
+        }
         page.fill(0);
         page[..8].copy_from_slice(MAGIC);
         page[8..16].copy_from_slice(&address.to_le_bytes());
@@ -181,7 +184,11 @@ impl<'a> Branch<'a> {
         page[17] = index as u8;
         page[18..20].copy_from_slice(&(children.len() as u16).to_le_bytes());
         let mut offset = HEADER;
+        let mut previous = None;
         for &child in children {
+            if previous.is_some_and(|key| key >= child.lower) {
+                return Err(Invalid("invalid namespace branch child"));
+            }
             if !valid_child(child, index, geometry, address)
                 || offset + PREFIX + child.lower.name.len() > CRC
             {
@@ -193,10 +200,10 @@ impl<'a> Branch<'a> {
             let end = offset + PREFIX + child.lower.name.len();
             page[offset + PREFIX..end].copy_from_slice(child.lower.name);
             offset = end;
+            previous = Some(child.lower);
         }
         let checksum = crc32(&page[..CRC]);
         page[CRC..].copy_from_slice(&checksum.to_le_bytes());
-        Branch::decode(page, index, geometry, address)?;
         Ok(())
     }
 }
@@ -846,5 +853,17 @@ mod tests {
         )
         .unwrap();
         assert!(run(&pages).is_err());
+        for name in [b"alpha", b"aardvark".as_slice()] {
+            children[1].lower.name = name;
+            assert!(Branch::encode(
+                &mut pages[2],
+                Index::Directory,
+                geometry,
+                root,
+                1,
+                &children,
+            )
+            .is_err());
+        }
     }
 }
