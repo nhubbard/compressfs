@@ -5993,7 +5993,9 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
         };
         // SAFETY: C pins the device, serializes staging, and lends distinct writable outputs.
         unsafe {
-            if local_resize && !edit_extents {
+            if local_edit && extent_root == current.extent_root {
+                // The extent edit found no mapped bytes to change.
+                // Validate the inode path without rebuilding the namespace.
                 let expected = InodeRecord {
                     size, allocated: total, mtime_ns: now_ns, ctime_ns: now_ns, ..inode
                 };
