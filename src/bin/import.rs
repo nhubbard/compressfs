@@ -276,7 +276,7 @@ fn proc_fd_directory() -> Option<File> {
     Some(directory)
 }
 
-fn open_staging_file(target: &Path, anonymous: bool) -> io::Result<(Option<Temporary>, File)> {
+fn open_staging_file(target: &Path, anonymous: bool, mode: u32) -> io::Result<(Option<Temporary>, File)> {
     if anonymous {
         let parent = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
         let path = CString::new(parent.as_os_str().as_bytes())?;
@@ -285,7 +285,7 @@ fn open_staging_file(target: &Path, anonymous: bool) -> io::Result<(Option<Tempo
             libc::open(
                 path.as_ptr(),
                 libc::O_TMPFILE | libc::O_WRONLY | libc::O_CLOEXEC,
-                0o600u32,
+                mode,
             )
         };
         if fd >= 0 {
@@ -454,7 +454,10 @@ fn copy_file(
     batch_bytes: usize,
     fd_directory: Option<&File>,
 ) -> io::Result<u64> {
-    let (temp, mut target) = open_staging_file(&entry.target, fd_directory.is_some())?;
+    // An unnamed inode can start with the ordinary source permissions.
+    // Apply special bits and any permissions masked by creation at the end.
+    let mode = staged.as_ref().map_or(0o600, |staged| staged.metadata.mode() & 0o777);
+    let (temp, mut target) = open_staging_file(&entry.target, fd_directory.is_some(), mode)?;
     let metadata = if let Some(staged) = staged {
         for batch in staged.data.chunks(batch_bytes) {
             target.write_all(batch)?;
