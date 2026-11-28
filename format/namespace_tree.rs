@@ -272,6 +272,26 @@ pub(crate) struct BranchChildSlot {
 
 #[allow(dead_code, reason = "used by the indexed kernel writer")]
 impl Branch<'_> {
+    pub(crate) fn named_child_slot(&self, target: Key<'_>) -> Option<BranchChildSlot> {
+        let mut remaining = self.records;
+        let mut selected = None;
+        while let Some((child, next)) = parse_child(remaining) {
+            if child.lower > target {
+                break;
+            }
+            let offset = HEADER + self.records.len() - remaining.len();
+            selected = Some(BranchChildSlot {
+                address: child.address,
+                first: offset == HEADER,
+                offset,
+                name_len: child.lower.name.len(),
+                records_end: HEADER + self.records.len(),
+            });
+            remaining = next;
+        }
+        selected
+    }
+
     // Inode branch keys have no name bytes, so their rows are fixed width.
     pub(crate) fn inode_child_slot(&self, number: u64) -> Option<(u64, BranchChildSlot)> {
         let (rows, remainder) = self.records.as_chunks::<PREFIX>();

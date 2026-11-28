@@ -3834,7 +3834,7 @@ unsafe extern "C" fn cfs_prepare_set_indexed_attrs(
             let edit = AttributeEdit {
                 name: b"system.posix_acl_access", value: Some(value), create: false, replace: true,
             };
-            mount.with_write_scratch(WALK_PAGES + INDEXED_METADATA_BATCH_PAGES, |mount, scratch| {
+            mount.with_write_scratch(WALK_PAGES + 1 + INDEXED_METADATA_BATCH_PAGES, |mount, scratch| {
                 // SAFETY: C pins the device, serializes updates, and lends the output.
                 unsafe { stage_attribute_edit(sb, mount, updated, edit, scratch, prepared) }
             })?;
@@ -9808,7 +9808,7 @@ unsafe extern "C" fn cfs_prepare_indexed_xattr(
         let value = (!input.is_null()).then(|| unsafe { slice::from_raw_parts(input, len) });
         let updated = InodeRecord { ctime_ns, ..mount.inode(inode)? };
         let edit = AttributeEdit { name: full_name, value, create, replace };
-        mount.with_write_scratch(WALK_PAGES + INDEXED_METADATA_BATCH_PAGES, |mount, scratch| {
+        mount.with_write_scratch(WALK_PAGES + 1 + INDEXED_METADATA_BATCH_PAGES, |mount, scratch| {
             // SAFETY: C pins the device, serializes the transaction, and owns the output.
             unsafe { stage_attribute_edit(sb, mount, updated, edit, scratch, prepared) }
         })
@@ -9845,7 +9845,7 @@ unsafe extern "C" fn cfs_prepare_indexed_acl(
         let mode = (old.mode & 0o170000) | (mode & 0o7777);
         let updated = InodeRecord { mode, ctime_ns, ..old };
         let edit = AttributeEdit { name, value, create: false, replace: false };
-        mount.with_write_scratch(WALK_PAGES + INDEXED_METADATA_BATCH_PAGES, |mount, scratch| {
+        mount.with_write_scratch(WALK_PAGES + 1 + INDEXED_METADATA_BATCH_PAGES, |mount, scratch| {
             // SAFETY: C pins the device and owns the exclusive output slot.
             unsafe { stage_attribute_edit(sb, mount, updated, edit, scratch, prepared) }
         })
@@ -9858,6 +9858,69 @@ struct AttributeEdit<'a> {
     value: Option<&'a [u8]>,
     create: bool,
     replace: bool,
+}
+
+// Stage a single leaf edit when its separator and shape can stay fixed.
+// A fallback returns before consuming any block reservations.
+fn stage_attribute_path(
+    address: u64,
+    geometry: extent_wire::Geometry,
+    inode: u64,
+    edit: &AttributeEdit<'_>,
+    pages: &mut [extent_wire::Page],
+    read: &mut impl FnMut(u64, &mut extent_wire::Page) -> Result,
+    reserve: &mut impl FnMut() -> Result<u64>,
+    put: &mut impl FnMut(u64, &extent_wire::Page) -> Result,
+) -> Result<Option<u64>> {
+    use super::attribute_page::{self, Attribute, AttributeLeaf, Value};
+
+    if address == 0 || edit.value.is_some_and(|value| value.len() > attribute_page::INLINE_MAX) {
+        return Ok(None);
+    }
+    let key = Key { number: inode, name: edit.name };
+    let (page, remaining) = pages.split_first_mut().ok_or(euclean())?;
+    read(address, page)?;
+    if namespace_tree::is_branch(page) {
+        let branch = Branch::decode(page, Index::Attribute, geometry, address)?;
+        let Some(child) = branch.named_child_slot(key) else { return Ok(None) };
+        let Some(replacement) = stage_attribute_path(
+            child.address, geometry, inode, edit, remaining, read, reserve, put,
+        )? else { return Ok(None) };
+        let next = reserve()?;
+        namespace_tree::retarget_namespace_children(page, geometry, address, next, &[(child, replacement, None)])?;
+        put(next, page)?;
+        return Ok(Some(next));
+    }
+    let leaf = AttributeLeaf::decode(page, address, geometry).ok_or(euclean())?;
+    let first = leaf.records().next().ok_or(euclean())?.key();
+    let mut records = KVVec::with_capacity(leaf.records().len() + usize::from(edit.value.is_some()), GFP_KERNEL)?;
+    let mut found = false;
+    for record in leaf.records() {
+        if record.key() == (inode, edit.name) {
+            found = true;
+        } else {
+            records.push(record, GFP_KERNEL)?;
+        }
+    }
+    if edit.create && found {
+        return Err(EEXIST);
+    }
+    if (edit.replace || (edit.value.is_none() && !attribute_page::is_acl(edit.name))) && !found {
+        return Err(enodata());
+    }
+    if let Some(value) = edit.value {
+        let slot = records.partition_point(|record| record.key() < (inode, edit.name));
+        records.push(Attribute { inode, name: edit.name, value: Value::Inline(value) }, GFP_KERNEL)?;
+        records[slot..].rotate_right(1);
+    }
+    if records.first().is_none_or(|record| record.key() != first) || AttributeLeaf::fit(&records) != records.len() {
+        return Ok(None);
+    }
+    let replacement = remaining.first_mut().ok_or(euclean())?;
+    let next = reserve()?;
+    AttributeLeaf::encode(replacement, next, geometry, &records).ok_or(euclean())?;
+    put(next, replacement)?;
+    Ok(Some(next))
 }
 
 // SAFETY: The caller pins sb, serializes the transaction, and lends an exclusive output slot.
@@ -9884,49 +9947,65 @@ unsafe fn stage_attribute_edit(
     let current = mount.checkpoint;
     let sequence = current.sequence.checked_add(1).ok_or(ENOSPC)?;
     let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
-    let (pages, staging) = scratch.bytes_mut().as_chunks_mut::<PAGE>().0.split_at_mut(WALK_PAGES);
+    let (pages, staging) = scratch.bytes_mut().as_chunks_mut::<PAGE>().0.split_at_mut(WALK_PAGES + 1);
     let storage = IndexedBatchStorage::Borrowed(&mut staging[..INDEXED_METADATA_BATCH_PAGES]);
     let mut batch = IndexedWriteBatch::from_storage(storage, None)?;
-    let mut rows = AttributeRows { leaves: Some(KVVec::new()), ..Default::default() };
-    let mut found = false;
-    rows.load(sb, root, geometry, pages, |entry| {
-        let matches = entry.key() == (inode, edit.name);
-        found |= matches;
-        !matches
-    })?;
-    if edit.create && found {
-        return Err(EEXIST);
-    }
-    if (edit.replace || (edit.value.is_none() && !attribute_page::is_acl(edit.name))) && !found {
-        return Err(enodata());
-    }
-
-    // SAFETY: The caller owns the published free ranges until the transaction completes.
-    let external = unsafe {
-        stage_attribute_values(sb, mount, inode, edit.value.map(|value| (edit.name, value)), &mut rows)?
-    };
-    let mut records = rows.records()?;
-    let insertion = if edit.value.is_some() {
-        // The tree walk preserves key order. Only the replacement was appended.
-        let last = records.len() - 1;
-        let key = records[last].key();
-        let slot = records[..last].partition_point(|record| record.key() < key);
-        records[slot..].rotate_right(1);
-        Some(slot)
-    } else {
-        None
-    };
     let (_, gaps) = mount.allocator.as_ref().ok_or(EROFS)?;
-    let mut offsets = indexed_write_gaps(gaps, &external).flat_map(|range| range.step_by(PAGE));
-    let mut reserve = || offsets.next().ok_or(ENOSPC);
+    let mut external = KVVec::new();
+    let blocks = |range: core::ops::Range<u64>| range.step_by(PAGE);
+    let mut offsets = indexed_write_gaps(gaps, &external).flat_map(blocks);
     let mut put = |offset, page: &extent_wire::Page| {
         // SAFETY: The device is pinned and the allocator returned a private block.
         unsafe { batch.queue_metadata(sb, offset, page) }
     };
-    let root = pack_attribute_runs(
-        geometry, &records, rows.leaves.as_deref().ok_or(euclean())?, insertion,
-        pages.first_mut().ok_or(euclean())?, &mut reserve, &mut put,
+    let local = stage_attribute_path(
+        root, geometry, inode, &edit, pages,
+        &mut |offset, page| {
+            // SAFETY: The device and the current tree stay pinned through staging.
+            kernel::error::to_result(unsafe { cfs_read_bytes(sb, offset, page.as_mut_ptr(), PAGE) })
+        },
+        &mut || offsets.next().ok_or(ENOSPC), &mut put,
     )?;
+    let root = if let Some(root) = local {
+        root
+    } else {
+        drop(offsets);
+        let mut rows = AttributeRows { leaves: Some(KVVec::new()), ..Default::default() };
+        let mut found = false;
+        rows.load(sb, root, geometry, pages, |entry| {
+            let matches = entry.key() == (inode, edit.name);
+            found |= matches;
+            !matches
+        })?;
+        if edit.create && found {
+            return Err(EEXIST);
+        }
+        if (edit.replace || (edit.value.is_none() && !attribute_page::is_acl(edit.name))) && !found {
+            return Err(enodata());
+        }
+
+        // SAFETY: The caller owns the published free ranges until the transaction completes.
+        external = unsafe {
+            stage_attribute_values(sb, mount, inode, edit.value.map(|value| (edit.name, value)), &mut rows)?
+        };
+        let mut records = rows.records()?;
+        let insertion = if edit.value.is_some() {
+            // The tree walk preserves key order. Only the replacement was appended.
+            let last = records.len() - 1;
+            let key = records[last].key();
+            let slot = records[..last].partition_point(|record| record.key() < key);
+            records[slot..].rotate_right(1);
+            Some(slot)
+        } else {
+            None
+        };
+        offsets = indexed_write_gaps(gaps, &external).flat_map(blocks);
+        pack_attribute_runs(
+            geometry, &records, rows.leaves.as_deref().ok_or(euclean())?, insertion,
+            pages.first_mut().ok_or(euclean())?, &mut || offsets.next().ok_or(ENOSPC), &mut put,
+        )?
+    };
+    let mut reserve = || offsets.next().ok_or(ENOSPC);
     let inode_root = edit_inode_tree(
         mount, geometry, inode, true, |record| *record = updated, pages,
         |offset, page| {
