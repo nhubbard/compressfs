@@ -1353,11 +1353,11 @@ static void cfs_packed_write_end_io(struct bio *bio)
 	complete(bio->bi_private);
 }
 
-int cfs_write_packed(struct super_block *sb, u64 offset, const u8 *src, size_t len,
+static int cfs_write_packed_window(struct super_block *sb, u64 offset, const u8 *src, size_t len,
 		     const struct cfs_write_segment *metadata, size_t count)
 {
 	struct cfs_sb *s = sb->s_fs_info;
-	u64 capacity = bdev_nr_bytes(sb->s_bdev), start = ktime_get_ns(), elapsed, metadata_ns = 0;
+	u64 start = ktime_get_ns(), elapsed, metadata_ns = 0;
 	struct buffer_head *buffers[CFS_WRITE_BATCH_BLOCKS];
 	unsigned int within = offset % CFS_BLOCK, blocks, locked = 0;
 	size_t consumed = 0;
@@ -1366,20 +1366,7 @@ int cfs_write_packed(struct super_block *sb, u64 offset, const u8 *src, size_t l
 	struct blk_plug plug;
 	int ret, metadata_ret = 0;
 
-	if (!cfs_can_write_packed(sb) || (offset | len) % SECTOR_SIZE || !len ||
-	    offset > capacity || len > capacity - offset ||
-	    len > CFS_WRITE_BATCH_BLOCKS * CFS_BLOCK - within)
-		return -EINVAL;
 	blocks = DIV_ROUND_UP(within + len, CFS_BLOCK);
-	/* The metadata writer must never pin one of our locked buffers. */
-	for (size_t i = 0; i < count; i++) {
-		u64 first = offset / CFS_BLOCK;
-		u64 block = metadata[i].offset / CFS_BLOCK;
-
-		if (metadata[i].len != CFS_BLOCK ||
-		    (block >= first && block - first < blocks))
-			return -EINVAL;
-	}
 	ret = cfs_pin_buffers(sb, offset / CFS_BLOCK, buffers, blocks, GFP_NOFS);
 	if (ret)
 		return ret;
@@ -1446,6 +1433,37 @@ release:
 	else
 		atomic64_add(len, &s->metrics[CFS_WRITE_BYTES]);
 	return ret ?: metadata_ret;
+}
+
+int cfs_write_packed(struct super_block *sb, u64 offset, const u8 *src, size_t len,
+		     const struct cfs_write_segment *metadata, size_t count)
+{
+	const size_t window = CFS_WRITE_BATCH_BLOCKS * CFS_BLOCK;
+	u64 capacity = bdev_nr_bytes(sb->s_bdev);
+
+	if (!cfs_can_write_packed(sb) || !len || (offset | len) % SECTOR_SIZE ||
+	    offset > capacity || len > capacity - offset)
+		return -EINVAL;
+	/* Metadata pages must be disjoint from the whole payload run. */
+	for (size_t i = 0; i < count; i++) {
+		u64 block = metadata[i].offset / CFS_BLOCK;
+
+		if (metadata[i].len != CFS_BLOCK ||
+		    (block >= offset / CFS_BLOCK && block <= (offset + len - 1) / CFS_BLOCK))
+			return -EINVAL;
+	}
+	while (len > window - offset % CFS_BLOCK) {
+		size_t part = window - offset % CFS_BLOCK;
+		int ret = cfs_write_packed_window(sb, offset, src, part, NULL, 0);
+
+		if (ret)
+			return ret;
+		offset += part;
+		src += part;
+		len -= part;
+	}
+	/* All earlier windows completed before the extent metadata is written. */
+	return cfs_write_packed_window(sb, offset, src, len, metadata, count);
 }
 
 bool cfs_indexed_ordered_slot(struct super_block *sb)

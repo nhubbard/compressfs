@@ -5848,8 +5848,8 @@ unsafe fn stage_packed_leaf_batch(
     edits: &mut KVVec<IndexedExtentEdit>,
 ) -> Result<Option<StagedIndexedChunk>> {
     const CHUNK: usize = format::CHUNK;
-    // Leave room for an unaligned first sector in the native write window.
-    const MAX_PAYLOAD: u64 = 63 * PAGE as u64;
+    const MAX_COPIED_PAYLOAD: u64 = 63 * PAGE as u64;
+    const MAX_BORROWED_PAYLOAD: u64 = 8 * CHUNK as u64;
     let current = mount.checkpoint;
     let length = input.len();
     let full_chunks = length / CHUNK;
@@ -5893,11 +5893,15 @@ unsafe fn stage_packed_leaf_batch(
         )
     };
     let mut total_bytes = 0;
+    let mut direct = true;
     let count = encoded.chunks.iter().take(path.same_leaf_prefix(eligible)).take_while(|frame| {
         let bytes = allocated_bytes(frame);
-        if total_bytes + bytes > MAX_PAYLOAD {
+        let can_borrow = direct && frame.payload.is_none() && frame.stored as u64 == bytes;
+        let limit = if can_borrow { MAX_BORROWED_PAYLOAD } else { MAX_COPIED_PAYLOAD };
+        if total_bytes + bytes > limit {
             return false;
         }
+        direct = can_borrow;
         total_bytes += bytes;
         true
     }).count();
@@ -5964,23 +5968,30 @@ unsafe fn stage_packed_leaf_batch(
     if path.stage_leaf_tail(&replacements, plan.metadata()).is_err() {
         return Ok(None);
     }
-    let mut payload = Buffer::new(total_bytes as usize)?;
-    let mut at = 0;
-    for (index, frame) in encoded.chunks[..count].iter().enumerate() {
-        let bytes = allocated_bytes(frame) as usize;
-        let source = if let Some((buffer, _)) = &frame.payload {
-            &buffer.bytes()[..bytes]
-        } else {
-            let start = index * CHUNK;
-            &input[start..start + frame.stored]
-        };
-        payload.bytes_mut()[at..at + source.len()].copy_from_slice(source);
-        at += bytes;
-    }
+    let prefix = (count * CHUNK).min(length);
+    let mut combined;
+    let payload = if direct {
+        &input[..prefix]
+    } else {
+        combined = Buffer::new(total_bytes as usize)?;
+        let mut at = 0;
+        for (index, frame) in encoded.chunks[..count].iter().enumerate() {
+            let bytes = allocated_bytes(frame) as usize;
+            let source = if let Some((buffer, _)) = &frame.payload {
+                &buffer.bytes()[..bytes]
+            } else {
+                let start = index * CHUNK;
+                &input[start..start + frame.stored]
+            };
+            combined.bytes_mut()[at..at + source.len()].copy_from_slice(source);
+            at += bytes;
+        }
+        combined.bytes()
+    };
     let staged_pages = plan.metadata().len() + inode_reservations.len();
     let mut batch = IndexedWriteBatch::from_storage(
         IndexedBatchStorage::Borrowed(staging.get_mut(..staged_pages).ok_or(euclean())?),
-        Some((payload_range.start, payload.bytes())),
+        Some((payload_range.start, payload)),
     )?;
     let head = &mut pending[0];
     let extent_root = path.replace(
