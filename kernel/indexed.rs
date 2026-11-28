@@ -7224,8 +7224,7 @@ fn stage_directory_leaf_split<'a>(
     }
     let (page, rest) = pages.split_first_mut().ok_or(euclean())?;
     read(address, page)?;
-    let branch = Branch::decode(page, Index::Directory, geometry, address)?;
-    let child = branch.directory_child_slot(plan.lower).ok_or(euclean())?;
+    let (branch, child, _) = Branch::decode_directory_routes(page, geometry, address, plan.lower, None)?;
     let right = plan.rows[split];
     let lower = Key { number: right.parent, name: right.name };
     let sibling = if branch.level > 1 {
@@ -7340,13 +7339,9 @@ fn stage_directory_paths(
             }
         }
         read(address, page)?;
-        let branch = Branch::decode(page, Index::Directory, geometry, address)?;
-        let left = branch.directory_child_slot(plans[0].lower).ok_or(euclean())?;
-        let right = if plans.len() == 2 {
-            Some(branch.directory_child_slot(plans[1].lower).ok_or(euclean())?)
-        } else {
-            None
-        };
+        let (_, left, right) = Branch::decode_directory_routes(
+            page, geometry, address, plans[0].lower, plans.get(1).map(|plan| plan.lower),
+        )?;
         let split = right.filter(|right| right.address != left.address);
         let left_plans = if split.is_some() { &plans[..1] } else { plans };
         let Some((next_left, left_lower)) =

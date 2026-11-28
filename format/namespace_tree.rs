@@ -99,6 +99,16 @@ impl<'a> Branch<'a> {
         geometry: Geometry,
         address: u64,
     ) -> Result<Self, Invalid> {
+        Self::decode_with(page, index, geometry, address, |_, _| {})
+    }
+
+    fn decode_with(
+        page: &'a Page,
+        index: Index,
+        geometry: Geometry,
+        address: u64,
+        mut visit: impl FnMut(Child<'a>, usize),
+    ) -> Result<Self, Invalid> {
         let level = page[16];
         let count = usize::from(u16::from_le_bytes([page[18], page[19]]));
         if &page[..8] != MAGIC
@@ -124,6 +134,7 @@ impl<'a> Branch<'a> {
             {
                 return Err(Invalid("invalid namespace branch child"));
             }
+            visit(child, HEADER + records.len() - remaining.len());
             first.get_or_insert(child.lower);
             previous = Some(child.lower);
             remaining = next;
@@ -137,6 +148,46 @@ impl<'a> Branch<'a> {
             first: first.ok_or(Invalid("empty namespace branch"))?,
             last: previous.ok_or(Invalid("empty namespace branch"))?,
         })
+    }
+
+    /// Decode a directory branch and route up to two edits during the same pass.
+    #[allow(dead_code, reason = "used by the indexed kernel writer")]
+    pub(crate) fn decode_directory_routes(
+        page: &'a Page,
+        geometry: Geometry,
+        address: u64,
+        left: Key<'_>,
+        right: Option<Key<'_>>,
+    ) -> Result<(Self, BranchChildSlot, Option<BranchChildSlot>), Invalid> {
+        let two = right.is_some();
+        let mut keys = [Some(left), right];
+        let mut routes = [None, None];
+        let branch = Self::decode_with(page, Index::Directory, geometry, address, |child, offset| {
+            for (key, route) in keys.iter_mut().zip(&mut routes) {
+                if let Some(target) = key {
+                    if child.lower <= *target {
+                        *route = Some(BranchChildSlot {
+                            address: child.address,
+                            first: offset == HEADER,
+                            offset,
+                            name_len: child.lower.name.len(),
+                            records_end: 0,
+                        });
+                    } else {
+                        *key = None;
+                    }
+                }
+            }
+        })?;
+        let [left, right] = routes.map(|route| route.map(|slot| BranchChildSlot {
+            records_end: HEADER + branch.records.len(),
+            ..slot
+        }));
+        let left = left.ok_or(Invalid("missing directory branch child"))?;
+        if two && right.is_none() {
+            return Err(Invalid("missing directory branch child"));
+        }
+        Ok((branch, left, right))
     }
 
     pub(crate) fn children(&self) -> impl Iterator<Item = Child<'a>> {
@@ -236,20 +287,6 @@ impl Branch<'_> {
             name_len: 0,
             records_end: HEADER + self.records.len(),
         }))
-    }
-
-    pub(crate) fn directory_child_slot(&self, key: Key<'_>) -> Option<BranchChildSlot> {
-        let mut offset = HEADER;
-        let mut slot = None;
-        for child in self.children().take_while(|child| child.lower <= key) {
-            slot = Some(BranchChildSlot {
-                address: child.address, first: offset == HEADER, offset,
-                name_len: child.lower.name.len(),
-                records_end: HEADER + self.records.len(),
-            });
-            offset += PREFIX + child.lower.name.len();
-        }
-        slot
     }
 }
 
@@ -775,8 +812,7 @@ mod tests {
         }).collect();
         let mut page = [0; PAGE_SIZE];
         Branch::encode(&mut page, Index::Directory, geometry, root, 1, &children).unwrap();
-        let first = Branch::decode(&page, Index::Directory, geometry, root).unwrap()
-            .directory_child_slot(children[0].lower).unwrap();
+        let (_, first, _) = Branch::decode_directory_routes(&page, geometry, root, children[0].lower, None).unwrap();
         let grown = Key { number: 1, name: b"a-longer-directory-separator" };
         let replacement = start + 255 * PAGE_SIZE as u64;
         assert!(!directory_children_fit(&[(first, replacement, Some(grown))]));
@@ -787,9 +823,12 @@ mod tests {
 
         children.truncate(3);
         Branch::encode(&mut page, Index::Directory, geometry, root, 1, &children).unwrap();
-        let branch = Branch::decode(&page, Index::Directory, geometry, root).unwrap();
-        let first = branch.directory_child_slot(children[0].lower).unwrap();
-        let last = branch.directory_child_slot(children[2].lower).unwrap();
+        let (_, first, last) = Branch::decode_directory_routes(
+            &page, geometry, root, children[0].lower, Some(children[2].lower),
+        ).unwrap();
+        let last = last.unwrap();
+        assert_eq!(first.address, children[0].address);
+        assert_eq!(last.address, children[2].address);
         let last_address = replacement - PAGE_SIZE as u64;
         retarget_namespace_children(&mut page, geometry, root, successor,
             &[(first, replacement, Some(grown)), (last, last_address, None)]).unwrap();
