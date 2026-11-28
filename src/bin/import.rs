@@ -563,10 +563,10 @@ fn walk(
     source: &Path,
     target: &Path,
     stopped: &AtomicBool,
-    mut visit: impl FnMut(Entry, fs::FileType) -> Result<()>,
+    mut visit: impl FnMut(Entry, fs::FileType, bool) -> Result<bool>,
 ) -> Result<()> {
-    let mut stack = vec![(fs::read_dir(source)?, target.to_owned())];
-    while let Some((children, parent)) = stack.last_mut() {
+    let mut stack = vec![(fs::read_dir(source)?, target.to_owned(), true)];
+    while let Some((children, parent, parent_exists)) = stack.last_mut() {
         if stopped.load(Relaxed) {
             break;
         }
@@ -585,10 +585,10 @@ fn walk(
             let children = fs::read_dir(&entry.source)
                 .map_err(|error| format!("{}: {error}", entry.source.display()))?;
             let target = entry.target.clone();
-            visit(entry, kind)?;
-            stack.push((children, target));
+            let exists = visit(entry, kind, *parent_exists)?;
+            stack.push((children, target, exists));
         } else if kind.is_file() || kind.is_symlink() {
-            visit(entry, kind)?;
+            visit(entry, kind, *parent_exists)?;
         } else {
             return Err(format!("{}: unsupported file type", entry.source.display()).into());
         }
@@ -620,9 +620,16 @@ fn scan(
         source,
         target,
         &AtomicBool::new(false),
-        |mut entry, kind| {
-            let existing = destination_metadata(&entry.target)
-                .map_err(|error| format!("{}: {error}", entry.target.display()))?;
+        |mut entry, kind, parent_exists| {
+            // A directory absent at scan time has no descendants to look up.
+            // The copy phase still checks for names created after the scan.
+            let existing = if parent_exists {
+                destination_metadata(&entry.target)
+                    .map_err(|error| format!("{}: {error}", entry.target.display()))?
+            } else {
+                None
+            };
+            let exists = existing.is_some();
             if kind.is_dir() {
                 if existing.is_some_and(|metadata| !settings.skip_existing || !metadata.is_dir()) {
                     return Err(
@@ -657,7 +664,7 @@ fn scan(
                     manifest.entries.push(ManifestEntry::File(entry));
                 }
             }
-            Ok(())
+            Ok(exists)
         },
     )?;
     Ok(manifest)
@@ -852,14 +859,14 @@ fn import(
                     }
                 }
             } else {
-                walk(source, target, &stopped, |entry, kind| {
+                walk(source, target, &stopped, |entry, kind, _| {
                     if kind.is_dir() {
                         create_directory(&entry, settings.skip_existing, &mut directories)?;
                     } else {
                         progress.discovered.fetch_add(1, Relaxed);
                         to_read.send(entry)?;
                     }
-                    Ok(())
+                    Ok(true)
                 })?;
             }
             Ok(())
