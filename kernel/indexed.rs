@@ -6973,7 +6973,7 @@ fn stage_inode_paths(
     current_root: u64,
     geometry: extent_wire::Geometry,
     updates: &[InodeRecord],
-    append: Option<InodeRecord>,
+    append: Option<(InodeRecord, bool)>,
     remove: Option<u64>,
     pages: &mut [extent_wire::Page],
     mut read: impl FnMut(u64, &mut extent_wire::Page) -> Result,
@@ -6991,7 +6991,7 @@ fn stage_inode_paths(
         address: u64,
         level: Option<u8>,
         updates: &[InodeRecord],
-        append: Option<InodeRecord>,
+        append: Option<(InodeRecord, bool)>,
         remove: Option<u64>,
         geometry: extent_wire::Geometry,
         pages: &mut [extent_wire::Page],
@@ -7006,6 +7006,50 @@ fn stage_inode_paths(
             let height = branch.level;
             if level.is_some_and(|level| level != height) {
                 return Err(euclean());
+            }
+            // A non-splitting append leaves the separators intact. Retarget
+            // only the right edge and the optional parent timestamp path.
+            if let (Some((record, true)), None, [] | [_]) = (append, remove, updates) {
+                let (tail_lower, tail) = branch.inode_child_slot(u64::MAX).ok_or(euclean())?;
+                let first = branch.children().next().ok_or(euclean())?.lower.number;
+                let parent = updates.first()
+                    .map(|row| branch.inode_child_slot(row.number).ok_or(euclean()))
+                    .transpose()?;
+                let mut edits = [(tail, 0, None); 2];
+                let mut count = 0;
+                let mut tail_updates = updates;
+                if let Some((parent_lower, parent)) = parent.filter(|(lower, _)| *lower != tail_lower) {
+                    let edited = descend(
+                        parent.address, Some(height - 1), updates, None, None,
+                        geometry, rest, read, reserve, put,
+                    )?;
+                    let left = edited.left.ok_or(euclean())?;
+                    if edited.first != parent_lower || left.lower.number != parent_lower || edited.right.is_some() {
+                        return Err(euclean());
+                    }
+                    edits[0] = (parent, left.address, None);
+                    count += 1;
+                    tail_updates = &[];
+                }
+                let edited = descend(
+                    tail.address, Some(height - 1), tail_updates, Some((record, true)), None,
+                    geometry, rest, read, reserve, put,
+                )?;
+                let left = edited.left.ok_or(euclean())?;
+                if edited.first != tail_lower || left.lower.number != tail_lower || edited.right.is_some() {
+                    return Err(euclean());
+                }
+                edits[count] = (tail, left.address, None);
+                let replacement = reserve()?;
+                namespace_tree::retarget_namespace_children(
+                    page, geometry, address, replacement, &edits[..=count],
+                )?;
+                put(replacement, page)?;
+                let lower = Key { number: first, name: &[] };
+                return Ok(NodeEdit {
+                    first, level: height,
+                    left: Some(Child { lower, address: replacement }), right: None,
+                });
             }
             // Replacing existing records under one child preserves all
             // separators. Keep the other branch rows in their wire format.
@@ -7103,6 +7147,7 @@ fn stage_inode_paths(
         if level.is_some_and(|level| level != 0) {
             return Err(euclean());
         }
+        let append = append.map(|(record, _)| record);
         let leaf = InodeLeaf::decode(page, address, START, geometry.capacity).map_err(|_| euclean())?;
         let first = leaf.records().next().ok_or(euclean())?.number;
         if append.is_some_and(|inode| {
@@ -7656,7 +7701,7 @@ impl InodeScanDevice {
         root: u64,
         geometry: extent_wire::Geometry,
         updates: &[InodeRecord],
-        append: Option<InodeRecord>,
+        append: Option<(InodeRecord, bool)>,
         remove: Option<u64>,
         scratch: &mut [extent_wire::Page],
         reserve: impl FnMut() -> Result<u64>,
@@ -7701,6 +7746,12 @@ unsafe fn stage_namespace(
     readback: Option<(&[InodeRecord], &mut Option<NamespacePathReadback>)>,
 ) -> Result<(u64, u64, Option<u64>, Option<DirectorySplit>)> {
     let current = mount.checkpoint;
+    let classify_append = |record| {
+        let fits = mount.inodes.len().checked_sub(1).is_some_and(|last| {
+            inode_leaf_range(mount, last).len() < inode_page::MAX_RECORDS
+        });
+        (record, fits)
+    };
     let geometry = extent_wire::Geometry::new(START, current.capacity, current.sequence)?;
     let pack_start = super::monotonic::now_ns();
     let pages = scratch.bytes_mut().as_chunks_mut::<PAGE>().0;
@@ -7724,9 +7775,10 @@ unsafe fn stage_namespace(
                 };
                 Ok((geometry, view, *records))
             }).transpose()?;
+            let append = append.map(classify_append);
             let ((inode_root, inode_staged, inode_readback), (directory_root, split, directory_staged, directory_readback)) =
                 indexed_parallel(sb, false,
-                || device.stage_namespace_path(current.inode_root, geometry, updates, *append, *remove, inode, reserve, verify),
+                || device.stage_namespace_path(current.inode_root, geometry, updates, append, *remove, inode, reserve, verify),
                 || {
                     let (pages, staging) = directory.split_at_mut(WALK_PAGES);
                     let mut batch = IndexedWriteBatch::from_storage(IndexedBatchStorage::Borrowed(staging), None)?;
@@ -7789,7 +7841,7 @@ unsafe fn stage_namespace(
             pack_inodes(mount, geometry, inodes, &mut pages[0], &mut reserve, &mut put)?
         }
         NamespaceInodes::Paths { updates, append, remove } => {
-            stage_inode_paths(current.inode_root, geometry, updates, append, remove, pages,
+            stage_inode_paths(current.inode_root, geometry, updates, append.map(classify_append), remove, pages,
                 &mut read, &mut reserve, &mut put)?
         }
     };
