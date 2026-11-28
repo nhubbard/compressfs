@@ -3410,6 +3410,9 @@ fn load_namespace(
             mount.next_spare_matches.truncate(0);
         }
     }
+    if let Some(candidates) = &mut mount.recompressible_offsets {
+        candidates.sort_unstable();
+    }
     Ok((mount, claims))
 }
 
@@ -4631,11 +4634,6 @@ struct IndexedAttributeEdits {
     space: PagedSpace,
 }
 
-struct RecompressCandidateUpdate {
-    offsets: KVVec<u64>,
-    replace: bool,
-}
-
 struct IndexedWriteEdits {
     parent_fixups: KVVec<(usize, core::num::NonZeroU32)>,
     claim_patch: KVVec<ClaimSegment>,
@@ -4644,7 +4642,7 @@ struct IndexedWriteEdits {
     metadata: IndexedAttributeEdits,
     totals: Option<(u64, u64)>,
     orphan_bytes: u64,
-    candidates: Option<RecompressCandidateUpdate>,
+    candidates: Option<SortedIndexEdit<u64>>,
 }
 
 enum IndexedChanges {
@@ -5006,36 +5004,19 @@ fn update_write_recompress_candidates(
     mount: &mut IndexedMount,
     edits: &[IndexedExtentEdit],
     linked: bool,
-) -> Result<Option<RecompressCandidateUpdate>> {
-    // A one-block payload cannot save an allocation block by recompression.
-    let candidate = |claim: PagedClaim| claim.allocated() > PAGE as u64;
-    let added = || edits.iter().filter_map(|edit| edit.payload).filter(|&claim| linked && candidate(claim));
-    let replace = edits.iter().any(|edit| edit.replaced.is_some_and(candidate));
-    let additions = added().count();
-    if !replace && additions == 0 {
+) -> Result<Option<SortedIndexEdit<u64>>> {
+    // Unlinked inodes and one-block payloads never enter the scan index.
+    let candidate = |claim: &PagedClaim| claim.allocated() > PAGE as u64;
+    if !linked || edits.iter().all(|edit| {
+        edit.payload.as_ref().is_none_or(|claim| !candidate(claim))
+            && edit.replaced.as_ref().is_none_or(|claim| !candidate(claim))
+    }) {
         return Ok(None);
     }
+    let removed = edits.iter().filter_map(|edit| edit.replaced.filter(candidate).map(|claim| claim.offset));
+    let added = edits.iter().filter_map(|edit| edit.payload.filter(candidate).map(|claim| claim.offset));
     let prior = mount.recompressible_offsets.as_mut().ok_or(euclean())?;
-    let capacity = if replace {
-        prior.len().checked_add(additions).ok_or(EOVERFLOW)?
-    } else {
-        // Reserve capacity on the verified list, without changing its
-        // contents until the new checkpoint is durable.
-        prior.reserve(additions, GFP_KERNEL)?;
-        additions
-    };
-    let mut offsets = KVVec::with_capacity(capacity, GFP_KERNEL)?;
-    if replace {
-        for &offset in prior.iter() {
-            if !edits.iter().any(|edit| edit.replaced.is_some_and(|old| old.offset == offset)) {
-                offsets.push(offset, GFP_KERNEL)?;
-            }
-        }
-    }
-    for claim in added() {
-        offsets.push(claim.offset, GFP_KERNEL)?;
-    }
-    Ok(Some(RecompressCandidateUpdate { offsets, replace }))
+    SortedIndexEdit::prepare_by(prior, removed, added, |offset| offset).map(Some)
 }
 
 fn install_inode_checkpoint(
@@ -5642,14 +5623,8 @@ unsafe extern "C" fn cfs_apply_update_indexed(
                 mount.totals = write.totals;
                 mount.orphans.allocated_bytes = write.orphan_bytes;
                 if let Some(candidates) = write.candidates {
-                    if candidates.replace {
-                        mount.recompressible_offsets = Some(candidates.offsets);
-                    } else {
-                        let live = mount.recompressible_offsets.as_mut()
-                            .expect("verified recompression candidate list");
-                        live.extend_from_slice(&candidates.offsets, GFP_KERNEL)
-                            .expect("reserved recompression candidate slots");
-                    }
+                    candidates.apply(mount.recompressible_offsets.as_mut()
+                        .expect("verified recompression candidate list"));
                 }
             }
             IndexedChanges::Reclaim { gaps, space } => {
@@ -8774,21 +8749,34 @@ impl InodeScanDevice {
     }
 }
 
-struct NamespaceClaimEdit {
+type NamespaceClaimEdit = SortedIndexEdit<PagedClaim>;
+
+struct SortedIndexEdit<T> {
     removed: KVVec<usize>,
     // Positions in the compacted list, before any insertions.
-    inserted: KVVec<(usize, PagedClaim)>,
+    inserted: KVVec<(usize, T)>,
 }
 
-impl NamespaceClaimEdit {
+impl SortedIndexEdit<PagedClaim> {
     fn prepare(
         prior: &mut KVVec<PagedClaim>,
         removed: impl Iterator<Item = PagedClaim>,
         added: impl ExactSizeIterator<Item = PagedClaim>,
     ) -> Result<Self> {
+        Self::prepare_by(prior, removed, added, |claim| claim.offset)
+    }
+}
+
+impl<T: Copy + Eq> SortedIndexEdit<T> {
+    fn prepare_by(
+        prior: &mut KVVec<T>,
+        removed: impl Iterator<Item = T>,
+        added: impl Iterator<Item = T>,
+        key: impl Fn(T) -> u64,
+    ) -> Result<Self> {
         let mut slots = KVVec::new();
         for claim in removed {
-            let slot = prior.binary_search_by_key(&claim.offset, |row| row.offset)
+            let slot = prior.binary_search_by_key(&key(claim), |&row| key(row))
                 .map_err(|_| euclean())?;
             if prior[slot] != claim {
                 return Err(euclean());
@@ -8799,19 +8787,20 @@ impl NamespaceClaimEdit {
         if slots.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(euclean());
         }
-        let mut inserted = KVVec::with_capacity(added.len(), GFP_KERNEL)?;
+        let mut inserted = KVVec::with_capacity(added.size_hint().0, GFP_KERNEL)?;
         for claim in added {
-            let slot = prior.partition_point(|old| old.offset < claim.offset);
+            let offset = key(claim);
+            let slot = prior.partition_point(|&old| key(old) < offset);
             let retired = slots.partition_point(|&old| old < slot);
-            if prior.get(slot).is_some_and(|old| old.offset == claim.offset)
+            if prior.get(slot).is_some_and(|&old| key(old) == offset)
                 && slots.get(retired) != Some(&slot)
             {
                 return Err(euclean());
             }
             inserted.push((slot - retired, claim), GFP_KERNEL)?;
         }
-        inserted.sort_unstable_by_key(|(_, claim)| claim.offset);
-        if inserted.windows(2).any(|pair| pair[0].1.offset == pair[1].1.offset) {
+        inserted.sort_unstable_by_key(|&(_, claim)| key(claim));
+        if inserted.windows(2).any(|pair| key(pair[0].1) == key(pair[1].1)) {
             return Err(euclean());
         }
         prior.reserve(inserted.len().saturating_sub(slots.len()), GFP_KERNEL)?;
@@ -8819,7 +8808,7 @@ impl NamespaceClaimEdit {
     }
 
 
-    fn apply(self, live: &mut KVVec<PagedClaim>) {
+    fn apply(self, live: &mut KVVec<T>) {
         // The predecessor stays intact until checkpoint publication.
         if !self.removed.is_empty() {
             let mut source = self.removed[0];
@@ -8836,7 +8825,7 @@ impl NamespaceClaimEdit {
         if !self.inserted.is_empty() {
             let mut source = live.len();
             let mut target = source + self.inserted.len();
-            live.resize(target, PagedClaim::node(0), GFP_KERNEL).expect("reserved namespace claims");
+            live.resize(target, self.inserted[0].1, GFP_KERNEL).expect("reserved index rows");
             for &(start, claim) in self.inserted.iter().rev() {
                 target -= source - start;
                 live.copy_within(start..source, target);
