@@ -4094,6 +4094,13 @@ fn merge_retained_gaps(
     merge_retained_gaps_with_spare(predecessor, shared_allocation, delta, payload, capacity, Default::default(), false, None)
 }
 
+fn reserve_gap_growth(gaps: &mut PagedGaps, needed: usize) -> Result {
+    let headroom = (needed / 32).clamp(32, 4096);
+    gaps.reserve(needed.saturating_add(headroom), GFP_KERNEL)
+        .or_else(|_| gaps.reserve(needed, GFP_KERNEL))?;
+    Ok(())
+}
+
 fn merge_retained_gaps_with_spare(
     predecessor: &[core::ops::Range<u64>],
     shared_allocation: impl Fn(&PagedClaim) -> bool,
@@ -4107,7 +4114,7 @@ fn merge_retained_gaps_with_spare(
     let capacity_needed = predecessor.len().checked_add(delta.added.len()).ok_or(EOVERFLOW)?;
     if retained.capacity() < capacity_needed {
         if predecessor.len() >= 1024 {
-            retained.reserve(capacity_needed, GFP_KERNEL)?;
+            reserve_gap_growth(&mut retained, capacity_needed)?;
         } else {
             retained = PagedGaps::with_capacity(capacity_needed, GFP_KERNEL)?;
         }
@@ -4194,7 +4201,7 @@ fn merge_retained_gaps_with_spare(
     let capacity_needed = retained.len().checked_add(delta.retired.len()).ok_or(EOVERFLOW)?;
     if successor.capacity() < capacity_needed {
         if predecessor.len() >= 1024 {
-            successor.reserve(capacity_needed, GFP_KERNEL)?;
+            reserve_gap_growth(&mut successor, capacity_needed)?;
         } else {
             successor = PagedGaps::with_capacity(capacity_needed, GFP_KERNEL)?;
         }
