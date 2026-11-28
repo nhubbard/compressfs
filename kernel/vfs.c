@@ -1365,35 +1365,59 @@ static int cfs_write_packed_window(struct super_block *sb, u64 offset, const u8 
 	struct bio *bio;
 	struct blk_plug plug;
 	int ret, metadata_ret = 0;
+	bool direct = len >= 128 * 1024 && IS_ALIGNED((unsigned long)src, SECTOR_SIZE);
 
 	blocks = DIV_ROUND_UP(within + len, CFS_BLOCK);
 	ret = cfs_pin_buffers(sb, offset / CFS_BLOCK, buffers, blocks, GFP_NOFS);
 	if (ret)
 		return ret;
-	bio = bio_alloc(sb->s_bdev, blocks, REQ_OP_WRITE | REQ_SYNC, GFP_NOFS);
+	bio = bio_alloc(sb->s_bdev, max_t(unsigned int, blocks,
+			direct ? bio_add_max_vecs((void *)src, len) : 0),
+			REQ_OP_WRITE | REQ_SYNC, GFP_NOFS);
 	if (!bio) {
 		ret = -ENOMEM;
 		goto release;
 	}
 	bio->bi_iter.bi_sector = offset >> SECTOR_SHIFT;
-
 	while (locked < blocks) {
 		struct buffer_head *bh = buffers[locked++];
-		unsigned int bytes = min_t(size_t, len - consumed, CFS_BLOCK - within);
 
 		lock_buffer(bh);
-		if (buffer_dirty(bh) ||
-		    !bio_add_folio(bio, bh->b_folio, bytes, bh_offset(bh) + within)) {
+		if (buffer_dirty(bh)) {
+			ret = -EIO;
+			goto unlock;
+		}
+		direct = direct && !buffer_uptodate(bh);
+	}
+
+	if (direct) {
+		/* The caller owns this kernel buffer until completion. The locked
+		 * cache buffers are already invalid and stay invalid.
+		 */
+		if (is_vmalloc_addr(src)) {
+			if (!bio_add_vmalloc(bio, (void *)src, len)) {
+				ret = -EIO;
+				goto unlock;
+			}
+		} else {
+			bio_add_virt_nofail(bio, (void *)src, len);
+		}
+		goto submit;
+	}
+	/* Write only reserved sectors. Other sectors can belong to either root.
+	 * A partially initialized cache buffer stays invalid until read back.
+	 */
+	for (unsigned int i = 0; i < blocks; i++) {
+		struct buffer_head *bh = buffers[i];
+		unsigned int bytes = min_t(size_t, len - consumed, CFS_BLOCK - within);
+
+		if (!bio_add_folio(bio, bh->b_folio, bytes, bh_offset(bh) + within)) {
 			ret = -EIO;
 			goto unlock;
 		}
 		consumed += bytes;
 		within = 0;
 	}
-
-	/* Write only reserved sectors. Other sectors can belong to either root.
-	 * A partially initialized cache buffer stays invalid until read back.
-	 */
 	within = offset % CFS_BLOCK;
 	consumed = 0;
 	for (unsigned int i = 0; i < blocks; i++) {
@@ -1403,6 +1427,7 @@ static int cfs_write_packed_window(struct super_block *sb, u64 offset, const u8 
 		consumed += bytes;
 		within = 0;
 	}
+submit:
 	/* Wait for both writes before allowing checkpoint publication. */
 	bio->bi_private = &done;
 	bio->bi_end_io = cfs_packed_write_end_io;
