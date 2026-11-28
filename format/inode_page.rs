@@ -243,9 +243,13 @@ pub(crate) fn update_record(
     start: u64,
     capacity: u64,
     number: u64,
+    validate: impl FnOnce(&InodeLeaf<'_>) -> bool,
     edit: &mut impl FnMut(&mut InodeRecord),
 ) -> Result<bool, InvalidInodePage> {
     let leaf = InodeLeaf::decode(page, address, start, capacity)?;
+    if !validate(&leaf) {
+        return Err(InvalidInodePage);
+    }
     let Ok(index) = leaf.find(number) else {
         return Ok(false);
     };
@@ -295,6 +299,27 @@ mod tests {
     };
 
     #[test]
+    fn inode_update_rejected_by_the_caller_preserves_the_leaf() {
+        let mut page = [0; PAGE_SIZE];
+        InodeLeaf::encode(&mut page, START, START, SIZE, &[FILE]).unwrap();
+        let original = page;
+        assert!(update_record(
+            &mut page,
+            START,
+            START,
+            SIZE,
+            FILE.number,
+            |leaf| {
+                assert_eq!(leaf.lookup(FILE.number), Some(FILE));
+                false
+            },
+            &mut |_| panic!("rejected leaf reached the edit"),
+        )
+        .is_err());
+        assert_eq!(page, original);
+    }
+
+    #[test]
     fn inode_leaf_lookup_handles_sparse_keys_and_orphans() {
         let orphan = InodeRecord {
             number: u64::MAX - 1,
@@ -339,7 +364,7 @@ mod tests {
         InodeLeaf::encode(&mut page, START, START, SIZE, &[stamped]).unwrap();
         assert_eq!(&page[..8], MAGIC);
         assert!(
-            update_record(&mut page, START, START, SIZE, FILE.number, &mut |inode| {
+            update_record(&mut page, START, START, SIZE, FILE.number, |_| true, &mut |inode| {
                 inode.uid = 900;
             })
             .unwrap()
@@ -376,6 +401,7 @@ mod tests {
             START,
             SIZE,
             records[index].number,
+            |_| true,
             &mut |inode| inode.mtime_ns = -123_456,
         )
         .unwrap());
@@ -410,7 +436,7 @@ mod tests {
         assert!(!leaf.fits_timestamps());
         let original = page;
         assert!(
-            update_record(&mut page, START, START, SIZE, 2, &mut |inode| {
+            update_record(&mut page, START, START, SIZE, 2, |_| true, &mut |inode| {
                 inode.mtime_ns = 1;
             })
             .is_err()

@@ -662,19 +662,16 @@ pub(crate) fn update_inode<E: From<Invalid>>(
             if reference.level.is_some_and(|level| level != 0) {
                 return Err(Invalid("inode leaf level mismatch").into());
             }
-            let leaf =
-                InodeLeaf::decode(page, reference.address, geometry.start, geometry.capacity)
-                    .map_err(|_| Invalid("invalid inode leaf"))?;
-            reference.validate_leaf(leaf.records().map(|inode| Key {
-                number: inode.number,
-                name: &[],
-            }))?;
             if !super::inode_page::update_record(
                 page,
                 reference.address,
                 geometry.start,
                 geometry.capacity,
                 update.number,
+                |leaf| reference.validate_leaf(leaf.records().map(|inode| Key {
+                    number: inode.number,
+                    name: &[],
+                })).is_ok(),
                 edit,
             )
             .map_err(|_| Invalid("invalid inode record update"))?
