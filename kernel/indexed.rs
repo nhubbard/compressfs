@@ -5808,7 +5808,7 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
         let punch_tail = offset < payload_end && punch_end >= payload_end;
         let remove_tail = shrink_tail || punch_tail;
         let interior_punch = punch_end < payload_end
-            && offset.div_ceil(chunk) < punch_end / chunk;
+            && offset.div_ceil(chunk) < punch_end.div_ceil(chunk);
         let mut whole_punch = local_edit && (interior_punch || (punch_tail && offset != 0));
         if whole_punch {
             let page = &mut scratch.bytes_mut().as_chunks_mut::<PAGE>().0[0];
@@ -5824,11 +5824,11 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
                 let key = (number, u32::try_from(offset / chunk).map_err(|_| EFBIG)?);
                 whole_punch = lookup(key, page)?.is_none_or(|extent| u64::from(extent.visible) <= offset % chunk);
             }
-            // A partial trailing chunk must have no mapped bytes in the
-            // hole. Tail punches already cover the last visible byte.
+            // Include the trailing chunk only when the hole covers its
+            // entire visible mapping. Tail punches already cover it.
             if whole_punch && interior_punch && !punch_end.is_multiple_of(chunk) {
                 let key = (number, u32::try_from(punch_end / chunk).map_err(|_| EFBIG)?);
-                whole_punch = lookup(key, page)?.is_none();
+                whole_punch = lookup(key, page)?.is_none_or(|extent| u64::from(extent.visible) <= punch_end % chunk);
             }
         }
         if local_edit && (shrink_tail || whole_punch) {
@@ -5836,7 +5836,7 @@ unsafe extern "C" fn cfs_prepare_resize_indexed(
             let last = if remove_tail {
                 u32::MAX
             } else {
-                u32::try_from(punch_end / chunk - 1).map_err(|_| EFBIG)?
+                u32::try_from(punch_end.div_ceil(chunk) - 1).map_err(|_| EFBIG)?
             };
             let size = if shrink_tail { offset } else { inode.size };
             let expected = InodeRecord { size, mtime_ns: now_ns, ctime_ns: now_ns, ..inode };
