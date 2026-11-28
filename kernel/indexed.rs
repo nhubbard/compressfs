@@ -177,6 +177,7 @@ struct DirectoryCursor {
 type InodeBranches = KVVec<KVVec<NamespaceBranch>>;
 type NamespaceBranches = [KVVec<NamespaceBranch>; namespace_tree::MAX_LEVEL as usize];
 
+#[derive(Clone, Copy)]
 struct NamespaceBranch {
     first_entry: usize,
     address: u64,
@@ -1560,9 +1561,13 @@ fn local_inode_retirement(mount: &IndexedMount, index: usize) -> bool {
     const MAX_SHIFTED_INODES: usize = 256;
     let leaf = inode_leaf_range(mount, index);
     let suffix = &mount.inodes[index + 1..];
-    // Keep the separator and tree shape. A shifted non-directory cannot
-    // be an ancestor referenced by another cached inode.
-    leaf.start < index && suffix.len() <= MAX_SHIFTED_INODES
+    // Preserve the surviving separators. A singleton leaf can disappear
+    // when its parent has an earlier child that keeps the parent's key.
+    let drop_leaf = leaf.len() == 1 && mount.inode_branches.get(1).is_some_and(|branches| {
+        let slot = branches.partition_point(|branch| branch.first_entry <= index);
+        slot.checked_sub(1).is_some_and(|slot| branches[slot].first_entry < index)
+    });
+    (leaf.start < index || drop_leaf) && suffix.len() <= MAX_SHIFTED_INODES
         && suffix.iter().all(|inode| !directory(inode.record))
 }
 
@@ -1654,6 +1659,7 @@ fn verify_indexed_write_inode(
     let mut old_path = [0; WALK_PAGES];
     let mut new_path = [0; WALK_PAGES];
     let height = usize::from(mount.inode_height);
+    let drop_leaf = kind == InodeDeltaKind::Retire && inode_leaf_range(mount, index).len() == 1;
     if height == 0 || height > WALK_PAGES {
         return Err(euclean());
     }
@@ -1715,6 +1721,9 @@ fn verify_indexed_write_inode(
             .last().ok_or(euclean())?;
         let mut children = new_branch.children();
         for prior in old_branch.children() {
+            if drop_leaf && level == 1 && prior.lower == selected.lower {
+                continue;
+            }
             let candidate = children.next().ok_or(euclean())?;
             if prior.lower == selected.lower {
                 if candidate.lower != prior.lower {
@@ -1727,6 +1736,19 @@ fn verify_indexed_write_inode(
         }
         if children.next().is_some() {
             return Err(euclean());
+        }
+        if drop_leaf && level == 1 {
+            if selected.lower.number != expected.number || selected.address != mount.inodes[index].leaf() {
+                return Err(euclean());
+            }
+            let leaves = &mount.inode_branches[0];
+            let slot = leaves.binary_search_by_key(&index, |leaf| leaf.first_entry).map_err(|_| euclean())?;
+            if leaves[slot].address != selected.address {
+                return Err(euclean());
+            }
+            old_path[depth + 1] = selected.address;
+            new = 0;
+            break;
         }
     }
     Ok(VerifiedInodeEdit {
@@ -4339,7 +4361,8 @@ unsafe fn prepare_indexed_write_delta(
             return Err(euclean());
         }
         let old_path = &verified.replaced[..verified.height];
-        let new_path = &verified.added[..verified.height];
+        let new_height = verified.height - usize::from(verified.leaf == 0);
+        let new_path = &verified.added[..new_height];
         let inode_pages = replace_inode_page_claims(mount, old_path, new_path)?;
         let mut removed = [PagedClaim::node(0); WALK_PAGES];
         let mut added = [PagedClaim::node(0); WALK_PAGES];
@@ -4350,7 +4373,7 @@ unsafe fn prepare_indexed_write_delta(
             *claim = PagedClaim::metadata(offset, Index::Inode as u32);
         }
         let removed = &mut removed[..verified.height];
-        let added = &mut added[..verified.height];
+        let added = &mut added[..new_height];
         sort_paged_claims(removed);
         sort_paged_claims(added);
 
@@ -4410,7 +4433,8 @@ unsafe fn prepare_indexed_write_delta(
         } else {
             mount.flatten_claim_segments(sb)?;
             let (current_claims, _) = mount.allocator.as_ref().ok_or(EROFS)?;
-            let mut capacity = current_claims.sorted.len();
+            let mut capacity = current_claims.sorted.len().checked_sub(old_path.len())
+                .and_then(|count| count.checked_add(new_path.len())).ok_or(euclean())?;
             for edit in edits {
                 capacity = capacity.checked_add(edit.reservation.metadata().len() + usize::from(edit.payload.is_some()))
                     .ok_or(EOVERFLOW)?
@@ -4508,8 +4532,16 @@ fn install_inode_checkpoint(
     let previous_sequence = mount.checkpoint.sequence;
     mount.checkpoint = next;
     mount.inode_pages = attrs.inode_pages;
-    if attrs.inode_path.len() == usize::from(mount.inode_height) {
-        for (level, &address) in mount.inode_branches.iter_mut().zip(attrs.inode_path.iter().rev()) {
+    let dropped_leaf = attrs.new_leaf == 0 && !attrs.inode_path.is_empty();
+    if attrs.inode_path.len() + usize::from(dropped_leaf) == usize::from(mount.inode_height) {
+        if dropped_leaf {
+            let leaves = &mut mount.inode_branches[0];
+            let slot = leaves.binary_search_by_key(&attrs.edited, |leaf| leaf.first_entry)
+                .expect("verified retired inode leaf");
+            leaves.copy_within(slot + 1.., slot);
+            leaves.truncate(leaves.len() - 1);
+        }
+        for (level, &address) in mount.inode_branches.iter_mut().skip(usize::from(dropped_leaf)).zip(attrs.inode_path.iter().rev()) {
             if let Some(slot) = level.partition_point(|branch| branch.first_entry <= attrs.edited).checked_sub(1) {
                 level[slot].address = address;
             }
@@ -4526,8 +4558,10 @@ fn install_inode_checkpoint(
     }
     let leaf = inode_leaf_range(mount, attrs.edited);
     mount.spare_inodes.advance(previous_sequence, next.sequence, leaf.clone());
-    for inode in &mut mount.inodes[leaf] {
-        inode.set_leaf(attrs.new_leaf);
+    if !dropped_leaf {
+        for inode in &mut mount.inodes[leaf] {
+            inode.set_leaf(attrs.new_leaf);
+        }
     }
     if let Some(inode) = appended {
         // Preparation reserved one slot in each vector under the
