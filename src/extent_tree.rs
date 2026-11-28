@@ -193,7 +193,7 @@ pub(crate) struct AllocationUsage {
 }
 
 impl AllocationUsage {
-    /// Verify unique payloads in physical order, batching contiguous stored bytes.
+    /// Verify unique payloads in physical order, batching across packed padding.
     pub(crate) fn verify_payloads(
         &self,
         sequences: [u64; 2],
@@ -215,13 +215,22 @@ impl AllocationUsage {
             group.clear();
             group.push(first);
             let start = first.2.offset;
-            let mut end = start + u64::from(first.2.stored);
+            let batch_boundary = |extent: Extent| {
+                if extent.alignment() == crate::extent_wire::PACKED_ALIGNMENT {
+                    extent.offset + extent.allocated()
+                } else {
+                    extent.offset + u64::from(extent.stored)
+                }
+            };
+            let mut last = first.2;
             while let Some(next) = payloads.next_if(|(_, _, extent)| {
-                extent.offset == end && end - start + u64::from(extent.stored) <= MAX_BATCH
+                extent.offset == batch_boundary(last)
+                    && extent.offset - start + u64::from(extent.stored) <= MAX_BATCH
             }) {
-                end += u64::from(next.2.stored);
+                last = next.2;
                 group.push(next);
             }
+            let end = last.offset + u64::from(last.stored);
             let len = (end - start) as usize;
             if packed.len() < len {
                 packed.resize(len, 0);
@@ -1687,6 +1696,41 @@ mod tests {
         assert_eq!(reads, [(2 * block, 2 * PAGE_SIZE), (2 * block, PAGE_SIZE), (3 * block, PAGE_SIZE)]);
         assert!(error.to_string().contains("checkpoint sequence 7, inode 3, chunk 1, byte offset 12288"));
         assert!(crate::indexed_check::recoverable(&error));
+    }
+
+    #[test]
+    fn packed_verification_batches_padding_and_preserves_payload_boundaries() {
+        let sector = crate::extent_wire::PACKED_ALIGNMENT;
+        let start = 2 * PAGE_SIZE as u64;
+        let mut usage = AllocationUsage::default();
+        for (chunk, offset) in [start, start + sector, start + 3 * sector].into_iter().enumerate() {
+            usage.occupied.insert(offset, Allocation {
+                end: offset + sector,
+                first_root: 0,
+                last_root: 0,
+                payload: Some(((3, chunk as u32), Extent {
+                    offset,
+                    generation: 1,
+                    stored: 12,
+                    logical: 12,
+                    visible: 12,
+                    codec: crate::extent_wire::PACKED_CODEC,
+                    crc: 0,
+                })),
+            });
+        }
+        let mut reads = Vec::new();
+        usage.verify_payloads([7, 7], |offset, bytes| {
+            reads.push((offset, bytes.len()));
+            for (index, byte) in bytes.iter_mut().enumerate() {
+                *byte = ((offset - start + index as u64) / sector) as u8;
+            }
+            Ok(())
+        }, |extent, bytes| {
+            assert_eq!(bytes, [((extent.offset - start) / sector) as u8; 12]);
+            Ok(())
+        }).unwrap();
+        assert_eq!(reads, [(start, sector as usize + 12), (start + 3 * sector, 12)]);
     }
 
     #[test]
