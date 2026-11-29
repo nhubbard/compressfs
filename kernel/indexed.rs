@@ -4,7 +4,7 @@ use super::{
     cfs_read_bytes, extent_wire, fill_paged_chunk, format, merge_paged_claims, merge_paged_claims_with_retained, sort_paged_claims,
     Buffer, Entry, FiemapExtent, MountInfo, PagedClaim, PagedClaims, PagedGaps, PagedSpace, ReadState,
 };
-use core::{ffi::c_void, mem::size_of, ptr, slice};
+use core::{ffi::{c_void, CStr}, mem::size_of, ptr, slice};
 use kernel::{
     alloc::{flags::{GFP_KERNEL, GFP_NOWAIT}, KBox, KVVec},
     init::InPlaceInit,
@@ -41,11 +41,31 @@ use inode_page::{InodeLeaf, InodeRecord};
 use namespace_tree::{Branch, Child, Index, Key};
 
 unsafe extern "C" {
+    fn cfs_debug_rust_stage(name: *const u8, entering: bool);
     fn cfs_can_write_packed(sb: *mut c_void) -> bool;
     fn cfs_write_packed(
         sb: *mut c_void, offset: u64, data: *const u8, len: usize,
         metadata: *const super::WriteSegment<'_>, count: usize,
     ) -> i32;
+}
+
+struct DebugStage(&'static CStr);
+
+impl DebugStage {
+    #[inline]
+    fn enter(name: &'static CStr) -> Self {
+        // SAFETY: The name is a static, NUL-terminated string.
+        unsafe { cfs_debug_rust_stage(name.as_ptr().cast(), true) };
+        Self(name)
+    }
+}
+
+impl Drop for DebugStage {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: The name is a static, NUL-terminated string.
+        unsafe { cfs_debug_rust_stage(self.0.as_ptr().cast(), false) };
+    }
 }
 
 const PAGE: usize = extent_wire::PAGE_SIZE;
@@ -5475,6 +5495,7 @@ unsafe extern "C" fn cfs_encode_indexed_write(
     merge: *mut IndexedWriteMerge,
     workspace: *mut *mut IndexedEncodeWorkspace,
 ) -> *mut EncodedIndexedWrite {
+    let _stage = DebugStage::enter(c"cfs_encode_indexed_write");
     const CHUNK: usize = format::CHUNK;
     let alignment = if packed_layout { extent_wire::PACKED_ALIGNMENT } else { PAGE as u64 };
     // SAFETY: C transfers the sole owner of this optional read result.
@@ -5891,6 +5912,7 @@ unsafe fn stage_packed_leaf_batch(
     gap_search: &mut PackedGapSearch,
     edits: &mut KVVec<IndexedExtentEdit>,
 ) -> Result<Option<StagedIndexedChunk>> {
+    let _stage = DebugStage::enter(c"stage_packed_leaf_batch");
     const CHUNK: usize = format::CHUNK;
     const MAX_COPIED_PAYLOAD: u64 = 63 * PAGE as u64;
     const MAX_BORROWED_PAYLOAD: u64 = 8 * CHUNK as u64;
@@ -6102,6 +6124,7 @@ unsafe extern "C" fn cfs_prepare_write_indexed(
     written: *mut usize,
     prepared: *mut *mut IndexedUpdate,
 ) -> i32 {
+    let _stage = DebugStage::enter(c"cfs_prepare_write_indexed");
     let within = (offset % format::CHUNK as u64) as usize;
     // The write iterator applies the configured limit before calling here.
     if length == 0 || length > MAX_INDEXED_WRITE_BATCH_CHUNKS * format::CHUNK - within {
@@ -6290,6 +6313,7 @@ unsafe extern "C" fn cfs_publish_update_indexed(
     prepared: *mut IndexedUpdate,
     failure_stage: *mut u32,
 ) -> i32 {
+    let _stage = DebugStage::enter(c"cfs_publish_update_indexed");
     // SAFETY: C owns the detached job and has reserved the publication slot.
     let staged = unsafe { &mut *prepared };
     let publish = || unsafe {
@@ -6349,6 +6373,7 @@ unsafe extern "C" fn cfs_apply_update_indexed(
     largest_free_range: *mut u64,
     published: bool,
 ) {
+    let _stage = DebugStage::enter(c"cfs_apply_update_indexed");
     // SAFETY: C transfers its owned job back exactly once.
     let staged = unsafe { KBox::from_raw(prepared) };
     let IndexedUpdate { next, changes, deferred_chunks, deferred_bytes, slot, .. } =
@@ -8759,6 +8784,7 @@ unsafe extern "C" fn cfs_prepare_indexed_name(
     inherited_acls: *const InheritedAcls,
     prepared: *mut *mut IndexedUpdate,
 ) -> i32 {
+    let _stage = DebugStage::enter(c"cfs_prepare_indexed_name");
     // SAFETY: The caller holds the exclusive snapshot lock and pins the mount.
     let mount = unsafe { &mut *metadata.cast::<IndexedMount>() };
     let pages = namespace_stage_pages()

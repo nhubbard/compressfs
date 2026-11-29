@@ -93,6 +93,7 @@ make module KDIR=/path/to/kernel/build KERNEL_RUSTC=/path/to/rustc
 
 - [Installation, formatting, and mounting](docs/usage.md#mount-a-partition)
 - [Importing from a libzstdio mount](docs/usage.md#import-from-a-libzstdio-mount)
+- [Reproducing a hardware-backed import in QEMU](docs/qemu-import-repro.md)
 - [QEMU tests and fault injection](docs/usage.md#build-the-module-and-run-the-vm-tests)
 - [Offline filesystem checks](docs/usage.md#offline-filesystem-checks)
 - [Architecture](docs/architecture.md) and [physical NVMe qualification](docs/nvme-qualification.md)

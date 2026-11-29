@@ -37,6 +37,7 @@
 #include <linux/seq_buf.h>
 #include <linux/seq_file.h>
 #include <linux/statfs.h>
+#include <linux/timer.h>
 #include <linux/uaccess.h>
 #include <linux/uio.h>
 #include <linux/unaligned.h>
@@ -292,7 +293,76 @@ struct cfs_indexed_encode_slot {
 	struct cfs_indexed_encode_workspace *workspace;
 };
 
+static bool debug_heartbeat;
+module_param(debug_heartbeat, bool, 0444);
+MODULE_PARM_DESC(debug_heartbeat, "Log lockless per-mount progress once per second");
+static bool debug_rust_stages;
+module_param(debug_rust_stages, bool, 0444);
+MODULE_PARM_DESC(debug_rust_stages, "Log indexed Rust stage entry and exit");
+static bool debug_function_trace;
+module_param(debug_function_trace, bool, 0644);
+MODULE_PARM_DESC(debug_function_trace, "Sample line-by-line payload claim traces");
+
+bool cfs_payload_trace_begin(bool conversion);
+void cfs_payload_trace_step(bool conversion, unsigned int line, const char *phase,
+			   const char *step, u64 value);
+void cfs_payload_trace_caller(bool conversion, const u8 *file, size_t len, unsigned int line);
+
+bool cfs_payload_trace_begin(bool conversion)
+{
+	static atomic_long_t next_check = ATOMIC_LONG_INIT(INITIAL_JIFFIES);
+	static atomic_long_t next_conversion = ATOMIC_LONG_INIT(INITIAL_JIFFIES);
+	atomic_long_t *next = conversion ? &next_conversion : &next_check;
+	unsigned long now;
+	long deadline;
+
+	if (!READ_ONCE(debug_function_trace))
+		return false;
+	now = jiffies;
+	deadline = atomic_long_read(next);
+	/* Claim one whole invocation per function per second across all CPUs. */
+	return time_after_eq(now, (unsigned long)deadline) &&
+		atomic_long_try_cmpxchg(next, &deadline, now + HZ);
+}
+
+void cfs_payload_trace_step(bool conversion, unsigned int line, const char *phase,
+			   const char *step, u64 value)
+{
+	if (READ_ONCE(debug_function_trace))
+		pr_notice("compressfs: payload %s:%u pid=%d %s %s value=%llu\n",
+			  conversion ? "as_payload" : "is_payload",
+			  line, task_pid_nr(current), phase, step, value);
+}
+
+void cfs_payload_trace_caller(bool conversion, const u8 *file, size_t len, unsigned int line)
+{
+	if (READ_ONCE(debug_function_trace))
+		pr_notice("compressfs: payload %s pid=%d caller=%.*s:%u\n",
+			  conversion ? "as_payload" : "is_payload",
+			  task_pid_nr(current), (int)min_t(size_t, len, 256), file, line);
+}
+
+void cfs_debug_rust_stage(const u8 *name, bool entering);
+void cfs_debug_rust_stage(const u8 *name, bool entering)
+{
+	if (debug_rust_stages)
+		pr_notice("compressfs: rust %s %s pid=%d\n",
+			  entering ? "enter" : "exit", name, task_pid_nr(current));
+}
+
 struct cfs_sb {
+	struct timer_list debug_timer;
+	atomic_t debug_jobs;
+	atomic_t debug_workers;
+	atomic_t debug_admission;
+	atomic64_t debug_publications;
+	pid_t debug_admission_owner;
+	unsigned long debug_admission_since;
+	const char *debug_admission_phase;
+	pid_t debug_prepare_pid;
+	const char *debug_prepare_caller;
+	pid_t debug_publish_pid;
+	const char *debug_publish_phase;
 	bool verify_allocations;
 	struct cfs_paged_space paged_space;
 	atomic64_t metrics[CFS_METRICS];
@@ -354,6 +424,31 @@ struct cfs_sb {
 	u8 *compress_output;
 	struct cfs_encoder *encoder;
 };
+
+static void cfs_debug_heartbeat(struct timer_list *timer)
+{
+	struct cfs_sb *s = timer_container_of(s, timer, debug_timer);
+	pid_t owner = READ_ONCE(s->debug_admission_owner);
+	unsigned long since = READ_ONCE(s->debug_admission_since);
+
+	pr_notice("compressfs (%s): heartbeat seq=%llu generation=%u foreground=%d admission_wait=%d admission_owner=%d admission_phase=%s admission_age_ms=%u prepare_pid=%d prepare_caller=%s publish_pid=%d publish_phase=%s private_slot=%d publications=%lld parallel_jobs=%d workers=%d writes=%lld write_windows=%lld recompress_runs=%lld checkpoint_error=%d\n",
+		  s->read.sb->s_id, READ_ONCE(s->commit.sequence),
+		  READ_ONCE(s->checkpoint_generation),
+		  atomic_read(&s->foreground), atomic_read(&s->debug_admission),
+		  owner, READ_ONCE(s->debug_admission_phase) ?: "idle",
+		  owner ? jiffies_to_msecs(jiffies - since) : 0,
+		  READ_ONCE(s->debug_prepare_pid),
+		  READ_ONCE(s->debug_prepare_caller) ?: "idle",
+		  READ_ONCE(s->debug_publish_pid),
+		  READ_ONCE(s->debug_publish_phase) ?: "idle",
+		  READ_ONCE(s->private_checkpoint), atomic64_read(&s->debug_publications),
+		  atomic_read(&s->debug_jobs), atomic_read(&s->debug_workers),
+		  atomic64_read(&s->metrics[CFS_INDEXED_WRITE_COMMITS]),
+		  atomic64_read(&s->metrics[CFS_WRITE_WINDOWS]),
+		  atomic64_read(&s->metrics[CFS_RECOMPRESS_RUNS]),
+		  READ_ONCE(s->checkpoint_error));
+	mod_timer(timer, jiffies + HZ);
+}
 
 struct cfs_mount_options {
 	bool verify_allocations;
@@ -456,9 +551,17 @@ static int cfs_publish_checkpoint(struct cfs_sb *s, struct cfs_prepared *prepare
 #define cfs_measure_indexed_prepare_time(s, prepare) ({ \
 	u64 cfs_prepare_start = ktime_get_ns(); \
 	int cfs_prepare_result; \
+	if (debug_heartbeat) { \
+		WRITE_ONCE((s)->debug_prepare_caller, __func__); \
+		WRITE_ONCE((s)->debug_prepare_pid, task_pid_nr(current)); \
+	} \
 	WRITE_ONCE((s)->indexed_prepare_task, current); \
 	cfs_prepare_result = (prepare); \
 	WRITE_ONCE((s)->indexed_prepare_task, NULL); \
+	if (debug_heartbeat) { \
+		WRITE_ONCE((s)->debug_prepare_pid, 0); \
+		WRITE_ONCE((s)->debug_prepare_caller, NULL); \
+	} \
 	atomic64_add(ktime_get_ns() - cfs_prepare_start, &(s)->metrics[CFS_INDEXED_PREPARE_NS]); \
 	cfs_prepare_result; \
 })
@@ -487,11 +590,15 @@ static void cfs_indexed_parallel_worker(struct work_struct *work)
 	struct cfs_parallel_job *job = container_of(work, struct cfs_parallel_job, work);
 	unsigned int nofs = memalloc_nofs_save();
 
+	if (debug_heartbeat)
+		atomic_inc(&job->s->debug_workers);
 	if (job->measure)
 		WRITE_ONCE(job->s->indexed_prepare_worker, current);
 	job->run(job->context);
 	if (job->measure)
 		WRITE_ONCE(job->s->indexed_prepare_worker, NULL);
+	if (debug_heartbeat)
+		atomic_dec(&job->s->debug_workers);
 	memalloc_nofs_restore(nofs);
 }
 
@@ -520,10 +627,14 @@ void cfs_indexed_parallel(struct super_block *sb, bool measure, void (*worker)(v
 	if (measure)
 		atomic64_inc(&s->metrics[CFS_INDEXED_PARALLEL_SCANS]);
 	INIT_WORK_ONSTACK(&job.work, cfs_indexed_parallel_worker);
+	if (debug_heartbeat)
+		atomic_inc(&s->debug_jobs);
 	/* A scan can wait for a copy, so use separate workqueue limits. */
 	queue_work(measure ? system_unbound_wq : system_dfl_long_wq, &job.work);
 	foreground(foreground_context);
 	flush_work(&job.work);
+	if (debug_heartbeat)
+		atomic_dec(&s->debug_jobs);
 	destroy_work_on_stack(&job.work);
 }
 
@@ -1699,6 +1810,15 @@ static u64 cfs_wait_checkpoint(struct cfs_sb *s, u32 generation)
 	return elapsed;
 }
 
+static void cfs_unlock_checkpoint_admission(struct cfs_sb *s)
+{
+	if (debug_heartbeat) {
+		WRITE_ONCE(s->debug_admission_owner, 0);
+		WRITE_ONCE(s->debug_admission_phase, NULL);
+	}
+	mutex_unlock(&s->checkpoint_admission);
+}
+
 /*
  * Return with the snapshot lock held and no checkpoint publisher active.
  * A caller retaining admission releases it after dropping the snapshot lock.
@@ -1715,15 +1835,25 @@ static void cfs_lock_checkpoint_admission(struct cfs_sb *s, bool keep_admission)
 	if (!mutex_trylock(&s->checkpoint_admission)) {
 		u64 start = ktime_get_ns();
 
+		if (debug_heartbeat)
+			atomic_inc(&s->debug_admission);
 		mutex_lock(&s->checkpoint_admission);
+		if (debug_heartbeat)
+			atomic_dec(&s->debug_admission);
 		atomic64_inc(&s->metrics[CFS_CHECKPOINT_ADMISSION_WAITS]);
 		atomic64_add(ktime_get_ns() - start, &s->metrics[CFS_CHECKPOINT_ADMISSION_WAIT_NS]);
+	}
+	if (debug_heartbeat) {
+		WRITE_ONCE(s->debug_admission_since, jiffies);
+		WRITE_ONCE(s->debug_admission_owner, task_pid_nr(current));
 	}
 	for (;;) {
 		u64 start = ktime_get_ns();
 		u32 generation;
 
-	down_write(&s->snapshot_lock);
+		if (debug_heartbeat)
+			WRITE_ONCE(s->debug_admission_phase, "snapshot-lock");
+		down_write(&s->snapshot_lock);
 		snapshot_ns += ktime_get_ns() - start;
 		if (!cfs_checkpoint_busy(s))
 			break;
@@ -1731,12 +1861,16 @@ static void cfs_lock_checkpoint_admission(struct cfs_sb *s, bool keep_admission)
 			atomic64_inc(&s->metrics[CFS_CHECKPOINT_PUBLISHER_RETRIES]);
 
 		generation = s->checkpoint_generation;
+		if (debug_heartbeat)
+			WRITE_ONCE(s->debug_admission_phase, "checkpoint-slot");
 		up_write(&s->snapshot_lock);
 		slot_ns += cfs_wait_checkpoint(s, generation);
 		waited = true;
 	}
 	if (!keep_admission)
-		mutex_unlock(&s->checkpoint_admission);
+		cfs_unlock_checkpoint_admission(s);
+	else if (debug_heartbeat)
+		WRITE_ONCE(s->debug_admission_phase, "indexed-update");
 	atomic64_add(snapshot_ns, &s->metrics[CFS_CHECKPOINT_PUBLISHER_SNAPSHOT_NS]);
 	if (waited)
 		atomic64_add(slot_ns, &s->metrics[CFS_CHECKPOINT_PUBLISHER_SLOT_NS]);
@@ -2816,10 +2950,18 @@ static int cfs_publish_indexed_update(struct cfs_sb *s, struct cfs_indexed_updat
 	int ret;
 
 	/* Readers can keep using the old roots during slot publication. */
+	if (debug_heartbeat) {
+		WRITE_ONCE(s->debug_publish_phase, "checkpoint-io");
+		WRITE_ONCE(s->debug_publish_pid, task_pid_nr(current));
+	}
 	WRITE_ONCE(s->private_checkpoint, true);
 	up_write(&s->snapshot_lock);
 	ret = cfs_publish_update_indexed(s->read.sb, prepared, failure_stage);
+	if (debug_heartbeat)
+		WRITE_ONCE(s->debug_publish_phase, "snapshot-reacquire");
 	down_write(&s->snapshot_lock);
+	if (debug_heartbeat)
+		WRITE_ONCE(s->debug_publish_phase, "apply-update");
 	cfs_apply_update_indexed(s->read.sb, s->metadata, prepared, &s->info.free_blocks,
 				 &retire_hint, &largest_free_range, !ret);
 	if (!ret) {
@@ -2827,6 +2969,12 @@ static int cfs_publish_indexed_update(struct cfs_sb *s, struct cfs_indexed_updat
 		WRITE_ONCE(s->indexed_largest_free_range, largest_free_range);
 	}
 	WRITE_ONCE(s->private_checkpoint, false);
+	if (debug_heartbeat) {
+		WRITE_ONCE(s->debug_publish_pid, 0);
+		WRITE_ONCE(s->debug_publish_phase, NULL);
+		if (!ret)
+			atomic64_inc(&s->debug_publications);
+	}
 	cfs_checkpoint_slot_released(s);
 	return ret;
 }
@@ -3044,7 +3192,7 @@ static ssize_t cfs_paged_update(struct inode *inode, u64 offset, const u8 *input
 	}
 	up_write(&s->snapshot_lock);
 	if (indexed)
-		mutex_unlock(&s->checkpoint_admission);
+		cfs_unlock_checkpoint_admission(s);
 	cfs_drop_encoded_indexed_write(encoded);
 	memalloc_nofs_restore(nofs);
 	/* The initial invalidation leaves anonymous MAP_PRIVATE copies alone. */
@@ -5121,6 +5269,10 @@ int cfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (!ret && s->indexed_fallback_error)
 		pr_warn("compressfs (%s): mounted degraded indexed checkpoint sequence %llu, peer verification error %d\n",
 			sb->s_id, s->commit.sequence, s->indexed_fallback_error);
+	if (!ret && debug_heartbeat) {
+		timer_setup(&s->debug_timer, cfs_debug_heartbeat, 0);
+		mod_timer(&s->debug_timer, jiffies + HZ);
+	}
 	return ret;
 }
 
@@ -5158,6 +5310,8 @@ struct cfs_sb *cfs_prepare_unmount(struct super_block *sb)
 		 sb->s_id, !!sb->s_root);
 
 	if (s) {
+		if (debug_heartbeat && s->debug_timer.function)
+			timer_shutdown_sync(&s->debug_timer);
 		cfs_stop_recompress(s);
 		cfs_stop_orphans(s);
 	}

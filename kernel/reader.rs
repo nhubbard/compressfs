@@ -24,6 +24,7 @@ mod kvbuffer;
 mod monotonic;
 use kvbuffer::ZeroedBuffer;
 
+mod function_trace;
 mod compat_errno;
 use compat_errno::{enotempty, euclean};
 
@@ -703,10 +704,41 @@ impl PagedClaim {
         }
     }
 
+    fn trace_payload_arguments(&self, trace: &function_trace::PayloadTrace) {
+        if !trace.enabled() {
+            return;
+        }
+        trace.record(line!(), c"argument", c"self.offset", self.offset);
+        trace.record(line!(), c"argument", c"self.generation", self.generation);
+        trace.record(line!(), c"argument", c"self.inode", self.inode);
+        trace.record(line!(), c"argument", c"self.chunk", self.chunk.into());
+        trace.record(line!(), c"argument", c"self.stored", self.stored.into());
+        trace.record(line!(), c"argument", c"self.logical", self.logical.into());
+        trace.record(line!(), c"argument", c"self.visible", self.visible.into());
+        trace.record(line!(), c"argument", c"self.codec_or_node_kind", self.codec_or_node_kind.into());
+        trace.record(line!(), c"argument", c"self.crc", self.crc.into());
+    }
+
     // Only metadata claims have zero stored length. Every payload was
     // validated by the decoder or constructed by the writer.
+    #[track_caller]
     fn is_payload(&self) -> bool {
-        self.stored != 0
+        self.is_payload_traced(false)
+    }
+
+    #[track_caller]
+    fn is_payload_traced(&self, follow_parent: bool) -> bool {
+        let trace = function_trace::PayloadTrace::begin(false, follow_parent);
+        trace.record(line!(), c"before", c"is_payload", 0);
+        trace.caller(core::panic::Location::caller());
+        self.trace_payload_arguments(&trace);
+        let stored = trace.field(line!(), c"read self.stored", || self.stored);
+        let result = trace.operation(line!(), c"stored != 0", stored.into(), || {
+            let nonzero = stored != 0;
+            (nonzero, nonzero.into())
+        });
+        trace.record(line!(), c"after", c"is_payload", result.into());
+        result
     }
 
     // The same word stores either the codec or the metadata node kind.
@@ -715,16 +747,46 @@ impl PagedClaim {
         if self.is_payload() { 0 } else { self.codec_or_node_kind }
     }
 
+    #[track_caller]
     fn as_payload(&self) -> Option<(extent_wire::Key, extent_wire::Extent)> {
-        self.is_payload().then(|| ((self.inode, self.chunk), extent_wire::Extent {
-            offset: self.offset,
-            generation: self.generation,
-            stored: self.stored,
-            logical: self.logical,
-            visible: self.visible,
-            codec: self.codec_or_node_kind,
-            crc: self.crc,
-        }))
+        let trace = function_trace::PayloadTrace::begin(true, false);
+        trace.record(line!(), c"before", c"as_payload", 0);
+        trace.caller(core::panic::Location::caller());
+        self.trace_payload_arguments(&trace);
+        let has_payload = trace.operation(line!(), c"call is_payload(self)", self.offset, || {
+            let result = self.is_payload_traced(trace.enabled());
+            (result, result.into())
+        });
+        let empty = trace.operation(line!(), c"!has_payload", has_payload.into(), || {
+            (!has_payload, (!has_payload).into())
+        });
+        if empty {
+            let result = trace.operation(line!(), c"construct None", 0, || (None, 0));
+            trace.record(line!(), c"after", c"as_payload", 0);
+            return result;
+        }
+        let key = trace.operation(line!(), c"construct key", 0, || {
+            let inode = trace.field(line!(), c"read self.inode", || self.inode);
+            let chunk = trace.field(line!(), c"read self.chunk", || self.chunk);
+            ((inode, chunk), inode)
+        });
+        let extent = trace.operation(line!(), c"construct extent", 0, || {
+            let extent = extent_wire::Extent {
+                offset: trace.field(line!(), c"read self.offset", || self.offset),
+                generation: trace.field(line!(), c"read self.generation", || self.generation),
+                stored: trace.field(line!(), c"read self.stored", || self.stored),
+                logical: trace.field(line!(), c"read self.logical", || self.logical),
+                visible: trace.field(line!(), c"read self.visible", || self.visible),
+                codec: trace.field(line!(), c"read self.codec_or_node_kind", || self.codec_or_node_kind),
+                crc: trace.field(line!(), c"read self.crc", || self.crc),
+            };
+            (extent, extent.offset)
+        });
+        let result = trace.operation(line!(), c"construct Some(key, extent)", extent.offset, || {
+            (Some((key, extent)), 1)
+        });
+        trace.record(line!(), c"after", c"as_payload", 1);
+        result
     }
 
     fn allocated(&self) -> u64 {
