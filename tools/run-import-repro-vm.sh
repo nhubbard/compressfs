@@ -5,7 +5,7 @@ die() { printf '%s\n' "$*" >&2; exit 1; }
 
 if [[ ${1:-} == --help || $# -ne 5 ]]; then
     printf 'Usage: %s BASE.qcow2 VMLINUZ|- KIT TARGET_PARTITION|- SOURCE_DIR|SOURCE_PARTITION|-\n' "$0"
-    printf 'Optional environment: INITRAMFS, VM_ACCEL (kvm or tcg), VM_VCPUS, VM_MEMORY, VM_PAUSE=1, VM_KERNEL_ARGS, VM_ROOT_DEVICE, VM_CPU, VM_NETWORK=1, RUN_PARENT, OVMF_CODE, OVMF_VARS_TEMPLATE\n'
+    printf 'Optional environment: INITRAMFS, VM_ACCEL (kvm or tcg), VM_VCPUS, VM_MEMORY, VM_PAUSE=1, VM_KERNEL_ARGS, VM_ROOT_DEVICE, VM_CPU, VM_NETWORK=1, VM_EXPORT_LOGS=1, VM_SERIAL_SOCKET=1, RUN_OWNER, RUN_PARENT, OVMF_CODE, OVMF_VARS_TEMPLATE\n'
     [[ ${1:-} == --help ]]
     exit
 fi
@@ -111,16 +111,38 @@ cpu=${VM_CPU:-$cpu}
 umask 077
 run=$(mktemp -d "${RUN_PARENT:-/tmp}/cfs-repro.XXXXXXXX")
 run=$(realpath -e -- "$run")
+if [[ -n ${RUN_OWNER:-} ]]; then
+    id "$RUN_OWNER" >/dev/null || die "Unknown run owner: $RUN_OWNER"
+    chown "$RUN_OWNER" "$run"
+fi
 cp --reflink=auto --sparse=always -- "$base" "$run/root.qcow2"
 install -m 0600 -- "$ovmf_vars" "$run/OVMF_VARS.fd"
 chmod 0600 "$run/root.qcow2"
-printf 'Run directory: %s\nTarget: %s\nSource: %s\n' "$run" "$target" "$source"
+if [[ ${VM_EXPORT_LOGS:-0} == 1 ]]; then
+    mkdir "$run/artifacts"
+    if [[ -n ${RUN_OWNER:-} ]]; then
+        chown "$RUN_OWNER" "$run/artifacts"
+    fi
+    args+=(-virtfs "local,path=$(qemu_path "$run/artifacts"),mount_tag=cfs-logs,security_model=mapped-xattr")
+fi
+console=(-chardev "stdio,id=console,mux=on,signal=off,logfile=$(qemu_path "$run/serial.log")" -serial chardev:console)
+case ${VM_SERIAL_SOCKET:-0} in
+    0) ;;
+    1)
+        console=(-chardev "socket,id=console,path=$(qemu_path "$run/serial.sock"),server=on,wait=on,logfile=$(qemu_path "$run/serial.log")" -serial chardev:console)
+        ;;
+    *) die 'VM_SERIAL_SOCKET must be 0 or 1' ;;
+esac
+printf 'Run directory: %s\nKit: %s\nTarget: %s\nSource: %s\n' "$run" "$kit" "$target" "$source"
+umask 022
 exec qemu-system-x86_64 \
     -machine q35,accel="$accel" -cpu "$cpu" -smp "${VM_VCPUS:-8}" -m "${VM_MEMORY:-12G}" \
     -drive "if=pflash,unit=0,format=raw,readonly=on,file=$(qemu_path "$ovmf_code")" \
     -drive "if=pflash,unit=1,format=raw,file=$(qemu_path "$run/OVMF_VARS.fd")" \
     -display none -vga none -monitor none \
-    -chardev "stdio,id=console,mux=on,signal=off,logfile=$(qemu_path "$run/serial.log")" -serial chardev:console \
+    -qmp "unix:$(qemu_path "$run/qmp.sock"),server=on,wait=off" \
+    "${console[@]}" \
     -chardev "socket,id=debug,path=$(qemu_path "$run/gdb.sock"),server=on,wait=off" -gdb chardev:debug \
-    -drive "if=virtio,format=qcow2,file=$(qemu_path "$run/root.qcow2")" \
+    -drive "if=none,id=cfs-root,format=qcow2,file=$(qemu_path "$run/root.qcow2")" \
+    -device "virtio-blk-pci,drive=cfs-root,serial=cfs-root" \
     "${args[@]}"

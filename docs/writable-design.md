@@ -676,8 +676,9 @@ their logical bytes as `indexed_raw_deferrals` and
 `indexed_raw_deferred_bytes`. The `cfsstat` SQLite recorder captures these
 counters with the other mount metrics. Verified indexed path edits
 update candidate offsets from their replaced and newly written extents
-when orphan membership stays the same. Changes to orphan membership
-rebuild the candidate list from the verified claims.
+when orphan membership stays the same. Changes to orphan membership walk only
+the changed inodes' extent ranges and apply those candidate offsets to the
+verified prior list.
 The worker copies the decoded candidate under the
 snapshot lock and encodes it outside the lock. Before replacing it, the
 worker checks the inode, extent generation, and access age again. Once

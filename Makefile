@@ -1,5 +1,6 @@
 KDIR ?= /lib/modules/$(shell uname -r)/build
-LLVM ?= 1
+# Match the C toolchain used by the selected kernel build.
+LLVM ?= $(if $(shell sed -n '/^CONFIG_CC_IS_GCC=y$$/p' "$(KDIR)/.config" 2>/dev/null),,1)
 KERNEL_RUSTC ?= $(or $(RUSTC),$(wildcard $(CURDIR)/build/deps/tools/rustc),rustc)
 CARGO ?= cargo
 PREFIX ?= /usr/local

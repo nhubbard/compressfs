@@ -2845,14 +2845,20 @@ fn collect_extent_claims(
     Ok((payload, nodes))
 }
 
-// The verified predecessor describes all the unchanged extents. If every
-// inode entering or leaving the orphan set owns only single-block extents,
-// the recompression queue is unaffected by the link transitions.
-fn orphan_changes_keep_recompress_candidates(previous: &IndexedMount, next: &[u64]) -> bool {
+// The extent tree is keyed by inode, so orphan transitions only need to visit
+// the changed inodes rather than every physical claim in the filesystem.
+fn orphan_recompression_candidate_edits(
+    previous: &IndexedMount,
+    mount: &IndexedMount,
+    pages: &mut [extent_wire::Page],
+    mut read: impl FnMut(u64, &mut extent_wire::Page) -> Result,
+) -> Result<(KVVec<u64>, KVVec<u64>)> {
     let mut old = &previous.orphan_numbers[..];
-    let mut new = next;
+    let mut new = &mount.orphan_numbers[..];
+    let mut removed = KVVec::new();
+    let mut added = KVVec::new();
     while !old.is_empty() || !new.is_empty() {
-        let number = match (old, new) {
+        let (number, leaving) = match (old, new) {
             ([left, rest @ ..], [right, tail @ ..]) if left == right => {
                 old = rest;
                 new = tail;
@@ -2860,21 +2866,52 @@ fn orphan_changes_keep_recompress_candidates(previous: &IndexedMount, next: &[u6
             }
             ([left, rest @ ..], _) if new.first().is_none_or(|right| left < right) => {
                 old = rest;
-                *left
+                (*left, true)
             }
             (_, [right, rest @ ..]) => {
                 new = rest;
-                *right
+                (*right, false)
             }
-            _ => return false,
+            _ => return Err(euclean()),
         };
-        let Ok(index) = previous.inode_index(number) else { return false };
-        let payload = previous.inodes[index].payload;
-        if (payload.raw + payload.zstd).checked_mul(PAGE as u64) != Some(payload.allocated) {
-            return false;
+        let new_index = mount.inode_index(number)?;
+        let old_index = match previous.inode_index(number) {
+            Ok(index) => index,
+            Err(_) if !leaving
+                && mount.inodes[new_index].links == 0
+                && mount.inodes[new_index].record.allocated == 0 =>
+            {
+                // O_TMPFILE creates a new empty orphan without a predecessor.
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if (previous.inodes[old_index].links == 0) != leaving
+            || (mount.inodes[new_index].links == 0) == leaving
+        {
+            return Err(euclean());
         }
+        let (root, geometry, offsets) = if leaving {
+            (mount.checkpoint.extent_root, mount.checkpoint.geometry()?, &mut added)
+        } else {
+            (previous.checkpoint.extent_root, previous.checkpoint.geometry()?, &mut removed)
+        };
+        extent_wire::walk_inode_range(
+            root,
+            geometry,
+            (number, 0)..=(number, u32::MAX),
+            pages,
+            &mut read,
+            |_, extent| {
+                if extent.stored as usize > PAGE {
+                    offsets.push(extent.offset, GFP_KERNEL)?;
+                }
+                Ok(())
+            },
+        )?;
     }
-    true
+    removed.sort_unstable();
+    Ok((removed, added))
 }
 
 fn load_namespace(
@@ -3208,16 +3245,36 @@ fn load_namespace(
         let one_block = |claim: PagedClaim| claim.allocated() <= PAGE as u64;
         edit.payload.is_none_or(one_block) && edit.replaced.is_none_or(one_block)
     });
+    let orphan_candidate_edits = if writable && extent_edits.is_empty() {
+        verified_mount
+            .filter(|previous| {
+                previous.recompressible_offsets.is_some()
+                    && previous.orphan_numbers[..] != mount.orphan_numbers[..]
+            })
+            .map(|previous| orphan_recompression_candidate_edits(previous, &mount, &mut *pages, read))
+            .transpose()?
+    } else {
+        None
+    };
     let prior_candidates = verified_mount
         .filter(|previous| {
-            previous.orphan_numbers[..] == mount.orphan_numbers[..]
-                || (extent_edits.is_empty()
-                    && orphan_changes_keep_recompress_candidates(previous, &mount.orphan_numbers))
+            previous.orphan_numbers[..] == mount.orphan_numbers[..] || orphan_candidate_edits.is_some()
         })
         .and_then(|previous| previous.recompressible_offsets.as_ref());
     let rebuild_candidates = writable && prior_candidates.is_none();
     if rebuild_candidates {
         mount.recompressible_offsets = Some(KVVec::new());
+    } else if let Some((removed, added)) = orphan_candidate_edits {
+        let prior = prior_candidates.ok_or_else(euclean)?;
+        let capacity = prior.len().checked_add(added.len()).ok_or(EOVERFLOW)?;
+        let mut candidates = KVVec::with_capacity(capacity, GFP_KERNEL)?;
+        for &offset in prior {
+            if removed.binary_search(&offset).is_err() {
+                candidates.push(offset, GFP_KERNEL)?;
+            }
+        }
+        candidates.extend_from_slice(&added, GFP_KERNEL)?;
+        mount.recompressible_offsets = Some(candidates);
     } else if let Some(prior) = prior_candidates.filter(|_| writable && !candidate_unchanged) {
         let capacity = prior.len().checked_add(extent_edits.len()).ok_or(EOVERFLOW)?;
         let mut candidates = KVVec::with_capacity(capacity, GFP_KERNEL)?;

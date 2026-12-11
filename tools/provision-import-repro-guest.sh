@@ -57,16 +57,35 @@ ldd /root/libzstdio/build/zstdio_fuse
 
 mkdir -p /var/lib/cfs-repro
 fixture=/var/lib/cfs-repro/compressfs-packed.cfs
+source_image="$kit/compressfs-packed.cfs"
+candidate=$fixture
+image_size=$(stat -c %s -- "$source_image")
 if [[ ! -f $fixture ]]; then
-    cp --sparse=always -- "$kit/compressfs-packed.cfs" "$fixture.partial"
-    mv -- "$fixture.partial" "$fixture"
+    candidate="$fixture.partial"
+    printf 'Copying packed image (%s bytes) into the guest.\n' "$image_size"
+    dd if="$source_image" of="$candidate" bs=4M iflag=fullblock conv=sparse status=progress
 fi
-cmp -s -- "$kit/compressfs-packed.cfs" "$fixture" ||
-    die "Guest fixture differs from the staged image at $kit/compressfs-packed.cfs."
+
+hash_image() {
+    dd if="$1" bs=4M status=progress | sha256sum | cut -d' ' -f1
+}
+
+printf 'Hashing the staged image (%s bytes).\n' "$image_size"
+source_hash=$(hash_image "$source_image")
+printf 'Verifying the guest image (%s bytes).\n' "$image_size"
+guest_hash=$(hash_image "$candidate")
+[[ $source_hash == "$guest_hash" ]] ||
+    die "Guest fixture differs from the staged image at $source_image."
+if [[ $candidate != "$fixture" ]]; then
+    mv -- "$candidate" "$fixture"
+fi
 cp -- "$kdir/.config" /var/lib/cfs-repro/kernel.config
 pacman -Q > /var/lib/cfs-repro/packages.txt
 rustc -vV > /var/lib/cfs-repro/rustc.txt
 printf '%s\n' "$release" > /var/lib/cfs-repro/kernel-release
 cp -- "$kit/SHA256SUMS" /var/lib/cfs-repro/source-sha256sums
-sha256sum "$fixture" /root/libzstdio/build/zstdio_fuse > /var/lib/cfs-repro/artifact-sha256sums
+{
+    printf '%s  %s\n' "$guest_hash" "$fixture"
+    sha256sum /root/libzstdio/build/zstdio_fuse
+} > /var/lib/cfs-repro/artifact-sha256sums
 printf 'Development guest is ready. Shut it down before saving the QCOW2 base.\n'

@@ -5727,6 +5727,20 @@ static void verify_indexed_cold_write(const char *device)
 	      report_metric(root, STATS_XATTR, "recompress_candidates") == candidates &&
 	      report_metric(root, STATS_XATTR, "orphan_allocated_bytes") >= 8192,
 	      "exclude the open orphan from recompression candidates");
+	int work = open_file(ROOT "/work");
+	int temporary = openat(work, ".", O_TMPFILE | O_WRONLY, 0600);
+
+	check(temporary >= 0 && write(temporary, data, 8192) == 8192 && fsync(temporary) == 0 &&
+	      report_metric(root, STATS_XATTR, "recompress_candidates") == candidates,
+	      "exclude an unpublished multi-block temporary file from recompression candidates");
+	check(linkat(temporary, "", work, "tmp-candidate", AT_EMPTY_PATH) == 0 && fsync(work) == 0 &&
+	      report_metric(root, STATS_XATTR, "recompress_candidates") == candidates + 1,
+	      "add only the published temporary file's extents to recompression candidates");
+	check(unlinkat(work, "tmp-candidate", 0) == 0 &&
+	      report_metric(root, STATS_XATTR, "recompress_candidates") == candidates,
+	      "remove only the unlinked temporary file's recompression candidates");
+	close(temporary);
+	close(work);
 	close(orphan);
 	close(random);
 	close(fd);

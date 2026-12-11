@@ -26,7 +26,8 @@ snapshot() {
 if [[ $mode == run ]]; then
     snapshot "$repo" "$kit/compressfs.tar" Cargo.toml Cargo.lock Makefile README.md LICENSE \
         .cargo format kernel src tests docs tools
-    (cd -- "$kit" && sha256sum compressfs.tar > SHA256SUMS)
+    install -m755 "$repo/tools/start-import-repro-guest.sh" "$kit/start-import-repro-guest.sh"
+    (cd -- "$kit" && sha256sum compressfs.tar start-import-repro-guest.sh > SHA256SUMS)
 else
     zstdio=${ZSTDIO_SOURCE:-"$HOME/libzstdio"}
     packed=${PACKED_IMAGE:-"$repo/compressfs-packed.cfs"}

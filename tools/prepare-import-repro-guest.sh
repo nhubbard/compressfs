@@ -12,7 +12,7 @@ image=/var/lib/cfs-repro/compressfs-packed.cfs
 [[ -r $project/Makefile ]] || die 'Start the guest session to copy in the current CompressFS tree.'
 
 if [[ $1 == build ]]; then
-    make -C "$project" -j "${BUILD_JOBS:-$(nproc)}" module KCFLAGS=-g KRUSTFLAGS=-Cdebuginfo=2
+    make -C "$project" -j "${BUILD_JOBS:-$(nproc)}" module KCFLAGS=-g KRUSTFLAGS=-Cdebuginfo=2 CONFIG_DEBUG_INFO_BTF_MODULES=
     make -C "$project" tools 'CARGO=cargo --offline --locked'
     exit
 fi
@@ -34,7 +34,8 @@ mountpoint -q "$target_mount" && die "$target_mount is already mounted."
 if [[ -d /sys/module/compressfs ]]; then
     rmmod compressfs
 fi
-insmod "$project/kernel/compressfs.ko"
+read -r -a module_parameters <<< "${CFS_MODULE_PARAMS:-}"
+insmod "$project/kernel/compressfs.ko" "${module_parameters[@]}"
 "$project/target/release/mkcompressfs" --indexed install-packed "$image" "$target" --force
 mount -t compressfs -o "${CFS_MOUNT_OPTIONS:-rw,recompress=60}" "$target" "$target_mount"
 printf 'Target mounted at %s. Run run-import-repro-guest in the import window.\n' "$target_mount"
