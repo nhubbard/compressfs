@@ -41,6 +41,7 @@ test -r "$kernel" && test -r "$vm/cachyos-base.qcow2" &&
 CFS_MOUNT_OPTIONS='rw,nosuid,nodev,verify_allocations,read_workspaces=4,max_folio_order=2,no_pair_readahead' \
 tools/automate-import-repro-run.py --non-interactive --overwrite-cfs-target \
     --kernel-image "$kernel" \
+    --timeout 86400 \
     --heartbeat-interval 10 --heartbeat-timeout 120 \
     "$vm/cachyos-base.qcow2" "$target" "$HOME/grh-backing"
 ```
@@ -65,6 +66,10 @@ Zstdio performs its two-pass startup maintenance before mounting the source.
 The guest therefore allows up to 1800 seconds for that scan; set
 `CFS_SOURCE_TIMEOUT` on the host command to override this limit. The scan is
 still covered by guest heartbeats and the overall run timeout.
+
+The automated replay limits importer read-ahead to 4096 MiB for the 12 GiB
+guest instead of using the interactive helper's 32768 MiB default. Set
+`CFS_BUFFER_MIB` on the host command to override this limit explicitly.
 
 Set `CFS_MODULE_PARAMS` to pass module parameters through `insmod`. For the
 instrumented checkout, `CFS_MODULE_PARAMS='debug_heartbeat=1

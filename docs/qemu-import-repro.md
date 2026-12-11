@@ -230,6 +230,8 @@ kernel fault or hang. The default overall timeout is six hours; use `--timeout`,
 `CFS_MOUNT_OPTIONS` are forwarded to the guest. The `VM_*`, `RUN_PARENT`, and
 OVMF settings accepted by the ordinary launcher also apply. Each invocation
 restores the packed baseline before importing, including after a prior crash.
+Unless explicitly overridden, automation sets `CFS_BUFFER_MIB=4096` so the
+importer's read-ahead budget fits the default 12 GiB guest.
 
 ## Start an interactive hardware-backed test run
 

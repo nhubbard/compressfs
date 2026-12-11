@@ -3527,7 +3527,7 @@ fn load_namespace(
         }
     }
     if let Some(candidates) = &mut mount.recompressible_offsets {
-        candidates.sort_unstable();
+        super::sort_physical_offsets(candidates, |offset| *offset);
     }
     Ok((mount, claims))
 }

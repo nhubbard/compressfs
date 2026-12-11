@@ -34,7 +34,7 @@ TMUX_PROMPT_PATTERN = re.compile(rb"\[root@[^\]\r\n]+ compressfs\]# ")
 
 
 def guest_replay_command(heartbeat_interval: float) -> str:
-    forwarded = {}
+    forwarded = {"CFS_BUFFER_MIB": "4096"}
     for name in ("BUILD_JOBS", "CFS_SOURCE_TIMEOUT", "CFS_READERS", "CFS_JOBS", "CFS_BUFFER_MIB", "CFS_MOUNT_OPTIONS", "CFS_MODULE_PARAMS"):
         if name in os.environ:
             forwarded[name] = os.environ[name]
